@@ -1,0 +1,275 @@
+// Level authoring extension for BF_Editor: the Level Tools panel, the terrain
+// and terrain-material graphs, and their editor-time actions.
+package BF_Editor_Level
+
+import "core:log"
+import "core:mem"
+import "../../Core"
+
+// === MODULE_IDENTITY (parsed by rbs) ===
+IDENTITY :: Core.Lib_Descriptor {
+	api_version    = Core.LIB_API_VERSION,
+	name           = "BF_Editor_Level",
+	version        = Core.Version{0, 1, 0},
+	author         = "armscream",
+	description    = "Level authoring tool extension for BF_Editor (environment, HDR, chunks, terrain/sculpt/geometry sections).",
+	component_kind = .Extension,
+	type           = .Editor,
+	flags          = {.Editor_Only},
+	capabilities   = {.Editor},
+	dependencies   = {
+		{
+			name            = "BF_Editor",
+			min_version     = Core.Version{0, 2, 0},
+			max_version     = Core.Version{9, 9, 9},
+			has_min_version = true,
+			has_max_version = true,
+			optional        = false,
+		},
+		{
+			name            = "BF_GPU",
+			min_version     = Core.Version{0, 0, 1},
+			max_version     = Core.Version{9, 9, 9},
+			has_min_version = true,
+			has_max_version = true,
+			optional        = false,
+		},
+		{
+			name            = "BF_UI",
+			min_version     = Core.Version{0, 2, 0},
+			max_version     = Core.Version{9, 9, 9},
+			has_min_version = true,
+			has_max_version = true,
+			optional        = false,
+		},
+	},
+	dependency_count = 3,
+}
+// === END MODULE_IDENTITY ===
+
+// Target_Decl mirrors the manifest target shape (module name + version range).
+@(private)
+Target_Decl :: struct {
+	module:          string,
+	min_version:     Core.Version,
+	max_version:     Core.Version,
+	has_min_version: bool,
+	has_max_version: bool,
+}
+
+// === TARGETS (parsed by rbs) ===
+TARGETS := [?]Target_Decl {
+	{
+		module          = "BF_Editor",
+		min_version     = Core.Version{0, 2, 0},
+		max_version     = Core.Version{9, 9, 9},
+		has_min_version = true,
+		has_max_version = true,
+	},
+}
+// === END TARGETS ===
+
+MODULE_API := Core.LIB_API {
+	descriptor = IDENTITY,
+	load       = module_load,
+	register   = module_register,
+	activate   = module_activate,
+	deactivate = module_deactivate,
+	unload     = module_unload,
+}
+
+when #config(BUILDING_BF_EDITOR_LEVEL_DLL, false) {
+	@(export)
+	bifrost_lib_get_api :: proc() -> ^Core.LIB_API {
+		return &MODULE_API
+	}
+}
+
+EXT_STATE :: struct {
+	allocator: mem.Allocator,
+	settings:  ^Core.Project_Settings,
+	services:  ^Core.Service_Registry,
+	widgets:   ^Core.UI_Widget_Service,
+	ui:        ^Core.UI_Service,
+	renderer:  ^Core.Renderer_Service_ABI,
+	dialogs:   ^Core.File_Dialog_Service_ABI,
+	mapdb:     ^Core.Map_DB_Service_ABI,
+	ep:        ^Core.Editor_Extension_Point,
+	ui_ctx:    rawptr,
+
+	panel:  u64,
+	built:  bool,
+	handle: u64,
+
+	dialog_registered:              bool,
+	heightmap_dialog_registered:    bool,
+	graph_dialog_registered:        bool,
+	material_dialog_registered:     bool,
+	material_graph_dialog_registered: bool,
+}
+
+EXT := EXT_STATE{}
+
+module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
+	EXT.allocator = context.allocator
+	log.info("[BF_Editor_Level] loaded")
+	return true
+}
+
+module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
+	EXT.settings = Core.project_settings_from_lib(ctx)
+	reg := core_service_registry(ctx)
+	EXT.services = reg
+	if reg != nil {
+		EXT.widgets  = cast(^Core.UI_Widget_Service)find_service(reg, Core.UI_WIDGET_SERVICE_NAME)
+		EXT.ui       = cast(^Core.UI_Service)find_service(reg, Core.UI_SERVICE_NAME)
+		EXT.renderer = cast(^Core.Renderer_Service_ABI)find_service(reg, Core.RENDERER_SERVICE_NAME)
+		EXT.dialogs  = cast(^Core.File_Dialog_Service_ABI)find_service(reg, Core.FILE_DIALOG_SERVICE_NAME)
+		EXT.mapdb    = cast(^Core.Map_DB_Service_ABI)find_service(reg, Core.MAPDB_SERVICE_NAME)
+		EXT.ep       = cast(^Core.Editor_Extension_Point)find_service(
+			reg, Core.EDITOR_EXTENSION_POINT_SERVICE_NAME,
+		)
+	}
+
+	if EXT.ep == nil {
+		log.warn("[BF_Editor_Level] editor extension point not found; Level Tools is disabled")
+	}
+
+	// Registration order is module-first: BF_Editor.UiStep (which applies tool
+	// visibility) runs before this panel's sync.
+	if api_raw := Core.lib_context_query(
+		ctx,
+		Core.CORE_LIB_INTERFACE_COMPONENT_REGISTRATION,
+		Core.COMPONENT_REGISTRATION_API_VERSION,
+	); api_raw != nil {
+		api := cast(^Core.Component_Registration_API)api_raw
+		if !api.add_system(ctx, Core.System_Registration {
+			name    = "BF_Editor_Level.UiStep",
+			execute = level_step,
+			info    = Core.System_Info{stage = .PostUpdate, domain = .Editor},
+		}) {
+			log.warn("[BF_Editor_Level] failed to register the level UI system")
+		}
+	}
+	return true
+}
+
+module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
+	if EXT.ep == nil do return true
+
+	EXT.handle = level_add_tool(
+		"level_editor", "Level Tools", "Level Editor", .Top, true,
+		LEVEL_PANEL_MIN_W, level_build_panel,
+	)
+	if EXT.handle == 0 {
+		log.warn("[BF_Editor_Level] failed to register the Level Tools panel")
+	}
+
+	// The graphs dock as tabs of the viewport host: whole-cell, minimised by
+	// selecting the Viewport tab, restored from the Tools menu. The terrain graph
+	// opens from the Terrain section.
+	if level_add_tool(
+		LEVEL_GRAPH_TOOL_KEY, "Terrain Graph", "Terrain Graph", .Center, true, 0, level_graph_build,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the Terrain Graph panel")
+	}
+	if level_add_tool(
+		LEVEL_MATERIAL_GRAPH_TOOL_KEY, "Terrain Material Graph", "Terrain Material Graph",
+		.Center, false, 0, level_material_graph_build,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the Terrain Material Graph panel")
+	}
+
+	EXT.dialog_registered = level_add_dialog(LEVEL_DIALOG_HDR, level_dialog_result)
+	EXT.heightmap_dialog_registered = level_add_dialog(LEVEL_DIALOG_HEIGHTMAP, level_heightmap_dialog)
+	EXT.graph_dialog_registered = level_add_dialog(LEVEL_DIALOG_GRAPH, level_graph_dialog)
+	EXT.material_dialog_registered = level_add_dialog(LEVEL_DIALOG_MATERIAL, level_material_dialog)
+	EXT.material_graph_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_MATERIAL_GRAPH, level_material_graph_dialog,
+	)
+	return true
+}
+
+module_deactivate :: proc(ctx: ^Core.Lib_Context) {
+	EXT.built = false
+	level_remove_dialog(LEVEL_DIALOG_HDR, &EXT.dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
+	level_free_all()
+}
+
+module_unload :: proc(ctx: ^Core.Lib_Context) {
+	level_free_all()
+	LEVEL = {}
+	EXT = {}
+	log.info("[BF_Editor_Level] unloaded")
+}
+
+@(private)
+editor_string :: proc(text: string) -> Core.Editor_String {
+	return Core.Editor_String{data = raw_data(text), len = u32(len(text))}
+}
+
+@(private = "file")
+core_service_registry :: proc(ctx: ^Core.Lib_Context) -> ^Core.Service_Registry {
+	if ctx == nil do return nil
+	raw := Core.lib_context_query(
+		ctx,
+		Core.CORE_LIB_INTERFACE_SERVICE_REGISTRY,
+		Core.SERVICE_REGISTRY_API_VERSION,
+	)
+	if raw == nil do return nil
+	return cast(^Core.Service_Registry)raw
+}
+
+@(private = "file")
+find_service :: proc(reg: ^Core.Service_Registry, name: string) -> rawptr {
+	if handle, found := Core.service_find(reg, name); found {
+		return Core.service_get(reg, handle)
+	}
+	return nil
+}
+
+@(private)
+level_add_tool :: proc(
+	key, title, menu: string,
+	dock: Core.Editor_Dock,
+	default_on: bool,
+	min_width: f32,
+	build: Core.Editor_Tool_Build,
+) -> u64 {
+	desc := Core.Editor_Tool_Desc {
+		key        = editor_string(key),
+		title      = editor_string(title),
+		menu_label = editor_string(menu),
+		dock       = dock,
+		default_on = default_on,
+		min_width  = min_width,
+		build      = build,
+		user       = rawptr(&EXT),
+	}
+	return EXT.ep.add_tool(EXT.ep, &desc)
+}
+
+@(private)
+level_add_dialog :: proc(completion: u64, callback: Core.Editor_Dialog_Callback) -> bool {
+	return EXT.ep.add_dialog_handler(EXT.ep, completion, callback, rawptr(&EXT))
+}
+
+@(private)
+level_remove_dialog :: proc(completion: u64, registered: ^bool) {
+	if registered^ && EXT.ep != nil {
+		EXT.ep.remove_dialog_handler(EXT.ep, completion)
+		registered^ = false
+	}
+}
+
+@(private)
+level_free_all :: proc() {
+	level_free_presets()
+	level_doc_free()
+	level_graph_free()
+	level_material_graph_free()
+}
