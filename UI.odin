@@ -1,0 +1,2698 @@
+// The Level Tools panel: project HDR source (applied live), the live post chain
+// with save/reset against config/project.toml, the chunk configuration with
+// read-only inspection, and the terrain, splat, sculpt and brush sections.
+package BF_Editor_Level
+
+import "base:runtime"
+import "core:fmt"
+import "core:image"
+import "core:image/png"
+import "core:math"
+import "core:mem"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:time"
+import Core "../../Core"
+import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
+
+LEVEL_PAD           :: f32(8)
+LEVEL_HEADER        :: Core.UI_WIDGET_HEADER_HEIGHT
+LEVEL_CONTENT_MIN_W :: f32(160)
+// LEVEL_PANEL_MIN_W is the layout floor the panel declares to the editor: the
+// content column plus the pad and scroll bar.
+LEVEL_PANEL_MIN_W   :: f32(260)
+LEVEL_DIALOG_HDR       :: u64(0x4C45_5645_4C01)
+LEVEL_DIALOG_HEIGHTMAP :: u64(0x4C45_5645_4C02)
+LEVEL_DIALOG_MATERIAL  :: u64(0x4C45_5645_4C04)
+
+@(private)
+LEVEL_SCROLL_STYLE := Core.UI_Widget_Style {
+	has_anchors = true,
+	anchors     = {0, 0, 1, 1},
+	blank       = true,
+}
+
+@(private)
+LEVEL_COLUMN_STYLE := Core.UI_Widget_Style {
+	blank          = true,
+	no_margin      = true,
+	has_separation = true,
+	separation     = 4,
+	min_size       = {LEVEL_CONTENT_MIN_W, 0},
+}
+
+@(private)
+LEVEL_LABEL_STYLE := Core.UI_Widget_Style {
+	no_margin    = true,
+	min_size     = {0, 13},
+	size_flags_h = Core.UI_SIZE_FILL,
+	text         = {size = 11, valign = 1, clip = true, overrun = 1},
+}
+
+@(private)
+LEVEL_NOTE_STYLE := Core.UI_Widget_Style {
+	no_margin    = true,
+	min_size     = {0, 11},
+	size_flags_h = Core.UI_SIZE_FILL,
+	text         = {size = 10, valign = 1, clip = true, overrun = 1},
+}
+
+// Controls and buttons drop the theme's vertical padding so a row is the text
+// height plus one pixel each side, not a full themed button.
+@(private)
+LEVEL_CONTROL_STYLE := Core.UI_Widget_Style {
+	min_size     = {0, 16},
+	size_flags_h = Core.UI_SIZE_FILL,
+	has_margin   = true,
+	margin       = {4, 1, 4, 1},
+	text         = {size = 11},
+}
+
+@(private)
+LEVEL_BUTTON_STYLE := LEVEL_CONTROL_STYLE
+
+@(private)
+LEVEL_CHECK_STYLE := Core.UI_Widget_Style {
+	min_size     = {0, 16},
+	size_flags_h = Core.UI_SIZE_FILL,
+	has_margin   = true,
+	margin       = {0, 0, 0, 0},
+	text         = {size = 11},
+}
+
+// A section is a header button plus a body box. Collapsing detaches the body,
+// which is how a VBox drops it from the flow (Widget_Set_Visible does not affect
+// layout).
+@(private)
+LEVEL_SECTION_STYLE := Core.UI_Widget_Style {
+	blank          = true,
+	no_margin      = true,
+	has_separation = true,
+	separation     = 2,
+}
+
+@(private)
+LEVEL_BODY_STYLE := Core.UI_Widget_Style {
+	blank          = true,
+	no_margin      = true,
+	has_separation = true,
+	separation     = 4,
+}
+
+@(private)
+LEVEL_SECTION_HEADER_STYLE := Core.UI_Widget_Style {
+	min_size     = {0, 12},
+	size_flags_h = Core.UI_SIZE_FILL,
+	has_margin   = true,
+	margin       = {4, 0, 4, 0},
+	text         = {size = 10, valign = 1, clip = true, overrun = 1},
+}
+
+LEVEL_SECTION :: enum u8 {
+	Environment,
+	Post,
+	Chunks,
+	Terrain,
+	Splat,
+	Sculpting,
+	Geometry,
+}
+LEVEL_SECTION_COUNT :: 7
+
+LEVEL_SECTION_STATE :: struct {
+	container: u64,
+	header:    u64,
+	body:      u64,
+	open:      bool,
+}
+
+// LEVEL_SLIDER pairs a slider with the small label that shows its value.
+@(private)
+LEVEL_SLIDER :: struct {
+	slider:  u64,
+	readout: u64,
+}
+
+@(private)
+LEVEL_UI :: struct {
+	scroll: u64,
+	column: u64,
+
+	last_content_w: f32,
+
+	sections: [LEVEL_SECTION_COUNT]LEVEL_SECTION_STATE,
+
+	// Tool buttons gated by the mode registry (Modes.odin).
+	terrain_shelved: [1]u64,
+	terrain_live:    [10]u64,
+	sculpt_tools:    [4]u64,
+	geometry_tools:  [2]u64,
+	geometry_combo:  u64,
+
+	terrain_cells_box:      u64,
+	terrain_cell_box:       u64,
+	terrain_height_box:     u64,
+	terrain_heightmap:      u64,
+	terrain_material:       u64,
+	terrain_material_clear: u64,
+	terrain_method:         u64,
+	terrain_method_last:    i32,
+	terrain_auto_lod:       u64,
+	terrain_lod_box:        u64,
+	terrain_method_note:    u64,
+
+	// chunk_wires / layer_wires toggle the chunk grid and the layer preview.
+	chunk_wires: u64,
+	layer_wires: u64,
+
+	// Sculpting: the mode-scoped brush controls and the last viewport hit.
+	sculpt_tool:        u64,
+	sculpt_radius:      LEVEL_SLIDER,
+	sculpt_strength:    LEVEL_SLIDER,
+	sculpt_falloff:     LEVEL_SLIDER,
+	sculpt_status:      u64,
+	sculpt_status_text: string,
+	sculpt_point:       [3]f32,
+	sculpt_hit:         bool,
+	sculpt_stroking:    bool,
+	sculpt_last_tick:   time.Tick,
+
+	// Splat painting: the layer selector, brush controls and the last hit.
+	splat_layer:        u64,
+	splat_radius:       LEVEL_SLIDER,
+	splat_strength:     LEVEL_SLIDER,
+	splat_falloff:      LEVEL_SLIDER,
+	splat_fill:         u64,
+	splat_reset:        u64,
+	splat_status:       u64,
+	splat_status_key:   u64,
+	splat_status_layer: i32,
+	splat_tools:        [6]u64,
+	splat_point:        [3]f32,
+	splat_hit:          bool,
+	splat_stroking:     bool,
+	splat_last_tick:    time.Tick,
+
+	// overlay_active tracks whether the renderer currently holds our preview
+	// lines, so clearing them happens once instead of every idle frame.
+	overlay_active: bool,
+
+	// Read-only status lines, refreshed when their signature changes.
+	terrain_status:      u64,
+	geometry_status:     u64,
+	terrain_status_key:  u64,
+	geometry_status_key: int,
+
+	// Post chain.
+	exposure_combo: u64,
+	exposure_ev:    LEVEL_SLIDER,
+	tonemap_combo:  u64,
+	bloom_check:    u64,
+	bloom_strength: LEVEL_SLIDER,
+	ao_combo:       u64,
+	ao_radius:      LEVEL_SLIDER,
+	ao_intensity:   LEVEL_SLIDER,
+	ao_power:       LEVEL_SLIDER,
+	gtao_slices:    LEVEL_SLIDER,
+	gtao_steps:     LEVEL_SLIDER,
+	aa_combo:       u64,
+	post_save:      u64,
+	post_reset:     u64,
+	post_status:    u64,
+
+	// HDR cubemap source.
+	hdr_combo:      u64,
+	hdr_box:        u64,
+	hdr_browse:     u64,
+	hdr_apply:      u64,
+	hdr_note:       u64,
+	hdr_combo_last: i32,
+	hdr_presets:    [dynamic]string,
+	hdr_names:      [dynamic]string,
+	hdr_live:       string,
+
+	// Project chunks.
+	chunk_box:       u64,
+	cell_box:        u64,
+	cubic_check:     u64,
+	chunk_apply:     u64,
+	chunk_cancel:    u64,
+	chunk_edge:      u64,
+	chunk_warning:   u64,
+	chunk_info:      u64,
+	chunk_bounds:    u64,
+	chunk_info_tick: int,
+	// chunk_info_version refreshes the inspection immediately when the document
+	// opens, closes or moves, instead of waiting for the poll tick.
+	chunk_info_version: u64,
+
+	// The armed chunk change: the edited values are frozen until the user
+	// confirms or cancels.
+	chunk_pending:      bool,
+	chunk_size_pending: u32,
+	cell_size_pending:  f32,
+	cubic_pending:      bool,
+
+	live_post:    Core.Renderer_Post_Settings,
+	project_post: Core.Renderer_Post_Settings,
+	post_loaded:  bool,
+
+	// visible mirrors the panel's layout visibility so the step can idle.
+	visible: bool,
+
+	// The terrain is the extension's own layer (not a MapDB entity), so clicking
+	// it publishes an extension gizmo target to the editor.
+	terrain_selected:       bool,
+	terrain_gizmo_dragging: bool,
+	terrain_gizmo_center:   [3]f32,
+	terrain_gizmo_origin:   [3]f32,
+}
+
+@(private)
+LEVEL := LEVEL_UI{}
+
+@(private)
+EXPOSURE_NAMES := [3]string{"Environment", "Manual", "Auto"}
+@(private)
+TONEMAP_NAMES  := [3]string{"ACES", "Reinhard", "Neutral"}
+@(private)
+AO_NAMES       := [3]string{"Off", "SSAO", "GTAO"}
+@(private)
+AA_NAMES       := [6]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "CMAA2"}
+@(private)
+LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Smooth", "Flatten"}
+@(private)
+LEVEL_SPLAT_CHANNEL_NAMES := [LEVEL_SPLAT_CHANNELS]string{"R", "G", "B", "A"}
+
+@(private)
+HDR_FILTERS := [?]Core.File_Dialog_Filter {
+	{name = cstring("HDR images"), pattern = cstring("hdr;exr")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+HEIGHTMAP_FILTERS := [?]Core.File_Dialog_Filter {
+	{name = cstring("PNG heightmaps"), pattern = cstring("png")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+MATERIAL_FILTERS := [?]Core.File_Dialog_Filter {
+	{name = cstring("Bifrost materials"), pattern = cstring("bmat")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+// Chunk fields are project-wide and need a second press before writing: a saved
+// map keeps the grid it was baked with, so a new grid needs a rebake and restart.
+LEVEL_CHUNK_SIZE_MIN :: 1
+LEVEL_CHUNK_SIZE_MAX :: 4096
+LEVEL_CELL_SIZE_MIN  :: f32(0.01)
+LEVEL_CELL_SIZE_MAX  :: f32(1024)
+
+LEVEL_TERRAIN_CELLS_MIN  :: 2
+LEVEL_TERRAIN_CELLS_MAX  :: 1024
+LEVEL_TERRAIN_CELL_MIN   :: f32(0.01)
+LEVEL_TERRAIN_CELL_MAX   :: f32(1024)
+LEVEL_TERRAIN_HEIGHT_MIN :: f32(0.01)
+LEVEL_TERRAIN_HEIGHT_MAX :: f32(100000)
+LEVEL_TERRAIN_LOD_DEFAULT :: f32(128)
+LEVEL_TERRAIN_LOD_MIN :: f32(0)
+LEVEL_TERRAIN_LOD_MAX :: f32(100000)
+
+// LEVEL_OVERLAY_CAP is the renderer's debug-line vertex budget, shared by the
+// terrain preview, the chunk grid and the brush boxes.
+LEVEL_OVERLAY_CAP  :: 16384
+
+// Each grid line is split into at most this many height-sampled segments so a
+// large heightfield stays inside the overlay budget.
+LEVEL_TERRAIN_GRID_SEGMENTS :: 24
+LEVEL_TERRAIN_GRID_LINES_MAX :: 96
+
+// The chunk grid covers the terrain's footprint; with no terrain it spans this
+// many chunks either side of the origin.
+LEVEL_CHUNK_GRID_SPAN   :: 8
+LEVEL_CHUNK_GRID_MAX    :: 256
+
+LEVEL_BRUSH_RING_SEGMENTS :: 32
+LEVEL_SCULPT_RAY_MAX      :: f32(4000)
+
+// LEVEL_OVERLAY_VERTS belongs to the single level UiStep system, so it needs no
+// lock; the renderer copies it during overlay_lines_set.
+@(private)
+LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
+
+@(private)
+LEVEL_BOX_EDGES := [12][2]u8 {
+	{0, 1}, {1, 2}, {2, 3}, {3, 0},
+	{4, 5}, {5, 6}, {6, 7}, {7, 4},
+	{0, 4}, {1, 5}, {2, 6}, {3, 7},
+}
+
+LEVEL_CHUNK_APPLY_TEXT   :: "Apply..."
+LEVEL_CHUNK_CONFIRM_TEXT :: "Confirm apply"
+
+@(private)
+level_widgets :: proc() -> ^Core.UI_Widget_Service {
+	return EXT.widgets
+}
+
+@(private)
+level_vbox :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_vbox == nil do return 0
+	return w.make_vbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
+}
+
+@(private)
+level_scroll :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_scroll == nil do return 0
+	return w.make_scroll(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
+}
+
+@(private)
+level_label :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_label == nil do return 0
+	return w.make_label(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		{0, 0, 0, 0}, raw_data(text), u32(len(text)), style,
+	)
+}
+
+@(private)
+level_button :: proc(
+	parent: u64, name, text: string,
+	style: ^Core.UI_Widget_Style, callback: Core.UI_Widget_Pressed,
+	user: rawptr = nil,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_button == nil do return 0
+	return w.make_button(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
+		style, callback, user,
+	)
+}
+
+@(private)
+level_check :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Style, on: bool) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_check_box == nil do return 0
+	return w.make_check_box(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
+		style, on,
+	)
+}
+
+@(private)
+level_text_box :: proc(
+	parent: u64, name, text: string,
+	style: ^Core.UI_Widget_Style, max_length: i32,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_text_box == nil do return 0
+	return w.make_text_box(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
+		style, max_length,
+	)
+}
+
+@(private)
+level_combo :: proc(
+	parent: u64, name: string,
+	style: ^Core.UI_Widget_Style,
+	items: []Core.UI_Widget_String, selected: i32,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_combo_box == nil do return 0
+	return w.make_combo_box(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		{0, 0, 0, 0}, style,
+		raw_data(items), u32(len(items)), selected,
+	)
+}
+
+@(private)
+level_slider :: proc(
+	parent: u64, name: string,
+	style: ^Core.UI_Widget_Style, opts: ^Core.UI_Slider_Opts,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_slider == nil do return 0
+	return w.make_slider(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		{0, 0, 0, 0}, style, opts,
+	)
+}
+
+@(private)
+level_get_text :: proc(widget: u64, buf: []u8) -> string {
+	w := level_widgets()
+	if w == nil || w.get_text == nil || widget == 0 do return ""
+	n := w.get_text(w.instance, EXT.ui_ctx, widget, raw_data(buf), u32(len(buf)))
+	return string(buf[:n])
+}
+
+@(private)
+level_set_text :: proc(widget: u64, text: string) {
+	w := level_widgets()
+	if w == nil || w.set_text == nil || widget == 0 do return
+	w.set_text(w.instance, EXT.ui_ctx, widget, raw_data(text), u32(len(text)))
+}
+
+@(private)
+level_get_selected :: proc(widget: u64) -> i32 {
+	w := level_widgets()
+	if w == nil || w.get_selected == nil || widget == 0 do return -1
+	return w.get_selected(w.instance, EXT.ui_ctx, widget)
+}
+
+@(private)
+level_set_selected :: proc(widget: u64, index: i32) {
+	w := level_widgets()
+	if w == nil || w.set_selected == nil || widget == 0 do return
+	w.set_selected(w.instance, EXT.ui_ctx, widget, index)
+}
+
+@(private)
+level_get_slider :: proc(widget: u64) -> f32 {
+	w := level_widgets()
+	if w == nil || w.get_slider == nil || widget == 0 do return 0
+	return w.get_slider(w.instance, EXT.ui_ctx, widget)
+}
+
+@(private)
+level_set_slider :: proc(widget: u64, value: f32) {
+	w := level_widgets()
+	if w == nil || w.set_slider == nil || widget == 0 do return
+	w.set_slider(w.instance, EXT.ui_ctx, widget, value)
+}
+
+@(private)
+level_get_checked :: proc(widget: u64) -> bool {
+	w := level_widgets()
+	if w == nil || w.get_checked == nil || widget == 0 do return false
+	return w.get_checked(w.instance, EXT.ui_ctx, widget)
+}
+
+@(private)
+level_set_checked :: proc(widget: u64, on: bool) {
+	w := level_widgets()
+	if w == nil || w.set_checked == nil || widget == 0 do return
+	w.set_checked(w.instance, EXT.ui_ctx, widget, on)
+}
+
+@(private)
+level_set_enabled :: proc(widget: u64, enabled: bool) {
+	w := level_widgets()
+	if w == nil || w.set_enabled == nil || widget == 0 do return
+	w.set_enabled(w.instance, EXT.ui_ctx, widget, enabled)
+}
+
+@(private)
+level_rect :: proc(widget: u64) -> (rect: [4]f32, ok: bool) {
+	w := level_widgets()
+	if w == nil || w.get_rect == nil || widget == 0 do return {}, false
+	ok = w.get_rect(w.instance, EXT.ui_ctx, widget, ([^]f32)(&rect))
+	return
+}
+
+@(private)
+level_set_manual_size :: proc(widget: u64, width, height: f32) {
+	w := level_widgets()
+	if w == nil || w.set_manual_size == nil || widget == 0 do return
+	w.set_manual_size(w.instance, EXT.ui_ctx, widget, width, height)
+}
+
+@(private)
+level_insert :: proc(parent, child: u64, index: i32) {
+	w := level_widgets()
+	if w == nil || w.insert == nil || parent == 0 || child == 0 do return
+	w.insert(w.instance, EXT.ui_ctx, parent, child, index)
+}
+
+@(private)
+level_detach :: proc(child: u64) {
+	w := level_widgets()
+	if w == nil || w.detach == nil || child == 0 do return
+	w.detach(w.instance, EXT.ui_ctx, child)
+}
+
+@(private)
+level_set_visible :: proc(widget: u64, visible: bool) {
+	w := level_widgets()
+	if w == nil || w.set_visible == nil || widget == 0 do return
+	w.set_visible(w.instance, EXT.ui_ctx, widget, visible)
+}
+
+@(private)
+level_combo_item :: proc(text: string, index: int, items: []Core.UI_Widget_String) {
+	items[index] = Core.UI_Widget_String{ptr = raw_data(text), len = u32(len(text))}
+}
+
+@(private)
+level_combo_items :: proc(names: []string, items: []Core.UI_Widget_String) {
+	for name, i in names do level_combo_item(name, i, items)
+}
+
+@(private)
+level_note :: proc(parent: u64, text: string) {
+	level_label(parent, fmt.tprintf("level.note.%s", text), text, &LEVEL_NOTE_STYLE)
+}
+
+@(private)
+level_section_title :: proc(section: LEVEL_SECTION) -> string {
+	switch section {
+	case .Environment: return "Environment / HDR"
+	case .Post:        return "Post Processing"
+	case .Chunks:      return "Project Chunks"
+	case .Terrain:     return "Terrain"
+	case .Splat:       return "Splat Map"
+	case .Sculpting:   return "Sculpting"
+	case .Geometry:    return "Geometry"
+	}
+	return ""
+}
+
+@(private)
+level_section_label :: proc(section: LEVEL_SECTION, open: bool) -> string {
+	prefix := open ? "[-] " : "[+] "
+	return fmt.tprintf("%s%s", prefix, level_section_title(section))
+}
+
+// level_section creates a collapsible section and returns the box to build its
+// content into. A closed section's body is detached immediately.
+@(private)
+level_section :: proc(parent: u64, section: LEVEL_SECTION, open: bool) -> u64 {
+	s := int(section)
+	state := &LEVEL.sections[s]
+	state.open = open
+	state.container = level_vbox(parent, fmt.tprintf("level.section.%d", s), &LEVEL_SECTION_STYLE)
+	if state.container == 0 do return parent
+	state.header = level_button(
+		state.container, fmt.tprintf("level.section.%d.header", s),
+		level_section_label(section, open), &LEVEL_SECTION_HEADER_STYLE,
+		level_section_pressed, rawptr(uintptr(s)),
+	)
+	state.body = level_vbox(state.container, fmt.tprintf("level.section.%d.body", s), &LEVEL_BODY_STYLE)
+	if state.body == 0 do return parent
+	if !open {
+		// Visible false releases focus; detach is what removes the height.
+		level_set_visible(state.body, false)
+		level_detach(state.body)
+	}
+	return state.body
+}
+
+@(private)
+level_section_set_open :: proc(section: LEVEL_SECTION, open: bool) {
+	s := int(section)
+	if s < 0 || s >= LEVEL_SECTION_COUNT do return
+	state := &LEVEL.sections[s]
+	if state.open == open do return
+	state.open = open
+	if open {
+		level_set_visible(state.body, true)
+		level_insert(state.container, state.body, 1)
+	} else {
+		level_set_visible(state.body, false)
+		level_detach(state.body)
+	}
+	level_set_text(state.header, level_section_label(section, open))
+}
+
+@(private)
+level_section_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	s := int(uintptr(user))
+	if s < 0 || s >= LEVEL_SECTION_COUNT do return
+	level_section_set_open(LEVEL_SECTION(s), !LEVEL.sections[s].open)
+}
+
+// level_slider_row builds a label, the slider and a value readout as one unit.
+@(private)
+level_slider_row :: proc(
+	parent: u64, key, label_text: string, opts: Core.UI_Slider_Opts,
+) -> LEVEL_SLIDER {
+	level_label(parent, fmt.tprintf("level.%s.label", key), label_text, &LEVEL_LABEL_STYLE)
+	opts_local := opts
+	slider := level_slider(parent, fmt.tprintf("level.%s", key), &LEVEL_CONTROL_STYLE, &opts_local)
+	readout := level_label(parent, fmt.tprintf("level.%s.value", key), "", &LEVEL_NOTE_STYLE)
+	return LEVEL_SLIDER{slider = slider, readout = readout}
+}
+
+@(private)
+level_slider_readout :: proc(row: LEVEL_SLIDER, format: string) {
+	level_set_text(row.readout, fmt.tprintf(format, level_get_slider(row.slider)))
+}
+
+@(private)
+level_build_panel :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^Core.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+	EXT.panel = panel
+	EXT.built = true
+	level_free_presets()
+	LEVEL = {}
+	level_discover_hdr_presets()
+
+	LEVEL.scroll = level_scroll(
+		panel, "level.scroll",
+		{LEVEL_PAD, LEVEL_HEADER + LEVEL_PAD, -LEVEL_PAD, -LEVEL_PAD},
+		&LEVEL_SCROLL_STYLE,
+	)
+	if LEVEL.scroll == 0 do return
+	LEVEL.column = level_vbox(LEVEL.scroll, "level.column", &LEVEL_COLUMN_STYLE)
+	if LEVEL.column == 0 do return
+
+	level_modes_init()
+	level_modes_build(LEVEL.column)
+	LEVEL.chunk_wires = level_check(
+		LEVEL.column, "level.chunk_wires", "Show chunk grid", &LEVEL_CHECK_STYLE, true,
+	)
+	LEVEL.layer_wires = level_check(
+		LEVEL.column, "level.layer_wires", "Show layer wires", &LEVEL_CHECK_STYLE, true,
+	)
+	level_build_hdr(LEVEL.column)
+	level_build_post(LEVEL.column)
+	level_build_chunks(LEVEL.column)
+	level_build_terrain(LEVEL.column)
+	level_build_splat(LEVEL.column)
+	level_build_sculpting(LEVEL.column)
+	level_build_geometry(LEVEL.column)
+	level_modes_gate()
+	LEVEL.terrain_status_key = ~u64(0)
+	LEVEL.geometry_status_key = -1
+	level_sync_layer_status()
+
+	level_load_project_fields()
+	level_load_post()
+}
+
+@(private)
+level_build_hdr :: proc(parent: u64) {
+	body := level_section(parent, .Environment, false)
+	level_label(body, "level.hdr.preset.label", "Cubemap", &LEVEL_LABEL_STYLE)
+	if len(LEVEL.hdr_names) > 0 {
+		items := make([dynamic]Core.UI_Widget_String, 0, len(LEVEL.hdr_names))
+		defer delete(items)
+		for name in LEVEL.hdr_names {
+			append(&items, Core.UI_Widget_String{ptr = raw_data(name), len = u32(len(name))})
+		}
+		LEVEL.hdr_combo = level_combo(body, "level.hdr.preset", &LEVEL_CONTROL_STYLE, items[:], -1)
+	}
+	level_label(body, "level.hdr.source.label", "Source path (empty = auto)", &LEVEL_LABEL_STYLE)
+	LEVEL.hdr_box = level_text_box(body, "level.hdr.source", "", &LEVEL_CONTROL_STYLE, 512)
+	LEVEL.hdr_browse = level_button(
+		body, "level.hdr.browse", "Browse...", &LEVEL_BUTTON_STYLE, level_hdr_browse_pressed,
+	)
+	LEVEL.hdr_apply = level_button(
+		body, "level.hdr.apply", "Apply", &LEVEL_BUTTON_STYLE, level_hdr_apply_pressed,
+	)
+	LEVEL.hdr_note = level_label(body, "level.hdr.note", "", &LEVEL_NOTE_STYLE)
+}
+
+@(private)
+level_build_post :: proc(parent: u64) {
+	body := level_section(parent, .Post, false)
+
+	level_label(body, "level.post.exposure.label", "Exposure mode", &LEVEL_LABEL_STYLE)
+	items: [3]Core.UI_Widget_String
+	level_combo_items(EXPOSURE_NAMES[:], items[:])
+	LEVEL.exposure_combo = level_combo(
+		body, "level.post.exposure", &LEVEL_CONTROL_STYLE, items[:],
+		i32(LEVEL.live_post.exposure_mode),
+	)
+
+	LEVEL.exposure_ev = level_slider_row(
+		body, "post.exposure_ev", "Exposure EV (Manual)",
+		Core.UI_Slider_Opts{min = -8, max = 20, value = LEVEL.live_post.exposure_ev, step = 0.05},
+	)
+
+	level_label(body, "level.post.tonemap.label", "Tonemap", &LEVEL_LABEL_STYLE)
+	tonemap_items: [3]Core.UI_Widget_String
+	level_combo_items(TONEMAP_NAMES[:], tonemap_items[:])
+	LEVEL.tonemap_combo = level_combo(
+		body, "level.post.tonemap", &LEVEL_CONTROL_STYLE, tonemap_items[:],
+		i32(LEVEL.live_post.tonemap),
+	)
+
+	LEVEL.bloom_check = level_check(
+		body, "level.post.bloom", "Bloom", &LEVEL_CHECK_STYLE, LEVEL.live_post.bloom,
+	)
+	LEVEL.bloom_strength = level_slider_row(
+		body, "post.bloom_strength", "Bloom strength",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_post.bloom_strength, step = 0.01},
+	)
+
+	level_label(body, "level.post.ao.label", "Ambient occlusion", &LEVEL_LABEL_STYLE)
+	ao_items: [3]Core.UI_Widget_String
+	level_combo_items(AO_NAMES[:], ao_items[:])
+	LEVEL.ao_combo = level_combo(
+		body, "level.post.ao", &LEVEL_CONTROL_STYLE, ao_items[:],
+		i32(LEVEL.live_post.ao_mode),
+	)
+
+	LEVEL.ao_radius = level_slider_row(
+		body, "post.ao_radius", "AO radius (m)",
+		Core.UI_Slider_Opts{min = 0.01, max = 8, value = LEVEL.live_post.ao_radius, step = 0.01},
+	)
+	LEVEL.ao_intensity = level_slider_row(
+		body, "post.ao_intensity", "AO intensity",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_post.ao_intensity, step = 0.01},
+	)
+	LEVEL.ao_power = level_slider_row(
+		body, "post.ao_power", "AO power",
+		Core.UI_Slider_Opts{min = 0.25, max = 4, value = LEVEL.live_post.ao_power, step = 0.01},
+	)
+	LEVEL.gtao_slices = level_slider_row(
+		body, "post.gtao_slices", "GTAO slices",
+		Core.UI_Slider_Opts{min = 1, max = 8, value = f32(LEVEL.live_post.gtao_slices), step = 1},
+	)
+	LEVEL.gtao_steps = level_slider_row(
+		body, "post.gtao_steps", "GTAO steps",
+		Core.UI_Slider_Opts{min = 1, max = 12, value = f32(LEVEL.live_post.gtao_steps), step = 1},
+	)
+
+	level_label(body, "level.post.aa.label", "Anti-aliasing", &LEVEL_LABEL_STYLE)
+	aa_items: [6]Core.UI_Widget_String
+	level_combo_items(AA_NAMES[:], aa_items[:])
+	LEVEL.aa_combo = level_combo(
+		body, "level.post.aa", &LEVEL_CONTROL_STYLE, aa_items[:],
+		i32(LEVEL.live_post.aa),
+	)
+
+	LEVEL.post_save = level_button(
+		body, "level.post.save", "Save to project", &LEVEL_BUTTON_STYLE,
+		level_post_save_pressed,
+	)
+	LEVEL.post_reset = level_button(
+		body, "level.post.reset", "Reset to project", &LEVEL_BUTTON_STYLE,
+		level_post_reset_pressed,
+	)
+	LEVEL.post_status = level_label(body, "level.post.status", "", &LEVEL_NOTE_STYLE)
+	level_note(body, "Environment mode derives exposure from the HDR.")
+}
+
+@(private)
+level_build_chunks :: proc(parent: u64) {
+	body := level_section(parent, .Chunks, false)
+	LEVEL.chunk_info = level_label(body, "level.chunk.info", "", &LEVEL_NOTE_STYLE)
+	level_label(body, "level.chunk.size.label", "Chunk size (cells)", &LEVEL_LABEL_STYLE)
+	LEVEL.chunk_box = level_text_box(body, "level.chunk.size", "", &LEVEL_CONTROL_STYLE, 16)
+	level_label(body, "level.chunk.cell.label", "Cell size (metres)", &LEVEL_LABEL_STYLE)
+	LEVEL.cell_box = level_text_box(body, "level.chunk.cell", "", &LEVEL_CONTROL_STYLE, 16)
+	LEVEL.cubic_check = level_check(
+		body, "level.chunk.cubic", "Cubic chunks", &LEVEL_CHECK_STYLE, false,
+	)
+	LEVEL.chunk_edge = level_label(body, "level.chunk.edge", "", &LEVEL_NOTE_STYLE)
+	LEVEL.chunk_warning = level_label(body, "level.chunk.warning", "", &LEVEL_NOTE_STYLE)
+	LEVEL.chunk_apply = level_button(
+		body, "level.chunk.apply", LEVEL_CHUNK_APPLY_TEXT, &LEVEL_BUTTON_STYLE,
+		level_chunks_apply_pressed,
+	)
+	LEVEL.chunk_cancel = level_button(
+		body, "level.chunk.cancel", "Cancel", &LEVEL_BUTTON_STYLE,
+		level_chunks_cancel_pressed,
+	)
+	level_set_enabled(LEVEL.chunk_cancel, false)
+	LEVEL.chunk_bounds = level_check(
+		body, "level.chunk.bounds", "Show chunk bounds", &LEVEL_CHECK_STYLE, false,
+	)
+}
+
+@(private)
+level_build_terrain :: proc(parent: u64) {
+	body := level_section(parent, .Terrain, false)
+	LEVEL.terrain_status = level_label(body, "level.terrain.status", "", &LEVEL_NOTE_STYLE)
+
+	nodegraph := level_button(
+		body, "level.terrain.nodegraph", "Edit Terrain Graph...",
+		&LEVEL_BUTTON_STYLE, level_terrain_nodegraph_pressed,
+	)
+	material_graph := level_button(
+		body, "level.terrain.material_graph", "Edit Terrain Material Graph...",
+		&LEVEL_BUTTON_STYLE, level_terrain_material_graph_pressed,
+	)
+
+	LEVEL.terrain_material = level_button(
+		body, "level.terrain.material", "Edit Terrain Material...",
+		&LEVEL_BUTTON_STYLE, level_terrain_material_pressed,
+	)
+	LEVEL.terrain_material_clear = level_button(
+		body, "level.terrain.material.clear", "Use Prototype Material",
+		&LEVEL_BUTTON_STYLE, level_terrain_material_clear_pressed,
+	)
+
+	// A method without a builder stays selectable but generation refuses it.
+	level_label(body, "level.terrain.method.label", "Mesh method", &LEVEL_LABEL_STYLE)
+	method_items: [LEVEL_TERRAIN_METHOD_COUNT]Core.UI_Widget_String
+	for i in 0 ..< LEVEL_TERRAIN_METHOD_COUNT {
+		level_combo_item(LEVEL_TERRAIN_METHODS[i].label, i, method_items[:])
+	}
+	LEVEL.terrain_method = level_combo(
+		body, "level.terrain.method", &LEVEL_CONTROL_STYLE, method_items[:], 0,
+	)
+	LEVEL.terrain_method_last = 0
+	LEVEL.terrain_method_note = level_label(
+		body, "level.terrain.method.note", "", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.terrain_auto_lod = level_check(
+		body, "level.terrain.auto_lod", "Auto LOD at distance", &LEVEL_CHECK_STYLE, true,
+	)
+	level_label(body, "level.terrain.lod.label", "LOD distance (m)", &LEVEL_LABEL_STYLE)
+	LEVEL.terrain_lod_box = level_text_box(
+		body, "level.terrain.lod", "128", &LEVEL_CONTROL_STYLE, 16,
+	)
+
+	level_label(body, "level.terrain.cells.label", "Resolution (cells)", &LEVEL_LABEL_STYLE)
+	LEVEL.terrain_cells_box = level_text_box(
+		body, "level.terrain.cells", "128", &LEVEL_CONTROL_STYLE, 16,
+	)
+	level_label(body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE)
+	LEVEL.terrain_cell_box = level_text_box(
+		body, "level.terrain.cell", "1.0", &LEVEL_CONTROL_STYLE, 16,
+	)
+	level_label(body, "level.terrain.height.label", "Height scale (m)", &LEVEL_LABEL_STYLE)
+	LEVEL.terrain_height_box = level_text_box(
+		body, "level.terrain.height", "16", &LEVEL_CONTROL_STYLE, 16,
+	)
+	LEVEL.terrain_heightmap = level_button(
+		body, "level.terrain.heightmap", "Generate from Heightmap...",
+		&LEVEL_BUTTON_STYLE, level_heightmap_browse_pressed,
+	)
+	LEVEL.terrain_shelved[0] = level_button(
+		body, "level.terrain.runtime", "Generate at Runtime",
+		&LEVEL_BUTTON_STYLE, level_shelved_pressed,
+	)
+	level_note(body, "Runtime generation is not implemented yet.")
+
+	LEVEL.terrain_live = {
+		LEVEL.terrain_cells_box,
+		LEVEL.terrain_cell_box,
+		LEVEL.terrain_height_box,
+		LEVEL.terrain_heightmap,
+		nodegraph,
+		material_graph,
+		LEVEL.terrain_material,
+		LEVEL.terrain_method,
+		LEVEL.terrain_auto_lod,
+		LEVEL.terrain_lod_box,
+	}
+	for id in LEVEL.terrain_shelved do level_set_enabled(id, false)
+}
+
+@(private)
+level_build_splat :: proc(parent: u64) {
+	body := level_section(parent, .Splat, false)
+	LEVEL.splat_status = level_label(body, "level.splat.status", "", &LEVEL_NOTE_STYLE)
+	LEVEL.splat_status_key = ~u64(0)
+	LEVEL.splat_status_layer = -2
+
+	level_label(body, "level.splat.layer.label", "Layer", &LEVEL_LABEL_STYLE)
+	items: [LEVEL_SPLAT_CHANNELS]Core.UI_Widget_String
+	for i in 0 ..< LEVEL_SPLAT_CHANNELS {
+		level_combo_item(fmt.tprintf("Layer %d (%s)", i + 1, LEVEL_SPLAT_CHANNEL_NAMES[i]), i, items[:])
+	}
+	LEVEL.splat_layer = level_combo(
+		body, "level.splat.layer", &LEVEL_CONTROL_STYLE, items[:], 0,
+	)
+
+	LEVEL.splat_radius = level_slider_row(body, "splat.radius", "Radius (m)", {1, 64, 12, 0.5})
+	LEVEL.splat_strength = level_slider_row(body, "splat.strength", "Strength", {0.05, 1, 0.5, 0.05})
+	LEVEL.splat_falloff = level_slider_row(body, "splat.falloff", "Falloff", {0, 1, 0.6, 0.05})
+
+	LEVEL.splat_fill = level_button(
+		body, "level.splat.fill", "Fill Layer", &LEVEL_BUTTON_STYLE,
+		level_splat_fill_pressed,
+	)
+	LEVEL.splat_reset = level_button(
+		body, "level.splat.reset", "Reset to Layer 1", &LEVEL_BUTTON_STYLE,
+		level_splat_reset_pressed,
+	)
+
+	LEVEL.splat_tools = {
+		LEVEL.splat_layer,
+		LEVEL.splat_radius.slider,
+		LEVEL.splat_strength.slider,
+		LEVEL.splat_falloff.slider,
+		LEVEL.splat_fill,
+		LEVEL.splat_reset,
+	}
+	level_note(body, "Left-drag over the terrain to paint the active layer.")
+}
+
+@(private)
+level_build_sculpting :: proc(parent: u64) {
+	body := level_section(parent, .Sculpting, false)
+	LEVEL.sculpt_status = level_label(body, "level.sculpt.status", "", &LEVEL_NOTE_STYLE)
+
+	level_label(body, "level.sculpt.tool.label", "Brush", &LEVEL_LABEL_STYLE)
+	items: [LEVEL_SCULPT_TOOL_COUNT]Core.UI_Widget_String
+	level_combo_items(LEVEL_SCULPT_TOOL_NAMES[:], items[:])
+	LEVEL.sculpt_tool = level_combo(
+		body, "level.sculpt.tool", &LEVEL_CONTROL_STYLE, items[:], 0,
+	)
+
+	LEVEL.sculpt_radius = level_slider_row(body, "sculpt.radius", "Radius (m)", {1, 64, 8, 0.5})
+	LEVEL.sculpt_strength = level_slider_row(body, "sculpt.strength", "Strength", {0.05, 1, 0.5, 0.05})
+	LEVEL.sculpt_falloff = level_slider_row(body, "sculpt.falloff", "Falloff", {0, 1, 0.6, 0.05})
+
+	LEVEL.sculpt_tools = {
+		LEVEL.sculpt_tool,
+		LEVEL.sculpt_radius.slider,
+		LEVEL.sculpt_strength.slider,
+		LEVEL.sculpt_falloff.slider,
+	}
+	level_note(body, "Left-drag over the terrain to sculpt.")
+}
+
+@(private)
+level_build_geometry :: proc(parent: u64) {
+	body := level_section(parent, .Geometry, false)
+	LEVEL.geometry_status = level_label(body, "level.geometry.status", "", &LEVEL_NOTE_STYLE)
+	level_label(body, "level.geometry.type.label", "Type", &LEVEL_LABEL_STYLE)
+
+	items: [LEVEL_BRUSH_TYPE_COUNT]Core.UI_Widget_String
+	for i in 0 ..< LEVEL_BRUSH_TYPE_COUNT {
+		level_combo_item(LEVEL_BRUSH_TYPES[i].label, i, items[:])
+	}
+	LEVEL.geometry_combo = level_combo(
+		body, "level.geometry.type", &LEVEL_CONTROL_STYLE, items[:], 0,
+	)
+	LEVEL.geometry_tools[0] = LEVEL.geometry_combo
+	LEVEL.geometry_tools[1] = level_button(
+		body, "level.geometry.add", "Add Brush", &LEVEL_BUTTON_STYLE,
+		level_geometry_add_pressed,
+	)
+}
+
+level_step :: proc(_: rawptr) {
+	if !EXT.built do return
+
+	// The document and the viewport preview follow the level even while the
+	// panel is toggled off, so they refresh before the visibility gate.
+	if level_doc_refresh() do level_modes_gate()
+	level_modes_step()
+	level_graph_step()
+	level_material_graph_step()
+	level_terrain_select_step()
+	level_splat_step()
+	level_sculpt_step()
+	level_sync_overlay()
+	level_terrain_publish_gizmo()
+
+	visible := level_visible()
+	if visible != LEVEL.visible {
+		LEVEL.visible = visible
+		// Another surface may have moved the post chain or the project file while
+		// this panel was hidden; re-read instead of pushing a stale copy.
+		if visible {
+			level_load_project_fields()
+			level_load_post()
+			level_refresh_chunk_info()
+		}
+	}
+	if !visible do return
+
+	if version := level_doc_version(); version != LEVEL.chunk_info_version {
+		LEVEL.chunk_info_version = version
+		level_refresh_chunk_info()
+	}
+
+	level_sync_content_width()
+	level_sync_hdr()
+	level_sync_post()
+	level_sync_chunk_bounds()
+	level_sync_layer_status()
+	level_sync_sculpt()
+	level_sync_splat_status()
+	level_sync_terrain_method()
+	level_refresh_live_source()
+
+	// The loaded map can change while the panel is open; the root walk is
+	// O(entities), so poll it on a tick instead of every frame.
+	if LEVEL.chunk_info_tick <= 0 {
+		level_refresh_chunk_info()
+		LEVEL.chunk_info_tick = 15
+	} else {
+		LEVEL.chunk_info_tick -= 1
+	}
+}
+
+@(private)
+level_visible :: proc() -> bool {
+	w := level_widgets()
+	if w == nil || w.get_visible == nil || EXT.panel == 0 do return true
+	return w.get_visible(w.instance, EXT.ui_ctx, EXT.panel)
+}
+
+// level_sync_content_width pins the content column to the scroll viewport. A
+// manual width wins over the column's text-derived minimum so long notes
+// ellipsise inside the dock cell.
+@(private)
+level_sync_content_width :: proc() {
+	if rect, ok := level_rect(LEVEL.scroll); ok {
+		width := rect[2] - 16
+		if width > 40 && abs(width - LEVEL.last_content_w) > 1 {
+			level_set_manual_size(LEVEL.column, width, 0)
+			LEVEL.last_content_w = width
+		}
+	}
+}
+
+@(private)
+level_sync_terrain_method :: proc() {
+	if LEVEL.terrain_method == 0 do return
+	index := level_get_selected(LEVEL.terrain_method)
+	if index == LEVEL.terrain_method_last do return
+	LEVEL.terrain_method_last = index
+	if index < 0 || int(index) >= LEVEL_TERRAIN_METHOD_COUNT do return
+	desc := LEVEL_TERRAIN_METHODS[int(index)]
+	text := desc.description
+	if !desc.implemented do text = fmt.tprintf("%s Not implemented yet.", desc.description)
+	level_set_text(LEVEL.terrain_method_note, text)
+}
+
+@(private)
+level_sync_layer_status :: proc() {
+	if LEVEL.terrain_status != 0 {
+		terrain := &LEVEL_DOC_VALUE.terrain
+		key := u64(0)
+		if terrain.cells > 0 {
+			key = u64(terrain.cells) << 32 | u64(transmute(u32)terrain.cell_size)
+			if len(terrain.material) > 0 {
+				// Mix the path into the key so a new material refreshes the line.
+				for c in terrain.material {
+					key = (key ~ u64(c)) * 0x100_0000_01B3
+				}
+			}
+		}
+		if key != LEVEL.terrain_status_key {
+			LEVEL.terrain_status_key = key
+			// The prototype is the resting state, so the button stays enabled.
+			level_set_enabled(LEVEL.terrain_material_clear, true)
+			text := "Terrain: none"
+			if terrain.cells > 0 {
+				material := "prototype"
+				if len(terrain.material) > 0 {
+					material = filepath.base(terrain.material)
+				}
+				name := filepath.base(terrain.source)
+				if len(terrain.source) > 0 {
+					text = fmt.tprintf(
+						"Terrain: %d x %d, %.2f m cells, %.0f m tall (%s, %s)",
+						terrain.cells, terrain.cells, terrain.cell_size,
+						terrain.height_scale, name, material,
+					)
+				} else {
+					text = fmt.tprintf(
+						"Terrain: %d x %d, %.2f m cells, %.0f m tall (%s)",
+						terrain.cells, terrain.cells, terrain.cell_size,
+						terrain.height_scale, material,
+					)
+				}
+			}
+			level_set_text(LEVEL.terrain_status, text)
+		}
+	}
+
+	if LEVEL.geometry_status != 0 {
+		count := len(LEVEL_DOC_VALUE.surface.brushes)
+		if count != LEVEL.geometry_status_key {
+			LEVEL.geometry_status_key = count
+			text := "Brushes: none"
+			if count > 0 do text = fmt.tprintf("Brushes: %d", count)
+			level_set_text(LEVEL.geometry_status, text)
+		}
+	}
+}
+
+// level_sync_overlay pushes world-space debug lines into the renderer's overlay.
+// The overlay is rebuilt only while a pass is on and cleared once when everything
+// is off or the layers go away.
+@(private)
+level_sync_overlay :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil do return
+
+	show_chunks := LEVEL.chunk_wires == 0 || level_get_checked(LEVEL.chunk_wires)
+	show_layers := LEVEL.layer_wires == 0 || level_get_checked(LEVEL.layer_wires)
+
+	terrain := &LEVEL_DOC_VALUE.terrain
+	surface := &LEVEL_DOC_VALUE.surface
+	has_terrain := terrain.cells > 0 && terrain.heights != nil
+	has_brushes := len(surface.brushes) > 0
+	layer_pass := show_layers && (has_terrain || has_brushes || LEVEL.sculpt_hit)
+
+	if !show_chunks && !layer_pass {
+		if LEVEL.overlay_active && renderer.overlay_lines_clear != nil {
+			renderer.overlay_lines_clear()
+			LEVEL.overlay_active = false
+		}
+		return
+	}
+	if renderer.overlay_lines_set == nil do return
+
+	count := 0
+	brush_color := [4]f32{1.8, 1.0, 0.35, 1.0}
+
+	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_terrain)
+
+	if layer_pass && has_terrain {
+		level_overlay_terrain_grid(&count, terrain)
+	}
+
+	if layer_pass && has_brushes {
+		for brush in surface.brushes {
+			mn := [3]f32 {
+				brush.position.x - brush.size.x * 0.5,
+				brush.position.y - brush.size.y * 0.5,
+				brush.position.z - brush.size.z * 0.5,
+			}
+			mx := [3]f32 {
+				brush.position.x + brush.size.x * 0.5,
+				brush.position.y + brush.size.y * 0.5,
+				brush.position.z + brush.size.z * 0.5,
+			}
+			corners := [8][3]f32 {
+				{mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z},
+				{mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z},
+				{mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z},
+				{mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z},
+			}
+			for edge in LEVEL_BOX_EDGES {
+				level_overlay_line(&count, corners[edge[0]], corners[edge[1]], brush_color)
+			}
+		}
+	}
+
+	if layer_pass && LEVEL.sculpt_hit && LEVEL_MODES.active == .Sculpt {
+		level_overlay_brush_ring(&count, terrain)
+	}
+
+	if layer_pass && LEVEL.splat_hit && LEVEL_MODES.active == .Splat {
+		radius := level_get_slider(LEVEL.splat_radius.slider)
+		level_overlay_brush_ring_at(
+			&count, terrain, LEVEL.splat_point, radius, {0.4, 1.6, 2.2, 1.0},
+		)
+	}
+
+	if count == 0 {
+		if LEVEL.overlay_active && renderer.overlay_lines_clear != nil {
+			renderer.overlay_lines_clear()
+			LEVEL.overlay_active = false
+		}
+		return
+	}
+	renderer.overlay_lines_set(&LEVEL_OVERLAY_VERTS[0], u32(count))
+	LEVEL.overlay_active = true
+}
+
+// level_overlay_chunk_grid draws the MapDB project chunk boundaries on the ground
+// plane, covering the terrain's footprint or a fixed window around the origin.
+@(private)
+level_overlay_chunk_grid :: proc(count: ^int, terrain: ^LEVEL_TERRAIN, has_terrain: bool) {
+	svc := EXT.mapdb
+	if svc == nil || svc.project_chunk_size == nil do return
+	edge := svc.project_chunk_size()
+	if !(edge > 0) do return
+
+	min_x := -edge * LEVEL_CHUNK_GRID_SPAN
+	min_z := min_x
+	max_x := edge * LEVEL_CHUNK_GRID_SPAN
+	max_z := max_x
+	if has_terrain {
+		span := f32(terrain.cells) * terrain.cell_size
+		min_x = math.floor(terrain.origin.x / edge) * edge
+		min_z = math.floor(terrain.origin.z / edge) * edge
+		max_x = math.ceil((terrain.origin.x + span) / edge) * edge
+		max_z = math.ceil((terrain.origin.z + span) / edge) * edge
+	}
+
+	k0 := int(math.floor(min_x / edge))
+	k1 := int(math.ceil(max_x / edge))
+	l0 := int(math.floor(min_z / edge))
+	l1 := int(math.ceil(max_z / edge))
+	if k1 - k0 > LEVEL_CHUNK_GRID_MAX || l1 - l0 > LEVEL_CHUNK_GRID_MAX do return
+
+	color := [4]f32{0.35, 0.8, 1.9, 1.0}
+	y := has_terrain ? terrain.origin.y : f32(0)
+	z_a := f32(l0) * edge
+	z_b := f32(l1) * edge
+	for k in k0 ..= k1 {
+		x := f32(k) * edge
+		level_overlay_line(count, {x, y, z_a}, {x, y, z_b}, color)
+	}
+	x_a := f32(k0) * edge
+	x_b := f32(k1) * edge
+	for l in l0 ..= l1 {
+		z := f32(l) * edge
+		level_overlay_line(count, {x_a, y, z}, {x_b, y, z}, color)
+	}
+}
+
+// level_overlay_terrain_grid draws the prototype's world-aligned grid in the
+// surface colour, doubling the spacing when the footprint would exceed the line
+// budget and splitting each line into bounded height-sampled segments.
+@(private)
+level_overlay_terrain_grid :: proc(count: ^int, terrain: ^LEVEL_TERRAIN) {
+	span := f32(terrain.cells) * terrain.cell_size
+	if !(span > 0) do return
+
+	spacing := LEVEL_TERRAIN_PROTOTYPE_GRID_M
+	lines := int(math.floor(span / spacing)) + 1
+	for lines > LEVEL_TERRAIN_GRID_LINES_MAX {
+		spacing *= 2
+		lines = int(math.floor(span / spacing)) + 1
+	}
+	if lines < 2 do return
+
+	base := terrain.base_color
+	if base[3] <= 0 do base = LEVEL_TERRAIN_PROTOTYPE_BASE
+	color := [4]f32{base[0] * 0.8, base[1] * 0.8, base[2] * 0.8, 1}
+
+	segments := min(lines - 1, LEVEL_TERRAIN_GRID_SEGMENTS)
+	if segments < 1 do segments = 1
+	step := span / f32(segments)
+
+	for i in 0 ..< lines {
+		offset := f32(i) * spacing
+
+		// Line parallel to X at z = origin.z + offset.
+		z := terrain.origin.z + offset
+		prev: [3]f32
+		for s in 0 ..= segments {
+			x := terrain.origin.x + f32(s) * step
+			h, _ := level_terrain_height_at(terrain, x, z)
+			point := [3]f32{x, h, z}
+			if s > 0 do level_overlay_line(count, prev, point, color)
+			prev = point
+		}
+
+		// Line parallel to Z at x = origin.x + offset.
+		x := terrain.origin.x + offset
+		for s in 0 ..= segments {
+			zz := terrain.origin.z + f32(s) * step
+			h, _ := level_terrain_height_at(terrain, x, zz)
+			point := [3]f32{x, h, zz}
+			if s > 0 do level_overlay_line(count, prev, point, color)
+			prev = point
+		}
+	}
+}
+
+@(private)
+level_overlay_brush_ring :: proc(count: ^int, terrain: ^LEVEL_TERRAIN) {
+	radius := level_get_slider(LEVEL.sculpt_radius.slider)
+	if !(radius > 0) do return
+	level_overlay_brush_ring_at(count, terrain, LEVEL.sculpt_point, radius, {2.4, 1.4, 0.35, 1.0})
+}
+
+@(private)
+level_overlay_brush_ring_at :: proc(
+	count: ^int,
+	terrain: ^LEVEL_TERRAIN,
+	point: [3]f32,
+	radius: f32,
+	color: [4]f32,
+) {
+	if !(radius > 0) do return
+	prev: [3]f32
+	for i in 0 ..= LEVEL_BRUSH_RING_SEGMENTS {
+		a := f32(i) / f32(LEVEL_BRUSH_RING_SEGMENTS) * 2 * math.PI
+		x := point.x + math.cos(a) * radius
+		z := point.z + math.sin(a) * radius
+		y := point.y
+		if h, ok := level_terrain_height_at(terrain, x, z); ok do y = h
+		p := [3]f32{x, y + 0.05, z}
+		if i > 0 do level_overlay_line(count, prev, p, color)
+		prev = p
+	}
+}
+
+// level_pick_terrain turns the pointer into a terrain hit through the active
+// camera. `ok` is false when the pointer is unknown, outside the viewport, or
+// misses the heightfield.
+@(private)
+level_pick_terrain :: proc(
+	terrain: ^LEVEL_TERRAIN,
+) -> (hit: [3]f32, ptr: Core.UI_Pointer_State, ok: bool) {
+	ptr = level_pointer()
+	if !ptr.known || ptr.width <= 1 || ptr.height <= 1 do return
+	rect, has_rect := level_viewport_rect()
+	if !has_rect do return
+	if ptr.x < rect[0] || ptr.x > rect[0] + rect[2] ||
+	   ptr.y < rect[1] || ptr.y > rect[1] + rect[3] {
+		return
+	}
+	origin, direction, ray_ok := level_pointer_ray(ptr)
+	if !ray_ok do return
+	ok = level_terrain_raycast(terrain, origin, direction, LEVEL_SCULPT_RAY_MAX, &hit)
+	return
+}
+
+// level_stroke_dt advances a stroke clock: 1/60 s on the first frame, the clamped
+// frame delta afterwards.
+@(private)
+level_stroke_dt :: proc(stroking: ^bool, last_tick: ^time.Tick) -> f32 {
+	now := time.tick_now()
+	dt: f32 = 1.0 / 60.0
+	if stroking^ {
+		dt = f32(time.duration_seconds(time.tick_diff(last_tick^, now)))
+		dt = clamp(dt, 0, 0.1)
+	} else {
+		stroking^ = true
+	}
+	last_tick^ = now
+	return dt
+}
+
+// level_sculpt_step turns the viewport pointer into a terrain hit and applies the
+// brush while the left button is held. The hit is reused by the overlay.
+@(private)
+level_sculpt_step :: proc() {
+	LEVEL.sculpt_hit = false
+	if LEVEL_MODES.active != .Sculpt {
+		LEVEL.sculpt_stroking = false
+		return
+	}
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.heights == nil do return
+
+	hit, ptr, picked := level_pick_terrain(terrain)
+	if !picked {
+		LEVEL.sculpt_stroking = false
+		return
+	}
+	LEVEL.sculpt_point = hit
+	LEVEL.sculpt_hit = true
+
+	if !ptr.down {
+		LEVEL.sculpt_stroking = false
+		return
+	}
+
+	dt := level_stroke_dt(&LEVEL.sculpt_stroking, &LEVEL.sculpt_last_tick)
+
+	tool_index := int(level_get_selected(LEVEL.sculpt_tool))
+	if tool_index < 0 || tool_index >= LEVEL_SCULPT_TOOL_COUNT do return
+	tool := LEVEL_SCULPT_TOOL(tool_index)
+	radius := level_get_slider(LEVEL.sculpt_radius.slider)
+	strength := level_get_slider(LEVEL.sculpt_strength.slider)
+	falloff := level_get_slider(LEVEL.sculpt_falloff.slider)
+	if !(radius > 0) do return
+
+	amount := strength
+	switch tool {
+	case .Raise, .Lower:
+		// Metres per second scaled by the brush size, so a wider brush moves more.
+		amount = strength * radius * dt * 1.5
+	case .Smooth, .Flatten:
+		amount = clamp(strength * dt * 6, 0, 1)
+	}
+
+	level_terrain_sculpt(terrain, hit, radius, amount, falloff, tool)
+}
+
+// level_splat_step paints the active layer while the left button is held in the
+// Splat mode; a finished stroke writes the sidecar beside the terrain source.
+@(private)
+level_splat_step :: proc() {
+	LEVEL.splat_hit = false
+	if LEVEL_MODES.active != .Splat {
+		LEVEL.splat_stroking = false
+		return
+	}
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.heights == nil || terrain.splat.texels == nil do return
+
+	hit, ptr, picked := level_pick_terrain(terrain)
+	if !picked {
+		LEVEL.splat_stroking = false
+		return
+	}
+	LEVEL.splat_point = hit
+	LEVEL.splat_hit = true
+
+	if !ptr.down {
+		if LEVEL.splat_stroking {
+			LEVEL.splat_stroking = false
+			if level_splat_save_sidecar(terrain, EXT.allocator) {
+				level_log("terrain: splat saved beside the terrain\n")
+			}
+		}
+		return
+	}
+
+	span := f32(terrain.cells) * terrain.cell_size
+	if !(span > 0) do return
+	u := (hit.x - terrain.origin.x) / span
+	v := (hit.z - terrain.origin.z) / span
+
+	dt := level_stroke_dt(&LEVEL.splat_stroking, &LEVEL.splat_last_tick)
+
+	layer := level_get_selected(LEVEL.splat_layer)
+	if layer < 0 || int(layer) >= LEVEL_SPLAT_CHANNELS do return
+	radius := level_get_slider(LEVEL.splat_radius.slider)
+	strength := level_get_slider(LEVEL.splat_strength.slider)
+	falloff := level_get_slider(LEVEL.splat_falloff.slider)
+	if !(radius > 0) do return
+
+	amount := clamp(strength * dt * 4, 0, 1)
+	_ = level_splat_paint(&terrain.splat, u, v, radius / span, amount, falloff, u8(layer))
+}
+
+@(private)
+level_sync_splat_status :: proc() {
+	if LEVEL.splat_status == 0 do return
+	terrain := &LEVEL_DOC_VALUE.terrain
+	key := u64(terrain.splat.width) << 32 | u64(terrain.splat.height)
+	layer := level_get_selected(LEVEL.splat_layer)
+	if key == LEVEL.splat_status_key && layer == LEVEL.splat_status_layer do return
+	LEVEL.splat_status_key = key
+	LEVEL.splat_status_layer = layer
+	text := "Splat: none"
+	if terrain.splat.texels != nil {
+		text = fmt.tprintf(
+			"Splat: %d x %d, painting layer %d (%s)",
+			terrain.splat.width, terrain.splat.height, layer + 1,
+			LEVEL_SPLAT_CHANNEL_NAMES[clamp(layer, 0, LEVEL_SPLAT_CHANNELS - 1)],
+		)
+	}
+	level_set_text(LEVEL.splat_status, text)
+}
+
+@(private)
+level_splat_fill_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	layer := level_get_selected(LEVEL.splat_layer)
+	if layer < 0 || int(layer) >= LEVEL_SPLAT_CHANNELS do return
+	if !level_splat_fill(&terrain.splat, u8(layer)) do return
+	_ = level_splat_save_sidecar(terrain, EXT.allocator)
+	level_log(fmt.tprintf("splat: layer %d filled\n", layer + 1))
+}
+
+@(private)
+level_splat_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	if level_splat_fill(&terrain.splat, 0) {
+		_ = level_splat_save_sidecar(terrain, EXT.allocator)
+		level_log("splat: reset to layer 1\n")
+	}
+}
+
+// level_terrain_center is the world-space pivot the shared gizmo manipulates.
+@(private)
+level_terrain_center :: proc(terrain: ^LEVEL_TERRAIN) -> [3]f32 {
+	span := f32(terrain.cells) * terrain.cell_size
+	center := [3]f32 {
+		terrain.origin.x + span * 0.5,
+		terrain.origin.y,
+		terrain.origin.z + span * 0.5,
+	}
+	if h, ok := level_terrain_height_at(terrain, center.x, center.z); ok do center.y = h
+	return center
+}
+
+// level_terrain_select_step makes the terrain an ordinary selectable object: a
+// viewport click raycasts it and updates the selection.
+@(private)
+level_terrain_select_step :: proc() {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.heights == nil do return
+	if LEVEL.terrain_gizmo_dragging do return
+	ptr := level_pointer()
+	if !ptr.pressed || !ptr.known do return
+
+	rect, has_rect := level_viewport_rect()
+	if !has_rect do return
+	if ptr.x < rect[0] || ptr.x > rect[0] + rect[2] ||
+	   ptr.y < rect[1] || ptr.y > rect[1] + rect[3] {
+		return
+	}
+
+	origin, direction, ray_ok := level_pointer_ray(ptr)
+	if !ray_ok do return
+	hit: [3]f32
+	LEVEL.terrain_selected = level_terrain_raycast(
+		terrain, origin, direction, LEVEL_SCULPT_RAY_MAX, &hit,
+	)
+}
+
+// level_terrain_publish_gizmo hands the selected terrain to the editor's shared
+// gizmo; the drag callback writes the pivot delta back into the terrain origin.
+@(private)
+level_terrain_publish_gizmo :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.set_gizmo_object == nil do return
+	terrain := &LEVEL_DOC_VALUE.terrain
+	_, viewport_ok := level_viewport_rect()
+	show := LEVEL.terrain_selected && terrain.cells > 0 && terrain.heights != nil &&
+		viewport_ok && level_visible()
+	if !show {
+		if ep.clear_gizmo_object != nil do ep.clear_gizmo_object(ep.instance)
+		return
+	}
+	// Re-publish the base only while the gizmo is not being dragged, so the drag
+	// callback keeps a stable pivot.
+	if LEVEL.terrain_gizmo_dragging do return
+	center := level_terrain_center(terrain)
+	LEVEL.terrain_gizmo_center = center
+	LEVEL.terrain_gizmo_origin = terrain.origin
+	state := Core.UI_Gizmo3D_State {
+		position        = center,
+		rotation        = quaternion(x = 0, y = 0, z = 0, w = 1),
+		scale           = {1, 1, 1},
+		mode            = .Translate,
+		space           = .World,
+		snap_translate  = 0.25,
+		snap_rotate_deg = 15,
+		snap_scale      = 0.1,
+	}
+	_ = ep.set_gizmo_object(
+		ep.instance, &state, nil,
+		level_terrain_gizmo_begin, level_terrain_gizmo_update, level_terrain_gizmo_end,
+	)
+}
+
+@(private)
+level_terrain_gizmo_begin :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	LEVEL.terrain_gizmo_dragging = true
+}
+
+@(private)
+level_terrain_gizmo_update :: proc "c" (user: rawptr, state: ^Core.UI_Gizmo3D_State) {
+	context = runtime.default_context()
+	if state == nil do return
+	// Rotation and scale are ignored: a heightfield has no independent transform.
+	delta := state.position - LEVEL.terrain_gizmo_center
+	LEVEL_DOC_VALUE.terrain.origin = LEVEL.terrain_gizmo_origin + delta
+	LEVEL.terrain_gizmo_dragging = true
+}
+
+@(private)
+level_terrain_gizmo_end :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	LEVEL.terrain_gizmo_dragging = false
+}
+
+@(private)
+level_pointer :: proc() -> Core.UI_Pointer_State {
+	w := EXT.widgets
+	if w == nil || w.pointer_state == nil do return {}
+	return w.pointer_state(w.instance, EXT.ui_ctx)
+}
+
+@(private)
+level_viewport_rect :: proc() -> ([4]f32, bool) {
+	ep := EXT.ep
+	if ep == nil || ep.viewport_rect == nil do return {}, false
+	rect: [4]f32
+	if !ep.viewport_rect(ep.instance, &rect) do return {}, false
+	if rect[2] <= 1 || rect[3] <= 1 do return {}, false
+	return rect, true
+}
+
+// level_pointer_ray unprojects the pointer through the active camera. The scene
+// fills the window, so NDC uses the window size, not the viewport cell.
+@(private)
+level_pointer_ray :: proc(
+	ptr: Core.UI_Pointer_State,
+) -> (origin, direction: [3]f32, ok: bool) {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.active_camera_view_proj == nil do return {}, {}, false
+	vp: [16]f32
+	if !renderer.active_camera_view_proj(&vp, nil) do return {}, {}, false
+	inverse, invertible := mth.mat4_inverse(vp)
+	if !invertible do return {}, {}, false
+
+	ndc_x := ptr.x / ptr.width * 2 - 1
+	ndc_y := 1 - ptr.y / ptr.height * 2
+	near := mth.mat4_unproject_point(inverse, {ndc_x, ndc_y, 0, 1})
+	far := mth.mat4_unproject_point(inverse, {ndc_x, ndc_y, 1, 1})
+	origin = near
+	direction = {far.x - near.x, far.y - near.y, far.z - near.z}
+	return origin, direction, true
+}
+
+
+// level_sync_sculpt mirrors the slider values into their readouts and the brush's
+// world position into the status line.
+@(private)
+level_sync_sculpt :: proc() {
+	if LEVEL.sculpt_status != 0 {
+		text := "Brush: move over the terrain"
+		if LEVEL.sculpt_hit {
+			text = fmt.tprintf(
+				"Brush: %.1f, %.1f  |  height %.2f m",
+				LEVEL.sculpt_point.x, LEVEL.sculpt_point.z, LEVEL.sculpt_point.y,
+			)
+		}
+		if text != LEVEL.sculpt_status_text {
+			level_string_own(&LEVEL.sculpt_status_text, text, EXT.allocator)
+			level_set_text(LEVEL.sculpt_status, text)
+		}
+	}
+	level_slider_readout(LEVEL.sculpt_radius, "%.1f m")
+	level_slider_readout(LEVEL.sculpt_strength, "%.2f")
+	level_slider_readout(LEVEL.sculpt_falloff, "%.2f")
+}
+
+@(private)
+level_overlay_line :: proc(
+	count: ^int,
+	a, b: [3]f32,
+	color: [4]f32,
+) {
+	if count^ + 2 > LEVEL_OVERLAY_CAP do return
+	LEVEL_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = a, color = color}
+	count^ += 1
+	LEVEL_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
+	count^ += 1
+}
+
+@(private)
+level_load_post :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.post_settings == nil do return
+	renderer.post_settings(&LEVEL.live_post)
+	LEVEL.post_loaded = true
+	level_push_post(&LEVEL.live_post)
+}
+
+@(private)
+level_push_post :: proc(post: ^Core.Renderer_Post_Settings) {
+	level_set_selected(LEVEL.exposure_combo, i32(post.exposure_mode))
+	level_set_slider(LEVEL.exposure_ev.slider, post.exposure_ev)
+	level_set_selected(LEVEL.tonemap_combo, i32(post.tonemap))
+	level_set_checked(LEVEL.bloom_check, post.bloom)
+	level_set_slider(LEVEL.bloom_strength.slider, post.bloom_strength)
+	level_set_selected(LEVEL.ao_combo, i32(post.ao_mode))
+	level_set_slider(LEVEL.ao_radius.slider, post.ao_radius)
+	level_set_slider(LEVEL.ao_intensity.slider, post.ao_intensity)
+	level_set_slider(LEVEL.ao_power.slider, post.ao_power)
+	level_set_slider(LEVEL.gtao_slices.slider, f32(post.gtao_slices))
+	level_set_slider(LEVEL.gtao_steps.slider, f32(post.gtao_steps))
+	level_set_selected(LEVEL.aa_combo, i32(post.aa))
+	level_write_post_readouts(post)
+	level_sync_post_status(post)
+}
+
+@(private)
+level_write_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
+	level_set_text(LEVEL.exposure_ev.readout, fmt.tprintf("%.2f EV", post.exposure_ev))
+	level_set_text(LEVEL.bloom_strength.readout, fmt.tprintf("%.2f", post.bloom_strength))
+	level_set_text(LEVEL.ao_radius.readout, fmt.tprintf("%.2f m", post.ao_radius))
+	level_set_text(LEVEL.ao_intensity.readout, fmt.tprintf("%.2f", post.ao_intensity))
+	level_set_text(LEVEL.ao_power.readout, fmt.tprintf("%.2f", post.ao_power))
+	level_set_text(LEVEL.gtao_slices.readout, fmt.tprintf("%d", post.gtao_slices))
+	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", post.gtao_steps))
+}
+
+@(private)
+level_sync_post_status :: proc(post: ^Core.Renderer_Post_Settings) {
+	level_set_text(
+		LEVEL.post_status,
+		post^ == LEVEL.project_post ? "Matches config/project.toml" : "Unsaved changes",
+	)
+}
+
+@(private)
+level_sync_post :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.set_post_settings == nil do return
+	if !LEVEL.post_loaded {
+		level_load_post()
+		return
+	}
+
+	next := LEVEL.live_post
+	if idx := level_get_selected(LEVEL.exposure_combo); idx >= 0 && idx < 3 {
+		next.exposure_mode = Core.Exposure_Mode(idx)
+	}
+	next.exposure_ev = level_get_slider(LEVEL.exposure_ev.slider)
+	if idx := level_get_selected(LEVEL.tonemap_combo); idx >= 0 && idx < 3 {
+		next.tonemap = Core.Tonemap_Mode(idx)
+	}
+	next.bloom = level_get_checked(LEVEL.bloom_check)
+	next.bloom_strength = level_get_slider(LEVEL.bloom_strength.slider)
+	if idx := level_get_selected(LEVEL.ao_combo); idx >= 0 && idx < 3 {
+		next.ao_mode = Core.Ambient_Occlusion_Mode(idx)
+	}
+	next.ao_radius = level_get_slider(LEVEL.ao_radius.slider)
+	next.ao_intensity = level_get_slider(LEVEL.ao_intensity.slider)
+	next.ao_power = level_get_slider(LEVEL.ao_power.slider)
+	next.gtao_slices = level_round_u32(level_get_slider(LEVEL.gtao_slices.slider))
+	next.gtao_steps = level_round_u32(level_get_slider(LEVEL.gtao_steps.slider))
+	if idx := level_get_selected(LEVEL.aa_combo); idx >= 0 && idx < len(AA_NAMES) {
+		next.aa = Core.Anti_Aliasing_Mode(idx)
+	}
+
+	if next == LEVEL.live_post do return
+	renderer.set_post_settings(&next)
+	LEVEL.live_post = next
+	level_write_post_readouts(&next)
+	level_sync_post_status(&next)
+}
+
+@(private)
+level_round_u32 :: proc(value: f32) -> u32 {
+	return u32(max(value, 0) + 0.5)
+}
+
+// level_sync_hdr turns a preset pick into the source-path field. The user still
+// presses Apply, so choosing a cubemap is not a live rebake on its own.
+@(private)
+level_sync_hdr :: proc() {
+	idx := level_get_selected(LEVEL.hdr_combo)
+	if idx == LEVEL.hdr_combo_last do return
+	LEVEL.hdr_combo_last = idx
+	if idx >= 0 && int(idx) < len(LEVEL.hdr_presets) {
+		level_set_text(LEVEL.hdr_box, LEVEL.hdr_presets[idx])
+	}
+}
+
+// level_sync_chunk_bounds mirrors the checkbox to the renderer's debug view,
+// touching the view only while the box is checked or we own it.
+@(private)
+level_sync_chunk_bounds :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.get_debug_view == nil || renderer.set_debug_view == nil {
+		return
+	}
+	on := level_get_checked(LEVEL.chunk_bounds)
+	current := renderer.get_debug_view()
+	if on && current != .ChunkBounds {
+		renderer.set_debug_view(.ChunkBounds)
+	} else if !on && current == .ChunkBounds {
+		renderer.set_debug_view(.Off)
+	}
+}
+
+// level_refresh_live_source shows the source the renderer is actually using; the
+// note only updates when the text changes.
+@(private)
+level_refresh_live_source :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.environment_source == nil do return
+	buf: [512]u8
+	n := renderer.environment_source(raw_data(buf[:]), u32(len(buf)))
+	text := n > 0 ? fmt.tprintf("Active: %s", filepath.base(string(buf[:n]))) : "Active: automatic / procedural sky"
+	if text == LEVEL.hdr_live do return
+	level_string_own(&LEVEL.hdr_live, text, EXT.allocator)
+	level_set_text(LEVEL.hdr_note, text)
+}
+
+@(private)
+level_apply_project_values :: proc(hdr: string, chunk_size: u32, cell_size: f32, cubic: bool) {
+	level_set_text(LEVEL.hdr_box, hdr)
+	level_sync_hdr_selection(hdr)
+	level_set_text(LEVEL.chunk_box, fmt.tprintf("%d", chunk_size))
+	level_set_text(LEVEL.cell_box, fmt.tprintf("%v", cell_size))
+	level_set_checked(LEVEL.cubic_check, cubic)
+	level_chunk_summary(chunk_size, cell_size, false)
+}
+
+// level_load_project_fields fills the HDR and chunk fields from
+// config/project.toml, so the panel shows what is on disk rather than the
+// settings the editor booted with.
+@(private)
+level_load_project_fields :: proc() {
+	ps: Core.Project_Settings
+	if level_project_read(&ps) {
+		level_apply_project_fields(&ps)
+		return
+	}
+
+	// The file is unreadable; fall back to the boot snapshot.
+	settings := EXT.settings
+	if settings == nil do return
+	level_apply_project_values(
+		settings.renderer_settings.environment_hdr,
+		settings.spatial_settings.chunk_size,
+		settings.spatial_settings.cell_size,
+		settings.spatial_settings.cubic,
+	)
+	LEVEL.project_post = level_post_from_settings(settings.renderer_settings)
+}
+
+@(private)
+level_apply_project_fields :: proc(ps: ^Core.Project_Settings) {
+	level_apply_project_values(
+		ps.renderer_settings.environment_hdr,
+		ps.spatial_settings.chunk_size,
+		ps.spatial_settings.cell_size,
+		ps.spatial_settings.cubic,
+	)
+	LEVEL.project_post = level_post_from_settings(ps.renderer_settings)
+	level_sync_post_status(&LEVEL.live_post)
+}
+
+@(private)
+level_sync_hdr_selection :: proc(path: string) {
+	idx: i32 = -1
+	for preset, i in LEVEL.hdr_presets {
+		if preset == path {
+			idx = i32(i)
+			break
+		}
+	}
+	level_set_selected(LEVEL.hdr_combo, idx)
+	LEVEL.hdr_combo_last = idx
+}
+
+@(private)
+level_post_from_settings :: proc(r: Core.Renderer_Settings) -> Core.Renderer_Post_Settings {
+	return Core.Renderer_Post_Settings {
+		exposure_mode  = r.exposure_mode,
+		exposure_ev    = r.exposure_ev,
+		tonemap        = r.tonemap,
+		bloom          = r.bloom,
+		bloom_strength = r.bloom_strength,
+		ao_mode        = r.ao_mode,
+		ao_radius      = r.ao_radius,
+		ao_intensity   = r.ao_intensity,
+		ao_power       = r.ao_power,
+		gtao_slices    = r.gtao_slices,
+		gtao_steps     = r.gtao_steps,
+		aa             = r.aa,
+	}
+}
+
+@(private)
+level_post_into_settings :: proc(r: ^Core.Renderer_Settings, post: Core.Renderer_Post_Settings) {
+	r.exposure_mode  = post.exposure_mode
+	r.exposure_ev    = post.exposure_ev
+	r.tonemap        = post.tonemap
+	r.bloom          = post.bloom
+	r.bloom_strength = post.bloom_strength
+	r.ao_mode        = post.ao_mode
+	r.ao_radius      = post.ao_radius
+	r.ao_intensity   = post.ao_intensity
+	r.ao_power       = post.ao_power
+	r.gtao_slices    = post.gtao_slices
+	r.gtao_steps     = post.gtao_steps
+	r.aa             = post.aa
+}
+
+// level_chunk_summary keeps the two fixed-height lines under the chunk fields
+// stable: the derived chunk edge and either the project-wide or rebake warning.
+@(private)
+level_chunk_summary :: proc(chunk_size: u32, cell_size: f32, armed: bool) {
+	level_set_text(
+		LEVEL.chunk_edge,
+		fmt.tprintf("1 chunk = %v m", level_chunk_edge(chunk_size, cell_size)),
+	)
+	level_set_text(
+		LEVEL.chunk_warning,
+		armed ? "Saved maps need a rebake." : "Project-wide; rebake + restart.",
+	)
+}
+
+@(private)
+level_chunk_edge :: proc(chunk_size: u32, cell_size: f32) -> f32 {
+	return Core.spatial_chunk_edge(chunk_size, cell_size)
+}
+
+@(private)
+level_refresh_chunk_info :: proc() {
+	svc := EXT.mapdb
+	if svc == nil || svc.has_map == nil {
+		level_set_text(LEVEL.chunk_info, "Map service unavailable")
+		return
+	}
+	if !svc.has_map() {
+		level_set_text(LEVEL.chunk_info, "No map loaded")
+		return
+	}
+	path := svc.current_bmap_path != nil ? svc.current_bmap_path() : ""
+	name := len(path) > 0 ? filepath.base(path) : "(untitled)"
+	roots := 0
+	if svc.roots != nil {
+		roots = int(svc.roots(nil, 0))
+	}
+	level_set_text(LEVEL.chunk_info, fmt.tprintf("Map: %s  |  roots: %d", name, roots))
+}
+
+@(private)
+level_shelved_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	level_log("level: this tool is shelved for now\n")
+}
+
+// level_geometry_add places the brush type at `type_index` next to the existing
+// brushes. Returns false for a bad index.
+@(private)
+level_geometry_add :: proc(type_index: int) -> bool {
+	if type_index < 0 || type_index >= LEVEL_BRUSH_TYPE_COUNT do return false
+	t := LEVEL_BRUSH_TYPES[type_index]
+	index := len(LEVEL_DOC_VALUE.surface.brushes)
+	position := [3]f32{f32(index) * (t.size.x + 1), 0, 0}
+	level_brush_add_primitive(
+		&LEVEL_DOC_VALUE.surface, t.kind, position,
+		quaternion(w = 1, x = 0, y = 0, z = 0), t.size, t.param, EXT.allocator,
+	)
+	LEVEL.geometry_status_key = -1
+	return true
+}
+
+@(private)
+level_geometry_add_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	index := int(level_get_selected(LEVEL.geometry_combo))
+	if !level_geometry_add(index) {
+		level_log("geometry: pick a brush type\n", true)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: added %s (%d brushes)\n",
+			LEVEL_BRUSH_TYPES[index].label,
+			len(LEVEL_DOC_VALUE.surface.brushes),
+		),
+		true,
+	)
+}
+
+// level_dialog_location resolves a project-relative default folder, falling back
+// to the project root, on the frame's temp arena.
+@(private)
+level_dialog_location :: proc(subdir: string) -> cstring {
+	root, ok := level_project_root(context.temp_allocator)
+	if !ok do return nil
+	if len(subdir) > 0 {
+		if dir, join_err := filepath.join({root, subdir}, context.temp_allocator);
+		   join_err == nil && os.is_directory(dir) {
+			return strings.clone_to_cstring(dir, context.temp_allocator)
+		}
+	}
+	return strings.clone_to_cstring(root, context.temp_allocator)
+}
+
+@(private)
+level_dialog_request :: proc(
+	completion: u64,
+	filters: []Core.File_Dialog_Filter,
+	location: cstring,
+	prefix: string = "level: ",
+) {
+	svc := EXT.dialogs
+	if svc == nil {
+		level_log(fmt.tprintf("%sthe file dialog service is unavailable\n", prefix), reveal = true)
+		return
+	}
+	req := Core.File_Dialog_Request {
+		kind             = .Open,
+		completion       = completion,
+		filters          = &filters[0],
+		filter_count     = u32(len(filters)),
+		default_location = location,
+	}
+	if !svc.request(svc.instance, &req) {
+		level_log(fmt.tprintf("%sthe file dialog is busy; try again\n", prefix), reveal = true)
+	}
+}
+
+@(private)
+level_hdr_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	location: cstring
+	if dir := level_env_dir(context.temp_allocator); len(dir) > 0 {
+		location = strings.clone_to_cstring(dir, context.temp_allocator)
+	} else {
+		location = level_dialog_location("")
+	}
+	level_dialog_request(LEVEL_DIALOG_HDR, HDR_FILTERS[:], location)
+}
+
+@(private)
+level_dialog_result :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	if path_len == 0 do return
+	level_set_text(LEVEL.hdr_box, string(path[:path_len]))
+}
+
+@(private)
+level_heightmap_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	level_dialog_request(
+		LEVEL_DIALOG_HEIGHTMAP, HEIGHTMAP_FILTERS[:], level_dialog_location("assets/heightmaps"),
+	)
+}
+
+@(private)
+level_heightmap_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	if path_len == 0 do return
+	_ = level_terrain_generate(string(path[:path_len]))
+}
+
+@(private)
+level_terrain_material_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if EXT.dialogs == nil {
+		level_log("level: the file dialog service is unavailable\n", reveal = true)
+		return
+	}
+	if LEVEL_DOC_VALUE.terrain.cells == 0 {
+		level_log("terrain: generate a terrain before setting its material\n", reveal = true)
+		return
+	}
+	level_dialog_request(
+		LEVEL_DIALOG_MATERIAL, MATERIAL_FILTERS[:], level_dialog_location("assets/materials"),
+	)
+}
+
+@(private)
+level_terrain_material_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 do return
+	level_terrain_set_material(terrain, "", {}, EXT.allocator)
+	LEVEL.terrain_status_key = ~u64(0)
+	level_log("terrain: prototype material restored\n", reveal = true)
+}
+
+@(private)
+level_material_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	if path_len == 0 do return
+	_ = level_terrain_material_apply(string(path[:path_len]))
+}
+
+// level_material_base_color parses a cooked .bmat and returns its first material's
+// base colour. The GUI-free half of the override path, so it is testable.
+@(private)
+level_material_base_color :: proc(data: []u8, allocator: mem.Allocator) -> (color: [4]f32, ok: bool) {
+	view, parsed := formats.bmat_view_parse(data, allocator)
+	if !parsed || len(view.materials) == 0 {
+		formats.bmat_view_destroy(&view)
+		return {}, false
+	}
+	color = view.materials[0].base_color_factor
+	formats.bmat_view_destroy(&view)
+	return color, true
+}
+
+// level_terrain_material_apply reads a cooked .bmat and takes its first material's
+// base colour as the terrain surface colour. A bad file leaves the look alone.
+@(private)
+level_terrain_material_apply :: proc(path: string) -> bool {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 {
+		level_log("terrain: generate a terrain before setting its material\n", reveal = true)
+		return false
+	}
+
+	data, read_err := os.read_entire_file(path, EXT.allocator)
+	if read_err != nil {
+		level_log(fmt.tprintf("terrain: could not read %s\n", filepath.base(path)), reveal = true)
+		return false
+	}
+	defer delete(data, EXT.allocator)
+
+	factor, ok := level_material_base_color(data, EXT.allocator)
+	if !ok {
+		level_log(
+			fmt.tprintf("terrain: %s is not a cooked .bmat\n", filepath.base(path)),
+			reveal = true,
+		)
+		return false
+	}
+
+	level_terrain_set_material(terrain, path, factor, EXT.allocator)
+	LEVEL.terrain_status_key = ~u64(0)
+	level_log(
+		fmt.tprintf(
+			"terrain: material %s (%.2f %.2f %.2f)\n",
+			filepath.base(path), factor[0], factor[1], factor[2],
+		),
+		reveal = true,
+	)
+	return true
+}
+
+// level_terrain_read_fields parses and validates the resolution, cell size and
+// height scale fields, logging the accepted ranges on failure.
+@(private)
+level_terrain_read_fields :: proc() -> (cells: u32, cell_size, height_scale: f32, ok: bool) {
+	cells_buf: [32]u8
+	cell_buf: [32]u8
+	height_buf: [32]u8
+	cells_ok, cell_ok, height_ok: bool
+	cells, cells_ok = level_terrain_cells_from_text(
+		level_get_text(LEVEL.terrain_cells_box, cells_buf[:]),
+	)
+	cell_size, cell_ok = level_terrain_cell_from_text(
+		level_get_text(LEVEL.terrain_cell_box, cell_buf[:]),
+	)
+	height_scale, height_ok = level_terrain_height_from_text(
+		level_get_text(LEVEL.terrain_height_box, height_buf[:]),
+	)
+	if !(cells_ok && cell_ok && height_ok) {
+		level_log(
+			fmt.tprintf(
+				"terrain: resolution %d..%d, cell %.2f..%.0f m, height %.2f..%.0f m\n",
+				LEVEL_TERRAIN_CELLS_MIN, LEVEL_TERRAIN_CELLS_MAX,
+				LEVEL_TERRAIN_CELL_MIN, LEVEL_TERRAIN_CELL_MAX,
+				LEVEL_TERRAIN_HEIGHT_MIN, LEVEL_TERRAIN_HEIGHT_MAX,
+			),
+			reveal = true,
+		)
+		return 0, 0, 0, false
+	}
+	return cells, cell_size, height_scale, true
+}
+
+// level_terrain_start reserves a terrain centred on the world origin, so the grid
+// spans [-span/2, +span/2] on X and Z.
+@(private)
+level_terrain_start :: proc(
+	cells: u32,
+	cell_size, height_scale: f32,
+) -> (terrain: ^LEVEL_TERRAIN, ok: bool) {
+	terrain = &LEVEL_DOC_VALUE.terrain
+	span := f32(cells) * cell_size
+	origin := [3]f32{-span * 0.5, 0, -span * 0.5}
+	if !level_terrain_reserve(terrain, cells, cell_size, height_scale, origin, EXT.allocator) {
+		level_log("terrain: could not allocate the heightfield\n", reveal = true)
+		return terrain, false
+	}
+	return terrain, true
+}
+
+// level_terrain_finish records the source and selects the fresh terrain, so its
+// gizmo appears at once.
+@(private)
+level_terrain_finish :: proc(terrain: ^LEVEL_TERRAIN, source: string) {
+	level_terrain_set_source(terrain, source, EXT.allocator)
+	LEVEL.terrain_status_key = ~u64(0)
+	LEVEL.splat_status_key = ~u64(0)
+	LEVEL.terrain_selected = true
+	LEVEL.terrain_gizmo_dragging = false
+}
+
+// level_terrain_read_build reads the Mesh method and LOD controls. A method
+// without a builder is refused with a message naming it.
+@(private)
+level_terrain_read_build :: proc() -> (
+	method: LEVEL_TERRAIN_METHOD,
+	auto_lod: bool,
+	lod_distance: f32,
+	ok: bool,
+) {
+	index := level_get_selected(LEVEL.terrain_method)
+	if index < 0 || int(index) >= LEVEL_TERRAIN_METHOD_COUNT {
+		level_log("terrain: pick a mesh method\n", reveal = true)
+		return {}, false, 0, false
+	}
+	desc := LEVEL_TERRAIN_METHODS[int(index)]
+	if !desc.implemented {
+		level_log(
+			fmt.tprintf("terrain: the %s mesh builder is not implemented yet\n", desc.label),
+			reveal = true,
+		)
+		return {}, false, 0, false
+	}
+	buf: [32]u8
+	lod, lod_ok := level_terrain_lod_from_text(level_get_text(LEVEL.terrain_lod_box, buf[:]))
+	if !lod_ok {
+		level_log(
+			fmt.tprintf(
+				"terrain: LOD distance must be %v..%v m\n",
+				LEVEL_TERRAIN_LOD_MIN, LEVEL_TERRAIN_LOD_MAX,
+			),
+			reveal = true,
+		)
+		return {}, false, 0, false
+	}
+	return desc.method, level_get_checked(LEVEL.terrain_auto_lod), lod, true
+}
+
+// level_terrain_generate resamples an 8- or 16-bit PNG heightmap into the document
+// heightfield. The image is decoded first so a bad file never clears a terrain.
+@(private)
+level_terrain_generate :: proc(path: string) -> bool {
+	cells, cell_size, height_scale, fields_ok := level_terrain_read_fields()
+	if !fields_ok do return false
+	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
+	if !build_ok do return false
+
+	saved := context.allocator
+	img, err := png.load_from_file(path, {}, EXT.allocator)
+	context.allocator = saved
+	if err != nil {
+		level_log(fmt.tprintf("terrain: could not load %s\n", filepath.base(path)), reveal = true)
+		return false
+	}
+	defer image.destroy(img, EXT.allocator)
+
+	if img.width <= 0 || img.height <= 0 || img.channels < 1 {
+		level_log("terrain: the heightmap has no pixels\n", reveal = true)
+		return false
+	}
+	if img.depth != 8 && img.depth != 16 {
+		level_log("terrain: heightmap must be an 8- or 16-bit PNG\n", reveal = true)
+		return false
+	}
+
+	terrain, started := level_terrain_start(cells, cell_size, height_scale)
+	if !started do return false
+	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
+
+	if !level_terrain_fill(
+		terrain, img.pixels[:], img.width, img.height, img.channels, img.depth,
+	) {
+		level_log("terrain: could not resample the heightmap\n", reveal = true)
+		return false
+	}
+
+	level_terrain_finish(terrain, path)
+	if level_splat_load_sidecar(terrain, EXT.allocator) {
+		level_log(fmt.tprintf("terrain: loaded splat beside %s\n", filepath.base(path)))
+	}
+	level_log(
+		fmt.tprintf("terrain: generated %d x %d cells from %s\n", cells, cells, path),
+		reveal = true,
+	)
+	return true
+}
+
+// level_hdr_apply_pressed persists the source and queues a live rebake, which the
+// renderer consumes on its submit worker.
+@(private)
+level_hdr_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+
+	buf: [512]u8
+	path := level_get_text(LEVEL.hdr_box, buf[:])
+	if len(path) > 0 && !filepath.is_abs(path) {
+		if root, ok := level_project_root(context.temp_allocator); ok {
+			if joined, join_err := filepath.join({root, path}, context.temp_allocator);
+			   join_err == nil {
+				path = joined
+			}
+		}
+	}
+	if len(path) > 0 && !os.exists(path) {
+		level_log(fmt.tprintf("level: %s does not exist\n", path), reveal = true)
+		return
+	}
+
+	if !level_project_write({set_hdr = true, environment_hdr = path}) do return
+	// Show what was actually written: the file holds the absolute path.
+	level_set_text(LEVEL.hdr_box, path)
+	level_sync_hdr_selection(path)
+
+	applied := false
+	if renderer := EXT.renderer; renderer != nil && renderer.environment_set_source != nil {
+		applied = renderer.environment_set_source(raw_data(path), u32(len(path)))
+	}
+	source := len(path) > 0 ? path : "the automatic source"
+	if applied {
+		level_log(fmt.tprintf("level: rebaking environment from %s\n", source), reveal = true)
+	} else {
+		level_log(
+			fmt.tprintf("level: saved %s; the renderer could not queue a rebake\n", source),
+			reveal = true,
+		)
+	}
+	level_refresh_live_source()
+}
+
+@(private)
+level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if !level_project_write({set_post = true, post = LEVEL.live_post}) do return
+	LEVEL.project_post = LEVEL.live_post
+	level_sync_post_status(&LEVEL.live_post)
+	level_log("level: post settings saved to config/project.toml\n", reveal = true)
+}
+
+@(private)
+level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+
+	ps: Core.Project_Settings
+	if !level_project_read(&ps) do return
+	post := level_post_from_settings(ps.renderer_settings)
+	LEVEL.project_post = post
+	LEVEL.live_post = post
+	if renderer := EXT.renderer; renderer != nil && renderer.set_post_settings != nil {
+		renderer.set_post_settings(&post)
+	}
+	level_push_post(&post)
+	level_log("level: post settings reset to config/project.toml\n", reveal = true)
+}
+
+// level_chunks_apply_pressed validates the fields and arms a confirmation; the
+// second press writes. An invalid field never arms and never touches the file.
+@(private)
+level_chunks_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+
+	if LEVEL.chunk_pending {
+		level_chunks_commit()
+		return
+	}
+
+	chunk_buf: [32]u8
+	cell_buf: [32]u8
+	chunk_text := level_get_text(LEVEL.chunk_box, chunk_buf[:])
+	cell_text := level_get_text(LEVEL.cell_box, cell_buf[:])
+
+	chunk_size, chunk_ok := level_chunk_size_from_text(chunk_text)
+	if !chunk_ok {
+		level_log(
+			fmt.tprintf(
+				"level: chunk size must be a whole number of cells, %d to %d\n",
+				LEVEL_CHUNK_SIZE_MIN, LEVEL_CHUNK_SIZE_MAX,
+			),
+			reveal = true,
+		)
+		return
+	}
+	cell_size, cell_ok := level_cell_size_from_text(cell_text)
+	if !cell_ok {
+		level_log(
+			fmt.tprintf("level: cell size must be metres, %v to %v\n", LEVEL_CELL_SIZE_MIN, LEVEL_CELL_SIZE_MAX),
+			reveal = true,
+		)
+		return
+	}
+
+	cubic := level_get_checked(LEVEL.cubic_check)
+	if level_chunks_match_project(chunk_size, cell_size, cubic) {
+		level_chunk_summary(chunk_size, cell_size, false)
+		level_log("level: chunk settings are unchanged\n", reveal = true)
+		return
+	}
+
+	level_chunk_arm(chunk_size, cell_size, cubic)
+}
+
+@(private)
+level_chunks_commit :: proc() {
+	patch := Level_Project_Patch {
+		set_chunks = true,
+		chunk_size = LEVEL.chunk_size_pending,
+		cell_size  = LEVEL.cell_size_pending,
+		cubic      = LEVEL.cubic_pending,
+	}
+	if !level_project_write(patch) do return
+
+	level_log(
+		fmt.tprintf(
+			"level: chunk settings saved (1 chunk = %v m); rebake maps and restart to apply\n",
+			level_chunk_edge(LEVEL.chunk_size_pending, LEVEL.cell_size_pending),
+		),
+		reveal = true,
+	)
+	level_chunk_disarm()
+	level_load_project_fields()
+	level_refresh_chunk_info()
+}
+
+@(private)
+level_chunks_cancel_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if !LEVEL.chunk_pending do return
+
+	level_chunk_disarm()
+	level_load_project_fields()
+	level_log("level: chunk change cancelled\n")
+}
+
+// level_chunk_arm freezes the edited values and turns the apply button into the
+// confirmation, so the fields on screen are exactly what a confirm writes.
+@(private)
+level_chunk_arm :: proc(chunk_size: u32, cell_size: f32, cubic: bool) {
+	LEVEL.chunk_pending = true
+	LEVEL.chunk_size_pending = chunk_size
+	LEVEL.cell_size_pending = cell_size
+	LEVEL.cubic_pending = cubic
+
+	level_set_enabled(LEVEL.chunk_box, false)
+	level_set_enabled(LEVEL.cell_box, false)
+	level_set_enabled(LEVEL.cubic_check, false)
+	level_set_enabled(LEVEL.chunk_cancel, true)
+	level_set_text(LEVEL.chunk_apply, LEVEL_CHUNK_CONFIRM_TEXT)
+	level_chunk_summary(chunk_size, cell_size, true)
+
+	level_log(
+		fmt.tprintf(
+			"level: chunk settings are project-wide (%d cells x %v m = %v m per chunk); " +
+			"saved maps keep their grid until rebaked. Press %s to write, or Cancel.\n",
+			chunk_size, cell_size, level_chunk_edge(chunk_size, cell_size),
+			LEVEL_CHUNK_CONFIRM_TEXT,
+		),
+		reveal = true,
+	)
+}
+
+@(private)
+level_chunk_disarm :: proc() {
+	LEVEL.chunk_pending = false
+	level_set_enabled(LEVEL.chunk_box, true)
+	level_set_enabled(LEVEL.cell_box, true)
+	level_set_enabled(LEVEL.cubic_check, true)
+	level_set_enabled(LEVEL.chunk_cancel, false)
+	level_set_text(LEVEL.chunk_apply, LEVEL_CHUNK_APPLY_TEXT)
+}
+
+@(private)
+level_parse_int_range :: proc(text: string, lo, hi: int) -> (int, bool) {
+	value, ok := strconv.parse_int(text)
+	if !ok || value < lo || value > hi do return 0, false
+	return value, true
+}
+
+@(private)
+level_parse_f32_range :: proc(text: string, lo, hi: f32) -> (f32, bool) {
+	value, ok := strconv.parse_f32(text)
+	if !ok || !(value >= lo && value <= hi) do return 0, false
+	return value, true
+}
+
+@(private)
+level_chunk_size_from_text :: proc(text: string) -> (u32, bool) {
+	value, ok := level_parse_int_range(text, LEVEL_CHUNK_SIZE_MIN, LEVEL_CHUNK_SIZE_MAX)
+	return u32(value), ok
+}
+
+@(private)
+level_cell_size_from_text :: proc(text: string) -> (f32, bool) {
+	return level_parse_f32_range(text, LEVEL_CELL_SIZE_MIN, LEVEL_CELL_SIZE_MAX)
+}
+
+@(private)
+level_terrain_cells_from_text :: proc(text: string) -> (u32, bool) {
+	value, ok := level_parse_int_range(text, LEVEL_TERRAIN_CELLS_MIN, LEVEL_TERRAIN_CELLS_MAX)
+	return u32(value), ok
+}
+
+@(private)
+level_terrain_cell_from_text :: proc(text: string) -> (f32, bool) {
+	return level_parse_f32_range(text, LEVEL_TERRAIN_CELL_MIN, LEVEL_TERRAIN_CELL_MAX)
+}
+
+@(private)
+level_terrain_height_from_text :: proc(text: string) -> (f32, bool) {
+	return level_parse_f32_range(text, LEVEL_TERRAIN_HEIGHT_MIN, LEVEL_TERRAIN_HEIGHT_MAX)
+}
+
+@(private)
+level_terrain_lod_from_text :: proc(text: string) -> (f32, bool) {
+	return level_parse_f32_range(text, LEVEL_TERRAIN_LOD_MIN, LEVEL_TERRAIN_LOD_MAX)
+}
+
+@(private)
+level_chunks_match_project :: proc(chunk_size: u32, cell_size: f32, cubic: bool) -> bool {
+	ps: Core.Project_Settings
+	if !level_project_read(&ps) do return false
+	return ps.spatial_settings.chunk_size == chunk_size &&
+	       abs(ps.spatial_settings.cell_size - cell_size) < 0.0001 &&
+	       ps.spatial_settings.cubic == cubic
+}
+
+@(private)
+level_free_presets :: proc() {
+	for path in LEVEL.hdr_presets do delete(path, EXT.allocator)
+	delete(LEVEL.hdr_presets)
+	for name in LEVEL.hdr_names do delete(name, EXT.allocator)
+	delete(LEVEL.hdr_names)
+	LEVEL.hdr_presets = nil
+	LEVEL.hdr_names = nil
+	level_string_own(&LEVEL.hdr_live, "", EXT.allocator)
+	level_string_own(&LEVEL.sculpt_status_text, "", EXT.allocator)
+}
+
+// level_discover_hdr_presets lists the project's assets/env images for the
+// cubemap combo. The list is built once per panel build.
+@(private)
+level_discover_hdr_presets :: proc() {
+	dir := level_env_dir(EXT.allocator)
+	if len(dir) == 0 do return
+
+	entries, read_err := os.read_all_directory_by_path(dir, EXT.allocator)
+	if read_err != nil do return
+	defer {
+		for e in entries do os.file_info_delete(e, EXT.allocator)
+		delete(entries, EXT.allocator)
+	}
+
+	LEVEL.hdr_presets = make([dynamic]string, 0, 8, EXT.allocator)
+	LEVEL.hdr_names = make([dynamic]string, 0, 8, EXT.allocator)
+	for e in entries {
+		if e.type != .Regular do continue
+		if !level_is_hdr_file(e.name) do continue
+		full, join_err := filepath.join({dir, e.name}, EXT.allocator)
+		if join_err != nil do continue
+		append(&LEVEL.hdr_presets, full)
+		append(&LEVEL.hdr_names, strings.clone(e.name, EXT.allocator))
+	}
+}
+
+@(private)
+level_is_hdr_file :: proc(name: string) -> bool {
+	return strings.has_suffix(name, ".hdr") || strings.has_suffix(name, ".exr") ||
+	       strings.has_suffix(name, ".HDR") || strings.has_suffix(name, ".EXR")
+}
+
+@(private)
+level_env_dir :: proc(allocator: mem.Allocator) -> string {
+	root, ok := level_project_root(allocator)
+	if !ok do return ""
+	joined, join_err := filepath.join({root, "assets", "env"}, allocator)
+	if join_err != nil do return ""
+	return joined
+}
+
+// Level_Project_Patch selects the project.toml fields a write replaces; every
+// other field keeps the value the file already holds.
+@(private)
+Level_Project_Patch :: struct {
+	set_hdr:         bool,
+	environment_hdr: string,
+
+	set_chunks: bool,
+	chunk_size: u32,
+	cell_size:  f32,
+	cubic:      bool,
+
+	set_post: bool,
+	post:     Core.Renderer_Post_Settings,
+}
+
+@(private)
+level_project_root :: proc(allocator: mem.Allocator) -> (string, bool) {
+	exe_dir, dir_err := os.get_executable_directory(allocator)
+	if dir_err != nil do return "", false
+	root, root_err := filepath.join({exe_dir, "..", ".."}, allocator)
+	if root_err != nil do return "", false
+	cleaned, clean_err := filepath.clean(root, allocator)
+	if clean_err != nil do return root, true
+	return cleaned, true
+}
+
+@(private)
+level_project_config_path :: proc(allocator: mem.Allocator) -> (string, bool) {
+	root, ok := level_project_root(allocator)
+	if !ok do return "", false
+	path, join_err := filepath.join({root, "config", "project.toml"}, allocator)
+	if join_err != nil do return "", false
+	return path, true
+}
+
+// level_project_read loads config/project.toml into `out` on the frame's temp
+// arena, so `out` is valid only until the frame ends.
+@(private)
+level_project_read :: proc(out: ^Core.Project_Settings) -> bool {
+	path, ok := level_project_config_path(context.temp_allocator)
+	if !ok do return false
+	return level_project_read_file(path, out)
+}
+
+@(private)
+level_project_write :: proc(patch: Level_Project_Patch) -> bool {
+	path, ok := level_project_config_path(context.temp_allocator)
+	if !ok {
+		level_log("level: could not resolve config/project.toml\n", reveal = true)
+		return false
+	}
+	return level_project_write_file(path, patch)
+}
+
+// level_project_read_file and level_project_write_file own the file-level
+// contract; everything they allocate comes from the frame's temp arena.
+@(private)
+level_project_read_file :: proc(path: string, out: ^Core.Project_Settings) -> bool {
+	old := context.allocator
+	context.allocator = context.temp_allocator
+	defer context.allocator = old
+	return Core.load_project_settings_into(out, path)
+}
+
+// level_project_write_file loads the file first: writing a whole-file snapshot
+// from the boot settings would revert a field another surface changed.
+@(private)
+level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bool {
+	old := context.allocator
+	context.allocator = context.temp_allocator
+	defer context.allocator = old
+
+	next: Core.Project_Settings
+	if !Core.load_project_settings_into(&next, path) {
+		level_log("level: could not read config/project.toml\n", reveal = true)
+		return false
+	}
+
+	if patch.set_hdr do next.renderer_settings.environment_hdr = patch.environment_hdr
+	if patch.set_chunks {
+		next.spatial_settings.chunk_size = patch.chunk_size
+		next.spatial_settings.cell_size  = patch.cell_size
+		next.spatial_settings.cubic      = patch.cubic
+	}
+	if patch.set_post do level_post_into_settings(&next.renderer_settings, patch.post)
+
+	if !Core.save_project_settings_into(&next, path) {
+		level_log(fmt.tprintf("level: could not write %s\n", path), reveal = true)
+		return false
+	}
+	return true
+}
+
+// level_log appends one line to the editor terminal. `reveal` shows the panel
+// first, so an action result is never written to a hidden console.
+@(private)
+level_log :: proc(text: string, reveal := false) {
+	ep := EXT.ep
+	if ep == nil do return
+	if reveal && ep.reveal_terminal != nil do ep.reveal_terminal(ep.instance)
+	if ep.log == nil do return
+	ep.log(ep.instance, Core.Editor_String{data = raw_data(text), len = u32(len(text))})
+}
