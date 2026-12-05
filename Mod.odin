@@ -120,6 +120,10 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.settings = Core.project_settings_from_lib(ctx)
 	reg := core_service_registry(ctx)
 	EXT.services = reg
+	// A module DLL links its own Core, so the SDK helpers (engine_mapdb_*,
+	// used to back the terrain with a MapDB node) must be pointed at the
+	// host-owned registry. Mirrors BF_Editor.module_register.
+	if reg != nil do Core.engine_sdk_bind_registry(reg)
 	if reg != nil {
 		EXT.widgets  = cast(^Core.UI_Widget_Service)find_service(reg, Core.UI_WIDGET_SERVICE_NAME)
 		EXT.ui       = cast(^Core.UI_Service)find_service(reg, Core.UI_SERVICE_NAME)
@@ -146,7 +150,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		if !api.add_system(ctx, Core.System_Registration {
 			name    = "BF_Editor_Level.UiStep",
 			execute = level_step,
-			info    = Core.System_Info{stage = .PostUpdate, domain = .Editor},
+			// Writes the heightfield; BF_Editor's viewport step reads it through
+			// the terrain pick provider and must run after this system.
+			info    = Core.System_Info{
+				stage      = .PostUpdate,
+				domain     = .Editor,
+				write_mask = Core.access_mask_from_bit(Core.EDITOR_ACCESS_LEVEL_TERRAIN),
+			},
 		}) {
 			log.warn("[BF_Editor_Level] failed to register the level UI system")
 		}
@@ -187,11 +197,21 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.material_graph_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_GRAPH, level_material_graph_dialog,
 	)
+
+	// The terrain has no render mesh, so it supplies the viewport pick. A hit
+	// selects its backing MapDB node, which gives it the standard Inspector,
+	// undo and shared gizmo.
+	if EXT.ep.set_pick_provider != nil {
+		_ = EXT.ep.set_pick_provider(EXT.ep, nil, level_terrain_pick_entity)
+	}
 	return true
 }
 
 module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	EXT.built = false
+	if EXT.ep != nil && EXT.ep.set_pick_provider != nil {
+		_ = EXT.ep.set_pick_provider(EXT.ep, nil, nil)
+	}
 	level_remove_dialog(LEVEL_DIALOG_HDR, &EXT.dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)

@@ -1,0 +1,226 @@
+// Engine/src/Extensions/BF_Editor_Level/tests_document.odin
+//
+// The authoring layers are document-owned storage: a terrain heightfield and a
+// brush set. These tests drive the storage directly with the test allocator, so
+// they are independent of the shared document and run in parallel.
+package BF_Editor_Level
+
+import "core:testing"
+
+@(test)
+test_terrain_heightfield_storage :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+
+	testing.expect(t, level_terrain_reserve(&terrain, 4, 2.0, 8.0, {10, 3, 20}), "reserve")
+	testing.expect_value(t, terrain.cells, u32(4))
+	testing.expect_value(t, terrain.height_scale, f32(8))
+
+	// A fresh grid is flat at origin.y.
+	if h, ok := level_terrain_height_at(&terrain, 10, 20); ok {
+		testing.expect_value(t, h, f32(3))
+	} else {
+		testing.fail_now(t, "flat sample should be inside")
+	}
+
+	// Set a corner and read it back through the bilinear sampler.
+	testing.expect(t, level_terrain_set(&terrain, 0, 0, 8), "set")
+	if h, ok := level_terrain_height_at(&terrain, 10, 20); ok {
+		testing.expect_value(t, h, f32(8))
+	} else {
+		testing.fail_now(t, "corner sample should be inside")
+	}
+
+	// Outside the grid and a cleared grid both report no terrain.
+	if _, ok := level_terrain_height_at(&terrain, 1000, 1000); ok {
+		testing.fail_now(t, "out-of-bounds sample should fail")
+	}
+	level_terrain_clear(&terrain, context.allocator)
+	if _, ok := level_terrain_height_at(&terrain, 10, 20); ok {
+		testing.fail_now(t, "cleared terrain should fail")
+	}
+}
+
+// The terrain's backing node moves the whole surface. Heights are absolute
+// world Y, so a vertical move must shift every sample; X/Z move through origin.
+@(test)
+test_terrain_translate_moves_surface :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+
+	// 4 cells * 2 m = 8 m span: X in [10,18], Z in [20,28], flat at y = 3.
+	testing.expect(t, level_terrain_reserve(&terrain, 4, 2.0, 8.0, {10, 3, 20}), "reserve")
+
+	// A +2 m vertical move lifts every sample with the grid.
+	level_terrain_translate_to(&terrain, {10, 5, 20})
+	if h, ok := level_terrain_height_at(&terrain, 10, 20); ok {
+		testing.expect(t, abs(h - 5) < 1e-4, "height follows the vertical move")
+	} else {
+		testing.fail_now(t, "translated sample should be inside")
+	}
+
+	// An X/Z move re-bases the grid; the old footprint no longer resolves.
+	level_terrain_translate_to(&terrain, {14, 5, 24})
+	if _, ok := level_terrain_height_at(&terrain, 10, 20); ok {
+		testing.fail_now(t, "old footprint should be outside the moved grid")
+	}
+	if h, ok := level_terrain_height_at(&terrain, 14, 24); ok {
+		testing.expect(t, abs(h - 5) < 1e-4, "new origin stays at the moved height")
+	} else {
+		testing.fail_now(t, "new origin should be inside")
+	}
+
+	// Translation bumps the revision so the viewport mesh rebuilds.
+	before := terrain.revision
+	level_terrain_translate_to(&terrain, {14, 5, 24})
+	testing.expect_value(t, terrain.revision, before)
+}
+
+// Chunked LOD picks a coarser cell stride for tiles farther from the camera,
+// and ignores the camera entirely when auto-LOD is off.
+@(test)
+test_terrain_lod_step_follows_distance :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	terrain.auto_lod = true
+	terrain.lod_distance = 10
+
+	near := level_terrain_tile_step(1, &terrain, 0, 0, {0, 0, 0})
+	far := level_terrain_tile_step(1, &terrain, 1000, 0, {0, 0, 0})
+	testing.expect_value(t, near, 1)
+	testing.expect(t, far > near, "a far tile uses a coarser stride")
+
+	terrain.auto_lod = false
+	testing.expect_value(t, level_terrain_tile_step(2, &terrain, 1000, 0, {0, 0, 0}), 2)
+}
+
+@(test)
+test_terrain_heightmap_resample :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+
+	// 2x2 grayscale corners: (0,0)=0, (1,0)=128, (0,1)=255, (1,1)=0.
+	pixels := []u8{0, 128, 255, 0}
+	testing.expect(t, level_terrain_reserve(&terrain, 2, 1.0, 10.0, {0, 0, 0}), "reserve")
+	testing.expect(t, level_terrain_fill(&terrain, pixels, 2, 2, 1, 8), "fill")
+
+	if h, ok := level_terrain_height_at(&terrain, 0, 0); ok {
+		testing.expect_value(t, h, f32(0))
+	} else {
+		testing.fail_now(t, "origin sample should be inside")
+	}
+	if h, ok := level_terrain_height_at(&terrain, 0, 2); ok {
+		testing.expect_value(t, h, f32(10))
+	} else {
+		testing.fail_now(t, "white corner should be inside")
+	}
+}
+
+@(test)
+test_terrain_sculpt_dab :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 16, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	// Raise peaks at the centre and leaves the grid beyond the radius alone.
+	changed := level_terrain_sculpt(&terrain, {8, 0, 8}, 4, 2, 1, .Raise)
+	testing.expect(t, changed > 0, "raise changes samples")
+	if h, ok := level_terrain_height_at(&terrain, 8, 8); ok {
+		testing.expect(t, abs(h - 2) < 1e-3, "centre raised by strength")
+	} else {
+		testing.fail_now(t, "centre sample should be inside")
+	}
+	if h, ok := level_terrain_height_at(&terrain, 0, 0); ok {
+		testing.expect_value(t, h, f32(0))
+	} else {
+		testing.fail_now(t, "outside sample should be inside")
+	}
+
+	// Lower undoes the raise.
+	level_terrain_sculpt(&terrain, {8, 0, 8}, 4, 2, 1, .Lower)
+	if h, ok := level_terrain_height_at(&terrain, 8, 8); ok {
+		testing.expect(t, abs(h) < 1e-3, "centre lowered back to flat")
+	}
+
+	// Flatten pulls a neighbour toward the height under the brush centre.
+	testing.expect(t, level_terrain_set(&terrain, 8, 8, 4), "set centre")
+	testing.expect(t, level_terrain_set(&terrain, 9, 8, 9), "set neighbour")
+	level_terrain_sculpt(&terrain, {8, 0, 8}, 4, 1, 1, .Flatten)
+	if h, ok := level_terrain_height_at(&terrain, 9, 8); ok {
+		testing.expect(t, h < 8.9 && h >= 4, "flatten moves neighbour toward the target")
+	} else {
+		testing.fail_now(t, "neighbour sample should be inside")
+	}
+
+	// Smooth pulls a spike toward its neighbourhood and lifts its neighbour.
+	level_terrain_reserve(&terrain, 16, 1.0, 8.0, {0, 0, 0})
+	testing.expect(t, level_terrain_set(&terrain, 8, 8, 10), "set spike")
+	level_terrain_sculpt(&terrain, {8, 0, 8}, 3, 1, 1, .Smooth)
+	if h, ok := level_terrain_height_at(&terrain, 8, 8); ok {
+		testing.expect(t, h < 10, "smooth lowers the spike")
+	}
+	if h, ok := level_terrain_height_at(&terrain, 7, 8); ok {
+		testing.expect(t, h > 0, "smooth lifts the neighbour")
+	}
+}
+
+@(test)
+test_terrain_raycast :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 16, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	// Straight down onto the flat grid hits the plane at origin.y.
+	hit: [3]f32
+	testing.expect(
+		t, level_terrain_raycast(&terrain, {8, 20, 8}, {0, -1, 0}, 100, &hit),
+		"vertical ray hits",
+	)
+	testing.expect(t, abs(hit.y) < 1e-3, "hit y is the flat surface")
+	testing.expect(t, abs(hit.x - 8) < 1e-3 && abs(hit.z - 8) < 1e-3, "hit xz retains the ray")
+
+	// A raised sample lifts the hit height.
+	testing.expect(t, level_terrain_set(&terrain, 4, 4, 5), "set raised sample")
+	testing.expect(
+		t, level_terrain_raycast(&terrain, {4, 20, 4}, {0, -1, 0}, 100, &hit),
+		"vertical ray hits the bump",
+	)
+	testing.expect(t, abs(hit.y - 5) < 1e-2, "hit y follows the raised sample")
+
+	// A ray outside the grid misses.
+	testing.expect(
+		t, !level_terrain_raycast(&terrain, {200, 20, 200}, {0, -1, 0}, 100, &hit),
+		"off-grid ray misses",
+	)
+}
+
+@(test)
+test_brush_definitions_storage :: proc(t: ^testing.T) {
+	surface: LEVEL_SURFACE
+	defer level_surface_clear(&surface, context.allocator)
+
+	box := level_brush_add_primitive(
+		&surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	testing.expect_value(t, box, 0)
+
+	planes := [?]LEVEL_PLANE {
+		{normal = {0, 1, 0}, distance = 1},
+		{normal = {0, -1, 0}, distance = 1},
+	}
+	convex := level_brush_add_convex(
+		&surface, {1, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), planes[:], "stone",
+		context.allocator,
+	)
+	testing.expect_value(t, convex, 1)
+	testing.expect_value(t, len(surface.brushes), 2)
+	testing.expect(t, surface.brushes[1].texture == "stone", "texture is cloned")
+	testing.expect_value(t, len(surface.brushes[1].planes), len(planes))
+
+	testing.expect(t, level_brush_remove(&surface, 0, context.allocator), "remove box")
+	testing.expect_value(t, len(surface.brushes), 1)
+	testing.expect_value(t, surface.brushes[0].kind, LEVEL_BRUSH_KIND.Convex)
+
+	level_surface_clear(&surface, context.allocator)
+	testing.expect_value(t, len(surface.brushes), 0)
+}

@@ -200,6 +200,13 @@ LEVEL_UI :: struct {
 	// lines, so clearing them happens once instead of every idle frame.
 	overlay_active: bool,
 
+	// Solid terrain mesh cache: rebuilt when the document identity, the
+	// heightfield revision or (with auto-LOD) the camera LOD set changes.
+	mesh_active:   bool,
+	mesh_version:  u64,
+	mesh_revision: u64,
+	mesh_camera:   [3]f32,
+
 	// Read-only status lines, refreshed when their signature changes.
 	terrain_status:      u64,
 	geometry_status:     u64,
@@ -263,12 +270,6 @@ LEVEL_UI :: struct {
 	// visible mirrors the panel's layout visibility so the step can idle.
 	visible: bool,
 
-	// The terrain is the extension's own layer (not a MapDB entity), so clicking
-	// it publishes an extension gizmo target to the editor.
-	terrain_selected:       bool,
-	terrain_gizmo_dragging: bool,
-	terrain_gizmo_center:   [3]f32,
-	terrain_gizmo_origin:   [3]f32,
 }
 
 @(private)
@@ -343,6 +344,22 @@ LEVEL_SCULPT_RAY_MAX      :: f32(4000)
 // lock; the renderer copies it during overlay_lines_set.
 @(private)
 LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
+
+// Solid terrain mesh pushed through overlay_mesh_set. The renderer caps the
+// list at the same size; the builder downsamples to stay under it.
+LEVEL_TERRAIN_MESH_CAP :: 131072
+// 120 segments per axis leaves budget for the per-tile skirts.
+LEVEL_TERRAIN_MESH_SEGMENTS_MAX :: 120
+// Chunked LOD: the heightfield is cut into fixed tiles. Each tile picks a cell
+// stride from its distance to the camera, so near tiles stay dense while far
+// tiles drop vertices. A short skirt around each tile hides the T-junction
+// cracks the different strides would otherwise open.
+LEVEL_TERRAIN_TILE_CELLS :: 16
+LEVEL_TERRAIN_LOD_LEVELS_MAX :: 5
+LEVEL_TERRAIN_SKIRT_DEPTH :: 1.5
+
+@(private)
+LEVEL_TERRAIN_MESH_VERTS: [LEVEL_TERRAIN_MESH_CAP]Core.Overlay_Line_Vertex
 
 @(private)
 LEVEL_BOX_EDGES := [12][2]u8 {
@@ -1011,14 +1028,16 @@ level_step :: proc(_: rawptr) {
 	// The document and the viewport preview follow the level even while the
 	// panel is toggled off, so they refresh before the visibility gate.
 	if level_doc_refresh() do level_modes_gate()
+	// Terrain is a MapDB node: create it once a map is open and mirror the
+	// node's transform onto the heightfield before anything reads the surface.
+	level_terrain_entity_ensure(&LEVEL_DOC_VALUE.terrain)
+	level_terrain_entity_sync(&LEVEL_DOC_VALUE.terrain)
 	level_modes_step()
 	level_graph_step()
 	level_material_graph_step()
-	level_terrain_select_step()
 	level_splat_step()
 	level_sculpt_step()
 	level_sync_overlay()
-	level_terrain_publish_gizmo()
 
 	visible := level_visible()
 	if visible != LEVEL.visible {
@@ -1146,6 +1165,47 @@ level_sync_layer_status :: proc() {
 	}
 }
 
+// level_viewport_shown reports whether the Viewport tab is the active tab of
+// the viewport cell. A graph editor covering the cell must suppress the world
+// overlays, or its panels let the wireframes and terrain show through.
+@(private)
+level_viewport_shown :: proc() -> bool {
+	ep := EXT.ep
+	if ep == nil || ep.viewport_active == nil do return true
+	return ep.viewport_active(ep.instance)
+}
+
+// level_apply_scene_clip tells the renderer which sub-rect of the window may
+// receive world-space overlays, so they cannot bleed over the docked panels.
+@(private)
+level_apply_scene_clip :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if renderer.set_scene_clip == nil do return
+	ptr := level_pointer()
+	rect, ok := level_viewport_rect()
+	if !ok || ptr.width <= 1 || ptr.height <= 1 {
+		renderer.set_scene_clip({0, 0, 1, 1})
+		return
+	}
+	renderer.set_scene_clip({
+		rect[0] / ptr.width,
+		rect[1] / ptr.height,
+		rect[2] / ptr.width,
+		rect[3] / ptr.height,
+	})
+}
+
+@(private)
+level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if LEVEL.overlay_active && renderer.overlay_lines_clear != nil {
+		renderer.overlay_lines_clear()
+		LEVEL.overlay_active = false
+	}
+	if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
+		renderer.overlay_mesh_clear()
+		LEVEL.mesh_active = false
+	}
+}
+
 // level_sync_overlay pushes world-space debug lines into the renderer's overlay.
 // The overlay is rebuilt only while a pass is on and cleared once when everything
 // is off or the layers go away.
@@ -1153,6 +1213,12 @@ level_sync_layer_status :: proc() {
 level_sync_overlay :: proc() {
 	renderer := EXT.renderer
 	if renderer == nil do return
+
+	if !level_viewport_shown() {
+		level_clear_overlays(renderer)
+		return
+	}
+	level_apply_scene_clip(renderer)
 
 	show_chunks := LEVEL.chunk_wires == 0 || level_get_checked(LEVEL.chunk_wires)
 	show_layers := LEVEL.layer_wires == 0 || level_get_checked(LEVEL.layer_wires)
@@ -1163,11 +1229,11 @@ level_sync_overlay :: proc() {
 	has_brushes := len(surface.brushes) > 0
 	layer_pass := show_layers && (has_terrain || has_brushes || LEVEL.sculpt_hit)
 
+	// The solid terrain surface belongs to the layer pass.
+	level_sync_terrain_mesh(renderer, show_layers && has_terrain)
+
 	if !show_chunks && !layer_pass {
-		if LEVEL.overlay_active && renderer.overlay_lines_clear != nil {
-			renderer.overlay_lines_clear()
-			LEVEL.overlay_active = false
-		}
+		level_clear_overlays(renderer)
 		return
 	}
 	if renderer.overlay_lines_set == nil do return
@@ -1225,6 +1291,293 @@ level_sync_overlay :: proc() {
 	}
 	renderer.overlay_lines_set(&LEVEL_OVERLAY_VERTS[0], u32(count))
 	LEVEL.overlay_active = true
+}
+
+// level_sync_terrain_mesh rebuilds the solid surface from the heightfield only
+// when the document or the terrain revision changed.
+@(private)
+level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bool) {
+	if !wanted {
+		if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
+			renderer.overlay_mesh_clear()
+			LEVEL.mesh_active = false
+		}
+		return
+	}
+	terrain := &LEVEL_DOC_VALUE.terrain
+
+	// Per-tile LOD depends on the camera, so a camera move can change the mesh
+	// without a heightfield edit. Rebuild only when it crosses a coarse threshold.
+	camera: [3]f32
+	have_camera := false
+	if renderer.active_camera_view_proj != nil {
+		vp: [16]f32
+		have_camera = renderer.active_camera_view_proj(&vp, &camera)
+	}
+	camera_moved := false
+	if have_camera && terrain.auto_lod && LEVEL.mesh_active {
+		threshold := max(terrain.cell_size * 4, 1)
+		camera_moved = level_dist2(camera, LEVEL.mesh_camera) > threshold * threshold
+	}
+
+	if LEVEL.mesh_active &&
+	   LEVEL.mesh_version == LEVEL_DOC_VALUE.version &&
+	   LEVEL.mesh_revision == terrain.revision &&
+	   !camera_moved {
+		return
+	}
+	if renderer.overlay_mesh_set == nil do return
+
+	// Feed the dedicated terrain surface pipeline the authored material: the
+	// base colour and the prototype world-aligned grid. This is the same value
+	// set a future graph-compiled material would replace.
+	if renderer.set_terrain_material != nil {
+		base := terrain.base_color
+		if base[3] <= 0 do base = LEVEL_TERRAIN_PROTOTYPE_BASE
+		renderer.set_terrain_material(
+			{base[0], base[1], base[2]}, LEVEL_TERRAIN_PROTOTYPE_GRID_M, 0.35,
+		)
+	}
+
+	n := level_build_terrain_mesh(terrain, camera)
+	if n < 3 {
+		if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
+			renderer.overlay_mesh_clear()
+			LEVEL.mesh_active = false
+		}
+		return
+	}
+	renderer.overlay_mesh_set(&LEVEL_TERRAIN_MESH_VERTS[0], u32(n))
+	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
+	LEVEL.mesh_revision = terrain.revision
+	LEVEL.mesh_camera = camera
+	LEVEL.mesh_active = true
+}
+
+// level_terrain_shade returns the baked vertex colour for a corner: the base
+// colour scaled by a directional term from the heightfield normal.
+@(private)
+level_terrain_shade :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	i, j: int,
+	base: [4]f32,
+	sun: [3]f32,
+) -> [4]f32 {
+	cells := int(terrain.cells)
+	stride := cells + 1
+	xm := max(i - 1, 0)
+	xp := min(i + 1, cells)
+	zm := max(j - 1, 0)
+	zp := min(j + 1, cells)
+
+	hl := terrain.heights[j * stride + xm]
+	hr := terrain.heights[j * stride + xp]
+	hd := terrain.heights[zm * stride + i]
+	hu := terrain.heights[zp * stride + i]
+	dx := f32(xp - xm) * terrain.cell_size
+	dz := f32(zp - zm) * terrain.cell_size
+
+	n: [3]f32 = {0, 1, 0}
+	if dx > 1e-6 do n.x = (hl - hr) / dx
+	if dz > 1e-6 do n.z = (hd - hu) / dz
+	l := math.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+	if l > 1e-6 {
+		n.x /= l
+		n.y /= l
+		n.z /= l
+	}
+
+	lambert := max(n.x * sun.x + n.y * sun.y + n.z * sun.z, 0)
+	shade := 0.34 + 0.66 * lambert
+	return {base[0] * shade, base[1] * shade, base[2] * shade, 1}
+}
+
+@(private)
+level_mesh_push :: proc(count: int, p: [3]f32, c: [4]f32) -> int {
+	if count >= LEVEL_TERRAIN_MESH_CAP do return count
+	LEVEL_TERRAIN_MESH_VERTS[count] = Core.Overlay_Line_Vertex{position = p, color = c}
+	return count + 1
+}
+
+@(private)
+level_dist2 :: proc(a, b: [3]f32) -> f32 {
+	dx := a.x - b.x
+	dy := a.y - b.y
+	dz := a.z - b.z
+	return dx * dx + dy * dy + dz * dz
+}
+
+// level_terrain_tile_step picks the cell stride for one tile: 0 means the base
+// density, and each `lod_distance` multiple of camera distance doubles it.
+// Returned in cells; the caller clamps it to the tile's own extent.
+@(private)
+level_terrain_tile_step :: proc(
+	base_step: int,
+	terrain: ^LEVEL_TERRAIN,
+	tile_x, tile_z: f32,
+	camera: [3]f32,
+) -> int {
+	step := max(base_step, 1)
+	if !terrain.auto_lod do return step
+	base := terrain.lod_distance
+	if !(base > 0) do return step
+
+	dx := camera.x - tile_x
+	dz := camera.z - tile_z
+	d := math.sqrt(dx * dx + dz * dz)
+	factor := 1
+	threshold := base
+	levels := 0
+	for levels < LEVEL_TERRAIN_LOD_LEVELS_MAX && d > threshold {
+		threshold *= 2
+		factor *= 2
+		levels += 1
+	}
+	return step * factor
+}
+
+// level_terrain_skirt_quad drops a vertical wall quad between two consecutive
+// perimeter samples, hiding the crack a differing-LOD neighbour would open.
+@(private)
+level_terrain_skirt_quad :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	i0, j0, i1, j1: int,
+	base: [4]f32,
+	sun: [3]f32,
+	count: int,
+) -> int {
+	if i0 == i1 && j0 == j1 do return count
+	n := count
+	stride := int(terrain.cells) + 1
+	h0 := terrain.heights[j0 * stride + i0]
+	h1 := terrain.heights[j1 * stride + i1]
+	x0 := terrain.origin.x + f32(i0) * terrain.cell_size
+	x1 := terrain.origin.x + f32(i1) * terrain.cell_size
+	z0 := terrain.origin.z + f32(j0) * terrain.cell_size
+	z1 := terrain.origin.z + f32(j1) * terrain.cell_size
+
+	shade := level_terrain_shade(terrain, i0, j0, base, sun)
+	c := [4]f32{shade[0] * 0.55, shade[1] * 0.55, shade[2] * 0.55, 1}
+	d0 := [3]f32{x0, h0 - LEVEL_TERRAIN_SKIRT_DEPTH, z0}
+	d1 := [3]f32{x1, h1 - LEVEL_TERRAIN_SKIRT_DEPTH, z1}
+	t0 := [3]f32{x0, h0, z0}
+	t1 := [3]f32{x1, h1, z1}
+
+	n = level_mesh_push(n, t0, c)
+	n = level_mesh_push(n, t1, c)
+	n = level_mesh_push(n, d1, c)
+	n = level_mesh_push(n, t0, c)
+	n = level_mesh_push(n, d1, c)
+	n = level_mesh_push(n, d0, c)
+	return n
+}
+
+// level_build_terrain_mesh turns the heightfield into a chunked-LOD triangle
+// list. Each fixed tile picks a stride from its distance to `camera`; a short
+// skirt around the tile closes the seams between differing strides.
+@(private)
+level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int {
+	if terrain.cells == 0 || terrain.heights == nil do return 0
+	cells := int(terrain.cells)
+	stride := cells + 1
+
+	base_step := 1
+	if cells > LEVEL_TERRAIN_MESH_SEGMENTS_MAX {
+		base_step = (cells + LEVEL_TERRAIN_MESH_SEGMENTS_MAX - 1) / LEVEL_TERRAIN_MESH_SEGMENTS_MAX
+	}
+
+	base := terrain.base_color
+	if base[3] <= 0 do base = LEVEL_TERRAIN_PROTOTYPE_BASE
+	sun := [3]f32{0.42, 0.78, 0.46}
+	sl := math.sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z)
+	if sl > 1e-6 do sun = {sun.x / sl, sun.y / sl, sun.z / sl}
+
+	tiles := (cells + LEVEL_TERRAIN_TILE_CELLS - 1) / LEVEL_TERRAIN_TILE_CELLS
+	count := 0
+	for tz in 0 ..< tiles {
+		z0 := tz * LEVEL_TERRAIN_TILE_CELLS
+		z1 := min(z0 + LEVEL_TERRAIN_TILE_CELLS, cells)
+		if z1 <= z0 do continue
+		for tx in 0 ..< tiles {
+			x0 := tx * LEVEL_TERRAIN_TILE_CELLS
+			x1 := min(x0 + LEVEL_TERRAIN_TILE_CELLS, cells)
+			if x1 <= x0 do continue
+
+			centre_x := terrain.origin.x + f32(x0 + x1) * 0.5 * terrain.cell_size
+			centre_z := terrain.origin.z + f32(z0 + z1) * 0.5 * terrain.cell_size
+			step := level_terrain_tile_step(base_step, terrain, centre_x, centre_z, camera)
+			max_dim := max(x1 - x0, z1 - z0)
+			if step > max_dim do step = max_dim
+			if step < 1 do step = 1
+
+			// Coarsen this tile until its surface + skirt fits the budget.
+			for {
+				seg_x := (x1 - x0 + step - 1) / step
+				seg_z := (z1 - z0 + step - 1) / step
+				est := (seg_x * seg_z + 2 * (seg_x + seg_z)) * 6
+				if count + est <= LEVEL_TERRAIN_MESH_CAP do break
+				if step >= max_dim do return count
+				step *= 2
+			}
+
+			xb: [LEVEL_TERRAIN_TILE_CELLS + 1]int
+			zb: [LEVEL_TERRAIN_TILE_CELLS + 1]int
+			seg_x := (x1 - x0 + step - 1) / step
+			seg_z := (z1 - z0 + step - 1) / step
+			for k in 0 ..= seg_x do xb[k] = x0 + min(k * step, x1 - x0)
+			for k in 0 ..= seg_z do zb[k] = z0 + min(k * step, z1 - z0)
+
+			for j in 0 ..< seg_z {
+				j0 := zb[j]
+				j1 := zb[j + 1]
+				for i in 0 ..< seg_x {
+					i0 := xb[i]
+					i1 := xb[i + 1]
+
+					h00 := terrain.heights[j0 * stride + i0]
+					h10 := terrain.heights[j0 * stride + i1]
+					h01 := terrain.heights[j1 * stride + i0]
+					h11 := terrain.heights[j1 * stride + i1]
+					px0 := terrain.origin.x + f32(i0) * terrain.cell_size
+					px1 := terrain.origin.x + f32(i1) * terrain.cell_size
+					pz0 := terrain.origin.z + f32(j0) * terrain.cell_size
+					pz1 := terrain.origin.z + f32(j1) * terrain.cell_size
+
+					c00 := level_terrain_shade(terrain, i0, j0, base, sun)
+					c10 := level_terrain_shade(terrain, i1, j0, base, sun)
+					c11 := level_terrain_shade(terrain, i1, j1, base, sun)
+					c01 := level_terrain_shade(terrain, i0, j1, base, sun)
+
+					count = level_mesh_push(count, {px0, h00, pz0}, c00)
+					count = level_mesh_push(count, {px1, h10, pz0}, c10)
+					count = level_mesh_push(count, {px1, h11, pz1}, c11)
+					count = level_mesh_push(count, {px0, h00, pz0}, c00)
+					count = level_mesh_push(count, {px1, h11, pz1}, c11)
+					count = level_mesh_push(count, {px0, h01, pz1}, c01)
+					if count >= LEVEL_TERRAIN_MESH_CAP do return count
+				}
+			}
+
+			// Skirt the tile perimeter (closed loop) to hide LOD seams.
+			per_i: [4 * LEVEL_TERRAIN_TILE_CELLS + 8]int
+			per_j: [4 * LEVEL_TERRAIN_TILE_CELLS + 8]int
+			pn := 0
+			nx := seg_x + 1
+			nz := seg_z + 1
+			for k in 0 ..< nx {per_i[pn] = xb[k]; per_j[pn] = zb[0]; pn += 1}
+			for k in 1 ..< nz {per_i[pn] = xb[nx - 1]; per_j[pn] = zb[k]; pn += 1}
+			for k in 1 ..< nx {per_i[pn] = xb[nx - 1 - k]; per_j[pn] = zb[nz - 1]; pn += 1}
+			for k in 1 ..< nz - 1 {per_i[pn] = xb[0]; per_j[pn] = zb[nz - 1 - k]; pn += 1}
+			for p in 0 ..< pn {
+				q := (p + 1) % pn
+				count = level_terrain_skirt_quad(
+					terrain, per_i[p], per_j[p], per_i[q], per_j[q], base, sun, count,
+				)
+				if count >= LEVEL_TERRAIN_MESH_CAP do return count
+			}
+		}
+	}
+	return count
 }
 
 // level_overlay_chunk_grid draws the MapDB project chunk boundaries on the ground
@@ -1537,87 +1890,28 @@ level_terrain_center :: proc(terrain: ^LEVEL_TERRAIN) -> [3]f32 {
 	return center
 }
 
-// level_terrain_select_step makes the terrain an ordinary selectable object: a
-// viewport click raycasts it and updates the selection.
+// level_terrain_pick_entity is the editor's viewport pick provider: the terrain
+// has no render mesh, so the editor asks this after its own mesh pick misses.
+// A hit selects the backing MapDB node, which makes the Inspector, undo and the
+// shared gizmo behave exactly as they do for any other object.
 @(private)
-level_terrain_select_step :: proc() {
+level_terrain_pick_entity :: proc "c" (
+	user: rawptr,
+	origin: [3]f32,
+	direction: [3]f32,
+	max_distance: f32,
+	out_entity_index: ^u32,
+) -> bool {
+	context = runtime.default_context()
+	_ = user
+	if out_entity_index == nil do return false
 	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.cells == 0 || terrain.heights == nil do return
-	if LEVEL.terrain_gizmo_dragging do return
-	ptr := level_pointer()
-	if !ptr.pressed || !ptr.known do return
-
-	rect, has_rect := level_viewport_rect()
-	if !has_rect do return
-	if ptr.x < rect[0] || ptr.x > rect[0] + rect[2] ||
-	   ptr.y < rect[1] || ptr.y > rect[1] + rect[3] {
-		return
-	}
-
-	origin, direction, ray_ok := level_pointer_ray(ptr)
-	if !ray_ok do return
+	if !terrain.has_entity || terrain.cells == 0 || terrain.heights == nil do return false
 	hit: [3]f32
-	LEVEL.terrain_selected = level_terrain_raycast(
-		terrain, origin, direction, LEVEL_SCULPT_RAY_MAX, &hit,
-	)
-}
-
-// level_terrain_publish_gizmo hands the selected terrain to the editor's shared
-// gizmo; the drag callback writes the pivot delta back into the terrain origin.
-@(private)
-level_terrain_publish_gizmo :: proc() {
-	ep := EXT.ep
-	if ep == nil || ep.set_gizmo_object == nil do return
-	terrain := &LEVEL_DOC_VALUE.terrain
-	_, viewport_ok := level_viewport_rect()
-	show := LEVEL.terrain_selected && terrain.cells > 0 && terrain.heights != nil &&
-		viewport_ok && level_visible()
-	if !show {
-		if ep.clear_gizmo_object != nil do ep.clear_gizmo_object(ep.instance)
-		return
-	}
-	// Re-publish the base only while the gizmo is not being dragged, so the drag
-	// callback keeps a stable pivot.
-	if LEVEL.terrain_gizmo_dragging do return
-	center := level_terrain_center(terrain)
-	LEVEL.terrain_gizmo_center = center
-	LEVEL.terrain_gizmo_origin = terrain.origin
-	state := Core.UI_Gizmo3D_State {
-		position        = center,
-		rotation        = quaternion(x = 0, y = 0, z = 0, w = 1),
-		scale           = {1, 1, 1},
-		mode            = .Translate,
-		space           = .World,
-		snap_translate  = 0.25,
-		snap_rotate_deg = 15,
-		snap_scale      = 0.1,
-	}
-	_ = ep.set_gizmo_object(
-		ep.instance, &state, nil,
-		level_terrain_gizmo_begin, level_terrain_gizmo_update, level_terrain_gizmo_end,
-	)
-}
-
-@(private)
-level_terrain_gizmo_begin :: proc "c" (user: rawptr) {
-	context = runtime.default_context()
-	LEVEL.terrain_gizmo_dragging = true
-}
-
-@(private)
-level_terrain_gizmo_update :: proc "c" (user: rawptr, state: ^Core.UI_Gizmo3D_State) {
-	context = runtime.default_context()
-	if state == nil do return
-	// Rotation and scale are ignored: a heightfield has no independent transform.
-	delta := state.position - LEVEL.terrain_gizmo_center
-	LEVEL_DOC_VALUE.terrain.origin = LEVEL.terrain_gizmo_origin + delta
-	LEVEL.terrain_gizmo_dragging = true
-}
-
-@(private)
-level_terrain_gizmo_end :: proc "c" (user: rawptr) {
-	context = runtime.default_context()
-	LEVEL.terrain_gizmo_dragging = false
+	limit := max_distance > 0 ? max_distance : LEVEL_SCULPT_RAY_MAX
+	if !level_terrain_raycast(terrain, origin, direction, limit, &hit) do return false
+	out_entity_index^ = terrain.entity
+	return true
 }
 
 @(private)
@@ -2212,8 +2506,6 @@ level_terrain_finish :: proc(terrain: ^LEVEL_TERRAIN, source: string) {
 	level_terrain_set_source(terrain, source, EXT.allocator)
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.splat_status_key = ~u64(0)
-	LEVEL.terrain_selected = true
-	LEVEL.terrain_gizmo_dragging = false
 }
 
 // level_terrain_read_build reads the Mesh method and LOD controls. A method

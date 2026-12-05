@@ -1,0 +1,554 @@
+// The terrain material node graph: the authoring surface of a regular material
+// graph with a terrain-specific sink (Terrain Material Output; a regular PBR
+// Material Output is registered too). A Texture Sampler samples one texture and
+// outputs RGBA, with UV and Scale as inputs; Split RGBA extracts channels. The
+// graph is dataflow, never runs at runtime, and saves beside the terrain graph.
+// Sampler packing is a graph-level action: `Atlas all samplers` packs every
+// texture into one atlas, and `Virtual texture` is graph-wide only while that
+// atlas exists; without one each sampler keeps its own switch.
+package BF_Editor_Level
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import Core "../../Core"
+import CGUI "../../Modules/BF_UI/facade"
+import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+
+LEVEL_MATERIAL_GRAPH_TOOL_KEY :: "level_terrain_material_graph"
+LEVEL_DIALOG_MATERIAL_GRAPH :: u64(0x4C45_5645_4C05)
+
+LEVEL_MATERIAL_GRAPH_KIND :: "Terrain Material"
+LEVEL_MATERIAL_GRAPH_OUTPUT :: "Terrain Material Output"
+LEVEL_MATERIAL_PBR_OUTPUT :: "PBR Material Output"
+LEVEL_MATERIAL_GRAPH_FILE :: "terrain_material.bgraph"
+
+// Graph-level sampler packing: atlas shares one texture across all samplers;
+// virtual is graph-wide while an atlas exists, otherwise per-sampler.
+LEVEL_MATERIAL_META_ATLAS :: "atlas"
+LEVEL_MATERIAL_META_VIRTUAL :: "virtual"
+
+LEVEL_MATERIAL_FLOAT :: "float"
+LEVEL_MATERIAL_VEC2 :: "vec2"
+LEVEL_MATERIAL_VEC3 :: "vec3"
+LEVEL_MATERIAL_VEC4 :: "vec4"
+
+@(private)
+LEVEL_MATERIAL_UI :: struct {
+	gui:           ^CGUI.GUI,
+	panel:         u64,
+	graph:         CGUI.Widget_ID,
+	inspector:     CGUI.Widget_ID,
+	status:        CGUI.Widget_ID,
+	atlas_check:   CGUI.Widget_ID,
+	virtual_check: CGUI.Widget_ID,
+	settings_note: CGUI.Widget_ID,
+	atlas_last:    bool,
+	virtual_last:  bool,
+	built:         bool,
+	fitted:        bool,
+	path:          string,
+}
+
+@(private)
+LEVEL_MATERIAL := LEVEL_MATERIAL_UI{}
+
+@(private)
+LEVEL_MATERIAL_FILTERS := [?]Core.File_Dialog_Filter {
+	{name = cstring("Terrain material graphs"), pattern = cstring("bgraph")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+level_material_graph_free :: proc() {
+	level_string_own(&LEVEL_MATERIAL.path, "", EXT.allocator)
+	LEVEL_MATERIAL = {}
+}
+
+@(private)
+level_material_graph_set_status :: proc(text: string) {
+	if LEVEL_MATERIAL.status.index != 0 {
+		level_set_text(level_graph_pack(LEVEL_MATERIAL.status), text)
+	}
+}
+
+// level_material_graph_build fills the viewport tab the editor created. It runs
+// once at activation.
+@(private)
+level_material_graph_build :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^Core.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+
+	level_material_graph_free()
+	gui := level_graph_gui()
+	if gui == nil {
+		level_log("terrain material: the editor UI is unavailable\n", reveal = true)
+		return
+	}
+	LEVEL_MATERIAL.gui = gui
+	LEVEL_MATERIAL.panel = panel
+
+	root, toolbar := level_graph_make_shell(gui, panel, "level.mat.root", "level.mat.toolbar")
+	level_graph_toolbar_button(gui, toolbar, "New", level_material_new_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Open...", level_material_open_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Save", level_material_save_pressed)
+	LEVEL_MATERIAL.status = level_graph_status_label(
+		gui, toolbar, "level.mat.status", "Editor-time material only.", 11,
+	)
+
+	settings := CGUI.Make_HBox(gui, root, CGUI.Box_Opts {
+		Base_Opts = CGUI.Base_Opts {
+			name         = "level.mat.settings",
+			size_flags_h = {.Fill},
+			size_flags_v = {.Fill},
+			min_size     = {0, 20},
+			separation   = 12,
+		},
+	})
+	LEVEL_MATERIAL.atlas_check = CGUI.Make_Check_Box(gui, settings, CGUI.Check_Box_Opts {
+		Base_Opts = CGUI.Base_Opts{name = "level.mat.atlas", use_theme = true},
+		text      = "Atlas all samplers",
+		on        = false,
+	})
+	LEVEL_MATERIAL.virtual_check = CGUI.Make_Check_Box(gui, settings, CGUI.Check_Box_Opts {
+		Base_Opts = CGUI.Base_Opts{name = "level.mat.virtual", use_theme = true},
+		text      = "Virtual texture",
+		on        = false,
+	})
+	LEVEL_MATERIAL.settings_note = level_graph_status_label(
+		gui, settings, "level.mat.settings.note", "", 10,
+	)
+
+	LEVEL_MATERIAL.graph, LEVEL_MATERIAL.inspector = level_graph_make_canvas(
+		gui, root, "level.mat.area", "level.mat.canvas", "level.mat.inspector", 260,
+	)
+
+	level_material_graph_configure(gui)
+	level_material_graph_resolve_path()
+	level_material_graph_load_saved()
+	level_material_graph_load_settings(gui)
+	LEVEL_MATERIAL.built = LEVEL_MATERIAL.graph.index != 0
+}
+
+@(private)
+level_material_node_double_click :: proc(
+	g: ^CGUI.GUI,
+	graph: CGUI.Widget_ID,
+	node: NG.Graph_Node_ID,
+) {
+	level_graph_double_click(g, LEVEL_MATERIAL.inspector)
+}
+
+@(private)
+level_material_wire_connect_failed :: proc(
+	g: ^CGUI.GUI,
+	graph: CGUI.Widget_ID,
+	from_node: NG.Graph_Node_ID,
+	from_port: NG.Graph_Port_ID,
+	to_node: NG.Graph_Node_ID,
+	to_port: NG.Graph_Port_ID,
+) {
+	context = runtime.default_context()
+	level_material_graph_set_status("That connection is not allowed.")
+}
+
+@(private)
+level_material_graph_configure :: proc(gui: ^CGUI.GUI) {
+	graph := LEVEL_MATERIAL.graph
+	if graph.index == 0 do return
+	model := NG.node_graph_model(gui, graph)
+	if model == nil do return
+
+	level_material_graph_register_catalog(model)
+	level_graph_apply_config(
+		gui, graph, LEVEL_MATERIAL_GRAPH_KIND, level_material_type_compatible,
+		NG.Graph_Callbacks {
+			node_double_click   = level_material_node_double_click,
+			wire_connect_failed = level_material_wire_connect_failed,
+		},
+	)
+}
+
+// level_material_graph_register_catalog installs the types and the kind. It is
+// GUI-free so the catalog can be asserted in tests.
+@(private)
+level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
+	if model == nil do return
+
+	// Vector pins expose their channels as extra scalar pins, so a wire can take
+	// `RGBA.R` without a splitter node.
+	NG.Graph_Register_Type_Components(model, LEVEL_MATERIAL_VEC4, LEVEL_MATERIAL_FLOAT, []string{"R", "G", "B", "A"})
+	NG.Graph_Register_Type_Components(model, LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_FLOAT, []string{"X", "Y", "Z"})
+	NG.Graph_Register_Type_Components(model, LEVEL_MATERIAL_VEC2, LEVEL_MATERIAL_FLOAT, []string{"X", "Y"})
+
+	NG.Graph_Register_Type(model, lg_type("Constant", "Input", "A constant scalar",
+		nil,
+		[]NG.Graph_Port_Desc{lg_output("Value", LEVEL_MATERIAL_FLOAT)},
+		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(f32(0.5))}},
+	))
+	NG.Graph_Register_Type(model, lg_type("Colour", "Input", "A constant linear colour",
+		nil,
+		[]NG.Graph_Port_Desc{lg_output("Colour", LEVEL_MATERIAL_VEC3)},
+		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(CGUI.RGBA(0.8, 0.8, 0.8, 1))}},
+	))
+	NG.Graph_Register_Type(model, lg_type("Texture Coordinates", "Input", "The terrain UVs, scaled",
+		nil,
+		[]NG.Graph_Port_Desc{lg_output("UV", LEVEL_MATERIAL_VEC2)},
+		[]NG.Graph_Config_Entry{{key = "uv_scale", value = NG.Graph_Value(f32(1))}},
+	))
+	NG.Graph_Register_Type(model, lg_type("World Position", "Input", "The sample position in metres",
+		nil,
+		[]NG.Graph_Port_Desc{lg_output("Position", LEVEL_MATERIAL_VEC3)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Terrain Height", "Input", "Terrain height at the sample point, in metres",
+		nil,
+		[]NG.Graph_Port_Desc{lg_output("Height", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Terrain Slope", "Input", "Terrain slope at the sample point (0 flat, 1 vertical)",
+		nil,
+		[]NG.Graph_Port_Desc{lg_output("Slope", LEVEL_MATERIAL_FLOAT)},
+	))
+
+	// A sampler samples one texture and outputs its RGBA; the UV and scale are
+	// inputs, so a texture holdout is a constant node, not a sampler.
+	NG.Graph_Register_Type(model, lg_type("Texture Sampler", "Texture", "Samples one texture and outputs RGBA",
+		[]NG.Graph_Port_Desc{
+			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
+			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("RGBA", LEVEL_MATERIAL_VEC4)},
+		[]NG.Graph_Config_Entry{
+			{key = "path", value = NG.Graph_Value("")},
+			// Atlas is a graph action; only the per-sampler virtual switch lives here.
+			{key = "virtual", value = NG.Graph_Value(false)},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Split RGBA", "Texture", "Extracts the four channels of an RGBA sample",
+		[]NG.Graph_Port_Desc{
+			lg_input("RGBA", LEVEL_MATERIAL_VEC4, NG.Graph_Value(CGUI.Colour{})),
+		},
+		[]NG.Graph_Port_Desc{
+			lg_output("R", LEVEL_MATERIAL_FLOAT),
+			lg_output("G", LEVEL_MATERIAL_FLOAT),
+			lg_output("B", LEVEL_MATERIAL_FLOAT),
+			lg_output("A", LEVEL_MATERIAL_FLOAT),
+		},
+	))
+	// Splat Map is the editor-time terrain splat sampler: its RGBA channels are
+	// the layer masks the level tools author, never evaluated at runtime.
+	NG.Graph_Register_Type(model, lg_type("Splat Map", "Texture", "Editor-only: RGBA layer masks from the terrain splat map",
+		[]NG.Graph_Port_Desc{
+			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
+			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("RGBA", LEVEL_MATERIAL_VEC4)},
+	))
+
+	NG.Graph_Register_Type(model, lg_type("Add", "Math", "A + B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Multiply", "Math", "A * B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Lerp", "Math", "Blends A and B by T",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+			lg_input("T", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Clamp", "Math", "Limits a value to a range",
+		[]NG.Graph_Port_Desc{
+			lg_input("Value", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("Min", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("Max", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("One Minus", "Math", "1 - Value",
+		[]NG.Graph_Port_Desc{
+			lg_input("Value", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Smoothstep", "Math", "Smooth 0..1 ramp between Edge0 and Edge1",
+		[]NG.Graph_Port_Desc{
+			lg_input("Edge0", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("Edge1", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+			lg_input("X", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	// Blend is the splat-driven colour blend: A and B mixed by a mask.
+	NG.Graph_Register_Type(model, lg_type("Blend", "Math", "Blends colour A and B by the mask T",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
+			lg_input("B", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{1, 1, 1})),
+			lg_input("T", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Colour", LEVEL_MATERIAL_VEC3)},
+	))
+
+	// Both sinks take the same PBR channels; the terrain output locks SPOM to
+	// POM because a heightfield has no silhouette.
+	output_ports := []NG.Graph_Port_Desc{
+		lg_input("Base Colour", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0.8, 0.8, 0.8})),
+		lg_input("Metallic", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		lg_input("AO", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		lg_input("Normal Tangent", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0, 0, 1})),
+		lg_input("Specular", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5))),
+		lg_input("Roughness", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.8))),
+		lg_input("Anisotropy", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		lg_input("POM/SPOM", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		lg_input("Emissive Colour", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
+		lg_input("Opacity", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		lg_input("Opacity Mask", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+	}
+	NG.Graph_Register_Type(model, lg_type(
+		LEVEL_MATERIAL_GRAPH_OUTPUT, "Output", "The terrain material the level uses",
+		output_ports,
+		nil,
+		[]NG.Graph_Config_Entry{
+			// false = POM, true = SPOM. Terrain is always POM.
+			{key = "spom", value = NG.Graph_Value(false), read_only = true},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(
+		LEVEL_MATERIAL_PBR_OUTPUT, "Output", "A regular PBR material output",
+		output_ports,
+		nil,
+		[]NG.Graph_Config_Entry{
+			// false = POM, true = Silhouette POM.
+			{key = "spom", value = NG.Graph_Value(false)},
+		},
+	))
+
+	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {
+		name        = LEVEL_MATERIAL_GRAPH_KIND,
+		description = "Terrain material dataflow",
+		execution   = false,
+	})
+}
+
+// level_material_type_compatible keeps the material dataflow untyped except for
+// the types it knows; the terrain graph uses the same rule.
+@(private)
+level_material_type_compatible :: proc(user_data: rawptr, from_type, to_type: string) -> bool {
+	return level_graph_type_compatible(user_data, from_type, to_type)
+}
+
+@(private)
+level_material_graph_resolve_path :: proc() {
+	LEVEL_MATERIAL.path = level_graph_asset_path(LEVEL_MATERIAL_GRAPH_FILE)
+}
+
+// level_material_graph_populate_default builds the smallest useful material:
+// one sampler, its UVs and the output.
+@(private)
+level_material_graph_populate_default :: proc(gui: ^CGUI.GUI) {
+	graph := LEVEL_MATERIAL.graph
+	if graph.index == 0 do return
+	uv := NG.node_graph_add_typed_node(gui, graph, "Texture Coordinates", CGUI.Vec2{40, 60})
+	sampler := NG.node_graph_add_typed_node(gui, graph, "Texture Sampler", CGUI.Vec2{240, 60})
+	split := NG.node_graph_add_typed_node(gui, graph, "Split RGBA", CGUI.Vec2{460, 60})
+	out := NG.node_graph_add_typed_node(
+		gui, graph, LEVEL_MATERIAL_GRAPH_OUTPUT, CGUI.Vec2{680, 60},
+	)
+	level_material_connect(gui, uv, "UV", sampler, "UV")
+	level_material_connect(gui, sampler, "RGBA", split, "RGBA")
+	level_material_connect(gui, split, "R", out, "Roughness")
+	level_material_connect(gui, split, "G", out, "Metallic")
+	level_material_connect(gui, split, "B", out, "AO")
+	LEVEL_MATERIAL.fitted = false
+}
+
+@(private)
+level_material_connect :: proc(
+	gui: ^CGUI.GUI,
+	from_node: NG.Graph_Node_ID,
+	from_name: string,
+	to_node: NG.Graph_Node_ID,
+	to_name: string,
+) {
+	model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph)
+	from := level_graph_port_id(model, from_node, from_name, .Output)
+	to := level_graph_port_id(model, to_node, to_name, .Input)
+	if from.index == 0 || to.index == 0 do return
+	_ = NG.node_graph_connect(gui, LEVEL_MATERIAL.graph, from_node, from, to_node, to)
+}
+
+@(private)
+level_material_graph_load_saved :: proc() {
+	gui := LEVEL_MATERIAL.gui
+	if level_graph_live_nodes(gui, LEVEL_MATERIAL.graph) == 0 do level_material_graph_populate_default(gui)
+	if len(LEVEL_MATERIAL.path) == 0 || !os.exists(LEVEL_MATERIAL.path) do return
+
+	if loaded, _ := level_graph_load_path(gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL.path); loaded {
+		level_material_graph_set_status("Loaded the saved material graph.")
+	}
+}
+
+// level_material_meta_bool reads a graph-level flag; metadata travels in the
+// .bgraph, so the settings save with the graph.
+@(private)
+level_material_meta_bool :: proc(gui: ^CGUI.GUI, key: string) -> bool {
+	value, ok := NG.node_graph_get_metadata(gui, LEVEL_MATERIAL.graph, key)
+	return ok && (value == "1" || value == "true")
+}
+
+@(private)
+level_material_graph_load_settings :: proc(gui: ^CGUI.GUI) {
+	atlas := level_material_meta_bool(gui, LEVEL_MATERIAL_META_ATLAS)
+	virtual := level_material_meta_bool(gui, LEVEL_MATERIAL_META_VIRTUAL)
+	if LEVEL_MATERIAL.atlas_check.index != 0 do CGUI.check_box_set(gui, LEVEL_MATERIAL.atlas_check, atlas)
+	if LEVEL_MATERIAL.virtual_check.index != 0 do CGUI.check_box_set(gui, LEVEL_MATERIAL.virtual_check, virtual)
+	LEVEL_MATERIAL.atlas_last = atlas
+	LEVEL_MATERIAL.virtual_last = virtual
+	level_material_graph_apply_settings(gui, atlas, virtual)
+}
+
+// level_material_graph_apply_settings reflects graph-level packing in the UI and
+// on every sampler node. While the atlas is on, `virtual` is a graph property,
+// so each sampler's switch becomes read-only and mirrors it.
+@(private)
+level_material_graph_apply_settings :: proc(gui: ^CGUI.GUI, atlas, virtual: bool) {
+	if LEVEL_MATERIAL.virtual_check.index != 0 {
+		CGUI.Widget_Set_Enabled(gui, LEVEL_MATERIAL.virtual_check, atlas)
+	}
+	if LEVEL_MATERIAL.settings_note.index != 0 {
+		level_set_text(
+			level_graph_pack(LEVEL_MATERIAL.settings_note),
+			atlas ? "One atlas for all samplers; virtual is graph-wide." :
+				"No atlas: each sampler owns its virtual switch.",
+		)
+	}
+	model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph)
+	if model == nil do return
+	for &node in model.nodes {
+		if !node.alive || node.type_name != "Texture Sampler" do continue
+		for &entry in node.config {
+			if entry.key != "virtual" do continue
+			entry.read_only = atlas
+			if atlas do entry.value = NG.Graph_Value(virtual)
+			break
+		}
+	}
+}
+
+@(private)
+level_material_graph_save :: proc() -> bool {
+	return level_graph_write(
+		LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL.path, "material graph",
+		level_material_graph_set_status,
+	)
+}
+
+@(private)
+level_material_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	if LEVEL_MATERIAL.graph.index == 0 do return
+	header := fmt.tprintf("graph version=1 kind=\"%s\"\n", LEVEL_MATERIAL_GRAPH_KIND)
+	if !NG.node_graph_load(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, header) do return
+	NG.node_graph_set_kind(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL_GRAPH_KIND)
+	level_material_graph_populate_default(LEVEL_MATERIAL.gui)
+	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
+	level_material_graph_set_status("New terrain material graph.")
+}
+
+@(private)
+level_material_open_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	level_dialog_request(
+		LEVEL_DIALOG_MATERIAL_GRAPH, LEVEL_MATERIAL_FILTERS[:],
+		level_dialog_location("assets/graphs/terrain"), "terrain material: ",
+	)
+}
+
+@(private)
+level_material_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	if level_material_graph_save() do level_log("terrain material: graph saved\n")
+}
+
+@(private)
+level_material_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	if path_len == 0 do return
+	file := string(path[:path_len])
+	data, read_err := os.read_entire_file(file, EXT.allocator)
+	if read_err != nil {
+		level_log(fmt.tprintf("terrain material: could not read %s\n", file), reveal = true)
+		return
+	}
+	defer delete(data, EXT.allocator)
+	if !NG.node_graph_load(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, string(data)) {
+		level_log(fmt.tprintf("terrain material: %s is not a material graph\n", file), reveal = true)
+		return
+	}
+	level_string_own(&LEVEL_MATERIAL.path, file, EXT.allocator)
+	LEVEL_MATERIAL.fitted = false
+	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
+	level_material_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))
+	level_log(fmt.tprintf("terrain material: loaded %s\n", file), reveal = true)
+}
+
+// level_material_graph_step_settings reacts to the graph-level packing switches.
+// Atlas is always a graph action; virtual is one only while the atlas exists.
+@(private)
+level_material_graph_step_settings :: proc(gui: ^CGUI.GUI) {
+	if LEVEL_MATERIAL.atlas_check.index == 0 do return
+	atlas := CGUI.check_box_is_on(gui, LEVEL_MATERIAL.atlas_check)
+	virtual := LEVEL_MATERIAL.virtual_check.index != 0 &&
+		CGUI.check_box_is_on(gui, LEVEL_MATERIAL.virtual_check)
+	mode_changed := atlas != LEVEL_MATERIAL.atlas_last
+	virtual_changed := atlas && virtual != LEVEL_MATERIAL.virtual_last
+	if !mode_changed && !virtual_changed do return
+
+	if mode_changed && !atlas {
+		// Without an atlas the per-sampler switch owns virtual, so the graph
+		// toggle clears and becomes disabled.
+		virtual = false
+		if LEVEL_MATERIAL.virtual_check.index != 0 {
+			CGUI.check_box_set(gui, LEVEL_MATERIAL.virtual_check, false)
+		}
+	}
+	LEVEL_MATERIAL.atlas_last = atlas
+	LEVEL_MATERIAL.virtual_last = virtual
+	NG.node_graph_set_metadata(
+		gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL_META_ATLAS, atlas ? "1" : "0",
+	)
+	NG.node_graph_set_metadata(
+		gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL_META_VIRTUAL, virtual ? "1" : "0",
+	)
+	level_material_graph_apply_settings(gui, atlas, virtual)
+	level_material_graph_set_status("Terrain material settings changed.")
+}
+
+@(private)
+level_material_graph_step :: proc() {
+	if !LEVEL_MATERIAL.built do return
+	gui := LEVEL_MATERIAL.gui
+	if !level_graph_panel_step(
+		gui, LEVEL_MATERIAL.panel, LEVEL_MATERIAL.inspector, LEVEL_MATERIAL.graph,
+		&LEVEL_MATERIAL.fitted,
+	) {
+		return
+	}
+	level_material_graph_step_settings(gui)
+}

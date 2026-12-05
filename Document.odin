@@ -6,6 +6,7 @@ package BF_Editor_Level
 import "core:math"
 import "core:mem"
 import "core:strings"
+import Core "../../Core"
 import mth "../../Core/BF_Math"
 
 @(private)
@@ -66,10 +67,10 @@ level_doc_free_path :: proc() {
 
 @(private)
 level_doc_reset_layers :: proc() {
-	level_terrain_clear(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
+	// The document identity changed: the old terrain node went with the old map,
+	// so only free the layer (never remove an index from the new document).
+	level_terrain_free(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
-	LEVEL.terrain_selected = false
-	LEVEL.terrain_gizmo_dragging = false
 }
 
 @(private)
@@ -80,8 +81,8 @@ level_doc_free :: proc() {
 }
 
 // LEVEL_TERRAIN_PROTOTYPE_BASE is the look every fresh terrain gets before a
-// .bmat overrides it: a light yellow with a 2 m world grid drawn over it. There
-// is no terrain mesh in the renderer yet, so the overlay draws both.
+// .bmat overrides it: a light yellow with a 2 m world grid. The dedicated terrain
+// surface pipeline shades both from these values.
 LEVEL_TERRAIN_PROTOTYPE_BASE :: [4]f32{0.94, 0.90, 0.62, 1}
 LEVEL_TERRAIN_PROTOTYPE_GRID_M :: f32(2.0)
 
@@ -142,9 +143,24 @@ LEVEL_TERRAIN :: struct {
 	method:       LEVEL_TERRAIN_METHOD,
 	auto_lod:     bool,
 	lod_distance: f32,
+	// revision bumps on any surface or look change so the viewport mesh and
+	// wireframe rebuild only when the heightfield actually moved.
+	revision:     u64,
 	// splat holds the four layer masks. It travels as a `.splat` sidecar beside
 	// the heightmap/graph and is what the material graph's Splat Map node reads.
 	splat:        LEVEL_SPLAT,
+	// entity is the MapDB node that carries this terrain's world transform, so
+	// the shared gizmo, undo and Inspector drive it exactly like any other
+	// object. `has_entity` is false until a map is open (the layer still renders
+	// and can be moved through the fallback path).
+	entity:       u32,
+	has_entity:   bool,
+	// entity_offset is `origin - entity_position` at the last sync. The node's
+	// transform is the grid *centre* (a natural gizmo pivot); the offset lets a
+	// move be converted back into the grid origin incrementally, which stays
+	// exact even after sculpting changes the centre height.
+	entity_offset:   [3]f32,
+	entity_position: [3]f32,
 }
 
 // level_terrain_reserve replaces the grid. Samples start flat at origin.y.
@@ -172,22 +188,129 @@ level_terrain_reserve :: proc(
 	terrain.method = .Default
 	terrain.auto_lod = true
 	terrain.lod_distance = 128
+	terrain.revision += 1
 
 	// A fresh terrain starts with layer 0 covering everything.
 	splat_res := cells
 	if splat_res < LEVEL_SPLAT_MIN_RES do splat_res = LEVEL_SPLAT_MIN_RES
 	if splat_res > LEVEL_SPLAT_MAX_RES do splat_res = LEVEL_SPLAT_MAX_RES
 	_ = level_splat_reserve(&terrain.splat, splat_res, splat_res, allocator)
+	level_terrain_entity_ensure(terrain)
 	return true
 }
 
+// level_terrain_entity_ensure creates the backing MapDB node when a map is open.
+// The node is a plain `.Node` with a transform: it carries the terrain's world
+// position so the shared gizmo/undo/Inspector can drive it like any other
+// object. The heightfield mirrors the node's position (see entity_sync).
 @(private)
-level_terrain_clear :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocator) {
+level_terrain_entity_ensure :: proc(terrain: ^LEVEL_TERRAIN) {
+	if terrain.has_entity || terrain.heights == nil do return
+	if !Core.engine_mapdb_has_map() do return
+	centre := level_terrain_center(terrain)
+	res, index := Core.engine_mapdb_add_entity(Core.Map_DB_Entity_Desc {
+		name          = "Terrain",
+		has_transform = true,
+		transform     = Core.Map_DB_Transform {
+			position = centre,
+			rotation = quaternion(x = 0, y = 0, z = 0, w = 1),
+			scale    = {1, 1, 1},
+		},
+	})
+	if res.error == .None {
+		terrain.entity = index
+		terrain.has_entity = true
+		terrain.entity_position = centre
+		terrain.entity_offset = terrain.origin - centre
+	}
+}
+
+// level_terrain_entity_sync copies the backing node's world position onto the
+// heightfield, so a move made through the ordinary entity gizmo, undo or the
+// Inspector is reflected by the surface.
+@(private)
+level_terrain_entity_sync :: proc(terrain: ^LEVEL_TERRAIN) {
+	if !terrain.has_entity do return
+	info: Core.Map_DB_Entity_Info
+	if Core.engine_mapdb_get_entity(terrain.entity, &info).error != .None {
+		terrain.entity = 0
+		terrain.has_entity = false
+		return
+	}
+	position := info.has_world ? info.world_position : info.transform.position
+	// A heightfield is a translation-only object. If a gizmo or the Inspector
+	// left a rotation/scale on the node, clear it so the transform shown and the
+	// surface rendered cannot disagree.
+	if info.has_world {
+		q := info.world_rotation
+		s := info.world_scale
+		rot_identity := abs(q.x) < 1e-4 && abs(q.y) < 1e-4 && abs(q.z) < 1e-4 && abs(q.w - 1) < 1e-4
+		scale_unit := abs(s.x - 1) < 1e-4 && abs(s.y - 1) < 1e-4 && abs(s.z - 1) < 1e-4
+		if !rot_identity || !scale_unit {
+			_ = Core.engine_mapdb_set_entity_transform(terrain.entity, Core.Map_DB_Transform {
+				position = position,
+				rotation = quaternion(x = 0, y = 0, z = 0, w = 1),
+				scale    = {1, 1, 1},
+			})
+		}
+	}
+	if position == terrain.entity_position do return
+	// The node moved (gizmo, Inspector or undo): translate the grid by the same
+	// delta, then refresh the origin/centre offset for the next move.
+	target_origin := position + terrain.entity_offset
+	level_terrain_translate_to(terrain, target_origin)
+	terrain.entity_position = position
+	terrain.entity_offset = terrain.origin - position
+}
+
+// level_terrain_translate_to moves the heightfield so its origin sits at
+// `position`. Heights hold absolute world Y, so a vertical move shifts every
+// sample; X/Z move through `origin`. A heightfield has no useful rotation or
+// scale, so those components are ignored.
+@(private)
+level_terrain_translate_to :: proc(terrain: ^LEVEL_TERRAIN, position: [3]f32) {
+	if terrain.heights == nil do return
+	dy := position.y - terrain.origin.y
+	moved := dy != 0 || position.x != terrain.origin.x || position.z != terrain.origin.z
+	if !moved do return
+	if dy != 0 {
+		for &h in terrain.heights do h += dy
+	}
+	terrain.origin = position
+	terrain.revision += 1
+}
+
+// level_terrain_entity_release removes the backing MapDB node, if any. It runs
+// before the grid is freed so the document never keeps a dangling "Terrain"
+// entity. Tests (and the no-map path) leave `has_entity` false, so this never
+// reaches the service.
+@(private)
+level_terrain_entity_release :: proc(terrain: ^LEVEL_TERRAIN) {
+	if terrain.has_entity {
+		_ = Core.engine_mapdb_remove_entity(terrain.entity)
+	}
+	terrain.entity = 0
+	terrain.has_entity = false
+}
+
+// level_terrain_free drops the layer's owned memory without touching the
+// document. It is the document-identity reset path: the old map is gone, so
+// removing its node by index could hit an unrelated entity in the new map.
+@(private)
+level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocator) {
 	if terrain.heights != nil do delete(terrain.heights, allocator)
 	if len(terrain.source) > 0 do delete(terrain.source, allocator)
 	if len(terrain.material) > 0 do delete(terrain.material, allocator)
 	level_splat_clear(&terrain.splat, allocator)
 	terrain^ = {}
+}
+
+// level_terrain_clear drops the layer and removes its backing node from the
+// current document. Use it when regenerating a terrain inside the same map.
+@(private)
+level_terrain_clear :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocator) {
+	level_terrain_entity_release(terrain)
+	level_terrain_free(terrain, allocator)
 }
 
 // level_terrain_set_source records the heightmap or graph the grid came from.
@@ -212,6 +335,7 @@ level_terrain_set_material :: proc(
 	level_string_own(&terrain.material, path, allocator)
 	terrain.base_color = LEVEL_TERRAIN_PROTOTYPE_BASE
 	if len(path) > 0 do terrain.base_color = base_color
+	terrain.revision += 1
 }
 
 @(private)
@@ -240,6 +364,7 @@ level_terrain_set :: proc(terrain: ^LEVEL_TERRAIN, x, z: u32, height: f32) -> bo
 	if x > terrain.cells || z > terrain.cells do return false
 	stride := terrain.cells + 1
 	terrain.heights[int(z) * int(stride) + int(x)] = height
+	terrain.revision += 1
 	return true
 }
 
@@ -395,6 +520,7 @@ level_terrain_sculpt :: proc(
 			changed += 1
 		}
 	}
+	if changed > 0 do terrain.revision += 1
 	return changed
 }
 
