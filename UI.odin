@@ -4,6 +4,7 @@
 package BF_Editor_Level
 
 import "base:runtime"
+import "core:bytes"
 import "core:fmt"
 import "core:image"
 import "core:image/png"
@@ -2577,7 +2578,7 @@ level_terrain_generate :: proc(path: string) -> bool {
 	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
 
 	if !level_terrain_fill(
-		terrain, img.pixels[:], img.width, img.height, img.channels, img.depth,
+		terrain, bytes.buffer_to_bytes(&img.pixels), img.width, img.height, img.channels, img.depth,
 	) {
 		level_log("terrain: could not resample the heightmap\n", reveal = true)
 		return false
