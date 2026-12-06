@@ -85,8 +85,9 @@ LEVEL_CHECK_STYLE := Core.UI_Widget_Style {
 }
 
 // A section is a header button plus a body box. Collapsing detaches the body,
-// which is how a VBox drops it from the flow (Widget_Set_Visible does not affect
-// layout).
+// which removes it from the flow and keeps the collapsed subtree out of the
+// measure pass. (Hiding alone now also drops it from the flow, but detaching
+// saves the measure work for content that cannot be seen.)
 @(private)
 LEVEL_SECTION_STYLE := Core.UI_Widget_Style {
 	blank          = true,
@@ -148,14 +149,19 @@ LEVEL_UI :: struct {
 
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
-	terrain_live:    [10]u64,
+	terrain_live:    [11]u64,
 	sculpt_tools:    [4]u64,
 	geometry_tools:  [2]u64,
 	geometry_combo:  u64,
 
-	terrain_cells_box:      u64,
+	terrain_chunks_box:     u64,
+	terrain_size_label:     u64,
+	terrain_material_box:   u64,
+	terrain_size_text:      [64]u8,
+	terrain_size_len:       int,
 	terrain_cell_box:       u64,
 	terrain_height_box:     u64,
+	terrain_curve_combo:    u64,
 	terrain_heightmap:      u64,
 	terrain_material:       u64,
 	terrain_material_clear: u64,
@@ -165,9 +171,8 @@ LEVEL_UI :: struct {
 	terrain_lod_box:        u64,
 	terrain_method_note:    u64,
 
-	// chunk_wires / layer_wires toggle the chunk grid and the layer preview.
+	// chunk_wires toggles the chunk grid; the layer preview is always on.
 	chunk_wires: u64,
-	layer_wires: u64,
 
 	// Sculpting: the mode-scoped brush controls and the last viewport hit.
 	sculpt_tool:        u64,
@@ -180,6 +185,7 @@ LEVEL_UI :: struct {
 	sculpt_hit:         bool,
 	sculpt_stroking:    bool,
 	sculpt_last_tick:   time.Tick,
+	sculpt_undo_before: []f32,
 
 	// Splat painting: the layer selector, brush controls and the last hit.
 	splat_layer:        u64,
@@ -196,6 +202,7 @@ LEVEL_UI :: struct {
 	splat_hit:          bool,
 	splat_stroking:     bool,
 	splat_last_tick:    time.Tick,
+	splat_undo_before:  []u8,
 
 	// overlay_active tracks whether the renderer currently holds our preview
 	// lines, so clearing them happens once instead of every idle frame.
@@ -227,9 +234,21 @@ LEVEL_UI :: struct {
 	gtao_slices:    LEVEL_SLIDER,
 	gtao_steps:     LEVEL_SLIDER,
 	aa_combo:       u64,
+	cmaa2_sharpness_check: u64,
+	cmaa2_geometry_check:  u64,
+	cmaa2_threshold:       LEVEL_SLIDER,
+	cmaa2_edge_threshold:  LEVEL_SLIDER,
+	specular_check:        u64,
+	shadow_quality:        u64,
+	shadow_angle:          LEVEL_SLIDER,
+	shadow_softness:       LEVEL_SLIDER,
 	post_save:      u64,
 	post_reset:     u64,
 	post_status:    u64,
+	// The CMAA2 group. It is hidden (and thus out of the flow) when CMAA2 is
+	// not the selected AA mode.
+	cmaa2_box:      u64,
+	cmaa2_visible:  bool,
 
 	// HDR cubemap source.
 	hdr_combo:      u64,
@@ -237,6 +256,7 @@ LEVEL_UI :: struct {
 	hdr_browse:     u64,
 	hdr_apply:      u64,
 	hdr_note:       u64,
+	add_light:      u64,
 	hdr_combo_last: i32,
 	hdr_presets:    [dynamic]string,
 	hdr_names:      [dynamic]string,
@@ -252,6 +272,10 @@ LEVEL_UI :: struct {
 	chunk_warning:   u64,
 	chunk_info:      u64,
 	chunk_bounds:    u64,
+	// chunk_bounds_last tracks the checkbox edge so the box only drives the
+	// renderer's debug view when it is toggled, letting the viewport view-mode
+	// picker select other views while the box stays checked.
+	chunk_bounds_last: bool,
 	chunk_info_tick: int,
 	// chunk_info_version refreshes the inspection immediately when the document
 	// opens, closes or moves, instead of waiting for the poll tick.
@@ -268,9 +292,32 @@ LEVEL_UI :: struct {
 	project_post: Core.Renderer_Post_Settings,
 	post_loaded:  bool,
 
+	// Graphics-quality controls (specular AA + shadow filtering). These live on
+	// the top-level GPU runtime settings, not the post chain, so they are
+	// applied through the graphics-settings service.
+	live_gfx:    Core.Graphics_Settings,
+	gfx_loaded:  bool,
+
 	// visible mirrors the panel's layout visibility so the step can idle.
 	visible: bool,
 
+	// Scene Hierarchy tab. Names are owned until the next rebuild because the
+	// tree borrows item labels.
+	hierarchy_page:     u64,
+	hierarchy_tabs:     u64,
+	hierarchy_tree:     u64,
+	hierarchy_add:      u64,
+	hierarchy_add_menu:    u64,
+	hierarchy_add_entity:  u64,
+	hierarchy_add_mesh:    u64,
+	hierarchy_context:     u64,
+	hierarchy_context_delete:    u64,
+	hierarchy_context_duplicate: u64,
+	hierarchy_context_entity:    u32,
+	hierarchy_names:    [dynamic]string,
+	hierarchy_entities: [dynamic]u32,
+	hierarchy_revision: u64,
+	hierarchy_selected: i32,
 }
 
 @(private)
@@ -283,7 +330,9 @@ TONEMAP_NAMES  := [3]string{"ACES", "Reinhard", "Neutral"}
 @(private)
 AO_NAMES       := [3]string{"Off", "SSAO", "GTAO"}
 @(private)
-AA_NAMES       := [6]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "CMAA2"}
+AA_NAMES       := [7]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "SMAA 1x + depth", "CMAA2"}
+@(private)
+SHADOW_QUALITY_NAMES := [4]string{"Off", "Low (1 tap)", "Medium (4)", "High (9)"}
 @(private)
 LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Smooth", "Flatten"}
 @(private)
@@ -316,6 +365,12 @@ LEVEL_CELL_SIZE_MAX  :: f32(1024)
 
 LEVEL_TERRAIN_CELLS_MIN  :: 2
 LEVEL_TERRAIN_CELLS_MAX  :: 1024
+// A terrain chunk is one square LOD tile. The authoring size is expressed in
+// whole chunks so the extent always aligns with the chunked mesh, and the UI
+// shows the equivalent metre span beside it.
+LEVEL_TERRAIN_CHUNK_CELLS :: 16
+LEVEL_TERRAIN_CHUNKS_MIN  :: 1
+LEVEL_TERRAIN_CHUNKS_MAX  :: LEVEL_TERRAIN_CELLS_MAX / LEVEL_TERRAIN_CHUNK_CELLS
 LEVEL_TERRAIN_CELL_MIN   :: f32(0.01)
 LEVEL_TERRAIN_CELL_MAX   :: f32(1024)
 LEVEL_TERRAIN_HEIGHT_MIN :: f32(0.01)
@@ -389,6 +444,55 @@ level_scroll :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI
 	w := level_widgets()
 	if w == nil || w.make_scroll == nil do return 0
 	return w.make_scroll(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
+}
+
+@(private)
+level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_panel == nil do return 0
+	return w.make_panel(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
+}
+
+@(private)
+level_tab_container :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_tab_container == nil do return 0
+	return w.make_tab_container(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
+}
+
+@(private)
+level_tree :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_tree == nil do return 0
+	return w.make_tree(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
+}
+
+@(private)
+level_tree_clear :: proc(tree: u64) {
+	w := level_widgets()
+	if w == nil || w.tree_clear == nil || tree == 0 do return
+	w.tree_clear(w.instance, EXT.ui_ctx, tree)
+}
+
+@(private)
+level_tree_add :: proc(tree: u64, text: string, parent: i32) -> i32 {
+	w := level_widgets()
+	if w == nil || w.tree_add == nil || tree == 0 do return -1
+	return w.tree_add(w.instance, EXT.ui_ctx, tree, raw_data(text), u32(len(text)), parent)
+}
+
+@(private)
+level_tree_selected :: proc(tree: u64) -> i32 {
+	w := level_widgets()
+	if w == nil || w.tree_selected == nil || tree == 0 do return -1
+	return w.tree_selected(w.instance, EXT.ui_ctx, tree)
+}
+
+@(private)
+level_tree_set_selected :: proc(tree: u64, index: i32) {
+	w := level_widgets()
+	if w == nil || w.tree_set_selected == nil || tree == 0 do return
+	w.tree_set_selected(w.instance, EXT.ui_ctx, tree, index)
 }
 
 @(private)
@@ -548,6 +652,27 @@ level_rect :: proc(widget: u64) -> (rect: [4]f32, ok: bool) {
 }
 
 @(private)
+level_set_offsets :: proc(widget: u64, offsets: [4]f32) {
+	w := level_widgets()
+	if w == nil || w.set_offsets == nil || widget == 0 do return
+	w.set_offsets(w.instance, EXT.ui_ctx, widget, offsets)
+}
+
+@(private)
+level_widget_visible :: proc(widget: u64) -> bool {
+	w := level_widgets()
+	if w == nil || w.get_visible == nil || widget == 0 do return false
+	return w.get_visible(w.instance, EXT.ui_ctx, widget)
+}
+
+@(private)
+level_tab_active :: proc(container: u64) -> i32 {
+	w := level_widgets()
+	if w == nil || w.get_tab_active == nil || container == 0 do return -1
+	return w.get_tab_active(w.instance, EXT.ui_ctx, container)
+}
+
+@(private)
 level_set_manual_size :: proc(widget: u64, width, height: f32) {
 	w := level_widgets()
 	if w == nil || w.set_manual_size == nil || widget == 0 do return
@@ -566,6 +691,17 @@ level_detach :: proc(child: u64) {
 	w := level_widgets()
 	if w == nil || w.detach == nil || child == 0 do return
 	w.detach(w.instance, EXT.ui_ctx, child)
+}
+
+// level_set_cmaa2_visible shows or hides the CMAA2 group. CalcUI leaves a
+// hidden child out of its parent's layout, so hiding it removes the rows and
+// the space they used without a detach.
+@(private)
+level_set_cmaa2_visible :: proc(visible: bool) {
+	if LEVEL.cmaa2_box == 0 do return
+	if LEVEL.cmaa2_visible == visible do return
+	LEVEL.cmaa2_visible = visible
+	level_set_visible(LEVEL.cmaa2_box, visible)
 }
 
 @(private)
@@ -689,12 +825,29 @@ level_build_panel :: proc "c" (
 	EXT.panel = panel
 	EXT.built = true
 	level_free_presets()
+	level_hierarchy_free()
 	LEVEL = {}
+	LEVEL.hierarchy_revision = ~u64(0)
+	LEVEL.hierarchy_selected = -1
 	level_discover_hdr_presets()
 
+	// Level Tools and Scene Hierarchy are tabs of one host. The tab container
+	// always fills its parent, so a wrapper panel carries the header inset the
+	// dock draws at the top of the tool panel.
+	host := level_panel(panel, "level.tabhost", {0, LEVEL_HEADER, 0, 0}, &LEVEL_TAB_PAGE_STYLE)
+	if host == 0 do return
+	tabs := level_tab_container(host, "level.tabs", &LEVEL_TAB_STYLE)
+	if tabs == 0 do return
+	LEVEL.hierarchy_tabs = tabs
+
+	level_page := level_panel(tabs, "Level", {0, 0, 0, 0}, &LEVEL_TAB_PAGE_STYLE)
+	hierarchy_page := level_panel(tabs, "Scene Hierarchy", {0, 0, 0, 0}, &LEVEL_TAB_PAGE_STYLE)
+	if level_page == 0 || hierarchy_page == 0 do return
+	level_build_hierarchy(hierarchy_page)
+
 	LEVEL.scroll = level_scroll(
-		panel, "level.scroll",
-		{LEVEL_PAD, LEVEL_HEADER + LEVEL_PAD, -LEVEL_PAD, -LEVEL_PAD},
+		level_page, "level.scroll",
+		{LEVEL_PAD, LEVEL_PAD, -LEVEL_PAD, -LEVEL_PAD},
 		&LEVEL_SCROLL_STYLE,
 	)
 	if LEVEL.scroll == 0 do return
@@ -704,10 +857,7 @@ level_build_panel :: proc "c" (
 	level_modes_init()
 	level_modes_build(LEVEL.column)
 	LEVEL.chunk_wires = level_check(
-		LEVEL.column, "level.chunk_wires", "Show chunk grid", &LEVEL_CHECK_STYLE, true,
-	)
-	LEVEL.layer_wires = level_check(
-		LEVEL.column, "level.layer_wires", "Show layer wires", &LEVEL_CHECK_STYLE, true,
+		LEVEL.column, "level.chunk_wires", "Show chunk grid", &LEVEL_CHECK_STYLE, false,
 	)
 	level_build_hdr(LEVEL.column)
 	level_build_post(LEVEL.column)
@@ -723,6 +873,63 @@ level_build_panel :: proc "c" (
 
 	level_load_project_fields()
 	level_load_post()
+}
+
+// level_add_light_pressed authors a light entity at the selected object (or the
+// scene centre) and selects it so the Inspector and gizmo follow immediately.
+@(private)
+level_add_light_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if EXT.mapdb == nil || EXT.mapdb.add_entity == nil do return
+
+	position: [3]f32
+	have_position := false
+	if EXT.ep != nil && EXT.ep.selected_entity != nil {
+		selected: u32
+		if EXT.ep.selected_entity(EXT.ep.instance, &selected) {
+			info: Core.Map_DB_Entity_Info
+			if Core.engine_mapdb_get_entity(selected, &info).error == .None {
+				position = info.has_world ? info.world_position : info.transform.position
+				have_position = true
+			}
+		}
+	}
+	if !have_position && EXT.renderer != nil && EXT.renderer.scene_bounds != nil {
+		lo, hi: [3]f32
+		if EXT.renderer.scene_bounds(&lo, &hi) {
+			position = {(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5}
+			have_position = true
+		}
+	}
+	if !have_position do position = {0, 3, 0}
+	position.y += 1.5
+
+	res, index := EXT.mapdb.add_entity(Core.Map_DB_Entity_Desc {
+		name          = "Point Light",
+		has_transform = true,
+		transform     = {
+			position = position,
+			rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+			scale    = {1, 1, 1},
+		},
+		has_light = true,
+		light = {
+			kind      = .Point,
+			color     = {1.0, 0.82, 0.62},
+			intensity = 360,
+			range     = 11,
+		},
+	})
+	if res.error != .None {
+		level_log(fmt.tprintf("light: could not add point light: %v\n", res.error), reveal = true)
+		return
+	}
+	if EXT.ep != nil && EXT.ep.select_entity != nil {
+		_ = EXT.ep.select_entity(EXT.ep.instance, index)
+	}
+	level_log(fmt.tprintf("light: added point light #%d\n", index), reveal = true)
 }
 
 @(private)
@@ -746,6 +953,15 @@ level_build_hdr :: proc(parent: u64) {
 		body, "level.hdr.apply", "Apply", &LEVEL_BUTTON_STYLE, level_hdr_apply_pressed,
 	)
 	LEVEL.hdr_note = level_label(body, "level.hdr.note", "", &LEVEL_NOTE_STYLE)
+
+	level_label(body, "level.lights.label", "Interior lights", &LEVEL_LABEL_STYLE)
+	LEVEL.add_light = level_button(
+		body, "level.add_light", "Add point light", &LEVEL_BUTTON_STYLE, level_add_light_pressed,
+	)
+	level_label(
+		body, "level.lights.note",
+		"Places at the selected object or the scene centre.", &LEVEL_NOTE_STYLE,
+	)
 }
 
 @(private)
@@ -811,11 +1027,68 @@ level_build_post :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.post.aa.label", "Anti-aliasing", &LEVEL_LABEL_STYLE)
-	aa_items: [6]Core.UI_Widget_String
+	aa_items: [7]Core.UI_Widget_String
 	level_combo_items(AA_NAMES[:], aa_items[:])
 	LEVEL.aa_combo = level_combo(
 		body, "level.post.aa", &LEVEL_CONTROL_STYLE, aa_items[:],
 		i32(LEVEL.live_post.aa),
+	)
+
+	// CMAA2 controls live in their own box so the whole group can be hidden
+	// (and leave the layout flow) when another AA mode is selected.
+	LEVEL.cmaa2_box = level_vbox(body, "level.post.cmaa2", &LEVEL_BODY_STYLE)
+	cmaa2 := LEVEL.cmaa2_box
+	if cmaa2 == 0 do cmaa2 = body
+
+	LEVEL.cmaa2_sharpness_check = level_check(
+		cmaa2, "level.post.cmaa2.sharpness", "CMAA2 extra sharpness",
+		&LEVEL_CHECK_STYLE, LEVEL.live_post.cmaa2_extra_sharpness,
+	)
+	LEVEL.cmaa2_geometry_check = level_check(
+		cmaa2, "level.post.cmaa2.geometry", "CMAA2 depth edges (silhouettes)",
+		&LEVEL_CHECK_STYLE, LEVEL.live_post.cmaa2_geometry_edges,
+	)
+	LEVEL.cmaa2_edge_threshold = level_slider_row(
+		cmaa2, "post.cmaa2.edge_threshold", "CMAA2 edge threshold",
+		Core.UI_Slider_Opts{
+			min = 0.02,
+			max = 0.15,
+			value = clamp(LEVEL.live_post.cmaa2_edge_threshold, 0.02, 0.15),
+			step = 0.001,
+		},
+	)
+	LEVEL.cmaa2_threshold = level_slider_row(
+		cmaa2, "post.cmaa2.depth_threshold", "Depth edge threshold",
+		Core.UI_Slider_Opts{
+			min = 0.002,
+			max = 0.2,
+			value = clamp(LEVEL.live_post.cmaa2_geometry_threshold, 0.002, 0.2),
+			step = 0.001,
+		},
+	)
+	LEVEL.cmaa2_visible = true
+	level_set_cmaa2_visible(LEVEL.live_post.aa == .Cmaa2)
+
+	level_label(body, "level.post.specular.label", "Specular", &LEVEL_LABEL_STYLE)
+	LEVEL.specular_check = level_check(
+		body, "level.post.specular_aa", "Normal-variance specular AA",
+		&LEVEL_CHECK_STYLE, LEVEL.live_gfx.specular_antialiasing,
+	)
+
+	level_label(body, "level.post.shadow_quality.label", "Shadow quality", &LEVEL_LABEL_STYLE)
+	shadow_items: [4]Core.UI_Widget_String
+	level_combo_items(SHADOW_QUALITY_NAMES[:], shadow_items[:])
+	LEVEL.shadow_quality = level_combo(
+		body, "level.post.shadow_quality", &LEVEL_CONTROL_STYLE, shadow_items[:],
+		i32(Core.graphics_settings_shadow_quality(&LEVEL.live_gfx)),
+	)
+	LEVEL.shadow_angle = level_slider_row(
+		body, "post.shadow_angle", "Sun angular size (deg)",
+		Core.UI_Slider_Opts{min = 0.05, max = 5, value = clamp(LEVEL.live_gfx.shadow_light_angular_deg, 0.05, 5), step = 0.01},
+	)
+	LEVEL.shadow_softness = level_slider_row(
+		body, "post.shadow_softness", "Shadow softness",
+		Core.UI_Slider_Opts{min = 0.1, max = 16, value = clamp(LEVEL.live_gfx.shadow_softness, 0.1, 16), step = 0.05},
 	)
 
 	LEVEL.post_save = level_button(
@@ -879,6 +1152,12 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.material.clear", "Use Prototype Material",
 		&LEVEL_BUTTON_STYLE, level_terrain_material_clear_pressed,
 	)
+	// The assigned material-graph asset. Read-only for now; the model field is
+	// what a drag-and-drop drop target will write when that lands.
+	level_label(body, "level.terrain.material.label", "Material", &LEVEL_LABEL_STYLE)
+	LEVEL.terrain_material_box = level_text_box(
+		body, "level.terrain.material.asset", "", &LEVEL_CONTROL_STYLE, 64,
+	)
 
 	// A method without a builder stays selectable but generation refuses it.
 	level_label(body, "level.terrain.method.label", "Mesh method", &LEVEL_LABEL_STYLE)
@@ -901,9 +1180,12 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.lod", "128", &LEVEL_CONTROL_STYLE, 16,
 	)
 
-	level_label(body, "level.terrain.cells.label", "Resolution (cells)", &LEVEL_LABEL_STYLE)
-	LEVEL.terrain_cells_box = level_text_box(
-		body, "level.terrain.cells", "128", &LEVEL_CONTROL_STYLE, 16,
+	level_label(body, "level.terrain.chunks.label", "Chunks per side (square)", &LEVEL_LABEL_STYLE)
+	LEVEL.terrain_chunks_box = level_text_box(
+		body, "level.terrain.chunks", "8", &LEVEL_CONTROL_STYLE, 16,
+	)
+	LEVEL.terrain_size_label = level_label(
+		body, "level.terrain.size", "", &LEVEL_NOTE_STYLE,
 	)
 	level_label(body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE)
 	LEVEL.terrain_cell_box = level_text_box(
@@ -912,6 +1194,14 @@ level_build_terrain :: proc(parent: u64) {
 	level_label(body, "level.terrain.height.label", "Height scale (m)", &LEVEL_LABEL_STYLE)
 	LEVEL.terrain_height_box = level_text_box(
 		body, "level.terrain.height", "16", &LEVEL_CONTROL_STYLE, 16,
+	)
+	level_label(body, "level.terrain.curve.label", "Heightmap filter", &LEVEL_LABEL_STYLE)
+	curve_items: [3]Core.UI_Widget_String
+	level_combo_item("Linear", 0, curve_items[:])
+	level_combo_item("Smooth", 1, curve_items[:])
+	level_combo_item("Cubic (bicubic)", 2, curve_items[:])
+	LEVEL.terrain_curve_combo = level_combo(
+		body, "level.terrain.curve", &LEVEL_CONTROL_STYLE, curve_items[:], 0,
 	)
 	LEVEL.terrain_heightmap = level_button(
 		body, "level.terrain.heightmap", "Generate from Heightmap...",
@@ -924,9 +1214,10 @@ level_build_terrain :: proc(parent: u64) {
 	level_note(body, "Runtime generation is not implemented yet.")
 
 	LEVEL.terrain_live = {
-		LEVEL.terrain_cells_box,
+		LEVEL.terrain_chunks_box,
 		LEVEL.terrain_cell_box,
 		LEVEL.terrain_height_box,
+		LEVEL.terrain_curve_combo,
 		LEVEL.terrain_heightmap,
 		nodegraph,
 		material_graph,
@@ -1033,6 +1324,7 @@ level_step :: proc(_: rawptr) {
 	// node's transform onto the heightfield before anything reads the surface.
 	level_terrain_entity_ensure(&LEVEL_DOC_VALUE.terrain)
 	level_terrain_entity_sync(&LEVEL_DOC_VALUE.terrain)
+	level_hierarchy_step()
 	level_modes_step()
 	level_graph_step()
 	level_material_graph_step()
@@ -1061,7 +1353,10 @@ level_step :: proc(_: rawptr) {
 	level_sync_content_width()
 	level_sync_hdr()
 	level_sync_post()
+	level_sync_gfx()
 	level_sync_chunk_bounds()
+	level_sync_terrain_size()
+	level_sync_terrain_material_box()
 	level_sync_layer_status()
 	level_sync_sculpt()
 	level_sync_splat_status()
@@ -1196,11 +1491,16 @@ level_apply_scene_clip :: proc(renderer: ^Core.Renderer_Service_ABI) {
 }
 
 @(private)
-level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
+level_clear_overlay_lines :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	if LEVEL.overlay_active && renderer.overlay_lines_clear != nil {
 		renderer.overlay_lines_clear()
 		LEVEL.overlay_active = false
 	}
+}
+
+@(private)
+level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	level_clear_overlay_lines(renderer)
 	if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
 		renderer.overlay_mesh_clear()
 		LEVEL.mesh_active = false
@@ -1222,19 +1522,21 @@ level_sync_overlay :: proc() {
 	level_apply_scene_clip(renderer)
 
 	show_chunks := LEVEL.chunk_wires == 0 || level_get_checked(LEVEL.chunk_wires)
-	show_layers := LEVEL.layer_wires == 0 || level_get_checked(LEVEL.layer_wires)
 
 	terrain := &LEVEL_DOC_VALUE.terrain
 	surface := &LEVEL_DOC_VALUE.surface
 	has_terrain := terrain.cells > 0 && terrain.heights != nil
 	has_brushes := len(surface.brushes) > 0
-	layer_pass := show_layers && (has_terrain || has_brushes || LEVEL.sculpt_hit)
+	// The layer grid, brush boxes and brush rings are always part of the layer
+	// preview; only the solid terrain surface is independent of them.
+	layer_pass := has_terrain || has_brushes || LEVEL.sculpt_hit
 
-	// The solid terrain surface belongs to the layer pass.
-	level_sync_terrain_mesh(renderer, show_layers && has_terrain)
+	// The solid terrain surface stays visible whenever terrain exists, whatever
+	// the debug line overlays are doing.
+	level_sync_terrain_mesh(renderer, has_terrain)
 
 	if !show_chunks && !layer_pass {
-		level_clear_overlays(renderer)
+		level_clear_overlay_lines(renderer)
 		return
 	}
 	if renderer.overlay_lines_set == nil do return
@@ -1339,6 +1641,11 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 			{base[0], base[1], base[2]}, LEVEL_TERRAIN_PROTOTYPE_GRID_M, 0.35,
 		)
 	}
+	// No graph is bound, so the surface must use the prototype shader even if a
+	// graph material was applied earlier in the session.
+	if len(terrain.material_graph) == 0 && renderer.terrain_use_prototype != nil {
+		renderer.terrain_use_prototype()
+	}
 
 	n := level_build_terrain_mesh(terrain, camera)
 	if n < 3 {
@@ -1355,15 +1662,11 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	LEVEL.mesh_active = true
 }
 
-// level_terrain_shade returns the baked vertex colour for a corner: the base
-// colour scaled by a directional term from the heightfield normal.
+// level_terrain_normal returns the world-space normal of a heightfield corner.
+// The surface pipeline lights from it and the material IR's Normal / Terrain
+// Slope inputs read it, so the mesh carries no separate normal attribute.
 @(private)
-level_terrain_shade :: proc(
-	terrain: ^LEVEL_TERRAIN,
-	i, j: int,
-	base: [4]f32,
-	sun: [3]f32,
-) -> [4]f32 {
+level_terrain_normal :: proc(terrain: ^LEVEL_TERRAIN, i, j: int) -> [3]f32 {
 	cells := int(terrain.cells)
 	stride := cells + 1
 	xm := max(i - 1, 0)
@@ -1388,9 +1691,7 @@ level_terrain_shade :: proc(
 		n.z /= l
 	}
 
-	lambert := max(n.x * sun.x + n.y * sun.y + n.z * sun.z, 0)
-	shade := 0.34 + 0.66 * lambert
-	return {base[0] * shade, base[1] * shade, base[2] * shade, 1}
+	return n
 }
 
 @(private)
@@ -1443,8 +1744,6 @@ level_terrain_tile_step :: proc(
 level_terrain_skirt_quad :: proc(
 	terrain: ^LEVEL_TERRAIN,
 	i0, j0, i1, j1: int,
-	base: [4]f32,
-	sun: [3]f32,
 	count: int,
 ) -> int {
 	if i0 == i1 && j0 == j1 do return count
@@ -1457,8 +1756,8 @@ level_terrain_skirt_quad :: proc(
 	z0 := terrain.origin.z + f32(j0) * terrain.cell_size
 	z1 := terrain.origin.z + f32(j1) * terrain.cell_size
 
-	shade := level_terrain_shade(terrain, i0, j0, base, sun)
-	c := [4]f32{shade[0] * 0.55, shade[1] * 0.55, shade[2] * 0.55, 1}
+	nrm := level_terrain_normal(terrain, i0, j0)
+	c := [4]f32{nrm.x, nrm.y, nrm.z, 1}
 	d0 := [3]f32{x0, h0 - LEVEL_TERRAIN_SKIRT_DEPTH, z0}
 	d1 := [3]f32{x1, h1 - LEVEL_TERRAIN_SKIRT_DEPTH, z1}
 	t0 := [3]f32{x0, h0, z0}
@@ -1486,12 +1785,6 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int
 	if cells > LEVEL_TERRAIN_MESH_SEGMENTS_MAX {
 		base_step = (cells + LEVEL_TERRAIN_MESH_SEGMENTS_MAX - 1) / LEVEL_TERRAIN_MESH_SEGMENTS_MAX
 	}
-
-	base := terrain.base_color
-	if base[3] <= 0 do base = LEVEL_TERRAIN_PROTOTYPE_BASE
-	sun := [3]f32{0.42, 0.78, 0.46}
-	sl := math.sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z)
-	if sl > 1e-6 do sun = {sun.x / sl, sun.y / sl, sun.z / sl}
 
 	tiles := (cells + LEVEL_TERRAIN_TILE_CELLS - 1) / LEVEL_TERRAIN_TILE_CELLS
 	count := 0
@@ -1544,10 +1837,14 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int
 					pz0 := terrain.origin.z + f32(j0) * terrain.cell_size
 					pz1 := terrain.origin.z + f32(j1) * terrain.cell_size
 
-					c00 := level_terrain_shade(terrain, i0, j0, base, sun)
-					c10 := level_terrain_shade(terrain, i1, j0, base, sun)
-					c11 := level_terrain_shade(terrain, i1, j1, base, sun)
-					c01 := level_terrain_shade(terrain, i0, j1, base, sun)
+					n00 := level_terrain_normal(terrain, i0, j0)
+					n10 := level_terrain_normal(terrain, i1, j0)
+					n11 := level_terrain_normal(terrain, i1, j1)
+					n01 := level_terrain_normal(terrain, i0, j1)
+					c00 := [4]f32{n00.x, n00.y, n00.z, 1}
+					c10 := [4]f32{n10.x, n10.y, n10.z, 1}
+					c11 := [4]f32{n11.x, n11.y, n11.z, 1}
+					c01 := [4]f32{n01.x, n01.y, n01.z, 1}
 
 					count = level_mesh_push(count, {px0, h00, pz0}, c00)
 					count = level_mesh_push(count, {px1, h10, pz0}, c10)
@@ -1572,7 +1869,7 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int
 			for p in 0 ..< pn {
 				q := (p + 1) % pn
 				count = level_terrain_skirt_quad(
-					terrain, per_i[p], per_j[p], per_i[q], per_j[q], base, sun, count,
+					terrain, per_i[p], per_j[p], per_i[q], per_j[q], count,
 				)
 				if count >= LEVEL_TERRAIN_MESH_CAP do return count
 			}
@@ -1746,14 +2043,20 @@ level_stroke_dt :: proc(stroking: ^bool, last_tick: ^time.Tick) -> f32 {
 level_sculpt_step :: proc() {
 	LEVEL.sculpt_hit = false
 	if LEVEL_MODES.active != .Sculpt {
+		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
 		return
 	}
 	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.cells == 0 || terrain.heights == nil do return
+	if terrain.cells == 0 || terrain.heights == nil {
+		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
+		LEVEL.sculpt_stroking = false
+		return
+	}
 
 	hit, ptr, picked := level_pick_terrain(terrain)
 	if !picked {
+		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
 		return
 	}
@@ -1761,10 +2064,12 @@ level_sculpt_step :: proc() {
 	LEVEL.sculpt_hit = true
 
 	if !ptr.down {
+		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
 		return
 	}
 
+	if !LEVEL.sculpt_stroking do level_undo_begin_terrain_stroke()
 	dt := level_stroke_dt(&LEVEL.sculpt_stroking, &LEVEL.sculpt_last_tick)
 
 	tool_index := int(level_get_selected(LEVEL.sculpt_tool))
@@ -1793,14 +2098,20 @@ level_sculpt_step :: proc() {
 level_splat_step :: proc() {
 	LEVEL.splat_hit = false
 	if LEVEL_MODES.active != .Splat {
+		if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil do level_undo_end_splat_stroke()
 		LEVEL.splat_stroking = false
 		return
 	}
 	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.cells == 0 || terrain.heights == nil || terrain.splat.texels == nil do return
+	if terrain.cells == 0 || terrain.heights == nil || terrain.splat.texels == nil {
+		if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil do level_undo_end_splat_stroke()
+		LEVEL.splat_stroking = false
+		return
+	}
 
 	hit, ptr, picked := level_pick_terrain(terrain)
 	if !picked {
+		if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil do level_undo_end_splat_stroke()
 		LEVEL.splat_stroking = false
 		return
 	}
@@ -1808,7 +2119,8 @@ level_splat_step :: proc() {
 	LEVEL.splat_hit = true
 
 	if !ptr.down {
-		if LEVEL.splat_stroking {
+		if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil {
+			level_undo_end_splat_stroke()
 			LEVEL.splat_stroking = false
 			if level_splat_save_sidecar(terrain, EXT.allocator) {
 				level_log("terrain: splat saved beside the terrain\n")
@@ -1817,6 +2129,7 @@ level_splat_step :: proc() {
 		return
 	}
 
+	if !LEVEL.splat_stroking do level_undo_begin_splat_stroke()
 	span := f32(terrain.cells) * terrain.cell_size
 	if !(span > 0) do return
 	u := (hit.x - terrain.origin.x) / span
@@ -2013,6 +2326,11 @@ level_push_post :: proc(post: ^Core.Renderer_Post_Settings) {
 	level_set_slider(LEVEL.gtao_slices.slider, f32(post.gtao_slices))
 	level_set_slider(LEVEL.gtao_steps.slider, f32(post.gtao_steps))
 	level_set_selected(LEVEL.aa_combo, i32(post.aa))
+	level_set_cmaa2_visible(post.aa == .Cmaa2)
+	level_set_checked(LEVEL.cmaa2_sharpness_check, post.cmaa2_extra_sharpness)
+	level_set_checked(LEVEL.cmaa2_geometry_check, post.cmaa2_geometry_edges)
+	level_set_slider(LEVEL.cmaa2_edge_threshold.slider, post.cmaa2_edge_threshold)
+	level_set_slider(LEVEL.cmaa2_threshold.slider, post.cmaa2_geometry_threshold)
 	level_write_post_readouts(post)
 	level_sync_post_status(post)
 }
@@ -2026,6 +2344,8 @@ level_write_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
 	level_set_text(LEVEL.ao_power.readout, fmt.tprintf("%.2f", post.ao_power))
 	level_set_text(LEVEL.gtao_slices.readout, fmt.tprintf("%d", post.gtao_slices))
 	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", post.gtao_steps))
+	level_set_text(LEVEL.cmaa2_threshold.readout, fmt.tprintf("%.3f", post.cmaa2_geometry_threshold))
+	level_set_text(LEVEL.cmaa2_edge_threshold.readout, fmt.tprintf("%.3f", post.cmaa2_edge_threshold))
 }
 
 @(private)
@@ -2066,12 +2386,64 @@ level_sync_post :: proc() {
 	if idx := level_get_selected(LEVEL.aa_combo); idx >= 0 && idx < len(AA_NAMES) {
 		next.aa = Core.Anti_Aliasing_Mode(idx)
 	}
+	level_set_cmaa2_visible(next.aa == .Cmaa2)
+	next.cmaa2_extra_sharpness = level_get_checked(LEVEL.cmaa2_sharpness_check)
+	next.cmaa2_geometry_edges = level_get_checked(LEVEL.cmaa2_geometry_check)
+	next.cmaa2_geometry_threshold = level_get_slider(LEVEL.cmaa2_threshold.slider)
+	next.cmaa2_edge_threshold = level_get_slider(LEVEL.cmaa2_edge_threshold.slider)
 
 	if next == LEVEL.live_post do return
 	renderer.set_post_settings(&next)
 	LEVEL.live_post = next
 	level_write_post_readouts(&next)
 	level_sync_post_status(&next)
+}
+
+@(private)
+level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
+	level_set_checked(LEVEL.specular_check, g.specular_antialiasing)
+	level_set_selected(LEVEL.shadow_quality, i32(Core.graphics_settings_shadow_quality(g)))
+	level_set_slider(LEVEL.shadow_angle.slider, g.shadow_light_angular_deg)
+	level_set_slider(LEVEL.shadow_softness.slider, g.shadow_softness)
+	level_write_gfx_readouts(g)
+}
+
+@(private)
+level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
+	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
+	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
+}
+
+// level_sync_gfx mirrors the specular/shadow controls to the live graphics
+// settings. It starts from the current runtime snapshot so it only ever changes
+// the fields this panel owns, never the rest of the graphics configuration.
+@(private)
+level_sync_gfx :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.graphics_settings == nil || renderer.set_graphics_settings == nil {
+		return
+	}
+	cur: Core.Graphics_Settings
+	renderer.graphics_settings(&cur)
+	if !LEVEL.gfx_loaded {
+		LEVEL.gfx_loaded = true
+		LEVEL.live_gfx = cur
+		level_push_gfx(&cur)
+		return
+	}
+
+	next := cur
+	next.specular_antialiasing = level_get_checked(LEVEL.specular_check)
+	if idx := level_get_selected(LEVEL.shadow_quality); idx >= 0 && int(idx) < len(SHADOW_QUALITY_NAMES) {
+		Core.graphics_settings_set_shadow_quality(&next, Core.Shadow_Quality(idx))
+	}
+	next.shadow_light_angular_deg = level_get_slider(LEVEL.shadow_angle.slider)
+	next.shadow_softness = level_get_slider(LEVEL.shadow_softness.slider)
+
+	if next == LEVEL.live_gfx do return
+	renderer.set_graphics_settings(&next)
+	LEVEL.live_gfx = next
+	level_write_gfx_readouts(&next)
 }
 
 @(private)
@@ -2091,8 +2463,8 @@ level_sync_hdr :: proc() {
 	}
 }
 
-// level_sync_chunk_bounds mirrors the checkbox to the renderer's debug view,
-// touching the view only while the box is checked or we own it.
+// level_sync_chunk_bounds mirrors the checkbox to the renderer's debug view on
+// a checkbox edge, so it does not fight the viewport's view-mode picker.
 @(private)
 level_sync_chunk_bounds :: proc() {
 	renderer := EXT.renderer
@@ -2100,10 +2472,11 @@ level_sync_chunk_bounds :: proc() {
 		return
 	}
 	on := level_get_checked(LEVEL.chunk_bounds)
-	current := renderer.get_debug_view()
-	if on && current != .ChunkBounds {
+	if on == LEVEL.chunk_bounds_last do return
+	LEVEL.chunk_bounds_last = on
+	if on {
 		renderer.set_debug_view(.ChunkBounds)
-	} else if !on && current == .ChunkBounds {
+	} else if renderer.get_debug_view() == .ChunkBounds {
 		renderer.set_debug_view(.Off)
 	}
 }
@@ -2195,6 +2568,10 @@ level_post_from_settings :: proc(r: Core.Renderer_Settings) -> Core.Renderer_Pos
 		gtao_slices    = r.gtao_slices,
 		gtao_steps     = r.gtao_steps,
 		aa             = r.aa,
+		cmaa2_extra_sharpness = r.cmaa2_extra_sharpness,
+		cmaa2_geometry_edges = r.cmaa2_geometry_edges,
+		cmaa2_geometry_threshold = r.cmaa2_geometry_threshold,
+		cmaa2_edge_threshold = r.cmaa2_edge_threshold,
 	}
 }
 
@@ -2212,6 +2589,10 @@ level_post_into_settings :: proc(r: ^Core.Renderer_Settings, post: Core.Renderer
 	r.gtao_slices    = post.gtao_slices
 	r.gtao_steps     = post.gtao_steps
 	r.aa             = post.aa
+	r.cmaa2_extra_sharpness = post.cmaa2_extra_sharpness
+	r.cmaa2_geometry_edges = post.cmaa2_geometry_edges
+	r.cmaa2_geometry_threshold = post.cmaa2_geometry_threshold
+	r.cmaa2_edge_threshold = post.cmaa2_edge_threshold
 }
 
 // level_chunk_summary keeps the two fixed-height lines under the chunk fields
@@ -2267,10 +2648,11 @@ level_geometry_add :: proc(type_index: int) -> bool {
 	t := LEVEL_BRUSH_TYPES[type_index]
 	index := len(LEVEL_DOC_VALUE.surface.brushes)
 	position := [3]f32{f32(index) * (t.size.x + 1), 0, 0}
-	level_brush_add_primitive(
+	added := level_brush_add_primitive(
 		&LEVEL_DOC_VALUE.surface, t.kind, position,
 		quaternion(w = 1, x = 0, y = 0, z = 0), t.size, t.param, EXT.allocator,
 	)
+	if added >= 0 do _ = level_undo_push_brush_add(added)
 	LEVEL.geometry_status_key = -1
 	return true
 }
@@ -2388,6 +2770,9 @@ level_terrain_material_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.cells == 0 do return
 	level_terrain_set_material(terrain, "", {}, EXT.allocator)
+	// Drop the assigned graph too, so the surface really returns to the
+	// prototype material rather than a generated shader from an earlier apply.
+	level_terrain_set_material_graph(terrain, "", EXT.allocator)
 	LEVEL.terrain_status_key = ~u64(0)
 	level_log("terrain: prototype material restored\n", reveal = true)
 }
@@ -2454,33 +2839,91 @@ level_terrain_material_apply :: proc(path: string) -> bool {
 // level_terrain_read_fields parses and validates the resolution, cell size and
 // height scale fields, logging the accepted ranges on failure.
 @(private)
-level_terrain_read_fields :: proc() -> (cells: u32, cell_size, height_scale: f32, ok: bool) {
-	cells_buf: [32]u8
+level_terrain_read_fields :: proc() -> (
+	cells: u32,
+	cell_size, height_scale: f32,
+	curve: LEVEL_TERRAIN_HEIGHT_CURVE,
+	ok: bool,
+) {
+	chunks_buf: [32]u8
 	cell_buf: [32]u8
 	height_buf: [32]u8
-	cells_ok, cell_ok, height_ok: bool
-	cells, cells_ok = level_terrain_cells_from_text(
-		level_get_text(LEVEL.terrain_cells_box, cells_buf[:]),
+	chunks, chunks_ok := level_parse_int_range(
+		level_get_text(LEVEL.terrain_chunks_box, chunks_buf[:]),
+		LEVEL_TERRAIN_CHUNKS_MIN, LEVEL_TERRAIN_CHUNKS_MAX,
 	)
+	cell_ok, height_ok: bool
 	cell_size, cell_ok = level_terrain_cell_from_text(
 		level_get_text(LEVEL.terrain_cell_box, cell_buf[:]),
 	)
 	height_scale, height_ok = level_terrain_height_from_text(
 		level_get_text(LEVEL.terrain_height_box, height_buf[:]),
 	)
-	if !(cells_ok && cell_ok && height_ok) {
+	curve_index := level_get_selected(LEVEL.terrain_curve_combo)
+	curve = .Linear
+	if curve_index == 1 do curve = .Smooth
+	if curve_index == 2 do curve = .Cubic
+	cells = u32(chunks * LEVEL_TERRAIN_CHUNK_CELLS)
+	if !(chunks_ok && cell_ok && height_ok) {
 		level_log(
 			fmt.tprintf(
-				"terrain: resolution %d..%d, cell %.2f..%.0f m, height %.2f..%.0f m\n",
-				LEVEL_TERRAIN_CELLS_MIN, LEVEL_TERRAIN_CELLS_MAX,
+				"terrain: %d..%d chunks per side (square), cell %.2f..%.0f m, height %.2f..%.0f m\n",
+				LEVEL_TERRAIN_CHUNKS_MIN, LEVEL_TERRAIN_CHUNKS_MAX,
 				LEVEL_TERRAIN_CELL_MIN, LEVEL_TERRAIN_CELL_MAX,
 				LEVEL_TERRAIN_HEIGHT_MIN, LEVEL_TERRAIN_HEIGHT_MAX,
 			),
 			reveal = true,
 		)
-		return 0, 0, 0, false
+		return 0, 0, 0, .Linear, false
 	}
-	return cells, cell_size, height_scale, true
+	return cells, cell_size, height_scale, curve, true
+}
+
+// level_sync_terrain_material_box shows the material-graph asset bound to the
+// terrain. Saving that graph re-applies it automatically.
+@(private)
+level_sync_terrain_material_box :: proc() {
+	if LEVEL.terrain_material_box == 0 do return
+	path := LEVEL_DOC_VALUE.terrain.material_graph
+	text := len(path) > 0 ? path : "prototype (no material graph)"
+	buf: [256]u8
+	if level_get_text(LEVEL.terrain_material_box, buf[:]) != text {
+		level_set_text(LEVEL.terrain_material_box, text)
+	}
+}
+
+// level_sync_terrain_size shows the chunk selection beside its metre span, so
+// the square extent is legible without computing it by hand.
+@(private)
+level_sync_terrain_size :: proc() {
+	if LEVEL.terrain_chunks_box == 0 || LEVEL.terrain_size_label == 0 do return
+	chunks_buf: [32]u8
+	cell_buf: [32]u8
+	chunks, chunks_ok := level_parse_int_range(
+		level_get_text(LEVEL.terrain_chunks_box, chunks_buf[:]),
+		LEVEL_TERRAIN_CHUNKS_MIN, LEVEL_TERRAIN_CHUNKS_MAX,
+	)
+	cell, cell_ok := level_terrain_cell_from_text(
+		level_get_text(LEVEL.terrain_cell_box, cell_buf[:]),
+	)
+	text: string
+	if chunks_ok && cell_ok {
+		cells := chunks * LEVEL_TERRAIN_CHUNK_CELLS
+		text = fmt.tprintf(
+			"%d chunks = %d cells = %.1f m per side", chunks, cells, f32(cells) * cell,
+		)
+	} else {
+		text = fmt.tprintf(
+			"square: %d..%d chunks", LEVEL_TERRAIN_CHUNKS_MIN, LEVEL_TERRAIN_CHUNKS_MAX,
+		)
+	}
+	// Only rewrite the label when the text changes (an idle panel allocates
+	// nothing); the fixed buffer avoids owning the temp string.
+	n := min(len(text), len(LEVEL.terrain_size_text))
+	if n == LEVEL.terrain_size_len && string(LEVEL.terrain_size_text[:n]) == text do return
+	for i in 0 ..< n do LEVEL.terrain_size_text[i] = text[i]
+	LEVEL.terrain_size_len = n
+	level_set_text(LEVEL.terrain_size_label, text)
 }
 
 // level_terrain_start reserves a terrain centred on the world origin, so the grid
@@ -2550,7 +2993,7 @@ level_terrain_read_build :: proc() -> (
 // heightfield. The image is decoded first so a bad file never clears a terrain.
 @(private)
 level_terrain_generate :: proc(path: string) -> bool {
-	cells, cell_size, height_scale, fields_ok := level_terrain_read_fields()
+	cells, cell_size, height_scale, curve, fields_ok := level_terrain_read_fields()
 	if !fields_ok do return false
 	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return false
@@ -2576,9 +3019,10 @@ level_terrain_generate :: proc(path: string) -> bool {
 	terrain, started := level_terrain_start(cells, cell_size, height_scale)
 	if !started do return false
 	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
+	level_terrain_set_height_curve(terrain, curve)
 
 	if !level_terrain_fill(
-		terrain, bytes.buffer_to_bytes(&img.pixels), img.width, img.height, img.channels, img.depth,
+		terrain, bytes.buffer_to_bytes(&img.pixels), img.width, img.height, img.channels, img.depth, curve,
 	) {
 		level_log("terrain: could not resample the heightmap\n", reveal = true)
 		return false
@@ -2640,7 +3084,20 @@ level_hdr_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
 @(private)
 level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
-	if !level_project_write({set_post = true, post = LEVEL.live_post}) do return
+	gfx := LEVEL.live_gfx
+	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
+		renderer.graphics_settings(&gfx)
+	}
+	wrote := level_project_write({
+		set_post = true,
+		post = LEVEL.live_post,
+		set_gfx = true,
+		specular_antialiasing = gfx.specular_antialiasing,
+		shadow_pcf_taps = gfx.shadow_pcf_taps,
+		shadow_light_angular_deg = gfx.shadow_light_angular_deg,
+		shadow_softness = gfx.shadow_softness,
+	})
+	if !wrote do return
 	LEVEL.project_post = LEVEL.live_post
 	level_sync_post_status(&LEVEL.live_post)
 	level_log("level: post settings saved to config/project.toml\n", reveal = true)
@@ -2659,6 +3116,21 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 		renderer.set_post_settings(&post)
 	}
 	level_push_post(&post)
+
+	// Graphics-quality fields live on the same renderer_settings block.
+	gfx: Core.Graphics_Settings
+	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
+		renderer.graphics_settings(&gfx)
+	}
+	gfx.specular_antialiasing    = ps.renderer_settings.specular_antialiasing
+	gfx.shadow_pcf_taps          = ps.renderer_settings.shadow_pcf_taps
+	gfx.shadow_light_angular_deg = ps.renderer_settings.shadow_light_angular_deg
+	gfx.shadow_softness          = ps.renderer_settings.shadow_softness
+	LEVEL.live_gfx = gfx
+	if renderer := EXT.renderer; renderer != nil && renderer.set_graphics_settings != nil {
+		renderer.set_graphics_settings(&gfx)
+	}
+	level_push_gfx(&gfx)
 	level_log("level: post settings reset to config/project.toml\n", reveal = true)
 }
 
@@ -2899,6 +3371,13 @@ Level_Project_Patch :: struct {
 
 	set_post: bool,
 	post:     Core.Renderer_Post_Settings,
+
+	// Graphics-quality fields (top-level renderer settings, not the post chain).
+	set_gfx:                  bool,
+	specular_antialiasing:    bool,
+	shadow_pcf_taps:          u32,
+	shadow_light_angular_deg: f32,
+	shadow_softness:          f32,
 }
 
 @(private)
@@ -2971,6 +3450,12 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.spatial_settings.cubic      = patch.cubic
 	}
 	if patch.set_post do level_post_into_settings(&next.renderer_settings, patch.post)
+	if patch.set_gfx {
+		next.renderer_settings.specular_antialiasing    = patch.specular_antialiasing
+		next.renderer_settings.shadow_pcf_taps          = patch.shadow_pcf_taps
+		next.renderer_settings.shadow_light_angular_deg = patch.shadow_light_angular_deg
+		next.renderer_settings.shadow_softness          = patch.shadow_softness
+	}
 
 	if !Core.save_project_settings_into(&next, path) {
 		level_log(fmt.tprintf("level: could not write %s\n", path), reveal = true)
