@@ -15,7 +15,9 @@ import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
 import CGUI "../../Modules/BF_UI/facade"
+import GUI "../../Modules/BF_UI/CalcUI/src/GUI"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import formats "../../Shared/Asset_Formats"
 import shader_graph "../../Shared/Shader_Graph"
 
 LEVEL_MATERIAL_GRAPH_TOOL_KEY :: "level_terrain_material_graph"
@@ -43,6 +45,22 @@ LEVEL_MATERIAL_VEC2 :: "vec2"
 LEVEL_MATERIAL_VEC3 :: "vec3"
 LEVEL_MATERIAL_VEC4 :: "vec4"
 
+// Pin colours: vector channels get their own tint so an RGBA wire reads at a
+// glance, and the PBR channels keep their conventional material colour.
+LEVEL_MATERIAL_CHANNEL_COLOURS := [4]CGUI.Colour{
+	{0.90, 0.25, 0.25, 1}, // R
+	{0.30, 0.80, 0.30, 1}, // G
+	{0.30, 0.50, 0.95, 1}, // B
+	{0.60, 0.60, 0.60, 1}, // A (grey)
+}
+LEVEL_MATERIAL_NORMAL_COLOUR :: CGUI.Colour{0.22, 0.30, 0.62, 1}
+LEVEL_MATERIAL_SPECULAR_COLOUR :: CGUI.Colour{0.88, 0.80, 0.20, 1}
+LEVEL_MATERIAL_ROUGHNESS_COLOUR :: CGUI.Colour{0.88, 0.88, 0.88, 1}
+
+// LEVEL_MATERIAL_PREVIEW_MAX is the longest side of the decoded node thumbnail.
+LEVEL_MATERIAL_PREVIEW_MAX :: 128
+LEVEL_MATERIAL_PREVIEW_HEIGHT :: 72
+
 @(private)
 LEVEL_MATERIAL_UI :: struct {
 	gui:           ^CGUI.GUI,
@@ -60,10 +78,30 @@ LEVEL_MATERIAL_UI :: struct {
 	path:          string,
 	// texture_node is the sampler a pending texture dialog was opened for.
 	texture_node:  NG.Graph_Node_ID,
+	// previews caches the decoded thumbnail of every sampler source on screen.
+	previews:      LEVEL_MATERIAL_PREVIEW_CACHE,
 }
 
 @(private)
 LEVEL_MATERIAL := LEVEL_MATERIAL_UI{}
+
+// LEVEL_MATERIAL_PREVIEW caches the thumbnail of one sampler source. The
+// runtime never hands .btex pixels to the UI, so the texture is decoded here
+// and uploaded through the GUI atlas, once per source.
+@(private)
+LEVEL_MATERIAL_PREVIEW :: struct {
+	source:  string,
+	texture: GUI.Texture,
+}
+
+// LEVEL_MATERIAL_PREVIEW_CACHE keys the thumbnails by source. The capacity is
+// the number of distinct textures one graph may show before the oldest slot is
+// recycled; a fixed array keeps the cache off the heap.
+@(private)
+LEVEL_MATERIAL_PREVIEW_CACHE :: struct {
+	entries: [16]LEVEL_MATERIAL_PREVIEW,
+	count:   int,
+}
 
 @(private)
 LEVEL_MATERIAL_FILTERS := [?]Core.File_Dialog_Filter {
@@ -79,6 +117,7 @@ LEVEL_MATERIAL_TEXTURE_FILTERS := [?]Core.File_Dialog_Filter {
 
 @(private)
 level_material_graph_free :: proc() {
+	level_material_preview_free(LEVEL_MATERIAL.gui)
 	level_string_own(&LEVEL_MATERIAL.path, "", EXT.allocator)
 	LEVEL_MATERIAL = {}
 }
@@ -226,6 +265,140 @@ level_material_texture_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: 
 	level_material_graph_set_status(fmt.tprintf("Texture: %s.", filepath.base(source)))
 }
 
+// level_material_texture_absolute resolves a sampler source to the file on
+// disk, owning the result with EXT.allocator.
+@(private)
+level_material_texture_absolute :: proc(source: string) -> string {
+	if len(source) == 0 || source == LEVEL_MATERIAL_TEXTURE_NONE {return ""}
+	if filepath.is_abs(source) do return strings.clone(source, EXT.allocator)
+	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
+		if joined, err := filepath.join({ps.asset_root_absolute, source}, EXT.allocator);
+		   err == nil {
+			return joined
+		}
+	}
+	return ""
+}
+
+// level_material_preview_drop frees one cache entry and its atlas region.
+@(private)
+level_material_preview_drop :: proc(g: ^GUI.GUI, entry: ^LEVEL_MATERIAL_PREVIEW) {
+	if g != nil && entry.texture.region.id >= 0 do GUI.atlas_free(g.atlas, entry.texture.region)
+	entry.texture = {}
+	if len(entry.source) > 0 do delete(entry.source, EXT.allocator)
+	entry.source = ""
+}
+
+// level_material_preview_free drops every cached thumbnail.
+@(private)
+level_material_preview_free :: proc(g: ^GUI.GUI) {
+	cache := &LEVEL_MATERIAL.previews
+	for i in 0 ..< cache.count do level_material_preview_drop(g, &cache.entries[i])
+	cache.count = 0
+}
+
+// level_material_preview_load decodes the source to a small RGBA8 image and
+// uploads it into the GUI atlas. A decode failure leaves no texture, which the
+// draw treats as an empty plate.
+@(private)
+level_material_preview_load :: proc(g: ^GUI.GUI, entry: ^LEVEL_MATERIAL_PREVIEW, source: string) {
+	abs := level_material_texture_absolute(source)
+	if len(abs) == 0 do return
+	defer delete(abs, EXT.allocator)
+
+	data, read_err := os.read_entire_file(abs, EXT.allocator)
+	if read_err != nil do return
+	defer delete(data, EXT.allocator)
+
+	view, parsed := formats.btex_view_parse(data, EXT.allocator)
+	if !parsed do return
+	defer formats.btex_view_destroy(&view)
+
+	pixels, width, height, decoded := formats.btex_decode_thumbnail(
+		&view, LEVEL_MATERIAL_PREVIEW_MAX, EXT.allocator,
+	)
+	if !decoded do return
+	defer delete(pixels, EXT.allocator)
+
+	//* Pinned: a thumbnail outlives many frames, and an unpinned atlas region
+	//* may be evicted for other UI art.
+	region := GUI.atlas_alloc(g.atlas, width, height, true)
+	if region.id < 0 do return
+	GUI.atlas_write(g.atlas, region, pixels)
+	entry.texture = GUI.Texture{
+		region = region,
+		size   = {i32(width), i32(height)},
+		uv     = region.uv,
+	}
+}
+
+// level_material_preview_for finds, or decodes and caches, the thumbnail of a
+// source.
+@(private)
+level_material_preview_for :: proc(g: ^GUI.GUI, source: string) -> ^LEVEL_MATERIAL_PREVIEW {
+	cache := &LEVEL_MATERIAL.previews
+	for i in 0 ..< cache.count {
+		if cache.entries[i].source == source do return &cache.entries[i]
+	}
+	index := cache.count
+	if index >= len(cache.entries) {
+		//* More textures than slots: recycle the last one.
+		index = len(cache.entries) - 1
+		level_material_preview_drop(g, &cache.entries[index])
+	} else {
+		cache.count += 1
+	}
+	entry := &cache.entries[index]
+	entry.source = strings.clone(source, EXT.allocator)
+	level_material_preview_load(g, entry, source)
+	return entry
+}
+
+// level_material_texture_preview draws the sampler's texture in its node body.
+@(private)
+level_material_texture_preview :: proc(
+	g: ^GUI.GUI,
+	graph: ^NG.Node_Graph,
+	node: ^NG.Graph_Node,
+	body: GUI.Rect,
+	zoom: f32,
+) {
+	context = runtime.default_context()
+	if g == nil || node == nil {return}
+	_ = zoom
+
+	source := ""
+	for entry in node.config {
+		if entry.key != LEVEL_MATERIAL_TEXTURE_KEY {continue}
+		#partial switch value in entry.value {
+		case string:
+			source = value
+		}
+	}
+	if len(source) == 0 || source == LEVEL_MATERIAL_TEXTURE_NONE {return}
+	entry := level_material_preview_for(g, source)
+
+	//* The plate keeps a transparent thumbnail readable against the node.
+	GUI.Draw_Solid(g, body, GUI.Colour{0, 0, 0, 0.35})
+	texture := entry.texture
+	if texture.region.id < 0 {return}
+	draw := body
+	if texture.size.x > 0 && texture.size.y > 0 {
+		aspect := f32(texture.size.x) / f32(texture.size.y)
+		if aspect > body.w / body.h {
+			draw.h = body.w / aspect
+			draw.y = body.y + (body.h - draw.h) * 0.5
+		} else {
+			draw.w = body.h * aspect
+			draw.x = body.x + (body.w - draw.w) * 0.5
+		}
+	}
+	GUI.Draw_Quad(
+		g, draw, texture.uv, GUI.Colour{1, 1, 1, 1},
+		GUI.atlas_texture_for(texture.region),
+	)
+}
+
 @(private)
 level_material_wire_connect_failed :: proc(
 	g: ^CGUI.GUI,
@@ -267,6 +440,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	NG.Graph_Register_Type_Components(model, LEVEL_MATERIAL_VEC4, LEVEL_MATERIAL_FLOAT, []string{"R", "G", "B", "A"})
 	NG.Graph_Register_Type_Components(model, LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_FLOAT, []string{"X", "Y", "Z"})
 	NG.Graph_Register_Type_Components(model, LEVEL_MATERIAL_VEC2, LEVEL_MATERIAL_FLOAT, []string{"X", "Y"})
+	NG.Graph_Set_Component_Colours(model, LEVEL_MATERIAL_VEC4, LEVEL_MATERIAL_CHANNEL_COLOURS[:])
 
 	NG.Graph_Register_Type(model, lg_type("Constant", "Input", "A constant scalar",
 		nil,
@@ -298,7 +472,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 
 	// A sampler samples one texture and outputs its RGBA; the UV and scale are
 	// inputs, so a texture holdout is a constant node, not a sampler.
-	NG.Graph_Register_Type(model, lg_type("Texture Sampler", "Texture", "Samples one texture and outputs RGBA",
+	sampler := lg_type("Texture Sampler", "Texture", "Samples one texture and outputs RGBA",
 		[]NG.Graph_Port_Desc{
 			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
 			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
@@ -309,16 +483,21 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			// Atlas is a graph action; only the per-sampler virtual switch lives here.
 			{key = "virtual", value = NG.Graph_Value(false)},
 		},
-	))
+	)
+	// The sampler body shows its texture: the height reserves the thumbnail and
+	// the callback decodes and draws it.
+	sampler.preview = level_material_texture_preview
+	sampler.preview_size = CGUI.Vec2{0, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	NG.Graph_Register_Type(model, sampler)
 	NG.Graph_Register_Type(model, lg_type("Split RGBA", "Texture", "Extracts the four channels of an RGBA sample",
 		[]NG.Graph_Port_Desc{
 			lg_input("RGBA", LEVEL_MATERIAL_VEC4, NG.Graph_Value(CGUI.Colour{})),
 		},
 		[]NG.Graph_Port_Desc{
-			lg_output("R", LEVEL_MATERIAL_FLOAT),
-			lg_output("G", LEVEL_MATERIAL_FLOAT),
-			lg_output("B", LEVEL_MATERIAL_FLOAT),
-			lg_output("A", LEVEL_MATERIAL_FLOAT),
+			lg_output("R", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[0]),
+			lg_output("G", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[1]),
+			lg_output("B", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[2]),
+			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
 		},
 	))
 	// Splat Map is editor-time placement data: the RGBA channels choose which
@@ -392,9 +571,9 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		lg_input("Base Colour", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0.8, 0.8, 0.8})),
 		lg_input("Metallic", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
 		lg_input("AO", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
-		lg_input("Normal Tangent", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0, 0, 1})),
-		lg_input("Specular", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5))),
-		lg_input("Roughness", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.8))),
+		lg_input("Normal Tangent", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0, 0, 1}), LEVEL_MATERIAL_NORMAL_COLOUR),
+		lg_input("Specular", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5)), LEVEL_MATERIAL_SPECULAR_COLOUR),
+		lg_input("Roughness", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.8)), LEVEL_MATERIAL_ROUGHNESS_COLOUR),
 		lg_input("Anisotropy", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
 		lg_input("POM/SPOM", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
 		lg_input("Emissive Colour", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
@@ -675,6 +854,7 @@ level_material_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u3
 		level_log(fmt.tprintf("terrain material: %s is not a material graph\n", file), reveal = true)
 		return
 	}
+	level_graph_clear_baked_colours(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph)
 	level_string_own(&LEVEL_MATERIAL.path, file, EXT.allocator)
 	LEVEL_MATERIAL.fitted = false
 	level_material_graph_load_settings(LEVEL_MATERIAL.gui)

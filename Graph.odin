@@ -235,12 +235,13 @@ level_graph_build :: proc "c" (
 }
 
 @(private)
-lg_input :: proc(name, type: string, default: NG.Graph_Value) -> NG.Graph_Port_Desc {
+lg_input :: proc(name, type: string, default: NG.Graph_Value, colour: CGUI.Colour = {}) -> NG.Graph_Port_Desc {
 	return NG.Graph_Port_Desc {
 		name          = name,
 		direction     = .Input,
 		port_kind     = .Data,
 		type          = type,
+		colour        = colour,
 		capacity      = 1,
 		default_value = default,
 		visible       = true,
@@ -248,12 +249,13 @@ lg_input :: proc(name, type: string, default: NG.Graph_Value) -> NG.Graph_Port_D
 }
 
 @(private)
-lg_output :: proc(name, type: string) -> NG.Graph_Port_Desc {
+lg_output :: proc(name, type: string, colour: CGUI.Colour = {}) -> NG.Graph_Port_Desc {
 	return NG.Graph_Port_Desc {
 		name      = name,
 		direction = .Output,
 		port_kind = .Data,
 		type      = type,
+		colour    = colour,
 		capacity  = -1,
 		visible   = true,
 	}
@@ -272,7 +274,9 @@ lg_type :: proc(
 		short_title = name,
 		category    = category,
 		description = description,
-		colour      = CGUI.RGBA(0.17, 0.19, 0.25, 1),
+		// A zero colour lets the node body follow the theme's node_bg instead
+		// of baking a grey card into every graph type.
+		colour      = {},
 		inputs      = inputs,
 		outputs     = outputs,
 		config      = config,
@@ -563,6 +567,18 @@ level_graph_live_nodes :: proc(gui: ^CGUI.GUI, graph: CGUI.Widget_ID) -> int {
 	return count
 }
 
+// level_graph_clear_baked_colours drops the per-type and per-node colours a
+// saved graph carried in. The editor has no colour editor: node bodies follow
+// the theme's node_bg, so a file saved by an older build that baked a grey card
+// must not paint the graph grey again.
+@(private)
+level_graph_clear_baked_colours :: proc(gui: ^CGUI.GUI, graph: CGUI.Widget_ID) {
+	model := NG.node_graph_model(gui, graph)
+	if model == nil do return
+	for &node_type in model.types do node_type.colour = {}
+	for &node in model.nodes do node.colour = {}
+}
+
 @(private)
 level_graph_load_path :: proc(
 	gui: ^CGUI.GUI,
@@ -572,7 +588,9 @@ level_graph_load_path :: proc(
 	data, read_err := os.read_entire_file(path, EXT.allocator)
 	if read_err != nil do return false, false
 	defer delete(data, EXT.allocator)
-	return NG.node_graph_load(gui, graph, string(data)), true
+	loaded = NG.node_graph_load(gui, graph, string(data))
+	if loaded do level_graph_clear_baked_colours(gui, graph)
+	return
 }
 
 @(private)
@@ -639,6 +657,7 @@ level_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 		level_log(fmt.tprintf("terrain graph: %s is not a terrain graph\n", file), reveal = true)
 		return
 	}
+	level_graph_clear_baked_colours(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph)
 	level_string_own(&LEVEL_GRAPH.path, file, EXT.allocator)
 	LEVEL_GRAPH.fitted = false
 	level_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))

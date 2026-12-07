@@ -48,7 +48,26 @@ test_material_pins_split_into_components :: proc(t: ^testing.T) {
 		testing.expect(t, child.component_of == group.id, "the channel belongs to RGBA")
 		testing.expect_value(t, child.component, i32(i))
 		testing.expect_value(t, NG.Graph_Port_Label(&model, node, child.id), name)
+		// The channel keeps its own wire colour, so an RGBA wire reads apart.
+		testing.expect_value(t, child.colour, LEVEL_MATERIAL_CHANNEL_COLOURS[i])
 	}
+}
+
+@(test)
+test_material_pbr_pins_keep_semantic_colours :: proc(t: ^testing.T) {
+	model := test_component_model()
+	defer level_material_test_clear(&model)
+
+	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_PBR_OUTPUT, {0, 0})
+	normal := test_component_port(&model, out, "Normal Tangent")
+	testing.expect(t, normal != nil, "the output takes Normal Tangent")
+	if normal != nil do testing.expect_value(t, normal.colour, LEVEL_MATERIAL_NORMAL_COLOUR)
+	specular := test_component_port(&model, out, "Specular")
+	testing.expect(t, specular != nil, "the output takes Specular")
+	if specular != nil do testing.expect_value(t, specular.colour, LEVEL_MATERIAL_SPECULAR_COLOUR)
+	roughness := test_component_port(&model, out, "Roughness")
+	testing.expect(t, roughness != nil, "the output takes Roughness")
+	if roughness != nil do testing.expect_value(t, roughness.colour, LEVEL_MATERIAL_ROUGHNESS_COLOUR)
 }
 
 @(test)
