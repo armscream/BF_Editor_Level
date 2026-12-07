@@ -106,6 +106,8 @@ EXT_STATE :: struct {
 	graph_dialog_registered:        bool,
 	material_dialog_registered:     bool,
 	material_graph_dialog_registered: bool,
+	material_texture_dialog_registered: bool,
+	level_io_registered:            bool,
 }
 
 EXT := EXT_STATE{}
@@ -147,6 +149,9 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		Core.COMPONENT_REGISTRATION_API_VERSION,
 	); api_raw != nil {
 		api := cast(^Core.Component_Registration_API)api_raw
+		if !level_service_register(ctx, api) {
+			log.warn("[BF_Editor_Level] failed to register the Level Authoring Service")
+		}
 		if !api.add_system(ctx, Core.System_Registration {
 			name    = "BF_Editor_Level.UiStep",
 			execute = level_step,
@@ -197,6 +202,12 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.material_graph_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_GRAPH, level_material_graph_dialog,
 	)
+	EXT.material_texture_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_MATERIAL_TEXTURE, level_material_texture_dialog,
+	)
+	if !level_io_register() {
+		log.warn("[BF_Editor_Level] .blevel sidecar hook unavailable")
+	}
 
 	// The terrain has no render mesh, so it supplies the viewport pick. A hit
 	// selects its backing MapDB node, which gives it the standard Inspector,
@@ -209,6 +220,8 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	EXT.built = false
+	level_io_unregister()
+	level_undo_drop_all()
 	if EXT.ep != nil && EXT.ep.set_pick_provider != nil {
 		_ = EXT.ep.set_pick_provider(EXT.ep, nil, nil)
 	}
@@ -217,12 +230,19 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_MATERIAL_TEXTURE, &EXT.material_texture_dialog_registered)
 	level_free_all()
 }
 
 module_unload :: proc(ctx: ^Core.Lib_Context) {
+	level_io_unregister()
+	level_undo_drop_all()
 	level_free_all()
 	LEVEL = {}
+	LEVEL_AUTHORING_REVISION = 0
+	LEVEL_NEXT_OBJECT_ID = 0
+	LEVEL_SERVICE_STATE_VALUE = {}
+	LEVEL_SERVICE = {}
 	EXT = {}
 	log.info("[BF_Editor_Level] unloaded")
 }
@@ -288,6 +308,7 @@ level_remove_dialog :: proc(completion: u64, registered: ^bool) {
 
 @(private)
 level_free_all :: proc() {
+	level_hierarchy_free()
 	level_free_presets()
 	level_doc_free()
 	level_graph_free()

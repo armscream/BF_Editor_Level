@@ -7,6 +7,7 @@ package BF_Editor_Level
 
 import "core:testing"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import shader_graph "../../Shared/Shader_Graph"
 
 @(test)
 test_terrain_methods_have_one_implemented :: proc(t: ^testing.T) {
@@ -46,6 +47,8 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 		)
 		testing.expect(t, !keys["uv_scale"], "UV scale is an input, not a config")
 		testing.expect(t, keys["virtual"], "the sampler exposes the virtual switch")
+		testing.expect(t, keys[LEVEL_MATERIAL_TEXTURE_KEY], "the sampler exposes its texture")
+		testing.expect(t, !keys["path"], "the texture keeps the display key, not the old path")
 
 		inputs := level_material_port_names(model.types[sampler].inputs[:])
 		defer delete(inputs)
@@ -115,6 +118,32 @@ test_material_catalog_has_splat_and_terrain_inputs :: proc(t: ^testing.T) {
 	testing.expect(t, height >= 0, "the graph exposes terrain height")
 	testing.expect(t, slope >= 0, "the graph exposes terrain slope")
 	testing.expect(t, blend >= 0, "a mask blend exists")
+}
+
+@(test)
+test_material_unconnected_output_uses_pin_default :: proc(t: ^testing.T) {
+	model: NG.Node_Graph
+	level_material_graph_register_catalog(&model)
+	defer level_material_test_clear(&model)
+
+	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {0, 0})
+	rough := level_graph_port_id(&model, out, "Roughness", .Input)
+	port := NG.Node_Graph_Port_Of(&model, out, rough)
+	if port == nil {
+		testing.fail_now(t, "the output must have a Roughness input")
+	}
+	// A pin with no wire is the whole-material constant the node shows.
+	port.default_value = NG.Graph_Value(f32(0.5))
+
+	b: shader_graph.Builder
+	shader_graph.builder_init(&b)
+	defer shader_graph.builder_destroy(&b)
+	mat, ok := level_material_graph_to_ir(&model, &b)
+	if !ok || mat == nil || mat.surface.roughness == nil {
+		testing.fail_now(t, "the graph should lower to a material")
+	}
+	testing.expect_value(t, mat.surface.roughness.op, shader_graph.Op.F32)
+	testing.expect_value(t, mat.surface.roughness.f[0], f32(0.5))
 }
 
 @(private)

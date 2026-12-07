@@ -944,7 +944,7 @@ level_graph_generate :: proc() -> bool {
 		return false
 	}
 
-	cells, cell_size, height_scale, fields_ok := level_terrain_read_fields()
+	cells, cell_size, height_scale, _, fields_ok := level_terrain_read_fields()
 	if !fields_ok do return false
 	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return false

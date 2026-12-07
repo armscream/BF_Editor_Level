@@ -22,6 +22,27 @@ LEVEL_DOC :: struct {
 @(private)
 LEVEL_DOC_VALUE: LEVEL_DOC
 
+// LEVEL_AUTHORING_REVISION is the service-visible authoring revision. It moves
+// on document identity changes and on the authoring mutations consumers sample.
+@(private)
+LEVEL_AUTHORING_REVISION: u64
+
+// LEVEL_NEXT_OBJECT_ID is the persisted counter behind Level_Object_ID. It
+// survives a .blevel round-trip so recreated objects do not reuse an id.
+@(private)
+LEVEL_NEXT_OBJECT_ID: u64
+
+@(private)
+level_touch_authoring :: proc() {
+	LEVEL_AUTHORING_REVISION += 1
+}
+
+@(private)
+level_id_next :: proc() -> Core.Level_Object_ID {
+	LEVEL_NEXT_OBJECT_ID += 1
+	return Core.Level_Object_ID(LEVEL_NEXT_OBJECT_ID)
+}
+
 // level_string_own replaces an owned string, cloning a non-empty value.
 @(private)
 level_string_own :: proc(target: ^string, value: string, allocator := context.allocator) {
@@ -47,6 +68,7 @@ level_doc_refresh :: proc() -> bool {
 	LEVEL_DOC_VALUE.open = open
 	level_string_own(&LEVEL_DOC_VALUE.path, path, EXT.allocator)
 	LEVEL_DOC_VALUE.version += 1
+	level_touch_authoring()
 	return true
 }
 
@@ -71,6 +93,7 @@ level_doc_reset_layers :: proc() {
 	// so only free the layer (never remove an index from the new document).
 	level_terrain_free(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
+	LEVEL_NEXT_OBJECT_ID = 0
 }
 
 @(private)
@@ -121,6 +144,14 @@ LEVEL_TERRAIN_METHODS := [LEVEL_TERRAIN_METHOD_COUNT]LEVEL_TERRAIN_METHOD_DESC {
 	},
 }
 
+// LEVEL_TERRAIN_HEIGHT_CURVE selects how a heightmap sample is filtered and
+// mapped into the 0..1 height range before `height_scale` is applied.
+LEVEL_TERRAIN_HEIGHT_CURVE :: enum u8 {
+	Linear, // bilinear texels, linear value
+	Smooth, // bilinear texels, smoothstep value (softer plains)
+	Cubic,  // bicubic (Catmull-Rom) texels, linear value
+}
+
 // LEVEL_TERRAIN is a square heightfield over [origin, origin + cells*cell_size]
 // on XZ. `heights` holds (cells+1)^2 row-major samples of absolute world Y. A
 // zero grid means no terrain.
@@ -137,12 +168,18 @@ LEVEL_TERRAIN :: struct {
 	source:       string,
 	// material is the .bmat override, owned; empty means the prototype look.
 	material:     string,
+	// material_graph is the assigned terrain material-graph asset (the .bgraph the
+	// material panel saves). Owned; empty means no graph is bound and the
+	// prototype surface is used. A future drag-and-drop slot reassigns it.
+	material_graph: string,
 	base_color:   [4]f32,
 	// method, auto_lod and lod_distance are the mesh-build settings; the default
 	// method is a regular grid.
 	method:       LEVEL_TERRAIN_METHOD,
 	auto_lod:     bool,
 	lod_distance: f32,
+	// height_curve is how a heightmap sample maps to the 0..1 height range.
+	height_curve: LEVEL_TERRAIN_HEIGHT_CURVE,
 	// revision bumps on any surface or look change so the viewport mesh and
 	// wireframe rebuild only when the heightfield actually moved.
 	revision:     u64,
@@ -188,7 +225,9 @@ level_terrain_reserve :: proc(
 	terrain.method = .Default
 	terrain.auto_lod = true
 	terrain.lod_distance = 128
+	terrain.height_curve = .Linear
 	terrain.revision += 1
+	level_touch_authoring()
 
 	// A fresh terrain starts with layer 0 covering everything.
 	splat_res := cells
@@ -278,6 +317,7 @@ level_terrain_translate_to :: proc(terrain: ^LEVEL_TERRAIN, position: [3]f32) {
 	}
 	terrain.origin = position
 	terrain.revision += 1
+	level_touch_authoring()
 }
 
 // level_terrain_entity_release removes the backing MapDB node, if any. It runs
@@ -301,6 +341,7 @@ level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocat
 	if terrain.heights != nil do delete(terrain.heights, allocator)
 	if len(terrain.source) > 0 do delete(terrain.source, allocator)
 	if len(terrain.material) > 0 do delete(terrain.material, allocator)
+	if len(terrain.material_graph) > 0 do delete(terrain.material_graph, allocator)
 	level_splat_clear(&terrain.splat, allocator)
 	terrain^ = {}
 }
@@ -311,6 +352,7 @@ level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocat
 level_terrain_clear :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocator) {
 	level_terrain_entity_release(terrain)
 	level_terrain_free(terrain, allocator)
+	level_touch_authoring()
 }
 
 // level_terrain_set_source records the heightmap or graph the grid came from.
@@ -321,6 +363,19 @@ level_terrain_set_source :: proc(
 	allocator := context.allocator,
 ) {
 	level_string_own(&terrain.source, path, allocator)
+	level_touch_authoring()
+}
+
+// level_terrain_set_material_graph binds the terrain to a material-graph asset.
+// Saving that graph then re-applies it automatically; an empty path unbinds it.
+@(private)
+level_terrain_set_material_graph :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	path: string,
+	allocator := context.allocator,
+) {
+	level_string_own(&terrain.material_graph, path, allocator)
+	level_touch_authoring()
 }
 
 // level_terrain_set_material records a .bmat override; its base colour becomes
@@ -336,6 +391,7 @@ level_terrain_set_material :: proc(
 	terrain.base_color = LEVEL_TERRAIN_PROTOTYPE_BASE
 	if len(path) > 0 do terrain.base_color = base_color
 	terrain.revision += 1
+	level_touch_authoring()
 }
 
 @(private)
@@ -348,6 +404,17 @@ level_terrain_set_method :: proc(
 	terrain.method = method
 	terrain.auto_lod = auto_lod
 	terrain.lod_distance = max(lod_distance, 0)
+	level_touch_authoring()
+}
+
+@(private)
+level_terrain_set_height_curve :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	curve: LEVEL_TERRAIN_HEIGHT_CURVE,
+) {
+	terrain.height_curve = curve
+	terrain.revision += 1
+	level_touch_authoring()
 }
 
 @(private)
@@ -365,6 +432,7 @@ level_terrain_set :: proc(terrain: ^LEVEL_TERRAIN, x, z: u32, height: f32) -> bo
 	stride := terrain.cells + 1
 	terrain.heights[int(z) * int(stride) + int(x)] = height
 	terrain.revision += 1
+	level_touch_authoring()
 	return true
 }
 
@@ -408,6 +476,7 @@ level_terrain_fill :: proc(
 	terrain: ^LEVEL_TERRAIN,
 	pixels: []u8,
 	width, height_px, channels, depth: int,
+	curve: LEVEL_TERRAIN_HEIGHT_CURVE = .Linear,
 ) -> bool {
 	if terrain.cells == 0 || terrain.heights == nil do return false
 	if width <= 0 || height_px <= 0 || channels < 1 do return false
@@ -418,15 +487,118 @@ level_terrain_fill :: proc(
 	sides := int(terrain.cells)
 	for z in 0 ..= sides {
 		vz := f32(z) / f32(sides)
-		pz := clamp(int(vz * f32(height_px - 1) + 0.5), 0, height_px - 1)
 		for x in 0 ..= sides {
 			vx := f32(x) / f32(sides)
-			px := clamp(int(vx * f32(width - 1) + 0.5), 0, width - 1)
-			value := level_image_value(pixels, (pz * width + px) * pixel_stride, bytes_per)
-			level_terrain_set(terrain, u32(x), u32(z), terrain.origin.y + value * terrain.height_scale)
+			value := level_image_sample(
+				pixels, width, height_px, pixel_stride, bytes_per, vx, vz, curve,
+			)
+			value = level_height_curve_value(curve, value)
+			level_terrain_set(
+				terrain, u32(x), u32(z), terrain.origin.y + value * terrain.height_scale,
+			)
 		}
 	}
 	return true
+}
+
+// level_height_curve_value remaps a normalized heightmap sample. Linear and
+// Cubic keep the value; Smooth biases it toward the middle (softer plains) with
+// a smoothstep.
+@(private)
+level_height_curve_value :: proc(
+	curve: LEVEL_TERRAIN_HEIGHT_CURVE,
+	value: f32,
+) -> f32 {
+	v := clamp(value, 0, 1)
+	#partial switch curve {
+	case .Smooth:
+		return v * v * (3 - 2 * v)
+	}
+	return v
+}
+
+@(private)
+level_image_sample :: proc(
+	pixels: []u8,
+	width, height: int,
+	pixel_stride, bytes_per: int,
+	vx, vz: f32,
+	curve: LEVEL_TERRAIN_HEIGHT_CURVE,
+) -> f32 {
+	fx := clamp(vx, 0, 1) * f32(width - 1)
+	fz := clamp(vz, 0, 1) * f32(height - 1)
+	if curve == .Cubic {
+		return level_image_sample_cubic(
+			pixels, width, height, pixel_stride, bytes_per, fx, fz,
+		)
+	}
+	return level_image_sample_bilinear(
+		pixels, width, height, pixel_stride, bytes_per, fx, fz,
+	)
+}
+
+@(private)
+level_image_sample_bilinear :: proc(
+	pixels: []u8,
+	width, height: int,
+	pixel_stride, bytes_per: int,
+	fx, fz: f32,
+) -> f32 {
+	x0 := clamp(int(math.floor(fx)), 0, width - 1)
+	z0 := clamp(int(math.floor(fz)), 0, height - 1)
+	x1 := min(x0 + 1, width - 1)
+	z1 := min(z0 + 1, height - 1)
+	tx := clamp(fx - f32(x0), 0, 1)
+	tz := clamp(fz - f32(z0), 0, 1)
+
+	v00 := level_image_value(pixels, (z0 * width + x0) * pixel_stride, bytes_per)
+	v10 := level_image_value(pixels, (z0 * width + x1) * pixel_stride, bytes_per)
+	v01 := level_image_value(pixels, (z1 * width + x0) * pixel_stride, bytes_per)
+	v11 := level_image_value(pixels, (z1 * width + x1) * pixel_stride, bytes_per)
+
+	a := v00 + (v10 - v00) * tx
+	b := v01 + (v11 - v01) * tx
+	return a + (b - a) * tz
+}
+
+// level_cubic_weight returns the four Catmull-Rom weights for a fraction in
+// [0,1), with samples at -1, 0, 1, 2 around the base tap.
+@(private)
+level_cubic_weight :: proc(t: f32) -> [4]f32 {
+	t2 := t * t
+	t3 := t2 * t
+	return [4]f32{
+		-0.5 * t3 + t2 - 0.5 * t,
+		1.5 * t3 - 2.5 * t2 + 1.0,
+		-1.5 * t3 + 2.0 * t2 + 0.5 * t,
+		0.5 * t3 - 0.5 * t2,
+	}
+}
+
+@(private)
+level_image_sample_cubic :: proc(
+	pixels: []u8,
+	width, height: int,
+	pixel_stride, bytes_per: int,
+	fx, fz: f32,
+) -> f32 {
+	x0 := int(math.floor(fx))
+	z0 := int(math.floor(fz))
+	wx := level_cubic_weight(fx - f32(x0))
+	wz := level_cubic_weight(fz - f32(z0))
+
+	sum: f32
+	for j in 0 ..< 4 {
+		zj := clamp(z0 + j - 1, 0, height - 1)
+		row: f32
+		for i in 0 ..< 4 {
+			xi := clamp(x0 + i - 1, 0, width - 1)
+			v := level_image_value(pixels, (zj * width + xi) * pixel_stride, bytes_per)
+			row += v * wx[i]
+		}
+		sum += row * wz[j]
+	}
+	return clamp(sum, 0, 1)
 }
 
 // level_image_value reads the first channel of one sample as 0..1. 16-bit samples
@@ -521,6 +693,7 @@ level_terrain_sculpt :: proc(
 		}
 	}
 	if changed > 0 do terrain.revision += 1
+	if changed > 0 do level_touch_authoring()
 	return changed
 }
 
@@ -618,6 +791,7 @@ LEVEL_BRUSH_KIND :: enum u8 {
 // stair step count. Convex brushes own `planes` and an optional material key.
 @(private)
 LEVEL_BRUSH :: struct {
+	id:       Core.Level_Object_ID,
 	kind:     LEVEL_BRUSH_KIND,
 	position: [3]f32,
 	rotation: quaternion128,
@@ -657,12 +831,14 @@ level_brush_add_primitive :: proc(
 ) -> int {
 	level_surface_init(surface, allocator)
 	append(&surface.brushes, LEVEL_BRUSH {
+		id = level_id_next(),
 		kind = kind,
 		position = position,
 		rotation = rotation,
 		size = size,
 		param = param,
 	})
+	level_touch_authoring()
 	return len(surface.brushes) - 1
 }
 
@@ -687,12 +863,14 @@ level_brush_add_convex :: proc(
 	if len(texture) > 0 do own_texture = strings.clone(texture, allocator)
 
 	append(&surface.brushes, LEVEL_BRUSH {
+		id = level_id_next(),
 		kind = .Convex,
 		position = position,
 		rotation = rotation,
 		texture = own_texture,
 		planes = own_planes,
 	})
+	level_touch_authoring()
 	return len(surface.brushes) - 1
 }
 
@@ -705,6 +883,7 @@ level_brush_remove :: proc(
 	if index < 0 || index >= len(surface.brushes) do return false
 	level_brush_free(&surface.brushes[index], allocator)
 	ordered_remove(&surface.brushes, index)
+	level_touch_authoring()
 	return true
 }
 
@@ -713,6 +892,7 @@ level_surface_clear :: proc(surface: ^LEVEL_SURFACE, allocator := context.alloca
 	for &brush in surface.brushes do level_brush_free(&brush, allocator)
 	if surface.brushes != nil do delete(surface.brushes)
 	surface.brushes = nil
+	level_touch_authoring()
 }
 
 // LEVEL_BRUSH_TYPE is one entry of the geometry type menu. The Geometry section

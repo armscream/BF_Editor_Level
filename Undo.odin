@@ -1,0 +1,280 @@
+// Level authoring undo. Commands are owned here and published to BF_Editor's
+// single undo stack through the extension point's external-command bridge.
+package BF_Editor_Level
+
+import "base:runtime"
+import "core:strings"
+import Core "../../Core"
+
+LEVEL_UNDO_TERRAIN_MAX_SAMPLES :: 1 << 18
+LEVEL_UNDO_SPLAT_MAX_BYTES :: 1 << 20
+
+@(private)
+LEVEL_UNDO_TERRAIN :: struct {
+	before: []f32,
+	after:  []f32,
+}
+
+@(private)
+LEVEL_UNDO_SPLAT :: struct {
+	before: []u8,
+	after:  []u8,
+}
+
+@(private)
+LEVEL_UNDO_BRUSH_ADD :: struct {
+	index: int,
+	brush: LEVEL_BRUSH,
+}
+
+@(private)
+LEVEL_UNDO_COMMAND :: union {
+	LEVEL_UNDO_TERRAIN,
+	LEVEL_UNDO_SPLAT,
+	LEVEL_UNDO_BRUSH_ADD,
+}
+
+@(private)
+level_undo_copy_f32 :: proc(src: []f32, allocator := context.allocator) -> []f32 {
+	if len(src) == 0 do return nil
+	out := make([]f32, len(src), allocator)
+	copy(out, src)
+	return out
+}
+
+@(private)
+level_undo_copy_u8 :: proc(src: []u8, allocator := context.allocator) -> []u8 {
+	if len(src) == 0 do return nil
+	out := make([]u8, len(src), allocator)
+	copy(out, src)
+	return out
+}
+
+@(private)
+level_brush_clone :: proc(src: ^LEVEL_BRUSH, allocator := context.allocator) -> LEVEL_BRUSH {
+	out := src^
+	if len(src.texture) > 0 do out.texture = strings.clone(src.texture, allocator)
+	if len(src.planes) > 0 {
+		out.planes = make([]LEVEL_PLANE, len(src.planes), allocator)
+		copy(out.planes, src.planes)
+	}
+	return out
+}
+
+@(private)
+level_brush_insert_copy :: proc(
+	surface: ^LEVEL_SURFACE,
+	index: int,
+	src: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> bool {
+	if index < 0 || index > len(surface.brushes) do return false
+	level_surface_init(surface, allocator)
+	append(&surface.brushes, LEVEL_BRUSH{})
+	for i := len(surface.brushes) - 1; i > index; i -= 1 {
+		surface.brushes[i] = surface.brushes[i - 1]
+	}
+	surface.brushes[index] = level_brush_clone(src, allocator)
+	return true
+}
+
+@(private)
+level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
+	if command == nil do return
+	switch &c in command^ {
+	case LEVEL_UNDO_TERRAIN:
+		if c.before != nil do delete(c.before, EXT.allocator)
+		if c.after != nil do delete(c.after, EXT.allocator)
+	case LEVEL_UNDO_SPLAT:
+		if c.before != nil do delete(c.before, EXT.allocator)
+		if c.after != nil do delete(c.after, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_ADD:
+		level_brush_free(&c.brush, EXT.allocator)
+	}
+	free(command, EXT.allocator)
+}
+
+@(private)
+level_undo_push :: proc(command: ^LEVEL_UNDO_COMMAND, label: string) -> bool {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 11 || ep.push_external_command == nil {
+		level_undo_command_free(command)
+		return false
+	}
+	desc := Core.Editor_External_Command {
+		owner  = rawptr(&EXT),
+		user   = rawptr(command),
+		label  = Core.Editor_String{data = raw_data(label), len = u32(len(label))},
+		apply  = level_undo_apply,
+		revert = level_undo_revert,
+		drop   = level_undo_drop,
+	}
+	if !ep.push_external_command(ep.instance, &desc) {
+		level_undo_command_free(command)
+		return false
+	}
+	return true
+}
+
+@(private)
+level_undo_push_terrain :: proc(before, after: []f32) -> bool {
+	if len(before) == 0 || len(before) != len(after) {
+		if before != nil do delete(before, EXT.allocator)
+		if after != nil do delete(after, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_TERRAIN{before = before, after = after}
+	return level_undo_push(command, "Sculpt terrain")
+}
+
+@(private)
+level_undo_push_splat :: proc(before, after: []u8) -> bool {
+	if len(before) == 0 || len(before) != len(after) {
+		if before != nil do delete(before, EXT.allocator)
+		if after != nil do delete(after, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SPLAT{before = before, after = after}
+	return level_undo_push(command, "Paint splat")
+}
+
+@(private)
+level_undo_push_brush_add :: proc(index: int) -> bool {
+	surface := &LEVEL_DOC_VALUE.surface
+	if index < 0 || index >= len(surface.brushes) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_BRUSH_ADD {
+		index = index,
+		brush = level_brush_clone(&surface.brushes[index], EXT.allocator),
+	}
+	return level_undo_push(command, "Add brush")
+}
+
+@(private)
+level_undo_apply :: proc "c" (user: rawptr) -> bool {
+	context = runtime.default_context()
+	command := cast(^LEVEL_UNDO_COMMAND)user
+	if command == nil do return false
+
+	switch &c in command^ {
+	case LEVEL_UNDO_TERRAIN:
+		terrain := &LEVEL_DOC_VALUE.terrain
+		if terrain.heights == nil || len(terrain.heights) != len(c.after) do return false
+		copy(terrain.heights, c.after)
+		terrain.revision += 1
+		level_touch_authoring()
+		return true
+	case LEVEL_UNDO_SPLAT:
+		splat := &LEVEL_DOC_VALUE.terrain.splat
+		if splat.texels == nil || len(splat.texels) != len(c.after) do return false
+		copy(splat.texels, c.after)
+		level_touch_authoring()
+		return true
+	case LEVEL_UNDO_BRUSH_ADD:
+		return level_brush_insert_copy(&LEVEL_DOC_VALUE.surface, c.index, &c.brush, EXT.allocator)
+	}
+	return false
+}
+
+@(private)
+level_undo_revert :: proc "c" (user: rawptr) -> bool {
+	context = runtime.default_context()
+	command := cast(^LEVEL_UNDO_COMMAND)user
+	if command == nil do return false
+
+	switch &c in command^ {
+	case LEVEL_UNDO_TERRAIN:
+		terrain := &LEVEL_DOC_VALUE.terrain
+		if terrain.heights == nil || len(terrain.heights) != len(c.before) do return false
+		copy(terrain.heights, c.before)
+		terrain.revision += 1
+		level_touch_authoring()
+		return true
+	case LEVEL_UNDO_SPLAT:
+		splat := &LEVEL_DOC_VALUE.terrain.splat
+		if splat.texels == nil || len(splat.texels) != len(c.before) do return false
+		copy(splat.texels, c.before)
+		level_touch_authoring()
+		return true
+	case LEVEL_UNDO_BRUSH_ADD:
+		surface := &LEVEL_DOC_VALUE.surface
+		if c.index < 0 || c.index >= len(surface.brushes) do return false
+		level_brush_free(&surface.brushes[c.index], EXT.allocator)
+		ordered_remove(&surface.brushes, c.index)
+		level_touch_authoring()
+		return true
+	}
+	return false
+}
+
+@(private)
+level_undo_drop :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	level_undo_command_free(cast(^LEVEL_UNDO_COMMAND)user)
+}
+
+@(private)
+level_undo_drop_all :: proc() {
+	ep := EXT.ep
+	if ep != nil && ep.drop_external_commands != nil {
+		ep.drop_external_commands(ep.instance, rawptr(&EXT))
+	}
+}
+
+@(private)
+level_undo_begin_terrain_stroke :: proc() {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if LEVEL.sculpt_undo_before != nil || terrain.heights == nil do return
+	if len(terrain.heights) > LEVEL_UNDO_TERRAIN_MAX_SAMPLES {
+		level_log("authoring: terrain too large for undo; stroke not recorded\n")
+		return
+	}
+	LEVEL.sculpt_undo_before = level_undo_copy_f32(terrain.heights, EXT.allocator)
+}
+
+@(private)
+level_undo_end_terrain_stroke :: proc() {
+	if LEVEL.sculpt_undo_before == nil do return
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.heights != nil && len(terrain.heights) == len(LEVEL.sculpt_undo_before) {
+		after := level_undo_copy_f32(terrain.heights, EXT.allocator)
+		if after != nil {
+			// The push consumes both slices, including on failure.
+			_ = level_undo_push_terrain(LEVEL.sculpt_undo_before, after)
+			LEVEL.sculpt_undo_before = nil
+			return
+		}
+	}
+	delete(LEVEL.sculpt_undo_before, EXT.allocator)
+	LEVEL.sculpt_undo_before = nil
+}
+
+@(private)
+level_undo_begin_splat_stroke :: proc() {
+	splat := &LEVEL_DOC_VALUE.terrain.splat
+	if LEVEL.splat_undo_before != nil || splat.texels == nil do return
+	if len(splat.texels) > LEVEL_UNDO_SPLAT_MAX_BYTES {
+		level_log("authoring: splat too large for undo; stroke not recorded\n")
+		return
+	}
+	LEVEL.splat_undo_before = level_undo_copy_u8(splat.texels, EXT.allocator)
+}
+
+@(private)
+level_undo_end_splat_stroke :: proc() {
+	if LEVEL.splat_undo_before == nil do return
+	splat := &LEVEL_DOC_VALUE.terrain.splat
+	if splat.texels != nil && len(splat.texels) == len(LEVEL.splat_undo_before) {
+		after := level_undo_copy_u8(splat.texels, EXT.allocator)
+		if after != nil {
+			// The push consumes both slices, including on failure.
+			_ = level_undo_push_splat(LEVEL.splat_undo_before, after)
+			LEVEL.splat_undo_before = nil
+			return
+		}
+	}
+	delete(LEVEL.splat_undo_before, EXT.allocator)
+	LEVEL.splat_undo_before = nil
+}

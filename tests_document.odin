@@ -93,6 +93,16 @@ test_terrain_lod_step_follows_distance :: proc(t: ^testing.T) {
 	testing.expect_value(t, level_terrain_tile_step(2, &terrain, 1000, 0, {0, 0, 0}), 2)
 }
 
+// The heightmap curve remaps the normalized sample before height_scale.
+@(test)
+test_terrain_height_curve :: proc(t: ^testing.T) {
+	testing.expect(t, abs(level_height_curve_value(.Linear, 0.25) - 0.25) < 1e-6)
+	testing.expect(t, abs(level_height_curve_value(.Cubic, 0.25) - 0.25) < 1e-6)
+	// smoothstep(0.25) = 0.25^2 * (3 - 2*0.25) = 0.15625
+	testing.expect(t, abs(level_height_curve_value(.Smooth, 0.25) - 0.15625) < 1e-4)
+	testing.expect_value(t, level_height_curve_value(.Linear, 2), f32(1))
+}
+
 @(test)
 test_terrain_heightmap_resample :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN

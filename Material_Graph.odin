@@ -12,17 +12,26 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import Core "../../Core"
 import CGUI "../../Modules/BF_UI/facade"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import shader_graph "../../Shared/Shader_Graph"
 
 LEVEL_MATERIAL_GRAPH_TOOL_KEY :: "level_terrain_material_graph"
 LEVEL_DIALOG_MATERIAL_GRAPH :: u64(0x4C45_5645_4C05)
+LEVEL_DIALOG_MATERIAL_TEXTURE :: u64(0x4C45_5645_4C06)
 
 LEVEL_MATERIAL_GRAPH_KIND :: "Terrain Material"
 LEVEL_MATERIAL_GRAPH_OUTPUT :: "Terrain Material Output"
 LEVEL_MATERIAL_PBR_OUTPUT :: "PBR Material Output"
 LEVEL_MATERIAL_GRAPH_FILE :: "terrain_material.bgraph"
+
+// The sampler stores the texture in an asset-root-relative source string. The
+// node body always shows it, with this placeholder when no texture is bound, so
+// double-clicking the sampler (and the row) has something to act on.
+LEVEL_MATERIAL_TEXTURE_KEY :: "Texture"
+LEVEL_MATERIAL_TEXTURE_NONE :: "(none)"
 
 // Graph-level sampler packing: atlas shares one texture across all samplers;
 // virtual is graph-wide while an atlas exists, otherwise per-sampler.
@@ -49,6 +58,8 @@ LEVEL_MATERIAL_UI :: struct {
 	built:         bool,
 	fitted:        bool,
 	path:          string,
+	// texture_node is the sampler a pending texture dialog was opened for.
+	texture_node:  NG.Graph_Node_ID,
 }
 
 @(private)
@@ -57,6 +68,12 @@ LEVEL_MATERIAL := LEVEL_MATERIAL_UI{}
 @(private)
 LEVEL_MATERIAL_FILTERS := [?]Core.File_Dialog_Filter {
 	{name = cstring("Terrain material graphs"), pattern = cstring("bgraph")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+LEVEL_MATERIAL_TEXTURE_FILTERS := [?]Core.File_Dialog_Filter {
+	{name = cstring("Cooked textures"), pattern = cstring("btex")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
@@ -99,6 +116,7 @@ level_material_graph_build :: proc "c" (
 	level_graph_toolbar_button(gui, toolbar, "New", level_material_new_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Open...", level_material_open_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Save", level_material_save_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Apply to Terrain", level_material_apply_pressed)
 	LEVEL_MATERIAL.status = level_graph_status_label(
 		gui, toolbar, "level.mat.status", "Editor-time material only.", 11,
 	)
@@ -143,7 +161,69 @@ level_material_node_double_click :: proc(
 	graph: CGUI.Widget_ID,
 	node: NG.Graph_Node_ID,
 ) {
+	context = runtime.default_context()
+	// Double-clicking a sampler picks its texture; every other node keeps the
+	// inspector refresh a double click has always done.
+	if model := NG.node_graph_model(g, graph); model != nil {
+		if sampler := NG.Node_Graph_Node_Of(model, node); sampler != nil &&
+		   sampler.type_name == "Texture Sampler" {
+			LEVEL_MATERIAL.texture_node = node
+			level_dialog_request(
+				LEVEL_DIALOG_MATERIAL_TEXTURE, LEVEL_MATERIAL_TEXTURE_FILTERS[:],
+				level_material_texture_location(), "terrain material texture: ",
+			)
+			return
+		}
+	}
 	level_graph_double_click(g, LEVEL_MATERIAL.inspector)
+}
+
+// level_material_texture_location opens the picker in the live asset root's
+// textures directory, the tree the sampler sources resolve against.
+@(private)
+level_material_texture_location :: proc() -> cstring {
+	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
+		if dir, err := filepath.join({ps.asset_root_absolute, "textures"}, context.temp_allocator);
+		   err == nil && os.is_directory(dir) {
+			return strings.clone_to_cstring(dir, context.temp_allocator)
+		}
+		return strings.clone_to_cstring(ps.asset_root_absolute, context.temp_allocator)
+	}
+	return level_dialog_location("assets")
+}
+
+// level_material_texture_source turns the absolute path a dialog returns into
+// the asset-root-relative source the renderer's texture lookup expects.
+@(private)
+level_material_texture_source :: proc(path: string) -> string {
+	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
+		if rel, err := filepath.rel(ps.asset_root_absolute, path, EXT.allocator);
+		   err == nil && !strings.has_prefix(rel, "..") {
+			return rel
+		}
+	}
+	return strings.clone(path, EXT.allocator)
+}
+
+@(private)
+level_material_texture_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	if path_len == 0 do return
+	gui := LEVEL_MATERIAL.gui
+	if gui == nil || LEVEL_MATERIAL.graph.index == 0 do return
+	model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph)
+	if model == nil do return
+	sampler := NG.Node_Graph_Node_Of(model, LEVEL_MATERIAL.texture_node)
+	if sampler == nil || sampler.type_name != "Texture Sampler" do return
+
+	source := level_material_texture_source(string(path[:path_len]))
+	defer delete(source, EXT.allocator)
+	NG.node_graph_set_config_value(
+		gui, LEVEL_MATERIAL.graph, sampler.id, LEVEL_MATERIAL_TEXTURE_KEY,
+		NG.Graph_Value(source),
+	)
+	_ = NG.node_graph_inspector_refresh(gui, LEVEL_MATERIAL.inspector)
+	level_material_graph_set_status(fmt.tprintf("Texture: %s.", filepath.base(source)))
 }
 
 @(private)
@@ -225,7 +305,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		},
 		[]NG.Graph_Port_Desc{lg_output("RGBA", LEVEL_MATERIAL_VEC4)},
 		[]NG.Graph_Config_Entry{
-			{key = "path", value = NG.Graph_Value("")},
+			{key = LEVEL_MATERIAL_TEXTURE_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_TEXTURE_NONE)},
 			// Atlas is a graph action; only the per-sampler virtual switch lives here.
 			{key = "virtual", value = NG.Graph_Value(false)},
 		},
@@ -241,9 +321,10 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			lg_output("A", LEVEL_MATERIAL_FLOAT),
 		},
 	))
-	// Splat Map is the editor-time terrain splat sampler: its RGBA channels are
-	// the layer masks the level tools author, never evaluated at runtime.
-	NG.Graph_Register_Type(model, lg_type("Splat Map", "Texture", "Editor-only: RGBA layer masks from the terrain splat map",
+	// Splat Map is editor-time placement data: the RGBA channels choose which
+	// material/object goes where. It is never sampled by the rendered surface,
+	// so the material lowering treats it as a neutral value.
+	NG.Graph_Register_Type(model, lg_type("Splat Map", "Texture", "Editor-only placement masks; not sampled by the surface",
 		[]NG.Graph_Port_Desc{
 			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
 			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
@@ -483,7 +564,100 @@ level_material_open_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 @(private)
 level_material_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
-	if level_material_graph_save() do level_log("terrain material: graph saved\n")
+	if !level_material_graph_save() do return
+	level_log("terrain material: graph saved\n")
+	// Re-apply automatically when this graph is the terrain's active material.
+	if level_material_graph_is_active() {
+		_ = level_material_apply_to_terrain()
+	}
+}
+
+// level_material_same_path compares two asset paths, tolerating separator and
+// case differences on Windows.
+@(private)
+level_material_same_path :: proc(a, b: string) -> bool {
+	if len(a) == 0 || len(b) == 0 do return false
+	ca, a_err := filepath.clean(a, context.temp_allocator)
+	cb, b_err := filepath.clean(b, context.temp_allocator)
+	if a_err != nil do ca = a
+	if b_err != nil do cb = b
+	return strings.equal_fold(ca, cb)
+}
+
+@(private)
+level_material_graph_is_active :: proc() -> bool {
+	return level_material_same_path(LEVEL_MATERIAL.path, LEVEL_DOC_VALUE.terrain.material_graph)
+}
+
+// level_material_apply_to_terrain lowers the authored graph to IR, emits a
+// terrain surface fragment and hands it to the renderer, which compiles it into
+// the Terrain bucket pipeline. A real texture sampler needs descriptor binding
+// that is not wired yet, so it keeps the prototype surface and says so. Splat
+// maps are editor-time placement data, never part of this render path.
+@(private)
+level_material_apply_to_terrain :: proc() -> bool {
+	model := NG.node_graph_model(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph)
+	if model == nil do return false
+
+	b: shader_graph.Builder
+	shader_graph.builder_init(&b)
+	defer shader_graph.builder_destroy(&b)
+
+	mat, ok := level_material_graph_to_ir(model, &b)
+	if mat == nil || !ok {
+		level_material_graph_set_status("Apply: the graph has an unsupported node.")
+		level_log("terrain material: apply failed (unsupported node)\n", reveal = true)
+		return false
+	}
+	renderer := EXT.renderer
+	if renderer == nil || renderer.set_terrain_shader_source == nil {
+		level_material_graph_set_status("Apply: the renderer does not expose generated shaders.")
+		return false
+	}
+	if len(mat.samplers) > 0 && renderer.texture_bindless_index == nil {
+		level_material_graph_set_status("Apply: the renderer cannot resolve textures.")
+		return false
+	}
+	// Resolve every texture to its packed bindless index before emitting, so the
+	// generated fragment samples the renderer's arrays and the pipeline has a
+	// complete descriptor set to bind. A non-resident asset is queued by the
+	// renderer; the user presses Apply again once it streams.
+	for &sampler in mat.samplers {
+		index: u32
+		if !renderer.texture_bindless_index(raw_data(sampler.path), u32(len(sampler.path)), &index) {
+			level_material_graph_set_status(
+				"Apply: a texture is still loading; press Apply again once it streams.",
+			)
+			level_log("terrain material: texture not resident yet; retry Apply\n", reveal = true)
+			return false
+		}
+		sampler.bindless = index
+	}
+
+	source := shader_graph.emit_terrain_fragment(mat, EXT.allocator)
+	defer delete(source, EXT.allocator)
+	if !renderer.set_terrain_shader_source(raw_data(source), u32(len(source))) {
+		level_material_graph_set_status("Apply: the generated shader was rejected.")
+		return false
+	}
+	level_material_graph_set_status("Applied the graph to the terrain surface.")
+	level_log("terrain material: applied the graph to the terrain surface\n", reveal = true)
+	return true
+}
+
+// level_material_apply_pressed applies the graph and binds it as the terrain's
+// active material asset, so later saves of this graph re-apply automatically.
+@(private)
+level_material_apply_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	_ = g
+	_ = id
+	if !level_material_apply_to_terrain() do return
+	if len(LEVEL_MATERIAL.path) > 0 {
+		level_terrain_set_material_graph(
+			&LEVEL_DOC_VALUE.terrain, LEVEL_MATERIAL.path, EXT.allocator,
+		)
+	}
 }
 
 @(private)

@@ -68,6 +68,7 @@ level_splat_fill :: proc(splat: ^LEVEL_SPLAT, layer: u8) -> bool {
 			splat.texels[i + k] = k == int(layer) ? 255 : 0
 		}
 	}
+	level_touch_authoring()
 	return true
 }
 
@@ -163,6 +164,7 @@ level_splat_paint :: proc(
 			changed = true
 		}
 	}
+	if changed do level_touch_authoring()
 	return changed
 }
 

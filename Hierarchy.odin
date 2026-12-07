@@ -1,0 +1,446 @@
+// The Scene Hierarchy tab: a live tree of the loaded MapDB document. Rows are
+// rebuilt when the document's structural revision moves; a press selects that
+// entity in the editor (Inspector, outline and gizmo follow), and a viewport
+// pick mirrors back into the tree's selection.
+package BF_Editor_Level
+
+import "base:runtime"
+import "core:fmt"
+import "core:strings"
+import Core "../../Core"
+
+@(private)
+LEVEL_TREE_STYLE := Core.UI_Widget_Style {
+	has_anchors = true,
+	anchors     = {0, 0, 1, 1},
+}
+
+// The Scene Hierarchy toolbar and its two popup menus. The menus are ordinary
+// panels created after the tree, so they draw and hit-test above it; a press
+// outside their rect closes them.
+@(private)
+LEVEL_HIER_BUTTON_STYLE := Core.UI_Widget_Style {
+	has_anchors = true,
+	anchors     = {0, 0, 0, 0},
+	has_margin  = true,
+	margin      = {4, 1, 4, 1},
+	text        = {size = 11},
+}
+
+@(private)
+LEVEL_HIER_MENU_STYLE := Core.UI_Widget_Style {
+	has_anchors    = true,
+	anchors        = {0, 0, 0, 0},
+	has_box        = true,
+	bg             = {0.10, 0.11, 0.13, 0.98},
+	border         = {0.35, 0.37, 0.42, 1},
+	border_width   = 1,
+	content_margin = 0,
+	no_margin      = true,
+}
+
+@(private)
+LEVEL_HIER_MENU_ITEM_STYLE := Core.UI_Widget_Style {
+	has_anchors = true,
+	anchors     = {0, 0, 0, 0},
+	has_margin  = true,
+	margin      = {4, 1, 4, 1},
+	text        = {size = 11},
+}
+
+@(private)
+LEVEL_HIER_ADD_W :: f32(64)
+@(private)
+LEVEL_HIER_ADD_H :: f32(20)
+@(private)
+LEVEL_HIER_MENU_W :: f32(132)
+@(private)
+LEVEL_HIER_MENU_ROW :: f32(20)
+@(private)
+LEVEL_HIER_MENU_ROWS :: f32(2)
+@(private)
+LEVEL_HIER_MENU_PAD :: f32(2)
+
+// LEVEL_HIER_TREE_TOP leaves a row for the Add button above the tree.
+@(private)
+LEVEL_HIER_TREE_TOP :: LEVEL_PAD + LEVEL_HIER_ADD_H + 6
+
+@(private)
+LEVEL_TAB_STYLE := Core.UI_Widget_Style {
+	no_margin = true,
+	square    = true,
+}
+
+@(private)
+LEVEL_TAB_PAGE_STYLE := Core.UI_Widget_Style {
+	blank     = true,
+	no_margin = true,
+}
+
+// LEVEL_HIERARCHY_MAX_DEPTH bounds the recursive walk; malformed parent links
+// (which the mutation layer rejects) can never spin here.
+@(private)
+LEVEL_HIERARCHY_MAX_DEPTH :: 64
+
+@(private)
+level_build_hierarchy :: proc(parent: u64) -> u64 {
+	// The rows are rebuilt from the .PostUpdate system, where the context
+	// allocator is not the extension's; pin both arrays to EXT.allocator.
+	LEVEL.hierarchy_page = parent
+	LEVEL.hierarchy_names = make([dynamic]string, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_entities = make([dynamic]u32, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_tree = level_tree(
+		parent, "level.hierarchy.tree",
+		{LEVEL_PAD, LEVEL_HIER_TREE_TOP, -LEVEL_PAD, -LEVEL_PAD},
+		&LEVEL_TREE_STYLE,
+	)
+
+	// Created after the tree so they draw above it.
+	LEVEL.hierarchy_add = level_button(
+		parent, "level.hierarchy.add", "+ Add",
+		&LEVEL_HIER_BUTTON_STYLE, level_hierarchy_add_pressed,
+	)
+	level_set_offsets(LEVEL.hierarchy_add, {
+		LEVEL_PAD, LEVEL_PAD, LEVEL_PAD + LEVEL_HIER_ADD_W, LEVEL_PAD + LEVEL_HIER_ADD_H,
+	})
+
+	LEVEL.hierarchy_add_menu = level_panel(
+		parent, "level.hierarchy.addmenu", {0, 0, 0, 0}, &LEVEL_HIER_MENU_STYLE,
+	)
+	LEVEL.hierarchy_add_entity = level_button(
+		LEVEL.hierarchy_add_menu, "level.hierarchy.add.entity", "Entity",
+		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_add_entity_pressed,
+	)
+	LEVEL.hierarchy_add_mesh = level_button(
+		LEVEL.hierarchy_add_menu, "level.hierarchy.add.mesh", "Mesh",
+		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_add_mesh_pressed,
+	)
+	level_hierarchy_layout_menu(LEVEL.hierarchy_add_menu, LEVEL.hierarchy_add_entity, LEVEL.hierarchy_add_mesh)
+	level_set_visible(LEVEL.hierarchy_add_menu, false)
+
+	LEVEL.hierarchy_context = level_panel(
+		parent, "level.hierarchy.context", {0, 0, 0, 0}, &LEVEL_HIER_MENU_STYLE,
+	)
+	LEVEL.hierarchy_context_delete = level_button(
+		LEVEL.hierarchy_context, "level.hierarchy.context.delete", "Delete",
+		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_context_delete_pressed,
+	)
+	LEVEL.hierarchy_context_duplicate = level_button(
+		LEVEL.hierarchy_context, "level.hierarchy.context.duplicate", "Duplicate",
+		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_context_duplicate_pressed,
+	)
+	level_hierarchy_layout_menu(
+		LEVEL.hierarchy_context, LEVEL.hierarchy_context_delete, LEVEL.hierarchy_context_duplicate,
+	)
+	level_set_visible(LEVEL.hierarchy_context, false)
+
+	return LEVEL.hierarchy_tree
+}
+
+// level_hierarchy_layout_menu places two item buttons inside a menu panel.
+@(private)
+level_hierarchy_layout_menu :: proc(menu, first, second: u64) {
+	if menu == 0 do return
+	level_set_offsets(menu, {0, 0, LEVEL_HIER_MENU_W, LEVEL_HIER_MENU_PAD * 2 + LEVEL_HIER_MENU_ROW * LEVEL_HIER_MENU_ROWS})
+	if first != 0 do level_set_offsets(first, {
+		LEVEL_HIER_MENU_PAD, LEVEL_HIER_MENU_PAD,
+		LEVEL_HIER_MENU_W - LEVEL_HIER_MENU_PAD,
+		LEVEL_HIER_MENU_PAD + LEVEL_HIER_MENU_ROW,
+	})
+	if second != 0 do level_set_offsets(second, {
+		LEVEL_HIER_MENU_PAD, LEVEL_HIER_MENU_PAD + LEVEL_HIER_MENU_ROW,
+		LEVEL_HIER_MENU_W - LEVEL_HIER_MENU_PAD,
+		LEVEL_HIER_MENU_PAD + LEVEL_HIER_MENU_ROW * 2,
+	})
+}
+
+// level_hierarchy_step rebuilds the rows on structural document changes and
+// keeps the tree selection and the editor selection in sync. It runs even when
+// another tab covers the panel so a viewport pick is already reflected when the
+// user switches back.
+@(private)
+level_hierarchy_step :: proc() {
+	tree := LEVEL.hierarchy_tree
+	if tree == 0 do return
+
+	if revision := Core.engine_mapdb_revision(); revision != LEVEL.hierarchy_revision {
+		LEVEL.hierarchy_revision = revision
+		level_hierarchy_rebuild()
+	}
+
+	level_hierarchy_menus_step(tree)
+
+	// A press in the tree selects the entity. `selected` was written by this
+	// same poll, so a mirror write below cannot bounce back as a new press.
+	selected := level_tree_selected(tree)
+	if selected != LEVEL.hierarchy_selected {
+		LEVEL.hierarchy_selected = selected
+		if selected >= 0 && int(selected) < len(LEVEL.hierarchy_entities) {
+			ep := EXT.ep
+			if ep != nil && ep.select_entity != nil {
+				_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[int(selected)])
+			}
+		}
+	}
+
+	ep := EXT.ep
+	if ep == nil || ep.selected_entity == nil do return
+	entity: u32
+	if ep.selected_entity(ep.instance, &entity) {
+		if index := level_hierarchy_find(entity); index >= 0 && i32(index) != LEVEL.hierarchy_selected {
+			LEVEL.hierarchy_selected = i32(index)
+			level_tree_set_selected(tree, i32(index))
+		}
+	} else if LEVEL.hierarchy_selected >= 0 {
+		// The editor dropped its selection (a viewport click on empty space).
+		// Clear the highlight and let the next press on that row select again.
+		LEVEL.hierarchy_selected = -1
+		level_tree_set_selected(tree, -1)
+	}
+}
+
+// level_hierarchy_menus_step opens the Add dropdown and the right-click context
+// menu and closes them on an outside press. It runs at .PostUpdate so the
+// pointer edges dispatched at .PreUpdate are already settled.
+@(private)
+level_hierarchy_menus_step :: proc(tree: u64) {
+	// Only while the Scene Hierarchy tab owns the host; the menu rects would
+	// otherwise overlap the Level Tools tab.
+	if LEVEL.hierarchy_tabs != 0 && level_tab_active(LEVEL.hierarchy_tabs) != 1 do return
+
+	ptr := level_pointer()
+	if !ptr.known do return
+
+	if ptr.right_pressed {
+		if rect, ok := level_rect(tree); ok && level_point_in_rect(ptr.x, ptr.y, rect) {
+			if LEVEL.hierarchy_selected >= 0 &&
+			   int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_entities) {
+				LEVEL.hierarchy_context_entity = LEVEL.hierarchy_entities[int(LEVEL.hierarchy_selected)]
+				level_hierarchy_open_context(ptr.x, ptr.y)
+				level_set_visible(LEVEL.hierarchy_add_menu, false)
+			}
+		}
+	}
+
+	// CalcUI sets lmb_pressed for a right press too, so a right press that just
+	// opened the context menu must not immediately close it.
+	if ptr.pressed && !ptr.right_pressed {
+		level_hierarchy_close_if_outside(LEVEL.hierarchy_context, ptr.x, ptr.y)
+		// A press on the Add button itself is the dropdown's own toggle; closing
+		// here would make the following release re-open it.
+		over_add := false
+		if rect, ok := level_rect(LEVEL.hierarchy_add); ok {
+			over_add = level_point_in_rect(ptr.x, ptr.y, rect)
+		}
+		if !over_add {
+			level_hierarchy_close_if_outside(LEVEL.hierarchy_add_menu, ptr.x, ptr.y)
+		}
+	}
+}
+
+@(private)
+level_hierarchy_close_if_outside :: proc(menu: u64, x, y: f32) {
+	if menu == 0 || !level_widget_visible(menu) do return
+	if rect, ok := level_rect(menu); ok && level_point_in_rect(x, y, rect) do return
+	level_set_visible(menu, false)
+}
+
+@(private)
+level_hierarchy_open_context :: proc(x, y: f32) {
+	page, ok := level_rect(LEVEL.hierarchy_page)
+	if !ok || page[2] <= 1 do return
+	w := LEVEL_HIER_MENU_W
+	h := LEVEL_HIER_MENU_PAD * 2 + LEVEL_HIER_MENU_ROW * LEVEL_HIER_MENU_ROWS
+	lx := clamp(x - page[0], 0, max(page[2] - w, 0))
+	ly := clamp(y - page[1], 0, max(page[3] - h, 0))
+	level_set_offsets(LEVEL.hierarchy_context, {lx, ly, lx + w, ly + h})
+	level_set_visible(LEVEL.hierarchy_context, true)
+}
+
+@(private)
+level_point_in_rect :: proc(x, y: f32, r: [4]f32) -> bool {
+	return x >= r[0] && y >= r[1] && x <= r[0] + r[2] && y <= r[1] + r[3]
+}
+
+@(private = "file")
+level_hierarchy_add_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if level_widget_visible(LEVEL.hierarchy_add_menu) {
+		level_set_visible(LEVEL.hierarchy_add_menu, false)
+		return
+	}
+	level_set_visible(LEVEL.hierarchy_context, false)
+	level_set_offsets(LEVEL.hierarchy_add_menu, {
+		LEVEL_PAD, LEVEL_PAD + LEVEL_HIER_ADD_H + 2,
+		LEVEL_PAD + LEVEL_HIER_MENU_W,
+		LEVEL_PAD + LEVEL_HIER_ADD_H + 2 + LEVEL_HIER_MENU_PAD * 2 +
+			LEVEL_HIER_MENU_ROW * LEVEL_HIER_MENU_ROWS,
+	})
+	level_set_visible(LEVEL.hierarchy_add_menu, true)
+}
+
+@(private = "file")
+level_hierarchy_add_entity_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_set_visible(LEVEL.hierarchy_add_menu, false)
+	ep := EXT.ep
+	if ep == nil || ep.add_entity == nil do return
+	name := "Entity"
+	_ = ep.add_entity(
+		ep.instance,
+		Core.Editor_String{data = raw_data(name), len = u32(len(name))},
+		nil,
+	)
+}
+
+@(private = "file")
+level_hierarchy_add_mesh_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_set_visible(LEVEL.hierarchy_add_menu, false)
+	ep := EXT.ep
+	if ep == nil || ep.place_selected_model == nil do return
+	if ep.place_selected_model(ep.instance, nil) do return
+	if ep.log != nil {
+		msg := "Add > Mesh: select a cooked .bmodel in the Asset Browser first.\n"
+		ep.log(ep.instance, Core.Editor_String{data = raw_data(msg), len = u32(len(msg))})
+	}
+}
+
+@(private = "file")
+level_hierarchy_context_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_set_visible(LEVEL.hierarchy_context, false)
+	ep := EXT.ep
+	if ep == nil || ep.delete_entity == nil do return
+	_ = ep.delete_entity(ep.instance, LEVEL.hierarchy_context_entity)
+}
+
+@(private = "file")
+level_hierarchy_context_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_set_visible(LEVEL.hierarchy_context, false)
+	ep := EXT.ep
+	if ep == nil || ep.duplicate_entity == nil do return
+	_ = ep.duplicate_entity(ep.instance, LEVEL.hierarchy_context_entity)
+}
+
+@(private)
+level_hierarchy_rebuild :: proc() {
+	tree := LEVEL.hierarchy_tree
+	if tree == 0 do return
+
+	level_tree_clear(tree)
+	level_hierarchy_clear_names()
+	LEVEL.hierarchy_selected = -1
+
+	root_count := Core.engine_mapdb_roots(nil, 0)
+	if root_count == 0 do return
+
+	roots := make([]u32, int(root_count), EXT.allocator)
+	defer delete(roots, EXT.allocator)
+	count := Core.engine_mapdb_roots(raw_data(roots), u32(len(roots)))
+	if count < u32(len(roots)) do roots = roots[:count]
+	for root in roots {
+		level_hierarchy_add(root, -1, 0)
+	}
+}
+
+// level_hierarchy_add appends `entity` and its descendants in document order.
+// `tree_add_item` borrows the label, so the clone lives in hierarchy_names
+// until the next rebuild.
+@(private)
+level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
+	if depth > LEVEL_HIERARCHY_MAX_DEPTH do return
+
+	label := level_hierarchy_label(entity_index)
+	index := level_tree_add(LEVEL.hierarchy_tree, label, parent)
+	if index < 0 {
+		delete(label, EXT.allocator)
+		return
+	}
+	append(&LEVEL.hierarchy_names, label)
+	append(&LEVEL.hierarchy_entities, entity_index)
+
+	// Most nodes are leaves or have a handful of children; only a wide parent
+	// needs a heap buffer, so the walk stays allocation-free in the common case.
+	children: [64]u32
+	count := Core.engine_mapdb_children(entity_index, &children[0], u32(len(children)))
+	if count <= u32(len(children)) {
+		for i in 0 ..< count do level_hierarchy_add(children[i], index, depth + 1)
+		return
+	}
+	wide := make([]u32, int(count), EXT.allocator)
+	defer delete(wide, EXT.allocator)
+	n := Core.engine_mapdb_children(entity_index, raw_data(wide), u32(len(wide)))
+	if n > u32(len(wide)) do n = u32(len(wide))
+	for i in 0 ..< n do level_hierarchy_add(wide[i], index, depth + 1)
+}
+
+@(private)
+level_hierarchy_label :: proc(entity_index: u32) -> string {
+	info: Core.Map_DB_Entity_Info
+	if Core.engine_mapdb_get_entity(entity_index, &info).error == .None {
+		if info.name_length > 0 {
+			return strings.clone(string(info.name[:info.name_length]), EXT.allocator)
+		}
+		return fmt.aprintf(
+			"%s #%d", level_hierarchy_kind_name(info.kind), entity_index,
+			allocator = EXT.allocator,
+		)
+	}
+	return fmt.aprintf("Entity #%d", entity_index, allocator = EXT.allocator)
+}
+
+@(private)
+level_hierarchy_kind_name :: proc(kind: Core.Map_DB_Entity_Kind) -> string {
+	switch kind {
+	case .Node:          return "Node"
+	case .Mesh_Instance: return "Mesh"
+	case .Light:         return "Light"
+	case .Audio_Source:  return "Audio"
+	case .Particle:      return "Particle"
+	case .Prefab:        return "Prefab"
+	case .Custom:        return "Custom"
+	}
+	return "Entity"
+}
+
+@(private)
+level_hierarchy_find :: proc(entity_index: u32) -> int {
+	for entity, i in LEVEL.hierarchy_entities {
+		if entity == entity_index do return i
+	}
+	return -1
+}
+
+@(private)
+level_hierarchy_clear_names :: proc() {
+	for name in LEVEL.hierarchy_names do delete(name, EXT.allocator)
+	clear(&LEVEL.hierarchy_names)
+	clear(&LEVEL.hierarchy_entities)
+}
+
+@(private)
+level_hierarchy_free :: proc() {
+	// Drop the borrowed row labels before freeing them: the tree may outlive
+	// this call during teardown.
+	level_tree_clear(LEVEL.hierarchy_tree)
+	level_hierarchy_clear_names()
+	delete(LEVEL.hierarchy_names)
+	delete(LEVEL.hierarchy_entities)
+	LEVEL.hierarchy_names = nil
+	LEVEL.hierarchy_entities = nil
+	LEVEL.hierarchy_tree = 0
+	LEVEL.hierarchy_revision = ~u64(0)
+	LEVEL.hierarchy_selected = -1
+}
