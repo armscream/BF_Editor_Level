@@ -310,6 +310,7 @@ level_remove_dialog :: proc(completion: u64, registered: ^bool) {
 level_free_all :: proc() {
 	level_hierarchy_free()
 	level_free_presets()
+	level_free_brush_wire()
 	level_doc_free()
 	level_graph_free()
 	level_material_graph_free()

@@ -1,0 +1,314 @@
+// Convex brush geometry kernel: turn a brush into its world-space plane set and
+// derive vertices, edges and face polygons. Kept independent of the editor UI so
+// the CSG and mesh stages can share it and it can be tested headlessly.
+package BF_Editor_Level
+
+import "core:math"
+
+import mth "../../Core/BF_Math"
+
+// Distances are in world units; EPSILON is the half-space/vertex weld tolerance.
+BRUSH_TOPOLOGY_EPSILON :: f32(1e-3)
+BRUSH_PLANE_EPSILON :: f32(1e-5)
+
+@(private)
+BRUSH_TOPOLOGY_ERROR :: enum u8 {
+	None,
+	Unsupported_Kind,
+	Too_Few_Planes,
+	Degenerate_Plane,
+	No_Vertices,
+	Open_Solid,
+}
+
+// BRUSH_FACE indexes a polygon in BRUSH_TOPOLOGY.indices. `plane_index` points at
+// the plane whose outward side the polygon lies on.
+@(private)
+BRUSH_FACE :: struct {
+	plane_index: int,
+	first:       int,
+	count:       int,
+}
+
+@(private)
+BRUSH_TOPOLOGY :: struct {
+	// World-space vertices and per-face polygon indices (faces concatenated).
+	vertices: [dynamic][3]f32,
+	indices:  [dynamic]u32,
+	faces:    [dynamic]BRUSH_FACE,
+	// Unique undirected edges as vertex-index pairs.
+	edges:    [dynamic][2]u32,
+}
+
+@(private)
+brush_dot3 :: proc(a, b: [3]f32) -> f32 {
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+// brush_quat_rotate rotates `v` by a unit quaternion: v + 2w(qv x v) + 2 qv x (qv x v).
+@(private)
+brush_quat_rotate :: proc(q: quaternion128, v: [3]f32) -> [3]f32 {
+	t := [3]f32 {
+		2 * (q.y * v[2] - q.z * v[1]),
+		2 * (q.z * v[0] - q.x * v[2]),
+		2 * (q.x * v[1] - q.y * v[0]),
+	}
+	return {
+		v[0] + q.w * t[0] + (q.y * t[2] - q.z * t[1]),
+		v[1] + q.w * t[1] + (q.z * t[0] - q.x * t[2]),
+		v[2] + q.w * t[2] + (q.x * t[1] - q.y * t[0]),
+	}
+}
+
+// level_brush_local_planes builds the brush's half-spaces in local space. A
+// brush's planes are local to `position`/`rotation`, matching the primitives,
+// which derive their planes from `size` around the origin.
+@(private)
+level_brush_local_planes :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (planes: []LEVEL_PLANE, ok: bool) {
+	switch brush.kind {
+	case .Box:
+		hx := brush.size.x * 0.5
+		hy := brush.size.y * 0.5
+		hz := brush.size.z * 0.5
+		if hx <= 0 || hy <= 0 || hz <= 0 do return nil, false
+		planes = make([]LEVEL_PLANE, 6, allocator)
+		planes[0] = {normal = {1, 0, 0}, distance = hx}
+		planes[1] = {normal = {-1, 0, 0}, distance = hx}
+		planes[2] = {normal = {0, 1, 0}, distance = hy}
+		planes[3] = {normal = {0, -1, 0}, distance = hy}
+		planes[4] = {normal = {0, 0, 1}, distance = hz}
+		planes[5] = {normal = {0, 0, -1}, distance = hz}
+		return planes, true
+	case .Cylinder:
+		sides := int(brush.param)
+		if sides < 3 do sides = 3
+		radius := min(brush.size.x, brush.size.z) * 0.5
+		half_h := brush.size.y * 0.5
+		if radius <= 0 || half_h <= 0 do return nil, false
+		// A regular prism whose vertices sit on `radius`; the side planes use the
+		// apothem so the hull stays inside the brush's box.
+		apothem := radius * math.cos(math.PI / f32(sides))
+		planes = make([]LEVEL_PLANE, sides + 2, allocator)
+		for i in 0 ..< sides {
+			angle := 2 * math.PI * f32(i) / f32(sides)
+			planes[i] = {
+				normal = {math.cos(angle), 0, math.sin(angle)},
+				distance = apothem,
+			}
+		}
+		planes[sides] = {normal = {0, 1, 0}, distance = half_h}
+		planes[sides + 1] = {normal = {0, -1, 0}, distance = half_h}
+		return planes, true
+	case .Convex:
+		if len(brush.planes) < 4 do return nil, false
+		planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
+		copy(planes, brush.planes)
+		return planes, true
+	case .Stairs:
+		// A stair is a composite of boxes, not one convex solid.
+		return nil, false
+	}
+	return nil, false
+}
+
+@(private)
+brush_plane_intersection :: proc(a, b, c: LEVEL_PLANE) -> (point: [3]f32, ok: bool) {
+	bc := mth.vec3_cross(b.normal, c.normal)
+	det := brush_dot3(a.normal, bc)
+	if abs(det) < BRUSH_PLANE_EPSILON do return {}, false
+	ca := mth.vec3_cross(c.normal, a.normal)
+	ab := mth.vec3_cross(a.normal, b.normal)
+	inv := 1.0 / det
+	return {
+		(bc[0] * a.distance + ca[0] * b.distance + ab[0] * c.distance) * inv,
+		(bc[1] * a.distance + ca[1] * b.distance + ab[1] * c.distance) * inv,
+		(bc[2] * a.distance + ca[2] * b.distance + ab[2] * c.distance) * inv,
+	}, true
+}
+
+@(private)
+brush_plane_basis :: proc(n: [3]f32) -> (u, v: [3]f32) {
+	axis := [3]f32{1, 0, 0}
+	if abs(n[0]) > 0.9 do axis = {0, 1, 0}
+	u = mth.vec3_norm(mth.vec3_cross(n, axis))
+	// u x v == n keeps the sorted polygon winding outward.
+	v = mth.vec3_cross(n, u)
+	return
+}
+
+@(private)
+brush_topology_add_edge :: proc(edges: ^[dynamic][2]u32, a, b: u32) {
+	if a == b do return
+	lo, hi := a, b
+	if lo > hi do lo, hi = hi, lo
+	for edge in edges^ {
+		if edge[0] == lo && edge[1] == hi do return
+	}
+	append(edges, [2]u32{lo, hi})
+}
+
+@(private)
+level_brush_topology_free :: proc(topology: ^BRUSH_TOPOLOGY) {
+	if topology == nil do return
+	delete(topology.vertices)
+	delete(topology.indices)
+	delete(topology.faces)
+	delete(topology.edges)
+	topology^ = {}
+}
+
+// level_brush_topology_build derives the solid from a world-space half-space set:
+// every triple of planes yields a candidate vertex, kept only when it lies inside
+// all planes. Faces are the vertices on each plane, sorted around the plane
+// normal. The result is the intersection of the half-spaces, so it is convex.
+@(private)
+level_brush_topology_build :: proc(
+	planes: []LEVEL_PLANE,
+	allocator := context.allocator,
+) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
+	if len(planes) < 4 do return {}, .Too_Few_Planes
+
+	normalized := make([]LEVEL_PLANE, len(planes), allocator)
+	defer delete(normalized, allocator)
+	for plane, i in planes {
+		length := math.sqrt(brush_dot3(plane.normal, plane.normal))
+		if length < BRUSH_PLANE_EPSILON do return {}, .Degenerate_Plane
+		inv := 1.0 / length
+		normalized[i] = {
+			normal = {plane.normal[0] * inv, plane.normal[1] * inv, plane.normal[2] * inv},
+			distance = plane.distance * inv,
+		}
+	}
+
+	topology.vertices = make([dynamic][3]f32, allocator)
+	topology.indices = make([dynamic]u32, allocator)
+	topology.faces = make([dynamic]BRUSH_FACE, allocator)
+	topology.edges = make([dynamic][2]u32, allocator)
+
+	ok := false
+	defer if !ok do level_brush_topology_free(&topology)
+
+	eps2 := BRUSH_TOPOLOGY_EPSILON * BRUSH_TOPOLOGY_EPSILON
+	n := len(normalized)
+	for i in 0 ..< n {
+		for j in i + 1 ..< n {
+			for k in j + 1 ..< n {
+				point, hit := brush_plane_intersection(normalized[i], normalized[j], normalized[k])
+				if !hit do continue
+
+				inside := true
+				for m in 0 ..< n {
+					if brush_dot3(normalized[m].normal, point) >
+					   normalized[m].distance + BRUSH_TOPOLOGY_EPSILON {
+						inside = false
+						break
+					}
+				}
+				if !inside do continue
+
+				duplicate := false
+				for vertex in topology.vertices {
+					dx := point[0] - vertex[0]
+					dy := point[1] - vertex[1]
+					dz := point[2] - vertex[2]
+					if dx * dx + dy * dy + dz * dz <= eps2 {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate do append(&topology.vertices, point)
+			}
+		}
+	}
+	if len(topology.vertices) < 4 do return topology, .No_Vertices
+
+	gathered := make([dynamic]u32, 0, 8, allocator)
+	defer delete(gathered)
+
+	for plane, plane_index in normalized {
+		clear(&gathered)
+
+		centroid: [3]f32
+		for vertex, vertex_index in topology.vertices {
+			if abs(brush_dot3(plane.normal, vertex) - plane.distance) <= BRUSH_TOPOLOGY_EPSILON {
+				append(&gathered, u32(vertex_index))
+				centroid[0] += vertex[0]
+				centroid[1] += vertex[1]
+				centroid[2] += vertex[2]
+			}
+		}
+		if len(gathered) < 3 do continue
+		inv := 1.0 / f32(len(gathered))
+		centroid = {centroid[0] * inv, centroid[1] * inv, centroid[2] * inv}
+
+		u, v := brush_plane_basis(plane.normal)
+		for a in 1 ..< len(gathered) {
+			key := gathered[a]
+			d := [3]f32 {
+				topology.vertices[key][0] - centroid[0],
+				topology.vertices[key][1] - centroid[1],
+				topology.vertices[key][2] - centroid[2],
+			}
+			key_angle := math.atan2(brush_dot3(d, v), brush_dot3(d, u))
+
+			b := a - 1
+			for b >= 0 {
+				other := gathered[b]
+				od := [3]f32 {
+					topology.vertices[other][0] - centroid[0],
+					topology.vertices[other][1] - centroid[1],
+					topology.vertices[other][2] - centroid[2],
+				}
+				if math.atan2(brush_dot3(od, v), brush_dot3(od, u)) <= key_angle do break
+				gathered[b + 1] = gathered[b]
+				b -= 1
+			}
+			gathered[b + 1] = key
+		}
+
+		first := len(topology.indices)
+		for vertex_index in gathered do append(&topology.indices, vertex_index)
+		append(&topology.faces, BRUSH_FACE {
+			plane_index = plane_index,
+			first = first,
+			count = len(gathered),
+		})
+		for a in 0 ..< len(gathered) {
+			brush_topology_add_edge(&topology.edges, gathered[a], gathered[(a + 1) % len(gathered)])
+		}
+	}
+	if len(topology.faces) < 4 do return topology, .Open_Solid
+
+	ok = true
+	return topology, .None
+}
+
+// level_brush_topology returns the brush's world-space solid. Local planes are
+// rotated by `rotation` and offset by `position`, so the derived vertices are
+// already in world space.
+@(private)
+level_brush_topology :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
+	local, ok := level_brush_local_planes(brush, allocator)
+	if !ok {
+		if brush.kind == .Stairs do return {}, .Unsupported_Kind
+		return {}, .Too_Few_Planes
+	}
+	defer delete(local, allocator)
+
+	world := make([]LEVEL_PLANE, len(local), allocator)
+	defer delete(world, allocator)
+	for plane, i in local {
+		normal := brush_quat_rotate(brush.rotation, plane.normal)
+		world[i] = {
+			normal = normal,
+			distance = plane.distance + brush_dot3(normal, brush.position),
+		}
+	}
+	return level_brush_topology_build(world, allocator)
+}

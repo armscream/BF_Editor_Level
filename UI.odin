@@ -4,7 +4,6 @@
 package BF_Editor_Level
 
 import "base:runtime"
-import "core:bytes"
 import "core:fmt"
 import "core:image"
 import "core:image/png"
@@ -207,6 +206,12 @@ LEVEL_UI :: struct {
 	// overlay_active tracks whether the renderer currently holds our preview
 	// lines, so clearing them happens once instead of every idle frame.
 	overlay_active: bool,
+
+	// Brush wireframe cache: world-space edges derived from each brush's planes.
+	// Rebuilt only when the authoring revision changes, not every frame.
+	brush_wire_vertices: [dynamic][3]f32,
+	brush_wire_edges:    [dynamic][2]u32,
+	brush_wire_revision: u64,
 
 	// Solid terrain mesh cache: rebuilt when the document identity, the
 	// heightfield revision or (with auto-LOD) the camera LOD set changes.
@@ -416,13 +421,6 @@ LEVEL_TERRAIN_SKIRT_DEPTH :: 1.5
 
 @(private)
 LEVEL_TERRAIN_MESH_VERTS: [LEVEL_TERRAIN_MESH_CAP]Core.Overlay_Line_Vertex
-
-@(private)
-LEVEL_BOX_EDGES := [12][2]u8 {
-	{0, 1}, {1, 2}, {2, 3}, {3, 0},
-	{4, 5}, {5, 6}, {6, 7}, {7, 4},
-	{0, 4}, {1, 5}, {2, 6}, {3, 7},
-}
 
 LEVEL_CHUNK_APPLY_TEXT   :: "Apply..."
 LEVEL_CHUNK_CONFIRM_TEXT :: "Confirm apply"
@@ -826,8 +824,10 @@ level_build_panel :: proc "c" (
 	EXT.built = true
 	level_free_presets()
 	level_hierarchy_free()
+	level_free_brush_wire()
 	LEVEL = {}
 	LEVEL.hierarchy_revision = ~u64(0)
+	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	level_discover_hdr_presets()
 
@@ -1507,6 +1507,43 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	}
 }
 
+@(private)
+level_free_brush_wire :: proc() {
+	delete(LEVEL.brush_wire_vertices)
+	delete(LEVEL.brush_wire_edges)
+	LEVEL.brush_wire_vertices = nil
+	LEVEL.brush_wire_edges = nil
+	LEVEL.brush_wire_revision = ~u64(0)
+}
+
+// level_rebuild_brush_wire caches each brush's world-space edges. Deriving
+// topology is too costly to repeat every frame, so it reruns only when the
+// authoring revision changes.
+@(private)
+level_rebuild_brush_wire :: proc() {
+	if LEVEL.brush_wire_vertices == nil {
+		LEVEL.brush_wire_vertices = make([dynamic][3]f32, 0, 256, EXT.allocator)
+		LEVEL.brush_wire_edges = make([dynamic][2]u32, 0, 256, EXT.allocator)
+	}
+	clear(&LEVEL.brush_wire_vertices)
+	clear(&LEVEL.brush_wire_edges)
+
+	for &brush in LEVEL_DOC_VALUE.surface.brushes {
+		topology, error := level_brush_topology(&brush, EXT.allocator)
+		if error != .None {
+			level_brush_topology_free(&topology)
+			continue
+		}
+		base := u32(len(LEVEL.brush_wire_vertices))
+		for vertex in topology.vertices do append(&LEVEL.brush_wire_vertices, vertex)
+		for edge in topology.edges {
+			append(&LEVEL.brush_wire_edges, [2]u32{base + edge[0], base + edge[1]})
+		}
+		level_brush_topology_free(&topology)
+	}
+	LEVEL.brush_wire_revision = LEVEL_AUTHORING_REVISION
+}
+
 // level_sync_overlay pushes world-space debug lines into the renderer's overlay.
 // The overlay is rebuilt only while a pass is on and cleared once when everything
 // is off or the layers go away.
@@ -1521,14 +1558,18 @@ level_sync_overlay :: proc() {
 	}
 	level_apply_scene_clip(renderer)
 
+	debug_view: Core.Debug_View = .Off
+	if renderer.get_debug_view != nil do debug_view = renderer.get_debug_view()
+
 	show_chunks := LEVEL.chunk_wires == 0 || level_get_checked(LEVEL.chunk_wires)
 
 	terrain := &LEVEL_DOC_VALUE.terrain
 	surface := &LEVEL_DOC_VALUE.surface
 	has_terrain := terrain.cells > 0 && terrain.heights != nil
 	has_brushes := len(surface.brushes) > 0
-	// The layer grid, brush boxes and brush rings are always part of the layer
-	// preview; only the solid terrain surface is independent of them.
+	// The brush wireframe and sculpt/paint rings are always part of the layer
+	// preview; the terrain grid is a debug wireframe and only joins in the
+	// renderer's Wireframe view.
 	layer_pass := has_terrain || has_brushes || LEVEL.sculpt_hit
 
 	// The solid terrain surface stays visible whenever terrain exists, whatever
@@ -1546,31 +1587,19 @@ level_sync_overlay :: proc() {
 
 	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_terrain)
 
-	if layer_pass && has_terrain {
+	if layer_pass && has_terrain && debug_view == .Wireframe {
 		level_overlay_terrain_grid(&count, terrain)
 	}
 
 	if layer_pass && has_brushes {
-		for brush in surface.brushes {
-			mn := [3]f32 {
-				brush.position.x - brush.size.x * 0.5,
-				brush.position.y - brush.size.y * 0.5,
-				brush.position.z - brush.size.z * 0.5,
-			}
-			mx := [3]f32 {
-				brush.position.x + brush.size.x * 0.5,
-				brush.position.y + brush.size.y * 0.5,
-				brush.position.z + brush.size.z * 0.5,
-			}
-			corners := [8][3]f32 {
-				{mn.x, mn.y, mn.z}, {mx.x, mn.y, mn.z},
-				{mx.x, mx.y, mn.z}, {mn.x, mx.y, mn.z},
-				{mn.x, mn.y, mx.z}, {mx.x, mn.y, mx.z},
-				{mx.x, mx.y, mx.z}, {mn.x, mx.y, mx.z},
-			}
-			for edge in LEVEL_BOX_EDGES {
-				level_overlay_line(&count, corners[edge[0]], corners[edge[1]], brush_color)
-			}
+		if LEVEL.brush_wire_revision != LEVEL_AUTHORING_REVISION do level_rebuild_brush_wire()
+		for edge in LEVEL.brush_wire_edges {
+			level_overlay_line(
+				&count,
+				LEVEL.brush_wire_vertices[edge[0]],
+				LEVEL.brush_wire_vertices[edge[1]],
+				brush_color,
+			)
 		}
 	}
 
@@ -3022,7 +3051,7 @@ level_terrain_generate :: proc(path: string) -> bool {
 	level_terrain_set_height_curve(terrain, curve)
 
 	if !level_terrain_fill(
-		terrain, bytes.buffer_to_bytes(&img.pixels), img.width, img.height, img.channels, img.depth, curve,
+		terrain, img.pixels[:], img.width, img.height, img.channels, img.depth, curve,
 	) {
 		level_log("terrain: could not resample the heightmap\n", reveal = true)
 		return false

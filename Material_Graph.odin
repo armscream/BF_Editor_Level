@@ -59,7 +59,12 @@ LEVEL_MATERIAL_ROUGHNESS_COLOUR :: CGUI.Colour{0.88, 0.88, 0.88, 1}
 
 // LEVEL_MATERIAL_PREVIEW_MAX is the longest side of the decoded node thumbnail.
 LEVEL_MATERIAL_PREVIEW_MAX :: 128
-LEVEL_MATERIAL_PREVIEW_HEIGHT :: 72
+LEVEL_MATERIAL_PREVIEW_HEIGHT :: 64
+
+// A texture that is still streaming on Apply is retried automatically rather
+// than making the user press Apply again; give up after a few seconds.
+LEVEL_MATERIAL_APPLY_RETRY_FRAMES :: 12
+LEVEL_MATERIAL_APPLY_RETRY_LIMIT  :: 300
 
 @(private)
 LEVEL_MATERIAL_UI :: struct {
@@ -80,6 +85,9 @@ LEVEL_MATERIAL_UI :: struct {
 	texture_node:  NG.Graph_Node_ID,
 	// previews caches the decoded thumbnail of every sampler source on screen.
 	previews:      LEVEL_MATERIAL_PREVIEW_CACHE,
+	// apply_pending retries an Apply whose textures were not resident yet.
+	apply_pending:      bool,
+	apply_retry_frames: int,
 }
 
 @(private)
@@ -479,7 +487,13 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		},
 		[]NG.Graph_Port_Desc{lg_output("RGBA", LEVEL_MATERIAL_VEC4)},
 		[]NG.Graph_Config_Entry{
-			{key = LEVEL_MATERIAL_TEXTURE_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_TEXTURE_NONE)},
+			{
+				key = LEVEL_MATERIAL_TEXTURE_KEY,
+				value = NG.Graph_Value(LEVEL_MATERIAL_TEXTURE_NONE),
+				// The path is long and lives in the Inspector; the node body
+				// shows the thumbnail instead of a path-wide text row.
+				hidden_in_body = true,
+			},
 			// Atlas is a graph action; only the per-sampler virtual switch lives here.
 			{key = "virtual", value = NG.Graph_Value(false)},
 		},
@@ -487,7 +501,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	// The sampler body shows its texture: the height reserves the thumbnail and
 	// the callback decodes and draws it.
 	sampler.preview = level_material_texture_preview
-	sampler.preview_size = CGUI.Vec2{0, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	sampler.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
 	NG.Graph_Register_Type(model, sampler)
 	NG.Graph_Register_Type(model, lg_type("Split RGBA", "Texture", "Extracts the four channels of an RGBA sample",
 		[]NG.Graph_Port_Desc{
@@ -770,13 +784,20 @@ level_material_graph_is_active :: proc() -> bool {
 
 // level_material_apply_to_terrain lowers the authored graph to IR, emits a
 // terrain surface fragment and hands it to the renderer, which compiles it into
-// the Terrain bucket pipeline. A real texture sampler needs descriptor binding
-// that is not wired yet, so it keeps the prototype surface and says so. Splat
-// maps are editor-time placement data, never part of this render path.
+// the Terrain bucket pipeline. A sampler whose texture is still streaming
+// returns .Retry so the caller can re-apply once it is resident. Splat maps are
+// editor-time placement data, never part of this render path.
 @(private)
-level_material_apply_to_terrain :: proc() -> bool {
+LEVEL_MATERIAL_APPLY :: enum u8 {
+	Ok,
+	Retry,
+	Failed,
+}
+
+@(private)
+level_material_apply_to_terrain :: proc(quiet := false) -> LEVEL_MATERIAL_APPLY {
 	model := NG.node_graph_model(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph)
-	if model == nil do return false
+	if model == nil do return .Failed
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -786,29 +807,43 @@ level_material_apply_to_terrain :: proc() -> bool {
 	if mat == nil || !ok {
 		level_material_graph_set_status("Apply: the graph has an unsupported node.")
 		level_log("terrain material: apply failed (unsupported node)\n", reveal = true)
-		return false
+		return .Failed
 	}
 	renderer := EXT.renderer
 	if renderer == nil || renderer.set_terrain_shader_source == nil {
 		level_material_graph_set_status("Apply: the renderer does not expose generated shaders.")
-		return false
+		return .Failed
 	}
 	if len(mat.samplers) > 0 && renderer.texture_bindless_index == nil {
 		level_material_graph_set_status("Apply: the renderer cannot resolve textures.")
-		return false
+		return .Failed
 	}
 	// Resolve every texture to its packed bindless index before emitting, so the
 	// generated fragment samples the renderer's arrays and the pipeline has a
-	// complete descriptor set to bind. A non-resident asset is queued by the
-	// renderer; the user presses Apply again once it streams.
+	// complete descriptor set to bind. A non-resident asset is queued and pinned
+	// by the renderer; the caller retries once it streams.
 	for &sampler in mat.samplers {
+		// The asset DB only accepts paths inside the asset root. Catch an
+		// absolute/out-of-tree source here instead of retrying forever.
+		if !Core.asset_source_is_safe(sampler.path) {
+			level_material_graph_set_status(
+				"Apply: a texture is outside the asset root; pick one from the project assets.",
+			)
+			level_log(
+				fmt.tprintf("terrain material: %s is outside the asset root\n", sampler.path),
+				reveal = true,
+			)
+			return .Failed
+		}
 		index: u32
 		if !renderer.texture_bindless_index(raw_data(sampler.path), u32(len(sampler.path)), &index) {
-			level_material_graph_set_status(
-				"Apply: a texture is still loading; press Apply again once it streams.",
-			)
-			level_log("terrain material: texture not resident yet; retry Apply\n", reveal = true)
-			return false
+			if !quiet {
+				level_material_graph_set_status(
+					"Apply: a texture is still loading; it will apply when it streams.",
+				)
+				level_log("terrain material: waiting for a texture to stream\n", reveal = true)
+			}
+			return .Retry
 		}
 		sampler.bindless = index
 	}
@@ -817,26 +852,33 @@ level_material_apply_to_terrain :: proc() -> bool {
 	defer delete(source, EXT.allocator)
 	if !renderer.set_terrain_shader_source(raw_data(source), u32(len(source))) {
 		level_material_graph_set_status("Apply: the generated shader was rejected.")
-		return false
+		return .Failed
 	}
 	level_material_graph_set_status("Applied the graph to the terrain surface.")
 	level_log("terrain material: applied the graph to the terrain surface\n", reveal = true)
-	return true
+	return .Ok
 }
 
-// level_material_apply_pressed applies the graph and binds it as the terrain's
+// level_material_commit_to_terrain applies the graph and binds it as the terrain's
 // active material asset, so later saves of this graph re-apply automatically.
+@(private)
+level_material_commit_to_terrain :: proc(quiet := false) -> LEVEL_MATERIAL_APPLY {
+	result := level_material_apply_to_terrain(quiet)
+	if result == .Ok && len(LEVEL_MATERIAL.path) > 0 {
+		level_terrain_set_material_graph(
+			&LEVEL_DOC_VALUE.terrain, LEVEL_MATERIAL.path, EXT.allocator,
+		)
+	}
+	return result
+}
+
 @(private)
 level_material_apply_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
 	_ = g
 	_ = id
-	if !level_material_apply_to_terrain() do return
-	if len(LEVEL_MATERIAL.path) > 0 {
-		level_terrain_set_material_graph(
-			&LEVEL_DOC_VALUE.terrain, LEVEL_MATERIAL.path, EXT.allocator,
-		)
-	}
+	LEVEL_MATERIAL.apply_pending = level_material_commit_to_terrain() == .Retry
+	LEVEL_MATERIAL.apply_retry_frames = 0
 }
 
 @(private)
@@ -857,6 +899,7 @@ level_material_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u3
 	level_graph_clear_baked_colours(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph)
 	level_string_own(&LEVEL_MATERIAL.path, file, EXT.allocator)
 	LEVEL_MATERIAL.fitted = false
+	LEVEL_MATERIAL.apply_pending = false
 	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
 	level_material_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))
 	level_log(fmt.tprintf("terrain material: loaded %s\n", file), reveal = true)
@@ -894,9 +937,32 @@ level_material_graph_step_settings :: proc(gui: ^CGUI.GUI) {
 	level_material_graph_set_status("Terrain material settings changed.")
 }
 
+// level_material_retry_pending re-applies a graph whose textures were still
+// streaming on the first attempt, instead of making the user press Apply again.
+@(private)
+level_material_retry_pending :: proc() {
+	if !LEVEL_MATERIAL.apply_pending do return
+	if LEVEL_MATERIAL.apply_retry_frames >= LEVEL_MATERIAL_APPLY_RETRY_LIMIT {
+		LEVEL_MATERIAL.apply_pending = false
+		level_material_graph_set_status(
+			"Apply: a texture did not load; check the asset root and the terminal.",
+		)
+		return
+	}
+	LEVEL_MATERIAL.apply_retry_frames += 1
+	if LEVEL_MATERIAL.apply_retry_frames % LEVEL_MATERIAL_APPLY_RETRY_FRAMES != 0 do return
+	switch level_material_commit_to_terrain(true) {
+	case .Ok, .Failed:
+		LEVEL_MATERIAL.apply_pending = false
+	case .Retry:
+		// Keep waiting for the texture.
+	}
+}
+
 @(private)
 level_material_graph_step :: proc() {
 	if !LEVEL_MATERIAL.built do return
+	level_material_retry_pending()
 	gui := LEVEL_MATERIAL.gui
 	if !level_graph_panel_step(
 		gui, LEVEL_MATERIAL.panel, LEVEL_MATERIAL.inspector, LEVEL_MATERIAL.graph,
