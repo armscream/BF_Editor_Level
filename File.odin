@@ -3,7 +3,6 @@
 // uses the shared asset container envelope so readers can skip future sections.
 package BF_Editor_Level
 
-import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -413,48 +412,19 @@ level_file_save :: proc(path: string) -> bool {
 	for &brush in LEVEL_DOC_VALUE.surface.brushes do level_writer_brush(&brushes_writer, &brush)
 	level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSHES, &brushes_writer)
 
-	header_size := size_of(formats.File_Header)
-	table_size := len(sections) * size_of(formats.Section_Header)
-	payload_size := 0
-	for section in sections do payload_size += len(section.data)
-	total := header_size + table_size + payload_size
-
-	out := make([]u8, total, EXT.allocator)
-	defer delete(out, EXT.allocator)
-
-	header := formats.File_Header {
-		magic         = LEVEL_FILE_MAGIC,
-		version       = LEVEL_FILE_VERSION,
-		flags         = 0,
-		section_count = u16(len(sections)),
-		reserved      = 0,
-	}
-	runtime.mem_copy(raw_data(out), &header, size_of(header))
-
-	payload_offset := header_size + table_size
+	container_sections := make([]formats.Container_Section_Data, len(sections), EXT.allocator)
+	defer delete(container_sections, EXT.allocator)
 	for section, index in sections {
-		section_header := formats.Section_Header {
-			id     = section.id,
-			length = u32(len(section.data)),
-			flags  = 0,
-		}
-		table_offset := header_size + index * size_of(formats.Section_Header)
-		runtime.mem_copy(raw_data(out[table_offset:]), &section_header, size_of(section_header))
-		if len(section.data) > 0 {
-			runtime.mem_copy(raw_data(out[payload_offset:]), raw_data(section.data), len(section.data))
-		}
-		payload_offset += len(section.data)
+		container_sections[index] = {id = section.id, data = section.data[:]}
 	}
-
-	tmp := fmt.aprintf("%s.tmp", path, allocator = EXT.allocator)
-	defer delete(tmp, EXT.allocator)
-	if err := os.write_entire_file(tmp, out); err != nil do return false
-	_ = os.remove(path)
-	if err := os.rename(tmp, path); err != nil {
-		_ = os.remove(tmp)
-		return false
-	}
-	return true
+	return formats.container_write_file(
+		path,
+		LEVEL_FILE_MAGIC,
+		LEVEL_FILE_VERSION,
+		0,
+		container_sections,
+		EXT.allocator,
+	)
 }
 
 @(private)
