@@ -123,6 +123,14 @@ LEVEL_SECTION :: enum u8 {
 }
 LEVEL_SECTION_COUNT :: 7
 
+// LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
+// the synthetic group that holds the brushes.
+LEVEL_HIERARCHY_KIND :: enum u8 {
+	Entity,
+	Brush,
+	Group,
+}
+
 LEVEL_SECTION_STATE :: struct {
 	container: u64,
 	header:    u64,
@@ -212,6 +220,9 @@ LEVEL_UI :: struct {
 	brush_wire_vertices: [dynamic][3]f32,
 	brush_wire_edges:    [dynamic][2]u32,
 	brush_wire_revision: u64,
+	// Solid brush preview published on mesh layer 1.
+	brush_mesh_active:   bool,
+	brush_mesh_revision: u64,
 
 	// Solid terrain mesh cache: rebuilt when the document identity, the
 	// heightfield revision or (with auto-LOD) the camera LOD set changes.
@@ -321,8 +332,17 @@ LEVEL_UI :: struct {
 	hierarchy_context_entity:    u32,
 	hierarchy_names:    [dynamic]string,
 	hierarchy_entities: [dynamic]u32,
+	hierarchy_kinds:    [dynamic]LEVEL_HIERARCHY_KIND,
+	hierarchy_brush_ids: [dynamic]Core.Level_Object_ID,
 	hierarchy_revision: u64,
+	hierarchy_brush_signature: u64,
 	hierarchy_selected: i32,
+
+	// Authoring-object selection (brushes). Independent of the MapDB entity
+	// selection, which the editor owns.
+	selected_brush_id:   Core.Level_Object_ID,
+	brush_detail_status: u64,
+	brush_delete:        u64,
 }
 
 @(private)
@@ -421,6 +441,14 @@ LEVEL_TERRAIN_SKIRT_DEPTH :: 1.5
 
 @(private)
 LEVEL_TERRAIN_MESH_VERTS: [LEVEL_TERRAIN_MESH_CAP]Core.Overlay_Line_Vertex
+
+// Solid brush preview: mesh layer 1, so the terrain (layer 0) and the brushes
+// are published independently and cannot overwrite each other.
+LEVEL_BRUSH_MESH_CAP :: 32768
+@(private)
+LEVEL_BRUSH_MESH_VERTS: [LEVEL_BRUSH_MESH_CAP]Core.Overlay_Line_Vertex
+@(private)
+LEVEL_BRUSH_MESH_COUNT: int
 
 LEVEL_CHUNK_APPLY_TEXT   :: "Apply..."
 LEVEL_CHUNK_CONFIRM_TEXT :: "Confirm apply"
@@ -1312,6 +1340,17 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.geometry.add", "Add Brush", &LEVEL_BUTTON_STYLE,
 		level_geometry_add_pressed,
 	)
+
+	// Tool-local details for the brush selected in the Scene Hierarchy tab.
+	LEVEL.brush_detail_status = level_label(
+		body, "level.brush.details", "", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.brush_delete = level_button(
+		body, "level.brush.delete", "Delete Brush", &LEVEL_BUTTON_STYLE,
+		level_brush_delete_pressed,
+	)
+	level_set_visible(LEVEL.brush_detail_status, false)
+	level_set_visible(LEVEL.brush_delete, false)
 }
 
 level_step :: proc(_: rawptr) {
@@ -1358,6 +1397,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_terrain_size()
 	level_sync_terrain_material_box()
 	level_sync_layer_status()
+	level_sync_brush_details()
 	level_sync_sculpt()
 	level_sync_splat_status()
 	level_sync_terrain_method()
@@ -1461,6 +1501,53 @@ level_sync_layer_status :: proc() {
 	}
 }
 
+// level_sync_brush_details mirrors the hull selected in the Scene Hierarchy tab
+// into the Level Tools panel. A missing brush (deleted or undone) hides the
+// details and forgets the id.
+@(private)
+level_sync_brush_details :: proc() {
+	if LEVEL.brush_detail_status == 0 do return
+	index := level_brush_index_by_id(LEVEL.selected_brush_id)
+	has := index >= 0
+	level_set_visible(LEVEL.brush_detail_status, has)
+	if LEVEL.brush_delete != 0 do level_set_visible(LEVEL.brush_delete, has)
+	if !has {
+		LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+		return
+	}
+	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+	level_set_text(
+		LEVEL.brush_detail_status,
+		fmt.tprintf(
+			"Brush #%v: %s at (%.2f, %.2f, %.2f)",
+			u64(brush.id), level_brush_kind_name(brush.kind),
+			brush.position.x, brush.position.y, brush.position.z,
+		),
+	)
+}
+
+@(private)
+level_brush_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_brush_index_by_id(LEVEL.selected_brush_id)
+	if index < 0 do return
+	_ = level_undo_push_brush_remove(index)
+	_ = level_brush_remove(&LEVEL_DOC_VALUE.surface, index, EXT.allocator)
+	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+	LEVEL.hierarchy_selected = -1
+	level_tree_set_selected(LEVEL.hierarchy_tree, -1)
+	LEVEL.geometry_status_key = -1
+	level_log(
+		fmt.tprintf(
+			"geometry: deleted brush (%d brushes)\n",
+			len(LEVEL_DOC_VALUE.surface.brushes),
+		),
+		true,
+	)
+}
+
 // level_viewport_shown reports whether the Viewport tab is the active tab of
 // the viewport cell. A graph editor covering the cell must suppress the world
 // overlays, or its panels let the wireframes and terrain show through.
@@ -1505,6 +1592,10 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 		renderer.overlay_mesh_clear()
 		LEVEL.mesh_active = false
 	}
+	if LEVEL.brush_mesh_active && renderer.overlay_layer_mesh_clear != nil {
+		renderer.overlay_layer_mesh_clear(1)
+		LEVEL.brush_mesh_active = false
+	}
 }
 
 @(private)
@@ -1514,6 +1605,9 @@ level_free_brush_wire :: proc() {
 	LEVEL.brush_wire_vertices = nil
 	LEVEL.brush_wire_edges = nil
 	LEVEL.brush_wire_revision = ~u64(0)
+	LEVEL_BRUSH_MESH_COUNT = 0
+	LEVEL.brush_mesh_active = false
+	LEVEL.brush_mesh_revision = ~u64(0)
 }
 
 // level_rebuild_brush_wire caches each brush's world-space edges. Deriving
@@ -1528,6 +1622,8 @@ level_rebuild_brush_wire :: proc() {
 	clear(&LEVEL.brush_wire_vertices)
 	clear(&LEVEL.brush_wire_edges)
 
+	LEVEL_BRUSH_MESH_COUNT = 0
+	brush_color := [4]f32{0.85, 0.58, 0.22, 1.0}
 	for &brush in LEVEL_DOC_VALUE.surface.brushes {
 		topology, error := level_brush_topology(&brush, EXT.allocator)
 		if error != .None {
@@ -1538,6 +1634,23 @@ level_rebuild_brush_wire :: proc() {
 		for vertex in topology.vertices do append(&LEVEL.brush_wire_vertices, vertex)
 		for edge in topology.edges {
 			append(&LEVEL.brush_wire_edges, [2]u32{base + edge[0], base + edge[1]})
+		}
+		// Fan-triangulate each face for the solid preview.
+		for face in topology.faces {
+			if face.count < 3 || face.first < 0 do continue
+			if int(face.first) + face.count > len(topology.indices) do continue
+			first := topology.indices[face.first]
+			for k in 1 ..< face.count - 1 {
+				if LEVEL_BRUSH_MESH_COUNT + 3 > LEVEL_BRUSH_MESH_CAP do break
+				for index in ([3]u32{first, topology.indices[face.first + k], topology.indices[face.first + k + 1]}) {
+					p := topology.vertices[index]
+					LEVEL_BRUSH_MESH_VERTS[LEVEL_BRUSH_MESH_COUNT] = {
+						position = {p[0], p[1], p[2]},
+						color    = brush_color,
+					}
+					LEVEL_BRUSH_MESH_COUNT += 1
+				}
+			}
 		}
 		level_brush_topology_free(&topology)
 	}
@@ -1575,6 +1688,7 @@ level_sync_overlay :: proc() {
 	// The solid terrain surface stays visible whenever terrain exists, whatever
 	// the debug line overlays are doing.
 	level_sync_terrain_mesh(renderer, has_terrain)
+	level_sync_brush_mesh(renderer, has_brushes)
 
 	if !show_chunks && !layer_pass {
 		level_clear_overlay_lines(renderer)
@@ -1671,8 +1785,11 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		)
 	}
 	// No graph is bound, so the surface must use the prototype shader even if a
-	// graph material was applied earlier in the session.
-	if len(terrain.material_graph) == 0 && renderer.terrain_use_prototype != nil {
+	// graph material was applied earlier in the session. An unsaved graph has no
+	// asset path, so it leaves material_graph empty: keep the generated surface
+	// while the editor still owns an applied material.
+	if len(terrain.material_graph) == 0 && !LEVEL_MATERIAL.applied &&
+	   renderer.terrain_use_prototype != nil {
 		renderer.terrain_use_prototype()
 	}
 
@@ -1689,6 +1806,25 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	LEVEL.mesh_revision = terrain.revision
 	LEVEL.mesh_camera = camera
 	LEVEL.mesh_active = true
+}
+
+// level_sync_brush_mesh publishes the solid brush preview on mesh layer 1. The
+// triangles are rebuilt with the wireframe cache, so a no-op frame only checks
+// the cached revision.
+@(private)
+level_sync_brush_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bool) {
+	if !wanted || LEVEL_BRUSH_MESH_COUNT < 3 {
+		if LEVEL.brush_mesh_active && renderer.overlay_layer_mesh_clear != nil {
+			renderer.overlay_layer_mesh_clear(1)
+			LEVEL.brush_mesh_active = false
+		}
+		return
+	}
+	if renderer.overlay_layer_mesh_set == nil do return
+	if LEVEL.brush_mesh_active && LEVEL.brush_mesh_revision == LEVEL.brush_wire_revision do return
+	renderer.overlay_layer_mesh_set(1, &LEVEL_BRUSH_MESH_VERTS[0], u32(LEVEL_BRUSH_MESH_COUNT))
+	LEVEL.brush_mesh_revision = LEVEL.brush_wire_revision
+	LEVEL.brush_mesh_active = true
 }
 
 // level_terrain_normal returns the world-space normal of a heightfield corner.
@@ -2802,6 +2938,12 @@ level_terrain_material_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
 	// Drop the assigned graph too, so the surface really returns to the
 	// prototype material rather than a generated shader from an earlier apply.
 	level_terrain_set_material_graph(terrain, "", EXT.allocator)
+	LEVEL_MATERIAL.applied = false
+	// The material switch is independent of the mesh rebuild (which only runs when
+	// the heightfield or camera moves), so restore the prototype immediately.
+	if EXT.renderer != nil && EXT.renderer.terrain_use_prototype != nil {
+		EXT.renderer.terrain_use_prototype()
+	}
 	LEVEL.terrain_status_key = ~u64(0)
 	level_log("terrain: prototype material restored\n", reveal = true)
 }

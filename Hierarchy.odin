@@ -89,6 +89,8 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	LEVEL.hierarchy_page = parent
 	LEVEL.hierarchy_names = make([dynamic]string, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_entities = make([dynamic]u32, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_kinds = make([dynamic]LEVEL_HIERARCHY_KIND, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 16, EXT.allocator)
 	LEVEL.hierarchy_tree = level_tree(
 		parent, "level.hierarchy.tree",
 		{LEVEL_PAD, LEVEL_HIER_TREE_TOP, -LEVEL_PAD, -LEVEL_PAD},
@@ -163,39 +165,61 @@ level_hierarchy_step :: proc() {
 	tree := LEVEL.hierarchy_tree
 	if tree == 0 do return
 
-	if revision := Core.engine_mapdb_revision(); revision != LEVEL.hierarchy_revision {
+	revision := Core.engine_mapdb_revision()
+	brush_signature := level_surface_signature()
+	if revision != LEVEL.hierarchy_revision || brush_signature != LEVEL.hierarchy_brush_signature {
 		LEVEL.hierarchy_revision = revision
+		LEVEL.hierarchy_brush_signature = brush_signature
 		level_hierarchy_rebuild()
 	}
 
 	level_hierarchy_menus_step(tree)
 
-	// A press in the tree selects the entity. `selected` was written by this
+	ep := EXT.ep
+
+	// A press in the tree selects the row's object. `selected` was written by this
 	// same poll, so a mirror write below cannot bounce back as a new press.
 	selected := level_tree_selected(tree)
 	if selected != LEVEL.hierarchy_selected {
 		LEVEL.hierarchy_selected = selected
-		if selected >= 0 && int(selected) < len(LEVEL.hierarchy_entities) {
-			ep := EXT.ep
-			if ep != nil && ep.select_entity != nil {
-				_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[int(selected)])
+		if selected >= 0 && int(selected) < len(LEVEL.hierarchy_kinds) {
+			index := int(selected)
+			switch LEVEL.hierarchy_kinds[index] {
+			case .Entity:
+				LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+				if ep != nil && ep.select_entity != nil {
+					_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[index])
+				}
+			case .Brush:
+				// An authoring object has no MapDB entity: drop the entity
+				// selection (and its gizmo) instead of mirroring a stale one.
+				LEVEL.selected_brush_id = LEVEL.hierarchy_brush_ids[index]
+				if ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
+			case .Group:
 			}
 		}
 	}
 
-	ep := EXT.ep
 	if ep == nil || ep.selected_entity == nil do return
 	entity: u32
 	if ep.selected_entity(ep.instance, &entity) {
 		if index := level_hierarchy_find(entity); index >= 0 && i32(index) != LEVEL.hierarchy_selected {
+			LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
 			LEVEL.hierarchy_selected = i32(index)
 			level_tree_set_selected(tree, i32(index))
 		}
 	} else if LEVEL.hierarchy_selected >= 0 {
-		// The editor dropped its selection (a viewport click on empty space).
-		// Clear the highlight and let the next press on that row select again.
-		LEVEL.hierarchy_selected = -1
-		level_tree_set_selected(tree, -1)
+		// The editor dropped its selection (a viewport click on empty space). A
+		// brush row has no entity selection by design, so it keeps the highlight.
+		index := int(LEVEL.hierarchy_selected)
+		is_entity_row := index < len(LEVEL.hierarchy_kinds) &&
+			LEVEL.hierarchy_kinds[index] == .Entity
+		if is_entity_row {
+			LEVEL.hierarchy_selected = -1
+			level_tree_set_selected(tree, -1)
+		}
 	}
 }
 
@@ -213,8 +237,11 @@ level_hierarchy_menus_step :: proc(tree: u64) {
 
 	if ptr.right_pressed {
 		if rect, ok := level_rect(tree); ok && level_point_in_rect(ptr.x, ptr.y, rect) {
+			// The context menu is entity-only; authoring brushes are deleted from
+			// their details row.
 			if LEVEL.hierarchy_selected >= 0 &&
-			   int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_entities) {
+			   int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) &&
+			   LEVEL.hierarchy_kinds[int(LEVEL.hierarchy_selected)] == .Entity {
 				LEVEL.hierarchy_context_entity = LEVEL.hierarchy_entities[int(LEVEL.hierarchy_selected)]
 				level_hierarchy_open_context(ptr.x, ptr.y)
 				level_set_visible(LEVEL.hierarchy_add_menu, false)
@@ -343,6 +370,35 @@ level_hierarchy_rebuild :: proc() {
 	level_hierarchy_clear_names()
 	LEVEL.hierarchy_selected = -1
 
+	// Authoring objects are merged above the MapDB entities under a synthetic
+	// group, so brushes are browsable without a backing entity.
+	surface := &LEVEL_DOC_VALUE.surface
+	if len(surface.brushes) > 0 {
+		group_label := "Brushes"
+		group := level_tree_add(tree, group_label, -1)
+		if group >= 0 {
+			append(&LEVEL.hierarchy_names, strings.clone(group_label, EXT.allocator))
+			append(&LEVEL.hierarchy_entities, u32(0))
+			append(&LEVEL.hierarchy_kinds, LEVEL_HIERARCHY_KIND.Group)
+			append(&LEVEL.hierarchy_brush_ids, Core.LEVEL_OBJECT_ID_INVALID)
+			for brush in surface.brushes {
+				label := fmt.aprintf(
+					"%s #%v", level_brush_kind_name(brush.kind), u64(brush.id),
+					allocator = EXT.allocator,
+				)
+				row := level_tree_add(tree, label, group)
+				if row < 0 {
+					delete(label, EXT.allocator)
+					continue
+				}
+				append(&LEVEL.hierarchy_names, label)
+				append(&LEVEL.hierarchy_entities, u32(0))
+				append(&LEVEL.hierarchy_kinds, LEVEL_HIERARCHY_KIND.Brush)
+				append(&LEVEL.hierarchy_brush_ids, brush.id)
+			}
+		}
+	}
+
 	root_count := Core.engine_mapdb_roots(nil, 0)
 	if root_count == 0 do return
 
@@ -370,6 +426,8 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 	}
 	append(&LEVEL.hierarchy_names, label)
 	append(&LEVEL.hierarchy_entities, entity_index)
+	append(&LEVEL.hierarchy_kinds, LEVEL_HIERARCHY_KIND.Entity)
+	append(&LEVEL.hierarchy_brush_ids, Core.LEVEL_OBJECT_ID_INVALID)
 
 	// Most nodes are leaves or have a handful of children; only a wide parent
 	// needs a heap buffer, so the walk stays allocation-free in the common case.
@@ -428,6 +486,41 @@ level_hierarchy_clear_names :: proc() {
 	for name in LEVEL.hierarchy_names do delete(name, EXT.allocator)
 	clear(&LEVEL.hierarchy_names)
 	clear(&LEVEL.hierarchy_entities)
+	clear(&LEVEL.hierarchy_kinds)
+	clear(&LEVEL.hierarchy_brush_ids)
+}
+
+// level_surface_signature is a cheap fingerprint of the brush set. The tree
+// rebuilds when it changes (adding, deleting or reordering brushes) without
+// polling the full authoring revision, which moves on every sculpt stroke.
+@(private)
+level_surface_signature :: proc() -> u64 {
+	sig := u64(len(LEVEL_DOC_VALUE.surface.brushes))
+	for brush in LEVEL_DOC_VALUE.surface.brushes {
+		sig = sig * 0x100_0000_01B3 ~ u64(brush.id)
+	}
+	return sig
+}
+
+@(private)
+level_brush_kind_name :: proc(kind: LEVEL_BRUSH_KIND) -> string {
+	switch kind {
+	case .Box:      return "Box"
+	case .Cylinder: return "Cylinder"
+	case .Stairs:   return "Stairs"
+	case .Convex:   return "Convex"
+	}
+	return "Brush"
+}
+
+// level_brush_index_by_id finds a brush by its stable object id.
+@(private)
+level_brush_index_by_id :: proc(id: Core.Level_Object_ID) -> int {
+	if id == Core.LEVEL_OBJECT_ID_INVALID do return -1
+	for brush, i in LEVEL_DOC_VALUE.surface.brushes {
+		if brush.id == id do return i
+	}
+	return -1
 }
 
 @(private)
@@ -438,9 +531,15 @@ level_hierarchy_free :: proc() {
 	level_hierarchy_clear_names()
 	delete(LEVEL.hierarchy_names)
 	delete(LEVEL.hierarchy_entities)
+	delete(LEVEL.hierarchy_kinds)
+	delete(LEVEL.hierarchy_brush_ids)
 	LEVEL.hierarchy_names = nil
 	LEVEL.hierarchy_entities = nil
+	LEVEL.hierarchy_kinds = nil
+	LEVEL.hierarchy_brush_ids = nil
 	LEVEL.hierarchy_tree = 0
 	LEVEL.hierarchy_revision = ~u64(0)
+	LEVEL.hierarchy_brush_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1
+	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
 }

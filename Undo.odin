@@ -28,10 +28,17 @@ LEVEL_UNDO_BRUSH_ADD :: struct {
 }
 
 @(private)
+LEVEL_UNDO_BRUSH_REMOVE :: struct {
+	index: int,
+	brush: LEVEL_BRUSH,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
 	LEVEL_UNDO_BRUSH_ADD,
+	LEVEL_UNDO_BRUSH_REMOVE,
 }
 
 @(private)
@@ -89,6 +96,8 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		if c.before != nil do delete(c.before, EXT.allocator)
 		if c.after != nil do delete(c.after, EXT.allocator)
 	case LEVEL_UNDO_BRUSH_ADD:
+		level_brush_free(&c.brush, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_REMOVE:
 		level_brush_free(&c.brush, EXT.allocator)
 	}
 	free(command, EXT.allocator)
@@ -153,6 +162,18 @@ level_undo_push_brush_add :: proc(index: int) -> bool {
 }
 
 @(private)
+level_undo_push_brush_remove :: proc(index: int) -> bool {
+	surface := &LEVEL_DOC_VALUE.surface
+	if index < 0 || index >= len(surface.brushes) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_BRUSH_REMOVE {
+		index = index,
+		brush = level_brush_clone(&surface.brushes[index], EXT.allocator),
+	}
+	return level_undo_push(command, "Delete brush")
+}
+
+@(private)
 level_undo_apply :: proc "c" (user: rawptr) -> bool {
 	context = runtime.default_context()
 	command := cast(^LEVEL_UNDO_COMMAND)user
@@ -174,6 +195,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return true
 	case LEVEL_UNDO_BRUSH_ADD:
 		return level_brush_insert_copy(&LEVEL_DOC_VALUE.surface, c.index, &c.brush, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_REMOVE:
+		return level_brush_remove(&LEVEL_DOC_VALUE.surface, c.index, EXT.allocator)
 	}
 	return false
 }
@@ -205,6 +228,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		ordered_remove(&surface.brushes, c.index)
 		level_touch_authoring()
 		return true
+	case LEVEL_UNDO_BRUSH_REMOVE:
+		return level_brush_insert_copy(&LEVEL_DOC_VALUE.surface, c.index, &c.brush, EXT.allocator)
 	}
 	return false
 }
