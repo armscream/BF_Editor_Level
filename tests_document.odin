@@ -76,21 +76,96 @@ test_terrain_translate_moves_surface :: proc(t: ^testing.T) {
 	testing.expect_value(t, terrain.revision, before)
 }
 
-// Chunked LOD picks a coarser cell stride for tiles farther from the camera,
-// and ignores the camera entirely when auto-LOD is off.
+// Every chunk bakes all LOD index ranges; the renderer selects one per frame
+// from camera distance, so the CPU mesh does not depend on the camera.
 @(test)
-test_terrain_lod_step_follows_distance :: proc(t: ^testing.T) {
+test_terrain_mesh_bakes_all_lods :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
-	terrain.auto_lod = true
-	terrain.lod_distance = 10
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	near := level_terrain_tile_step(1, &terrain, 0, 0, {0, 0, 0})
-	far := level_terrain_tile_step(1, &terrain, 1000, 0, {0, 0, 0})
-	testing.expect_value(t, near, 1)
-	testing.expect(t, far > near, "a far tile uses a coarser stride")
+	_, index_count, chunk_count := level_build_terrain_mesh(&terrain)
+	testing.expect(t, index_count > 0, "the indexed mesh builds")
+	testing.expect(t, chunk_count > 0, "the mesh is partitioned into chunks")
 
-	terrain.auto_lod = false
-	testing.expect_value(t, level_terrain_tile_step(2, &terrain, 1000, 0, {0, 0, 0}), 2)
+	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[0]
+	testing.expect(t, chunk.index_count[0] > 0, "LOD 0 is baked")
+	testing.expect(t, chunk.index_count[3] > 0, "LOD 3 is baked")
+	testing.expect(
+		t, chunk.index_count[0] > chunk.index_count[3],
+		"a coarser LOD has fewer indices",
+	)
+}
+
+// Chunk pages must tile the shared mega buffers exactly: contiguous, disjoint
+// vertex and index ranges that cover the whole mesh. This is what lets an edit
+// re-upload only the changed tiles.
+@(test)
+test_terrain_mesh_pages_partition :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	vertex_count, index_count, chunk_count := level_build_terrain_mesh(&terrain)
+	testing.expect(t, chunk_count > 1, "more than one page")
+
+	vertex_cursor := u32(0)
+	index_cursor := u32(0)
+	for ci in 0 ..< chunk_count {
+		chunk := &LEVEL_TERRAIN_MESH_CHUNKS[ci]
+		testing.expect(t, chunk.vertex_count > 0, "the page has vertices")
+		testing.expect(t, chunk.index_span > 0, "the page has indices")
+		testing.expect(t, chunk.vertex_base == vertex_cursor, "vertex pages are contiguous")
+		testing.expect(t, chunk.index_base == index_cursor, "index pages are contiguous")
+
+		span_sum := u32(0)
+		for lod in 0 ..< len(chunk.index_count) do span_sum += chunk.index_count[lod]
+		testing.expect(t, chunk.index_span == span_sum, "index_span covers every LOD")
+		testing.expect(t, chunk.first_index[0] == chunk.index_base, "LOD 0 starts the page")
+
+		vertex_cursor += chunk.vertex_count
+		index_cursor += chunk.index_span
+	}
+	testing.expect(t, vertex_cursor == u32(vertex_count), "pages cover every vertex")
+	testing.expect(t, index_cursor == u32(index_count), "pages cover every index")
+}
+
+// Editing a height rebuilds only the tiles whose sampled heights changed. Tiles
+// far from the edit keep their cached bytes and page ranges, so the per-page
+// upload sees no change for them.
+@(test)
+test_terrain_mesh_incremental_rebuild :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	v0, i0, c0 := level_build_terrain_mesh(&terrain)
+	testing.expect(t, c0 > 4, "several tiles")
+
+	last := &LEVEL_TERRAIN_MESH_CHUNKS[c0 - 1]
+	base := int(last.vertex_base)
+	n := int(last.vertex_count)
+	saved := make([][3]f32, n, context.allocator)
+	defer delete(saved)
+	for k in 0 ..< n do saved[k] = LEVEL_TERRAIN_MESH_VERTS[base + k].position
+
+	// Change a height that moves the first tile's first vertex.
+	testing.expect(t, level_terrain_set(&terrain, 0, 0, 7), "edit height")
+	v1, i1, c1 := level_build_terrain_mesh(&terrain)
+
+	testing.expect(t, v1 == v0 && i1 == i0 && c1 == c0, "the layout is unchanged")
+	first := &LEVEL_TERRAIN_MESH_CHUNKS[0]
+	testing.expect(t, abs(LEVEL_TERRAIN_MESH_VERTS[int(first.vertex_base)].position[1] - 7) < 1e-4,
+		"the edited tile was rebuilt")
+
+	same := true
+	for k in 0 ..< n {
+		if LEVEL_TERRAIN_MESH_VERTS[base + k].position != saved[k] {
+			same = false
+			break
+		}
+	}
+	testing.expect(t, same, "the far tile was reused byte-for-byte")
 }
 
 // The heightmap curve remaps the normalized sample before height_scale.
@@ -233,4 +308,27 @@ test_brush_definitions_storage :: proc(t: ^testing.T) {
 
 	level_surface_clear(&surface, context.allocator)
 	testing.expect_value(t, len(surface.brushes), 0)
+}
+
+// Every tile keeps a skirt: the vertical wall is what hides the T-junction
+// crack between two LOD ranges.
+@(test)
+test_terrain_mesh_bakes_skirts :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	vertices, indices, _ := level_build_terrain_mesh(&terrain)
+	testing.expect(t, vertices > 0, "the indexed mesh builds")
+	testing.expect(t, indices > 0, "the index buffer is filled")
+
+	// The heightfield is flat at y = 0, so only skirt vertices sit below it.
+	found_skirt := false
+	for i in 0 ..< vertices {
+		if LEVEL_TERRAIN_MESH_VERTS[i].position.y < -0.5 {
+			found_skirt = true
+			break
+		}
+	}
+	testing.expect(t, found_skirt, "the LOD mesh must include skirt geometry")
 }

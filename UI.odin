@@ -224,12 +224,11 @@ LEVEL_UI :: struct {
 	brush_mesh_active:   bool,
 	brush_mesh_revision: u64,
 
-	// Solid terrain mesh cache: rebuilt when the document identity, the
-	// heightfield revision or (with auto-LOD) the camera LOD set changes.
+	// Indexed terrain mega mesh cache: rebuilt when the document identity or
+	// the heightfield revision changes. LOD selection is renderer-side.
 	mesh_active:   bool,
 	mesh_version:  u64,
 	mesh_revision: u64,
-	mesh_camera:   [3]f32,
 
 	// Read-only status lines, refreshed when their signature changes.
 	terrain_status:      u64,
@@ -426,21 +425,78 @@ LEVEL_SCULPT_RAY_MAX      :: f32(4000)
 @(private)
 LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
 
-// Solid terrain mesh pushed through overlay_mesh_set. The renderer caps the
-// list at the same size; the builder downsamples to stay under it.
+// Indexed terrain mega mesh. The renderer uploads the shared vertex/index
+// buffers once per revision and draws visible chunks through one indirect call.
 LEVEL_TERRAIN_MESH_CAP :: 131072
+LEVEL_TERRAIN_INDEX_CAP :: LEVEL_TERRAIN_MESH_CAP * 6
+LEVEL_TERRAIN_CHUNK_CAP :: 4096
 // 120 segments per axis leaves budget for the per-tile skirts.
 LEVEL_TERRAIN_MESH_SEGMENTS_MAX :: 120
-// Chunked LOD: the heightfield is cut into fixed tiles. Each tile picks a cell
-// stride from its distance to the camera, so near tiles stay dense while far
-// tiles drop vertices. A short skirt around each tile hides the T-junction
-// cracks the different strides would otherwise open.
+// Chunked LOD: the heightfield is cut into fixed tiles. Every tile bakes all
+// LOD index ranges; the renderer selects one per frame from camera distance,
+// so a camera move never rebuilds the CPU mesh. A short skirt around each tile
+// hides the T-junction cracks the different strides would otherwise open.
 LEVEL_TERRAIN_TILE_CELLS :: 16
-LEVEL_TERRAIN_LOD_LEVELS_MAX :: 5
 LEVEL_TERRAIN_SKIRT_DEPTH :: 1.5
 
 @(private)
 LEVEL_TERRAIN_MESH_VERTS: [LEVEL_TERRAIN_MESH_CAP]Core.Overlay_Line_Vertex
+@(private)
+LEVEL_TERRAIN_MESH_INDICES: [LEVEL_TERRAIN_INDEX_CAP]u32
+@(private)
+LEVEL_TERRAIN_MESH_CHUNKS: [LEVEL_TERRAIN_CHUNK_CAP]Core.Terrain_Mesh_Chunk
+
+// Tile-incremental rebuild cache. Each emitted tile caches a hash of the heights
+// it depends on (its own samples plus the one-cell border the normals read) and
+// the layout signature of everything that moves its vertices. A sculpt edit
+// rebuilds only the tiles whose hash changed; the rest keep their bytes in the
+// shared buffers and their page ranges unchanged.
+@(private)
+LEVEL_TERRAIN_TILE_HASH: [LEVEL_TERRAIN_CHUNK_CAP]u64
+@(private)
+LEVEL_TERRAIN_BUILD_SIG: u64
+@(private)
+LEVEL_TERRAIN_BUILD_SIG_VALID: bool
+
+@(private)
+level_mesh_hash_mix :: #force_inline proc(h: ^u64, v: u64) {
+	h^ ~= v
+	h^ *= 1099511628211
+}
+
+// level_terrain_params_signature hashes the fields that change vertex positions
+// but not the heightfield values themselves (so a grid resize or a move forces a
+// full rebuild even if the heights happen to match).
+@(private)
+level_terrain_params_signature :: proc(terrain: ^LEVEL_TERRAIN) -> u64 {
+	h := u64(14695981039346656037)
+	level_mesh_hash_mix(&h, u64(terrain.cells))
+	level_mesh_hash_mix(&h, u64(transmute(u32)terrain.cell_size))
+	level_mesh_hash_mix(&h, u64(transmute(u32)terrain.origin[0]))
+	level_mesh_hash_mix(&h, u64(transmute(u32)terrain.origin[1]))
+	level_mesh_hash_mix(&h, u64(transmute(u32)terrain.origin[2]))
+	return h
+}
+
+// level_terrain_tile_hash hashes the heights a tile's vertices and normals read.
+// `level_terrain_normal` samples the one-cell neighbourhood, so the range is
+// expanded by one sample and clamped to the grid.
+@(private)
+level_terrain_tile_hash :: proc(terrain: ^LEVEL_TERRAIN, x0, x1, z0, z1: int) -> u64 {
+	cells := int(terrain.cells)
+	stride := cells + 1
+	h := u64(14695981039346656037)
+	z_lo := max(z0 - 1, 0)
+	z_hi := min(z1 + 1, cells)
+	x_lo := max(x0 - 1, 0)
+	x_hi := min(x1 + 1, cells)
+	for z in z_lo ..= z_hi {
+		for x in x_lo ..= x_hi {
+			level_mesh_hash_mix(&h, u64(transmute(u32)terrain.heights[z * stride + x]))
+		}
+	}
+	return h
+}
 
 // Solid brush preview: mesh layer 1, so the terrain (layer 0) and the brushes
 // are published independently and cannot overwrite each other.
@@ -1588,8 +1644,8 @@ level_clear_overlay_lines :: proc(renderer: ^Core.Renderer_Service_ABI) {
 @(private)
 level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	level_clear_overlay_lines(renderer)
-	if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
-		renderer.overlay_mesh_clear()
+	if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
+		renderer.terrain_mesh_clear()
 		LEVEL.mesh_active = false
 	}
 	if LEVEL.brush_mesh_active && renderer.overlay_layer_mesh_clear != nil {
@@ -1739,40 +1795,26 @@ level_sync_overlay :: proc() {
 	LEVEL.overlay_active = true
 }
 
-// level_sync_terrain_mesh rebuilds the solid surface from the heightfield only
-// when the document or the terrain revision changed.
+// level_sync_terrain_mesh rebuilds the indexed mega mesh only when the document
+// or the terrain revision changed. Per-frame LOD selection lives in the
+// renderer, so moving the camera no longer rebuilds anything.
 @(private)
 level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bool) {
 	if !wanted {
-		if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
-			renderer.overlay_mesh_clear()
+		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
+			renderer.terrain_mesh_clear()
 			LEVEL.mesh_active = false
 		}
 		return
 	}
 	terrain := &LEVEL_DOC_VALUE.terrain
 
-	// Per-tile LOD depends on the camera, so a camera move can change the mesh
-	// without a heightfield edit. Rebuild only when it crosses a coarse threshold.
-	camera: [3]f32
-	have_camera := false
-	if renderer.active_camera_view_proj != nil {
-		vp: [16]f32
-		have_camera = renderer.active_camera_view_proj(&vp, &camera)
-	}
-	camera_moved := false
-	if have_camera && terrain.auto_lod && LEVEL.mesh_active {
-		threshold := max(terrain.cell_size * 4, 1)
-		camera_moved = level_dist2(camera, LEVEL.mesh_camera) > threshold * threshold
-	}
-
 	if LEVEL.mesh_active &&
 	   LEVEL.mesh_version == LEVEL_DOC_VALUE.version &&
-	   LEVEL.mesh_revision == terrain.revision &&
-	   !camera_moved {
+	   LEVEL.mesh_revision == terrain.revision {
 		return
 	}
-	if renderer.overlay_mesh_set == nil do return
+	if renderer.terrain_mesh_set == nil do return
 
 	// Feed the dedicated terrain surface pipeline the authored material: the
 	// base colour and the prototype world-aligned grid. This is the same value
@@ -1793,18 +1835,35 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		renderer.terrain_use_prototype()
 	}
 
-	n := level_build_terrain_mesh(terrain, camera)
-	if n < 3 {
-		if LEVEL.mesh_active && renderer.overlay_mesh_clear != nil {
-			renderer.overlay_mesh_clear()
+	vcount, icount, ccount := level_build_terrain_mesh(terrain)
+	if ccount == 0 || icount == 0 {
+		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
+			renderer.terrain_mesh_clear()
 			LEVEL.mesh_active = false
 		}
 		return
 	}
-	renderer.overlay_mesh_set(&LEVEL_TERRAIN_MESH_VERTS[0], u32(n))
+	desc := Core.Terrain_Mesh_Desc {
+		vertices     = &LEVEL_TERRAIN_MESH_VERTS[0],
+		vertex_count = u32(vcount),
+		indices      = &LEVEL_TERRAIN_MESH_INDICES[0],
+		index_count  = u32(icount),
+		chunks       = &LEVEL_TERRAIN_MESH_CHUNKS[0],
+		chunk_count  = u32(ccount),
+		origin       = terrain.origin,
+		chunk_edge   = f32(LEVEL_TERRAIN_TILE_CELLS) * terrain.cell_size,
+		lod_distance = terrain.lod_distance,
+		auto_lod     = terrain.auto_lod,
+	}
+	if !renderer.terrain_mesh_set(&desc) {
+		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
+			renderer.terrain_mesh_clear()
+			LEVEL.mesh_active = false
+		}
+		return
+	}
 	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
 	LEVEL.mesh_revision = terrain.revision
-	LEVEL.mesh_camera = camera
 	LEVEL.mesh_active = true
 }
 
@@ -1860,91 +1919,146 @@ level_terrain_normal :: proc(terrain: ^LEVEL_TERRAIN, i, j: int) -> [3]f32 {
 }
 
 @(private)
-level_mesh_push :: proc(count: int, p: [3]f32, c: [4]f32) -> int {
-	if count >= LEVEL_TERRAIN_MESH_CAP do return count
-	LEVEL_TERRAIN_MESH_VERTS[count] = Core.Overlay_Line_Vertex{position = p, color = c}
-	return count + 1
+LEVEL_Terrain_Mesh_Build :: struct {
+	vertex_count: int,
+	index_count:  int,
+	chunk_count:  int,
 }
 
 @(private)
-level_dist2 :: proc(a, b: [3]f32) -> f32 {
-	dx := a.x - b.x
-	dy := a.y - b.y
-	dz := a.z - b.z
-	return dx * dx + dy * dy + dz * dz
-}
-
-// level_terrain_tile_step picks the cell stride for one tile: 0 means the base
-// density, and each `lod_distance` multiple of camera distance doubles it.
-// Returned in cells; the caller clamps it to the tile's own extent.
-@(private)
-level_terrain_tile_step :: proc(
-	base_step: int,
-	terrain: ^LEVEL_TERRAIN,
-	tile_x, tile_z: f32,
-	camera: [3]f32,
-) -> int {
-	step := max(base_step, 1)
-	if !terrain.auto_lod do return step
-	base := terrain.lod_distance
-	if !(base > 0) do return step
-
-	dx := camera.x - tile_x
-	dz := camera.z - tile_z
-	d := math.sqrt(dx * dx + dz * dz)
-	factor := 1
-	threshold := base
-	levels := 0
-	for levels < LEVEL_TERRAIN_LOD_LEVELS_MAX && d > threshold {
-		threshold *= 2
-		factor *= 2
-		levels += 1
+level_terrain_mesh_push_vertex :: proc(build: ^LEVEL_Terrain_Mesh_Build, p: [3]f32, n: [3]f32) -> (index: u32, ok: bool) {
+	if build.vertex_count >= LEVEL_TERRAIN_MESH_CAP do return 0, false
+	LEVEL_TERRAIN_MESH_VERTS[build.vertex_count] = Core.Overlay_Line_Vertex {
+		position = p,
+		color    = {n.x, n.y, n.z, 1},
 	}
-	return step * factor
+	index = u32(build.vertex_count)
+	build.vertex_count += 1
+	return index, true
 }
 
-// level_terrain_skirt_quad drops a vertical wall quad between two consecutive
-// perimeter samples, hiding the crack a differing-LOD neighbour would open.
 @(private)
-level_terrain_skirt_quad :: proc(
+level_terrain_mesh_push_tri :: proc(build: ^LEVEL_Terrain_Mesh_Build, a, b, c: u32) -> bool {
+	if build.index_count + 3 > LEVEL_TERRAIN_INDEX_CAP do return false
+	LEVEL_TERRAIN_MESH_INDICES[build.index_count + 0] = a
+	LEVEL_TERRAIN_MESH_INDICES[build.index_count + 1] = b
+	LEVEL_TERRAIN_MESH_INDICES[build.index_count + 2] = c
+	build.index_count += 3
+	return true
+}
+
+// level_terrain_mesh_estimate returns the vertex/index cost of one tile LOD.
+@(private)
+level_terrain_mesh_estimate :: proc(x0, x1, z0, z1, step: int) -> (verts, indices: int) {
+	seg_x := max(1, (x1 - x0 + step - 1) / step)
+	seg_z := max(1, (z1 - z0 + step - 1) / step)
+	perimeter := 2 * seg_x + 2 * seg_z
+	verts = (seg_x + 1) * (seg_z + 1) + perimeter * 2
+	indices = seg_x * seg_z * 6 + perimeter * 6
+	return
+}
+
+// level_terrain_mesh_build_tile emits one chunk at one LOD: an indexed grid plus
+// a skirt ring. Returns false when the shared caps are exhausted.
+@(private)
+level_terrain_mesh_build_tile :: proc(
+	build: ^LEVEL_Terrain_Mesh_Build,
 	terrain: ^LEVEL_TERRAIN,
-	i0, j0, i1, j1: int,
-	count: int,
-) -> int {
-	if i0 == i1 && j0 == j1 do return count
-	n := count
-	stride := int(terrain.cells) + 1
-	h0 := terrain.heights[j0 * stride + i0]
-	h1 := terrain.heights[j1 * stride + i1]
-	x0 := terrain.origin.x + f32(i0) * terrain.cell_size
-	x1 := terrain.origin.x + f32(i1) * terrain.cell_size
-	z0 := terrain.origin.z + f32(j0) * terrain.cell_size
-	z1 := terrain.origin.z + f32(j1) * terrain.cell_size
-
-	nrm := level_terrain_normal(terrain, i0, j0)
-	c := [4]f32{nrm.x, nrm.y, nrm.z, 1}
-	d0 := [3]f32{x0, h0 - LEVEL_TERRAIN_SKIRT_DEPTH, z0}
-	d1 := [3]f32{x1, h1 - LEVEL_TERRAIN_SKIRT_DEPTH, z1}
-	t0 := [3]f32{x0, h0, z0}
-	t1 := [3]f32{x1, h1, z1}
-
-	n = level_mesh_push(n, t0, c)
-	n = level_mesh_push(n, t1, c)
-	n = level_mesh_push(n, d1, c)
-	n = level_mesh_push(n, t0, c)
-	n = level_mesh_push(n, d1, c)
-	n = level_mesh_push(n, d0, c)
-	return n
-}
-
-// level_build_terrain_mesh turns the heightfield into a chunked-LOD triangle
-// list. Each fixed tile picks a stride from its distance to `camera`; a short
-// skirt around the tile closes the seams between differing strides.
-@(private)
-level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int {
-	if terrain.cells == 0 || terrain.heights == nil do return 0
+	chunk: ^Core.Terrain_Mesh_Chunk,
+	lod: int,
+	x0, x1, z0, z1, step: int,
+) -> bool {
 	cells := int(terrain.cells)
 	stride := cells + 1
+	seg_x := max(1, (x1 - x0 + step - 1) / step)
+	seg_z := max(1, (z1 - z0 + step - 1) / step)
+
+	xb: [LEVEL_TERRAIN_TILE_CELLS + 2]int
+	zb: [LEVEL_TERRAIN_TILE_CELLS + 2]int
+	for k in 0 ..= seg_x do xb[k] = x0 + min(k * step, x1 - x0)
+	for k in 0 ..= seg_z do zb[k] = z0 + min(k * step, z1 - z0)
+
+	base_vertex := build.vertex_count
+	first_index := build.index_count
+	min_y := f32(1e30)
+	max_y := f32(-1e30)
+
+	cols := seg_x + 1
+	for j in 0 ..= seg_z {
+		gj := zb[j]
+		for i in 0 ..= seg_x {
+			gi := xb[i]
+			h := terrain.heights[gj * stride + gi]
+			p := [3]f32{
+				terrain.origin.x + f32(gi) * terrain.cell_size,
+				h,
+				terrain.origin.z + f32(gj) * terrain.cell_size,
+			}
+			n := level_terrain_normal(terrain, gi, gj)
+			if _, ok := level_terrain_mesh_push_vertex(build, p, n); !ok do return false
+			min_y = min(min_y, h)
+			max_y = max(max_y, h)
+		}
+	}
+
+	for j in 0 ..< seg_z {
+		for i in 0 ..< seg_x {
+			v00 := u32(base_vertex + j * cols + i)
+			v10 := v00 + 1
+			v01 := v00 + u32(cols)
+			v11 := v01 + 1
+			if !level_terrain_mesh_push_tri(build, v00, v10, v11) do return false
+			if !level_terrain_mesh_push_tri(build, v00, v11, v01) do return false
+		}
+	}
+
+	// Skirt ring: duplicate the perimeter with a lowered copy and stitch them.
+	per_i: [4 * (LEVEL_TERRAIN_TILE_CELLS + 2)]int
+	per_j: [4 * (LEVEL_TERRAIN_TILE_CELLS + 2)]int
+	pn := 0
+	nx := seg_x + 1
+	nz := seg_z + 1
+	for k in 0 ..< nx {per_i[pn] = xb[k]; per_j[pn] = zb[0]; pn += 1}
+	for k in 1 ..< nz {per_i[pn] = xb[nx - 1]; per_j[pn] = zb[k]; pn += 1}
+	for k in 1 ..< nx {per_i[pn] = xb[nx - 1 - k]; per_j[pn] = zb[nz - 1]; pn += 1}
+	for k in 1 ..< nz - 1 {per_i[pn] = xb[0]; per_j[pn] = zb[nz - 1 - k]; pn += 1}
+
+	top_base := build.vertex_count
+	for p in 0 ..< pn {
+		gi := per_i[p]
+		gj := per_j[p]
+		h := terrain.heights[gj * stride + gi]
+		n := level_terrain_normal(terrain, gi, gj)
+		x := terrain.origin.x + f32(gi) * terrain.cell_size
+		z := terrain.origin.z + f32(gj) * terrain.cell_size
+		if _, ok := level_terrain_mesh_push_vertex(build, {x, h, z}, n); !ok do return false
+		if _, ok := level_terrain_mesh_push_vertex(build, {x, h - LEVEL_TERRAIN_SKIRT_DEPTH, z}, n); !ok do return false
+		min_y = min(min_y, h - LEVEL_TERRAIN_SKIRT_DEPTH)
+	}
+	for p in 0 ..< pn {
+		q := (p + 1) % pn
+		t0 := u32(top_base + p * 2)
+		d0 := t0 + 1
+		t1 := u32(top_base + q * 2)
+		d1 := t1 + 1
+		if !level_terrain_mesh_push_tri(build, t0, t1, d1) do return false
+		if !level_terrain_mesh_push_tri(build, t0, d1, d0) do return false
+	}
+
+	chunk.first_index[lod] = u32(first_index)
+	chunk.index_count[lod] = u32(build.index_count - first_index)
+	chunk.min_y = min(chunk.min_y, min_y)
+	chunk.max_y = max(chunk.max_y, max_y)
+	return true
+}
+
+// level_build_terrain_mesh turns the heightfield into one indexed mega mesh
+// partitioned into fixed tiles. Every tile bakes all LOD ranges; the renderer
+// picks one per frame from camera distance, so no camera move rebuilds this.
+@(private)
+level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, index_count, chunk_count: int) {
+	if terrain.cells == 0 || terrain.heights == nil do return 0, 0, 0
+	cells := int(terrain.cells)
 
 	base_step := 1
 	if cells > LEVEL_TERRAIN_MESH_SEGMENTS_MAX {
@@ -1952,7 +2066,9 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int
 	}
 
 	tiles := (cells + LEVEL_TERRAIN_TILE_CELLS - 1) / LEVEL_TERRAIN_TILE_CELLS
-	count := 0
+	params_sig := level_terrain_params_signature(terrain)
+	full := !LEVEL_TERRAIN_BUILD_SIG_VALID || LEVEL_TERRAIN_BUILD_SIG != params_sig
+	build: LEVEL_Terrain_Mesh_Build
 	for tz in 0 ..< tiles {
 		z0 := tz * LEVEL_TERRAIN_TILE_CELLS
 		z1 := min(z0 + LEVEL_TERRAIN_TILE_CELLS, cells)
@@ -1961,86 +2077,83 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN, camera: [3]f32) -> int
 			x0 := tx * LEVEL_TERRAIN_TILE_CELLS
 			x1 := min(x0 + LEVEL_TERRAIN_TILE_CELLS, cells)
 			if x1 <= x0 do continue
+			if build.chunk_count >= LEVEL_TERRAIN_CHUNK_CAP do break
 
-			centre_x := terrain.origin.x + f32(x0 + x1) * 0.5 * terrain.cell_size
-			centre_z := terrain.origin.z + f32(z0 + z1) * 0.5 * terrain.cell_size
-			step := level_terrain_tile_step(base_step, terrain, centre_x, centre_z, camera)
-			max_dim := max(x1 - x0, z1 - z0)
-			if step > max_dim do step = max_dim
-			if step < 1 do step = 1
+			tile_hash := level_terrain_tile_hash(terrain, x0, x1, z0, z1)
+			out := build.chunk_count
 
-			// Coarsen this tile until its surface + skirt fits the budget.
-			for {
-				seg_x := (x1 - x0 + step - 1) / step
-				seg_z := (z1 - z0 + step - 1) / step
-				est := (seg_x * seg_z + 2 * (seg_x + seg_z)) * 6
-				if count + est <= LEVEL_TERRAIN_MESH_CAP do break
-				if step >= max_dim do return count
-				step *= 2
-			}
-
-			xb: [LEVEL_TERRAIN_TILE_CELLS + 1]int
-			zb: [LEVEL_TERRAIN_TILE_CELLS + 1]int
-			seg_x := (x1 - x0 + step - 1) / step
-			seg_z := (z1 - z0 + step - 1) / step
-			for k in 0 ..= seg_x do xb[k] = x0 + min(k * step, x1 - x0)
-			for k in 0 ..= seg_z do zb[k] = z0 + min(k * step, z1 - z0)
-
-			for j in 0 ..< seg_z {
-				j0 := zb[j]
-				j1 := zb[j + 1]
-				for i in 0 ..< seg_x {
-					i0 := xb[i]
-					i1 := xb[i + 1]
-
-					h00 := terrain.heights[j0 * stride + i0]
-					h10 := terrain.heights[j0 * stride + i1]
-					h01 := terrain.heights[j1 * stride + i0]
-					h11 := terrain.heights[j1 * stride + i1]
-					px0 := terrain.origin.x + f32(i0) * terrain.cell_size
-					px1 := terrain.origin.x + f32(i1) * terrain.cell_size
-					pz0 := terrain.origin.z + f32(j0) * terrain.cell_size
-					pz1 := terrain.origin.z + f32(j1) * terrain.cell_size
-
-					n00 := level_terrain_normal(terrain, i0, j0)
-					n10 := level_terrain_normal(terrain, i1, j0)
-					n11 := level_terrain_normal(terrain, i1, j1)
-					n01 := level_terrain_normal(terrain, i0, j1)
-					c00 := [4]f32{n00.x, n00.y, n00.z, 1}
-					c10 := [4]f32{n10.x, n10.y, n10.z, 1}
-					c11 := [4]f32{n11.x, n11.y, n11.z, 1}
-					c01 := [4]f32{n01.x, n01.y, n01.z, 1}
-
-					count = level_mesh_push(count, {px0, h00, pz0}, c00)
-					count = level_mesh_push(count, {px1, h10, pz0}, c10)
-					count = level_mesh_push(count, {px1, h11, pz1}, c11)
-					count = level_mesh_push(count, {px0, h00, pz0}, c00)
-					count = level_mesh_push(count, {px1, h11, pz1}, c11)
-					count = level_mesh_push(count, {px0, h01, pz1}, c01)
-					if count >= LEVEL_TERRAIN_MESH_CAP do return count
+			// Reuse an unchanged tile when its cached page still lines up with the
+			// running cursors. If the layout drifted, stop trusting the cache and
+			// rebuild the remaining tiles.
+			if !full {
+				prev := &LEVEL_TERRAIN_MESH_CHUNKS[out]
+				aligned := prev.coord == [2]i32{i32(tx), i32(tz)} &&
+					prev.index_count[0] > 0 &&
+					int(prev.vertex_base) == build.vertex_count &&
+					int(prev.index_base) == build.index_count
+				if aligned {
+					if LEVEL_TERRAIN_TILE_HASH[out] == tile_hash {
+						build.vertex_count += int(prev.vertex_count)
+						build.index_count += int(prev.index_span)
+						build.chunk_count += 1
+						continue
+					}
+					// Same layout, changed heights: rebuild just this tile below.
+				} else {
+					full = true
 				}
 			}
 
-			// Skirt the tile perimeter (closed loop) to hide LOD seams.
-			per_i: [4 * LEVEL_TERRAIN_TILE_CELLS + 8]int
-			per_j: [4 * LEVEL_TERRAIN_TILE_CELLS + 8]int
-			pn := 0
-			nx := seg_x + 1
-			nz := seg_z + 1
-			for k in 0 ..< nx {per_i[pn] = xb[k]; per_j[pn] = zb[0]; pn += 1}
-			for k in 1 ..< nz {per_i[pn] = xb[nx - 1]; per_j[pn] = zb[k]; pn += 1}
-			for k in 1 ..< nx {per_i[pn] = xb[nx - 1 - k]; per_j[pn] = zb[nz - 1]; pn += 1}
-			for k in 1 ..< nz - 1 {per_i[pn] = xb[0]; per_j[pn] = zb[nz - 1 - k]; pn += 1}
-			for p in 0 ..< pn {
-				q := (p + 1) % pn
-				count = level_terrain_skirt_quad(
-					terrain, per_i[p], per_j[p], per_i[q], per_j[q], count,
-				)
-				if count >= LEVEL_TERRAIN_MESH_CAP do return count
+			max_dim := max(x1 - x0, z1 - z0)
+			chunk := Core.Terrain_Mesh_Chunk {
+				coord = {i32(tx), i32(tz)},
+				min_y = 1e30,
+				max_y = -1e30,
+			}
+
+			// LOD 0 has to fit; coarsen this tile until it does.
+			step := clamp(base_step, 1, max_dim)
+			for {
+				verts, indices := level_terrain_mesh_estimate(x0, x1, z0, z1, step)
+				if build.vertex_count + verts <= LEVEL_TERRAIN_MESH_CAP &&
+				   build.index_count + indices <= LEVEL_TERRAIN_INDEX_CAP {
+					break
+				}
+				if step >= max_dim {
+					LEVEL_TERRAIN_BUILD_SIG_VALID = false
+					return build.vertex_count, build.index_count, build.chunk_count
+				}
+				step *= 2
+			}
+
+			chunk.vertex_base = u32(build.vertex_count)
+			chunk.index_base = u32(build.index_count)
+			built_any := false
+			for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
+				lod_step := clamp(step << u32(lod), 1, max_dim)
+				verts, indices := level_terrain_mesh_estimate(x0, x1, z0, z1, lod_step)
+				if build.vertex_count + verts > LEVEL_TERRAIN_MESH_CAP ||
+				   build.index_count + indices > LEVEL_TERRAIN_INDEX_CAP {
+					continue
+				}
+				if level_terrain_mesh_build_tile(
+					&build, terrain, &chunk, lod, x0, x1, z0, z1, lod_step,
+				) {
+					built_any = true
+				}
+			}
+			chunk.vertex_count = u32(build.vertex_count) - chunk.vertex_base
+			chunk.index_span = u32(build.index_count) - chunk.index_base
+			if built_any && chunk.index_count[0] > 0 {
+				LEVEL_TERRAIN_MESH_CHUNKS[build.chunk_count] = chunk
+				LEVEL_TERRAIN_TILE_HASH[build.chunk_count] = tile_hash
+				build.chunk_count += 1
 			}
 		}
 	}
-	return count
+	LEVEL_TERRAIN_BUILD_SIG = params_sig
+	LEVEL_TERRAIN_BUILD_SIG_VALID = true
+	return build.vertex_count, build.index_count, build.chunk_count
 }
 
 // level_overlay_chunk_grid draws the MapDB project chunk boundaries on the ground
