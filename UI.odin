@@ -442,16 +442,17 @@ LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
 // uniform power-of-two index grid per LOD, reused by every tile. The vertex
 // shader clamps out-of-range grid coordinates to the tile extent, so edge tiles
 // share the full-tile template watertight.
-LEVEL_TERRAIN_INDEX_CAP :: 131072 * 6
-LEVEL_TERRAIN_CHUNK_CAP :: 4096
-// A terrain chunk is one square LOD tile in cells. Tile edges align with the
-// shared templates (16 = the finest tile a full LOD grid covers).
+//
+// A terrain chunk is one square LOD tile in cells.
 LEVEL_TERRAIN_TILE_CELLS :: 16
 
+// Topology is world-sized now that the renderer streams height pages, so the
+// editor no longer caps the index template or the tile list at the old mega
+// mesh budget. The template itself stays small (one uniform grid per LOD).
 @(private)
-LEVEL_TERRAIN_MESH_INDICES: [LEVEL_TERRAIN_INDEX_CAP]u32
+LEVEL_TERRAIN_MESH_INDICES: [dynamic]u32
 @(private)
-LEVEL_TERRAIN_MESH_CHUNKS: [LEVEL_TERRAIN_CHUNK_CAP]Core.Terrain_Mesh_Chunk
+LEVEL_TERRAIN_MESH_CHUNKS: [dynamic]Core.Terrain_Mesh_Chunk
 
 // Solid brush preview: mesh layer 1, so the terrain (layer 0) and the brushes
 // are published independently and cannot overwrite each other.
@@ -1808,7 +1809,9 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		renderer.terrain_use_prototype()
 	}
 
-	_, icount, ccount := level_build_terrain_mesh(terrain)
+	icount, ccount := level_build_terrain_mesh(
+		terrain, &LEVEL_TERRAIN_MESH_INDICES, &LEVEL_TERRAIN_MESH_CHUNKS,
+	)
 	if ccount == 0 || icount == 0 {
 		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
 			renderer.terrain_mesh_clear()
@@ -1893,15 +1896,22 @@ level_terrain_normal :: proc(terrain: ^LEVEL_TERRAIN, i, j: int) -> [3]f32 {
 }
 
 
-// level_build_terrain_mesh publishes the shared uniform LOD index grids and one
-// chunk descriptor per tile. Positions and normals are generated on the GPU from
-// the height field, so this is topology only; a sculpt edit changes heights, not
-// this. Every tile reuses the same template per LOD (the vertex shader clamps
-// out-of-range grid coordinates to the tile extent), so edge tiles stay
-// watertight and topology never depends on heights.
+// level_build_terrain_mesh publishes the shared uniform LOD index grids into
+// `indices` and one chunk descriptor per tile into `chunks` (both cleared first).
+// The caller owns the buffers, so tests and the viewport can build concurrently.
+// Positions and normals are generated on the GPU from the height field, so this
+// is topology only; a sculpt edit changes heights, not this. Every tile reuses
+// the same template per LOD (the vertex shader clamps out-of-range grid
+// coordinates to the tile extent), so edge tiles stay watertight.
 @(private)
-level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, index_count, chunk_count: int) {
-	if terrain.cells == 0 || terrain.heights == nil do return 0, 0, 0
+level_build_terrain_mesh :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	indices: ^[dynamic]u32,
+	chunks: ^[dynamic]Core.Terrain_Mesh_Chunk,
+) -> (index_count, chunk_count: int) {
+	clear(indices)
+	clear(chunks)
+	if terrain.cells == 0 || terrain.heights == nil do return 0, 0
 	cells := int(terrain.cells)
 	stride := cells + 1
 
@@ -1913,31 +1923,22 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, inde
 		seg := LEVEL_TERRAIN_TILE_CELLS / step
 		if seg < 1 do seg = 1
 		need := seg * seg * 6
-		if idx + need > LEVEL_TERRAIN_INDEX_CAP {
-			continue
-		}
 		cols := seg + 1
 		template_offset[lod] = u32(idx)
+		template_count[lod] = u32(need)
 		for j in 0 ..< seg {
 			for i in 0 ..< seg {
 				v00 := u32(j * cols + i)
 				v10 := v00 + 1
 				v01 := v00 + u32(cols)
 				v11 := v01 + 1
-				LEVEL_TERRAIN_MESH_INDICES[idx + 0] = v00
-				LEVEL_TERRAIN_MESH_INDICES[idx + 1] = v10
-				LEVEL_TERRAIN_MESH_INDICES[idx + 2] = v11
-				LEVEL_TERRAIN_MESH_INDICES[idx + 3] = v00
-				LEVEL_TERRAIN_MESH_INDICES[idx + 4] = v11
-				LEVEL_TERRAIN_MESH_INDICES[idx + 5] = v01
+				append(indices, v00, v10, v11, v00, v11, v01)
 				idx += 6
 			}
 		}
-		template_count[lod] = u32(need)
 	}
 
 	tiles := (cells + LEVEL_TERRAIN_TILE_CELLS - 1) / LEVEL_TERRAIN_TILE_CELLS
-	ccount := 0
 	for tz in 0 ..< tiles {
 		gz0 := tz * LEVEL_TERRAIN_TILE_CELLS
 		nz := min(LEVEL_TERRAIN_TILE_CELLS, cells - gz0)
@@ -1946,7 +1947,6 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, inde
 			gx0 := tx * LEVEL_TERRAIN_TILE_CELLS
 			nx := min(LEVEL_TERRAIN_TILE_CELLS, cells - gx0)
 			if nx <= 0 do continue
-			if ccount >= LEVEL_TERRAIN_CHUNK_CAP do break
 
 			min_y := f32(1e30)
 			max_y := f32(-1e30)
@@ -1969,11 +1969,10 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, inde
 				chunk.first_index[lod] = template_offset[lod]
 				chunk.index_count[lod] = template_count[lod]
 			}
-			LEVEL_TERRAIN_MESH_CHUNKS[ccount] = chunk
-			ccount += 1
+			append(chunks, chunk)
 		}
 	}
-	return 0, idx, ccount
+	return idx, len(chunks)
 }
 
 // level_overlay_chunk_grid draws the MapDB project chunk boundaries on the ground

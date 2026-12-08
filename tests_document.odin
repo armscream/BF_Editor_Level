@@ -85,11 +85,15 @@ test_terrain_mesh_builds_uniform_lods :: proc(t: ^testing.T) {
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	_, index_count, chunk_count := level_build_terrain_mesh(&terrain)
+	indices: [dynamic]u32
+	defer delete(indices)
+	chunks: [dynamic]Core.Terrain_Mesh_Chunk
+	defer delete(chunks)
+	index_count, chunk_count := level_build_terrain_mesh(&terrain, &indices, &chunks)
 	testing.expect(t, index_count > 0, "the index buffer builds")
 	testing.expect_value(t, chunk_count, 4) // 32 cells / 16 per tile = 2x2
 
-	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[0]
+	chunk := &chunks[0]
 	testing.expect_value(t, chunk.size, ([2]u32{16, 16}))
 	prev := u32(0)
 	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
@@ -105,8 +109,8 @@ test_terrain_mesh_builds_uniform_lods :: proc(t: ^testing.T) {
 	)
 	// Every tile shares the same templates; topology is tile-independent.
 	for ci in 1 ..< chunk_count {
-		testing.expect_value(t, LEVEL_TERRAIN_MESH_CHUNKS[ci].first_index[0], chunk.first_index[0])
-		testing.expect_value(t, LEVEL_TERRAIN_MESH_CHUNKS[ci].index_count[0], chunk.index_count[0])
+		testing.expect_value(t, chunks[ci].first_index[0], chunk.first_index[0])
+		testing.expect_value(t, chunks[ci].index_count[0], chunk.index_count[0])
 	}
 }
 
@@ -117,14 +121,20 @@ test_terrain_mesh_tiles_cover_grid :: proc(t: ^testing.T) {
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	_, _, chunk_count := level_build_terrain_mesh(&terrain)
+	indices: [dynamic]u32
+	defer delete(indices)
+	chunks: [dynamic]Core.Terrain_Mesh_Chunk
+	defer delete(chunks)
+	_, chunk_count := level_build_terrain_mesh(&terrain, &indices, &chunks)
 	testing.expect_value(t, chunk_count, 9) // 48 cells / 16 per tile = 3x3
 
 	seen: [9]bool
 	for ci in 0 ..< chunk_count {
-		c := LEVEL_TERRAIN_MESH_CHUNKS[ci].coord
+		c := chunks[ci].coord
 		testing.expect(t, c[0] >= 0 && c[0] < 3 && c[1] >= 0 && c[1] < 3, "in-range coord")
 		idx := int(c[1]) * 3 + int(c[0])
+		// The renderer maps a resident tile to its chunk by dense row-major index.
+		testing.expect_value(t, ci, idx)
 		testing.expect(t, !seen[idx], "each tile appears once")
 		seen[idx] = true
 	}
@@ -138,18 +148,23 @@ test_terrain_mesh_topology_independent_of_heights :: proc(t: ^testing.T) {
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	_, i0, c0 := level_build_terrain_mesh(&terrain)
+	indices: [dynamic]u32
+	defer delete(indices)
+	chunks: [dynamic]Core.Terrain_Mesh_Chunk
+	defer delete(chunks)
+	i0, c0 := level_build_terrain_mesh(&terrain, &indices, &chunks)
 	testing.expect(t, i0 > 0 && c0 > 4, "several tiles")
 
-	before: [LEVEL_TERRAIN_CHUNK_CAP]Core.Terrain_Mesh_Chunk
-	for ci in 0 ..< c0 do before[ci] = LEVEL_TERRAIN_MESH_CHUNKS[ci]
+	before := make([]Core.Terrain_Mesh_Chunk, c0)
+	defer delete(before)
+	for ci in 0 ..< c0 do before[ci] = chunks[ci]
 
 	testing.expect(t, level_terrain_set(&terrain, 0, 0, 7), "edit height")
-	_, i1, c1 := level_build_terrain_mesh(&terrain)
+	i1, c1 := level_build_terrain_mesh(&terrain, &indices, &chunks)
 	testing.expect(t, i1 == i0 && c1 == c0, "topology is unchanged")
 	for ci in 0 ..< c1 {
 		a := before[ci]
-		b := LEVEL_TERRAIN_MESH_CHUNKS[ci]
+		b := chunks[ci]
 		testing.expect_value(t, b.coord, a.coord)
 		testing.expect_value(t, b.size, a.size)
 		testing.expect_value(t, b.first_index, a.first_index)
@@ -302,8 +317,8 @@ test_brush_definitions_storage :: proc(t: ^testing.T) {
 // test_terrain_grid_coord mirrors the vertex shader: one index-buffer entry maps
 // to a global cell (gx,gz) = tile origin + clamped grid offset.
 @(private)
-test_terrain_grid_coord :: proc(ci, lod: int, vid: u32) -> (gx, gz: int) {
-	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[ci]
+test_terrain_grid_coord :: proc(chunks: []Core.Terrain_Mesh_Chunk, ci, lod: int, vid: u32) -> (gx, gz: int) {
+	chunk := &chunks[ci]
 	seg := LEVEL_TERRAIN_TILE_CELLS >> uint(lod)
 	if seg < 1 do seg = 1
 	step := 1 << uint(lod)
@@ -320,14 +335,19 @@ test_terrain_grid_coord :: proc(ci, lod: int, vid: u32) -> (gx, gz: int) {
 // test_terrain_edge_rows returns the unique gz values of an LOD's vertices on the
 // plane gx == edge_gx.
 @(private)
-test_terrain_edge_rows :: proc(ci, lod, edge_gx: int, out: ^[64]int) -> int {
-	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[ci]
+test_terrain_edge_rows :: proc(
+	chunks: []Core.Terrain_Mesh_Chunk,
+	indices: []u32,
+	ci, lod, edge_gx: int,
+	out: ^[64]int,
+) -> int {
+	chunk := &chunks[ci]
 	first := int(chunk.first_index[lod])
 	count := int(chunk.index_count[lod])
 	n := 0
 	for k in 0 ..< count {
-		vid := LEVEL_TERRAIN_MESH_INDICES[first + k]
-		gx, gz := test_terrain_grid_coord(ci, lod, vid)
+		vid := indices[first + k]
+		gx, gz := test_terrain_grid_coord(chunks, ci, lod, vid)
 		if gx != edge_gx do continue
 		dup := false
 		for m in 0 ..< n {
@@ -353,14 +373,18 @@ test_terrain_mesh_shared_edge_is_watertight :: proc(t: ^testing.T) {
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	_, indices, chunk_count := level_build_terrain_mesh(&terrain)
+	indices: [dynamic]u32
+	defer delete(indices)
+	chunks: [dynamic]Core.Terrain_Mesh_Chunk
+	defer delete(chunks)
+	index_count, chunk_count := level_build_terrain_mesh(&terrain, &indices, &chunks)
 	testing.expect_value(t, chunk_count, 4)
-	testing.expect(t, indices > 0, "the index buffer is filled")
+	testing.expect(t, index_count > 0, "the index buffer is filled")
 
 	left, right := -1, -1
 	for ci in 0 ..< chunk_count {
-		if LEVEL_TERRAIN_MESH_CHUNKS[ci].coord == ([2]i32{0, 0}) do left = ci
-		if LEVEL_TERRAIN_MESH_CHUNKS[ci].coord == ([2]i32{1, 0}) do right = ci
+		if chunks[ci].coord == ([2]i32{0, 0}) do left = ci
+		if chunks[ci].coord == ([2]i32{1, 0}) do right = ci
 	}
 	if left < 0 || right < 0 {
 		testing.fail_now(t, "tile row (0..1, 0) is missing")
@@ -368,11 +392,11 @@ test_terrain_mesh_shared_edge_is_watertight :: proc(t: ^testing.T) {
 
 	edge_gx := LEVEL_TERRAIN_TILE_CELLS
 	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
-		if LEVEL_TERRAIN_MESH_CHUNKS[left].index_count[lod] == 0 do continue
+		if chunks[left].index_count[lod] == 0 do continue
 		left_rows: [64]int
 		right_rows: [64]int
-		n0 := test_terrain_edge_rows(left, lod, edge_gx, &left_rows)
-		n1 := test_terrain_edge_rows(right, lod, edge_gx, &right_rows)
+		n0 := test_terrain_edge_rows(chunks[:], indices[:], left, lod, edge_gx, &left_rows)
+		n1 := test_terrain_edge_rows(chunks[:], indices[:], right, lod, edge_gx, &right_rows)
 		testing.expect(t, n0 > 0, "tile (0,0) has a shared boundary edge")
 		testing.expect_value(t, n1, n0)
 
