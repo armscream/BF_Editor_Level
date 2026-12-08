@@ -430,14 +430,14 @@ LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
 LEVEL_TERRAIN_MESH_CAP :: 131072
 LEVEL_TERRAIN_INDEX_CAP :: LEVEL_TERRAIN_MESH_CAP * 6
 LEVEL_TERRAIN_CHUNK_CAP :: 4096
-// 120 segments per axis leaves budget for the per-tile skirts.
+// 120 segments per axis keeps the baked LODs within the vertex budget.
 LEVEL_TERRAIN_MESH_SEGMENTS_MAX :: 120
 // Chunked LOD: the heightfield is cut into fixed tiles. Every tile bakes all
 // LOD index ranges; the renderer selects one per frame from camera distance,
-// so a camera move never rebuilds the CPU mesh. A short skirt around each tile
-// hides the T-junction cracks the different strides would otherwise open.
+// so a camera move never rebuilds the CPU mesh. Every LOD keeps the tile border
+// at the shared fine step and coarsens only the interior, so neighbouring tiles
+// meet exactly without a skirt.
 LEVEL_TERRAIN_TILE_CELLS :: 16
-LEVEL_TERRAIN_SKIRT_DEPTH :: 1.5
 
 @(private)
 LEVEL_TERRAIN_MESH_VERTS: [LEVEL_TERRAIN_MESH_CAP]Core.Overlay_Line_Vertex
@@ -1947,63 +1947,103 @@ level_terrain_mesh_push_tri :: proc(build: ^LEVEL_Terrain_Mesh_Build, a, b, c: u
 	return true
 }
 
-// level_terrain_mesh_estimate returns the vertex/index cost of one tile LOD.
+// level_terrain_mesh_estimate returns an upper bound on the vertex/index cost of
+// one tile LOD. `fine` is the shared border step; a coarse LOD keeps its whole
+// perimeter at `fine` so adjacent tiles meet without a skirt.
 @(private)
-level_terrain_mesh_estimate :: proc(x0, x1, z0, z1, step: int) -> (verts, indices: int) {
-	seg_x := max(1, (x1 - x0 + step - 1) / step)
-	seg_z := max(1, (z1 - z0 + step - 1) / step)
-	perimeter := 2 * seg_x + 2 * seg_z
-	verts = (seg_x + 1) * (seg_z + 1) + perimeter * 2
-	indices = seg_x * seg_z * 6 + perimeter * 6
+level_terrain_mesh_estimate :: proc(x0, x1, z0, z1, step, fine: int) -> (verts, indices: int) {
+	nx := max(x1 - x0, 1)
+	nz := max(z1 - z0, 1)
+	f := max(1, min(fine, nx, nz))
+	c := max(min(step, min(nx, nz)), f)
+	if c <= f {
+		seg_x := max(1, (nx + c - 1) / c)
+		seg_z := max(1, (nz + c - 1) / c)
+		return (seg_x + 1) * (seg_z + 1), seg_x * seg_z * 6
+	}
+	ex := max(nx / f, 1)
+	ez := max(nz / f, 1)
+	ring := 2 * ex + 2 * ez
+	sx := max(1, (nx + c - 1) / c)
+	sz := max(1, (nz + c - 1) / c)
+	if sx <= 1 || sz <= 1 {
+		return ring + 1, ring * 3
+	}
+	verts = ring + (sx - 1) * (sz - 1)
+	kmax := (c + f - 1) / f
+	tris := 0
+	if sx >= 2 && sz >= 2 {
+		tris += 2 * (sx - 2) * (sz - 2)
+	}
+	// The bottom and top bands span the full width; the left and right bands
+	// cover the middle rows only, so the four corner blocks are covered once.
+	tris += 2 * sx * (kmax + 1)
+	if sz > 2 {
+		tris += 2 * (sz - 2) * (kmax + 1)
+	}
+	indices = tris * 3
 	return
 }
 
-// level_terrain_mesh_build_tile emits one chunk at one LOD: an indexed grid plus
-// a skirt ring. Returns false when the shared caps are exhausted.
 @(private)
-level_terrain_mesh_build_tile :: proc(
+level_terrain_mesh_push_grid_vertex :: proc(
 	build: ^LEVEL_Terrain_Mesh_Build,
 	terrain: ^LEVEL_TERRAIN,
-	chunk: ^Core.Terrain_Mesh_Chunk,
-	lod: int,
+	gi, gj: int,
+) -> (u32, bool) {
+	stride := int(terrain.cells) + 1
+	h := terrain.heights[gj * stride + gi]
+	p := [3]f32{
+		terrain.origin.x + f32(gi) * terrain.cell_size,
+		h,
+		terrain.origin.z + f32(gj) * terrain.cell_size,
+	}
+	n := level_terrain_normal(terrain, gi, gj)
+	return level_terrain_mesh_push_vertex(build, p, n)
+}
+
+// level_terrain_tile_coarse_index maps a coarse-grid corner to its vertex. The
+// tile border is the fine ring, so corners on the border read the ring and the
+// strictly interior corners read the coarse grid.
+@(private)
+level_terrain_tile_coarse_index :: proc(
+	i, j, sx, sz: int,
+	xf, zf: ^[LEVEL_TERRAIN_TILE_CELLS + 2]int,
+	ring: ^[LEVEL_TERRAIN_TILE_CELLS + 2][LEVEL_TERRAIN_TILE_CELLS + 2]i32,
+	coarse: ^[LEVEL_TERRAIN_TILE_CELLS + 2][LEVEL_TERRAIN_TILE_CELLS + 2]i32,
+) -> u32 {
+	if i == 0 || i == sx || j == 0 || j == sz {
+		return u32(ring[xf[i]][zf[j]])
+	}
+	return u32(coarse[i][j])
+}
+
+// level_terrain_mesh_build_grid emits a regular indexed grid at `step`.
+@(private)
+level_terrain_mesh_build_grid :: proc(
+	build: ^LEVEL_Terrain_Mesh_Build,
+	terrain: ^LEVEL_TERRAIN,
 	x0, x1, z0, z1, step: int,
 ) -> bool {
-	cells := int(terrain.cells)
-	stride := cells + 1
 	seg_x := max(1, (x1 - x0 + step - 1) / step)
 	seg_z := max(1, (z1 - z0 + step - 1) / step)
-
 	xb: [LEVEL_TERRAIN_TILE_CELLS + 2]int
 	zb: [LEVEL_TERRAIN_TILE_CELLS + 2]int
 	for k in 0 ..= seg_x do xb[k] = x0 + min(k * step, x1 - x0)
 	for k in 0 ..= seg_z do zb[k] = z0 + min(k * step, z1 - z0)
 
-	base_vertex := build.vertex_count
-	first_index := build.index_count
-	min_y := f32(1e30)
-	max_y := f32(-1e30)
-
-	cols := seg_x + 1
+	base := build.vertex_count
 	for j in 0 ..= seg_z {
 		gj := zb[j]
 		for i in 0 ..= seg_x {
 			gi := xb[i]
-			h := terrain.heights[gj * stride + gi]
-			p := [3]f32{
-				terrain.origin.x + f32(gi) * terrain.cell_size,
-				h,
-				terrain.origin.z + f32(gj) * terrain.cell_size,
-			}
-			n := level_terrain_normal(terrain, gi, gj)
-			if _, ok := level_terrain_mesh_push_vertex(build, p, n); !ok do return false
-			min_y = min(min_y, h)
-			max_y = max(max_y, h)
+			if _, ok := level_terrain_mesh_push_grid_vertex(build, terrain, gi, gj); !ok do return false
 		}
 	}
-
+	cols := seg_x + 1
 	for j in 0 ..< seg_z {
 		for i in 0 ..< seg_x {
-			v00 := u32(base_vertex + j * cols + i)
+			v00 := u32(base + j * cols + i)
 			v10 := v00 + 1
 			v01 := v00 + u32(cols)
 			v11 := v01 + 1
@@ -2011,38 +2051,198 @@ level_terrain_mesh_build_tile :: proc(
 			if !level_terrain_mesh_push_tri(build, v00, v11, v01) do return false
 		}
 	}
+	return true
+}
 
-	// Skirt ring: duplicate the perimeter with a lowered copy and stitch them.
-	per_i: [4 * (LEVEL_TERRAIN_TILE_CELLS + 2)]int
-	per_j: [4 * (LEVEL_TERRAIN_TILE_CELLS + 2)]int
-	pn := 0
-	nx := seg_x + 1
-	nz := seg_z + 1
-	for k in 0 ..< nx {per_i[pn] = xb[k]; per_j[pn] = zb[0]; pn += 1}
-	for k in 1 ..< nz {per_i[pn] = xb[nx - 1]; per_j[pn] = zb[k]; pn += 1}
-	for k in 1 ..< nx {per_i[pn] = xb[nx - 1 - k]; per_j[pn] = zb[nz - 1]; pn += 1}
-	for k in 1 ..< nz - 1 {per_i[pn] = xb[0]; per_j[pn] = zb[nz - 1 - k]; pn += 1}
+// level_terrain_mesh_build_stitched emits a coarse LOD whose perimeter is the
+// shared fine ring. The coarse interior is joined to the ring by flat transition
+// bands, so the tile meets every neighbour exactly without a skirt.
+@(private)
+level_terrain_mesh_build_stitched :: proc(
+	build: ^LEVEL_Terrain_Mesh_Build,
+	terrain: ^LEVEL_TERRAIN,
+	x0, x1, z0, z1, fine, coarse: int,
+) -> bool {
+	nx := max(x1 - x0, 1)
+	nz := max(z1 - z0, 1)
+	f := max(1, min(fine, nx, nz))
+	c := max(min(coarse, min(nx, nz)), f)
+	ex := max(nx / f, 1)
+	ez := max(nz / f, 1)
+	sx := max(1, (nx + c - 1) / c)
+	sz := max(1, (nz + c - 1) / c)
 
-	top_base := build.vertex_count
-	for p in 0 ..< pn {
-		gi := per_i[p]
-		gj := per_j[p]
-		h := terrain.heights[gj * stride + gi]
-		n := level_terrain_normal(terrain, gi, gj)
-		x := terrain.origin.x + f32(gi) * terrain.cell_size
-		z := terrain.origin.z + f32(gj) * terrain.cell_size
-		if _, ok := level_terrain_mesh_push_vertex(build, {x, h, z}, n); !ok do return false
-		if _, ok := level_terrain_mesh_push_vertex(build, {x, h - LEVEL_TERRAIN_SKIRT_DEPTH, z}, n); !ok do return false
-		min_y = min(min_y, h - LEVEL_TERRAIN_SKIRT_DEPTH)
+	// The border is the fine ring: positions at `f` cells, heights from the
+	// heightfield, so both sides of a shared edge build the same vertices.
+	ring_idx: [LEVEL_TERRAIN_TILE_CELLS + 2][LEVEL_TERRAIN_TILE_CELLS + 2]i32
+	coarse_idx: [LEVEL_TERRAIN_TILE_CELLS + 2][LEVEL_TERRAIN_TILE_CELLS + 2]i32
+	for i in 0 ..< LEVEL_TERRAIN_TILE_CELLS + 2 {
+		for j in 0 ..< LEVEL_TERRAIN_TILE_CELLS + 2 {
+			ring_idx[i][j] = -1
+			coarse_idx[i][j] = -1
+		}
 	}
-	for p in 0 ..< pn {
-		q := (p + 1) % pn
-		t0 := u32(top_base + p * 2)
-		d0 := t0 + 1
-		t1 := u32(top_base + q * 2)
-		d1 := t1 + 1
-		if !level_terrain_mesh_push_tri(build, t0, t1, d1) do return false
-		if !level_terrain_mesh_push_tri(build, t0, d1, d0) do return false
+
+	loop: [4 * (LEVEL_TERRAIN_TILE_CELLS + 1)]u32
+	loop_count := 0
+
+	// Bottom edge, then right, top and left; corners are emitted once.
+	for fx in 0 ..= ex {
+		gi := x0 + min(fx * f, nx)
+		idx, ok := level_terrain_mesh_push_grid_vertex(build, terrain, gi, z0)
+		if !ok do return false
+		ring_idx[fx][0] = i32(idx)
+		loop[loop_count] = idx
+		loop_count += 1
+	}
+	for fz in 1 ..= ez {
+		gj := z0 + min(fz * f, nz)
+		idx, ok := level_terrain_mesh_push_grid_vertex(build, terrain, x1, gj)
+		if !ok do return false
+		ring_idx[ex][fz] = i32(idx)
+		loop[loop_count] = idx
+		loop_count += 1
+	}
+	for fx := ex - 1; fx >= 0; fx -= 1 {
+		gi := x0 + min(fx * f, nx)
+		idx, ok := level_terrain_mesh_push_grid_vertex(build, terrain, gi, z1)
+		if !ok do return false
+		ring_idx[fx][ez] = i32(idx)
+		loop[loop_count] = idx
+		loop_count += 1
+	}
+	for fz := ez - 1; fz >= 1; fz -= 1 {
+		gj := z0 + min(fz * f, nz)
+		idx, ok := level_terrain_mesh_push_grid_vertex(build, terrain, x0, gj)
+		if !ok do return false
+		ring_idx[0][fz] = i32(idx)
+		loop[loop_count] = idx
+		loop_count += 1
+	}
+
+	// A tile with no interior coarse vertex (coarse >= tile size) is a single
+	// fan from the centre to the fine ring.
+	if sx <= 1 || sz <= 1 {
+		center, ok := level_terrain_mesh_push_grid_vertex(build, terrain, x0 + nx / 2, z0 + nz / 2)
+		if !ok do return false
+		for i in 0 ..< loop_count {
+			a := loop[i]
+			b := loop[(i + 1) % loop_count]
+			if !level_terrain_mesh_push_tri(build, center, a, b) do return false
+		}
+		return true
+	}
+
+	xf: [LEVEL_TERRAIN_TILE_CELLS + 2]int
+	zf: [LEVEL_TERRAIN_TILE_CELLS + 2]int
+	for i in 0 ..= sx do xf[i] = min(i * c, nx) / f
+	for j in 0 ..= sz do zf[j] = min(j * c, nz) / f
+
+	for i in 1 ..< sx {
+		for j in 1 ..< sz {
+			gi := x0 + min(i * c, nx)
+			gj := z0 + min(j * c, nz)
+			idx, ok := level_terrain_mesh_push_grid_vertex(build, terrain, gi, gj)
+			if !ok do return false
+			coarse_idx[i][j] = i32(idx)
+		}
+	}
+
+	// Strictly interior coarse cells.
+	interior_x := sx - 1
+	interior_z := sz - 1
+	for i in 1 ..< interior_x {
+		for j in 1 ..< interior_z {
+			v00 := level_terrain_tile_coarse_index(i, j, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+			v10 := level_terrain_tile_coarse_index(i + 1, j, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+			v11 := level_terrain_tile_coarse_index(i + 1, j + 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+			v01 := level_terrain_tile_coarse_index(i, j + 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+			if !level_terrain_mesh_push_tri(build, v00, v10, v11) do return false
+			if !level_terrain_mesh_push_tri(build, v00, v11, v01) do return false
+		}
+	}
+
+	// Bottom band: full width, from the fine border to the first coarse row.
+	for i in 0 ..< sx {
+		a := level_terrain_tile_coarse_index(i, 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		b := level_terrain_tile_coarse_index(i + 1, 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		for t in 0 ..< xf[i + 1] - xf[i] {
+			p0 := u32(ring_idx[xf[i] + t][0])
+			p1 := u32(ring_idx[xf[i] + t + 1][0])
+			if !level_terrain_mesh_push_tri(build, a, p0, p1) do return false
+		}
+		pk := u32(ring_idx[xf[i + 1]][0])
+		if !level_terrain_mesh_push_tri(build, a, pk, b) do return false
+	}
+
+	// Top band, mirroring the bottom one.
+	for i in 0 ..< sx {
+		a := level_terrain_tile_coarse_index(i, sz - 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		b := level_terrain_tile_coarse_index(i + 1, sz - 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		for t in 0 ..< xf[i + 1] - xf[i] {
+			p0 := u32(ring_idx[xf[i] + t][ez])
+			p1 := u32(ring_idx[xf[i] + t + 1][ez])
+			if !level_terrain_mesh_push_tri(build, a, p0, p1) do return false
+		}
+		pk := u32(ring_idx[xf[i + 1]][ez])
+		if !level_terrain_mesh_push_tri(build, a, pk, b) do return false
+	}
+
+	// Left and right bands cover the middle rows only; the corner blocks are
+	// already part of the bottom and top bands.
+	for j in 1 ..< interior_z {
+		a := level_terrain_tile_coarse_index(1, j, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		b := level_terrain_tile_coarse_index(1, j + 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		for t in 0 ..< zf[j + 1] - zf[j] {
+			p0 := u32(ring_idx[0][zf[j] + t])
+			p1 := u32(ring_idx[0][zf[j] + t + 1])
+			if !level_terrain_mesh_push_tri(build, a, p0, p1) do return false
+		}
+		pk := u32(ring_idx[0][zf[j + 1]])
+		if !level_terrain_mesh_push_tri(build, a, pk, b) do return false
+	}
+	for j in 1 ..< interior_z {
+		a := level_terrain_tile_coarse_index(sx - 1, j, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		b := level_terrain_tile_coarse_index(sx - 1, j + 1, sx, sz, &xf, &zf, &ring_idx, &coarse_idx)
+		for t in 0 ..< zf[j + 1] - zf[j] {
+			p0 := u32(ring_idx[ex][zf[j] + t])
+			p1 := u32(ring_idx[ex][zf[j] + t + 1])
+			if !level_terrain_mesh_push_tri(build, a, p0, p1) do return false
+		}
+		pk := u32(ring_idx[ex][zf[j + 1]])
+		if !level_terrain_mesh_push_tri(build, a, pk, b) do return false
+	}
+	return true
+}
+
+// level_terrain_mesh_build_tile emits one chunk at one LOD. The border is always
+// the shared fine ring; only the interior coarsens, so neighbouring tiles meet
+// exactly and no skirt is needed.
+@(private)
+level_terrain_mesh_build_tile :: proc(
+	build: ^LEVEL_Terrain_Mesh_Build,
+	terrain: ^LEVEL_TERRAIN,
+	chunk: ^Core.Terrain_Mesh_Chunk,
+	lod: int,
+	x0, x1, z0, z1, step, fine: int,
+) -> bool {
+	first_index := build.index_count
+	base_vertex := build.vertex_count
+	f := max(1, min(fine, max(x1 - x0, 1), max(z1 - z0, 1)))
+	ok := false
+	if step <= f {
+		ok = level_terrain_mesh_build_grid(build, terrain, x0, x1, z0, z1, step)
+	} else {
+		ok = level_terrain_mesh_build_stitched(build, terrain, x0, x1, z0, z1, f, step)
+	}
+	if !ok do return false
+
+	min_y := f32(1e30)
+	max_y := f32(-1e30)
+	for i in base_vertex ..< build.vertex_count {
+		y := LEVEL_TERRAIN_MESH_VERTS[i].position[1]
+		min_y = min(min_y, y)
+		max_y = max(max_y, y)
 	}
 
 	chunk.first_index[lod] = u32(first_index)
@@ -2062,8 +2262,15 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, inde
 
 	base_step := 1
 	if cells > LEVEL_TERRAIN_MESH_SEGMENTS_MAX {
-		base_step = (cells + LEVEL_TERRAIN_MESH_SEGMENTS_MAX - 1) / LEVEL_TERRAIN_MESH_SEGMENTS_MAX
+		needed := (cells + LEVEL_TERRAIN_MESH_SEGMENTS_MAX - 1) / LEVEL_TERRAIN_MESH_SEGMENTS_MAX
+		for base_step < needed do base_step *= 2
+		if base_step > LEVEL_TERRAIN_TILE_CELLS do base_step = LEVEL_TERRAIN_TILE_CELLS
 	}
+	// The shared border is sampled at `base_step`, so every LOD of every tile
+	// builds the same edge. An irregular last tile falls back to a per-cell
+	// border so its shared edge still matches the full tiles.
+	fine := base_step
+	if cells % LEVEL_TERRAIN_TILE_CELLS != 0 do fine = 1
 
 	tiles := (cells + LEVEL_TERRAIN_TILE_CELLS - 1) / LEVEL_TERRAIN_TILE_CELLS
 	params_sig := level_terrain_params_signature(terrain)
@@ -2114,7 +2321,7 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, inde
 			// LOD 0 has to fit; coarsen this tile until it does.
 			step := clamp(base_step, 1, max_dim)
 			for {
-				verts, indices := level_terrain_mesh_estimate(x0, x1, z0, z1, step)
+				verts, indices := level_terrain_mesh_estimate(x0, x1, z0, z1, step, fine)
 				if build.vertex_count + verts <= LEVEL_TERRAIN_MESH_CAP &&
 				   build.index_count + indices <= LEVEL_TERRAIN_INDEX_CAP {
 					break
@@ -2131,13 +2338,13 @@ level_build_terrain_mesh :: proc(terrain: ^LEVEL_TERRAIN) -> (vertex_count, inde
 			built_any := false
 			for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
 				lod_step := clamp(step << u32(lod), 1, max_dim)
-				verts, indices := level_terrain_mesh_estimate(x0, x1, z0, z1, lod_step)
+				verts, indices := level_terrain_mesh_estimate(x0, x1, z0, z1, lod_step, fine)
 				if build.vertex_count + verts > LEVEL_TERRAIN_MESH_CAP ||
 				   build.index_count + indices > LEVEL_TERRAIN_INDEX_CAP {
 					continue
 				}
 				if level_terrain_mesh_build_tile(
-					&build, terrain, &chunk, lod, x0, x1, z0, z1, lod_step,
+					&build, terrain, &chunk, lod, x0, x1, z0, z1, lod_step, fine,
 				) {
 					built_any = true
 				}
