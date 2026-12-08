@@ -257,6 +257,9 @@ LEVEL_UI :: struct {
 	shadow_quality:        u64,
 	shadow_angle:          LEVEL_SLIDER,
 	shadow_softness:       LEVEL_SLIDER,
+	terrain_quality:       u64,
+	terrain_view:          LEVEL_SLIDER,
+	terrain_lod0_readout:  u64,
 	post_save:      u64,
 	post_reset:     u64,
 	post_status:    u64,
@@ -357,6 +360,15 @@ AO_NAMES       := [3]string{"Off", "SSAO", "GTAO"}
 AA_NAMES       := [7]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "SMAA 1x + depth", "CMAA2"}
 @(private)
 SHADOW_QUALITY_NAMES := [4]string{"Off", "Low (1 tap)", "Medium (4)", "High (9)"}
+@(private)
+TERRAIN_QUALITY_NAMES := [6]string{
+	"Inherit (authored)",
+	"Off (hide)",
+	"Low",
+	"Medium",
+	"High",
+	"Custom",
+}
 @(private)
 LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Smooth", "Flatten"}
 @(private)
@@ -1175,6 +1187,19 @@ level_build_post :: proc(parent: u64) {
 		Core.UI_Slider_Opts{min = 0.1, max = 16, value = clamp(LEVEL.live_gfx.shadow_softness, 0.1, 16), step = 0.05},
 	)
 
+	level_label(body, "level.post.terrain_quality.label", "Terrain quality", &LEVEL_LABEL_STYLE)
+	terrain_items: [6]Core.UI_Widget_String
+	level_combo_items(TERRAIN_QUALITY_NAMES[:], terrain_items[:])
+	LEVEL.terrain_quality = level_combo(
+		body, "level.post.terrain_quality", &LEVEL_CONTROL_STYLE, terrain_items[:],
+		i32(Core.graphics_settings_terrain_quality(&LEVEL.live_gfx)),
+	)
+	LEVEL.terrain_view = level_slider_row(
+		body, "post.terrain_view", "Terrain view distance (m)",
+		Core.UI_Slider_Opts{min = 0, max = 8192, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 8192), step = 16},
+	)
+	LEVEL.terrain_lod0_readout = level_label(body, "level.post.terrain_lod0", "", &LEVEL_NOTE_STYLE)
+
 	LEVEL.post_save = level_button(
 		body, "level.post.save", "Save to project", &LEVEL_BUTTON_STYLE,
 		level_post_save_pressed,
@@ -1757,7 +1782,12 @@ level_sync_overlay :: proc() {
 
 	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_terrain)
 
-	if layer_pass && has_terrain && debug_view == .Wireframe {
+	// In the Wireframe view the runtime terrain wireframe already draws the
+	// mesh's actual (frustum + Hi-Z culled) chunk set. Only fall back to the
+	// editor's full-footprint grid when the runtime mesh is not the one drawing
+	// the heightfield, or the grid would paint over occlusion-culled chunks and
+	// hide the cull shape the view is meant to show.
+	if layer_pass && has_terrain && debug_view == .Wireframe && !LEVEL.mesh_active {
 		level_overlay_terrain_grid(&count, terrain)
 	}
 
@@ -2890,6 +2920,8 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 	level_set_selected(LEVEL.shadow_quality, i32(Core.graphics_settings_shadow_quality(g)))
 	level_set_slider(LEVEL.shadow_angle.slider, g.shadow_light_angular_deg)
 	level_set_slider(LEVEL.shadow_softness.slider, g.shadow_softness)
+	level_set_selected(LEVEL.terrain_quality, i32(Core.graphics_settings_terrain_quality(g)))
+	level_set_slider(LEVEL.terrain_view.slider, g.terrain_view_distance)
 	level_write_gfx_readouts(g)
 }
 
@@ -2897,6 +2929,8 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
 	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
 	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
+	level_set_text(LEVEL.terrain_view.readout, fmt.tprintf("%.0f m", g.terrain_view_distance))
+	level_set_text(LEVEL.terrain_lod0_readout, fmt.tprintf("LOD0 band: %.0f chunks", g.terrain_lod0_chunks))
 }
 
 // level_sync_gfx mirrors the specular/shadow controls to the live graphics
@@ -2924,6 +2958,26 @@ level_sync_gfx :: proc() {
 	}
 	next.shadow_light_angular_deg = level_get_slider(LEVEL.shadow_angle.slider)
 	next.shadow_softness = level_get_slider(LEVEL.shadow_softness.slider)
+
+	// Terrain quality: presets derive the chunk-unit view distance from the
+	// authored chunk edge. Editing the slider directly switches to .Custom.
+	chunk_edge := f32(LEVEL_TERRAIN_TILE_CELLS) * LEVEL_DOC_VALUE.terrain.cell_size
+	if idx := level_get_selected(LEVEL.terrain_quality); idx >= 0 && int(idx) < len(TERRAIN_QUALITY_NAMES) {
+		quality := Core.Terrain_Quality(idx)
+		if quality != .Custom {
+			Core.graphics_settings_set_terrain_quality(&next, quality, chunk_edge)
+		} else {
+			next.terrain_quality = .Custom
+		}
+	}
+	slider_view := level_get_slider(LEVEL.terrain_view.slider)
+	if next.terrain_quality != .Custom && next.terrain_quality != .Inherit &&
+	   abs(slider_view - next.terrain_view_distance) > 0.5 {
+		next.terrain_quality = .Custom
+	}
+	if next.terrain_quality == .Custom {
+		next.terrain_view_distance = slider_view
+	}
 
 	if next == LEVEL.live_gfx do return
 	renderer.set_graphics_settings(&next)
