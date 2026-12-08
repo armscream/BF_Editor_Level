@@ -6,6 +6,7 @@
 package BF_Editor_Level
 
 import "core:testing"
+import Core "../../Core"
 
 @(test)
 test_terrain_heightfield_storage :: proc(t: ^testing.T) {
@@ -76,96 +77,84 @@ test_terrain_translate_moves_surface :: proc(t: ^testing.T) {
 	testing.expect_value(t, terrain.revision, before)
 }
 
-// Every chunk bakes all LOD index ranges; the renderer selects one per frame
-// from camera distance, so the CPU mesh does not depend on the camera.
+// Every chunk publishes one uniform power-of-two LOD index grid; the renderer
+// selects one per frame and the vertex shader generates positions from heights.
 @(test)
-test_terrain_mesh_bakes_all_lods :: proc(t: ^testing.T) {
+test_terrain_mesh_builds_uniform_lods :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
 
 	_, index_count, chunk_count := level_build_terrain_mesh(&terrain)
-	testing.expect(t, index_count > 0, "the indexed mesh builds")
-	testing.expect(t, chunk_count > 0, "the mesh is partitioned into chunks")
+	testing.expect(t, index_count > 0, "the index buffer builds")
+	testing.expect_value(t, chunk_count, 4) // 32 cells / 16 per tile = 2x2
 
 	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[0]
-	testing.expect(t, chunk.index_count[0] > 0, "LOD 0 is baked")
-	testing.expect(t, chunk.index_count[3] > 0, "LOD 3 is baked")
+	testing.expect_value(t, chunk.size, ([2]u32{16, 16}))
+	prev := u32(0)
+	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
+		seg := LEVEL_TERRAIN_TILE_CELLS >> uint(lod)
+		if seg < 1 do seg = 1
+		testing.expect_value(t, chunk.index_count[lod], u32(seg * seg * 6))
+		testing.expect_value(t, chunk.first_index[lod], prev)
+		prev += chunk.index_count[lod]
+	}
 	testing.expect(
-		t, chunk.index_count[0] > chunk.index_count[3],
+		t, chunk.index_count[0] > chunk.index_count[Core.TERRAIN_MESH_LOD_COUNT - 1],
 		"a coarser LOD has fewer indices",
 	)
+	// Every tile shares the same templates; topology is tile-independent.
+	for ci in 1 ..< chunk_count {
+		testing.expect_value(t, LEVEL_TERRAIN_MESH_CHUNKS[ci].first_index[0], chunk.first_index[0])
+		testing.expect_value(t, LEVEL_TERRAIN_MESH_CHUNKS[ci].index_count[0], chunk.index_count[0])
+	}
 }
 
-// Chunk pages must tile the shared mega buffers exactly: contiguous, disjoint
-// vertex and index ranges that cover the whole mesh. This is what lets an edit
-// re-upload only the changed tiles.
+// Every tile in the height grid is published once, with its own cell extent.
 @(test)
-test_terrain_mesh_pages_partition :: proc(t: ^testing.T) {
+test_terrain_mesh_tiles_cover_grid :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	vertex_count, index_count, chunk_count := level_build_terrain_mesh(&terrain)
-	testing.expect(t, chunk_count > 1, "more than one page")
+	_, _, chunk_count := level_build_terrain_mesh(&terrain)
+	testing.expect_value(t, chunk_count, 9) // 48 cells / 16 per tile = 3x3
 
-	vertex_cursor := u32(0)
-	index_cursor := u32(0)
+	seen: [9]bool
 	for ci in 0 ..< chunk_count {
-		chunk := &LEVEL_TERRAIN_MESH_CHUNKS[ci]
-		testing.expect(t, chunk.vertex_count > 0, "the page has vertices")
-		testing.expect(t, chunk.index_span > 0, "the page has indices")
-		testing.expect(t, chunk.vertex_base == vertex_cursor, "vertex pages are contiguous")
-		testing.expect(t, chunk.index_base == index_cursor, "index pages are contiguous")
-
-		span_sum := u32(0)
-		for lod in 0 ..< len(chunk.index_count) do span_sum += chunk.index_count[lod]
-		testing.expect(t, chunk.index_span == span_sum, "index_span covers every LOD")
-		testing.expect(t, chunk.first_index[0] == chunk.index_base, "LOD 0 starts the page")
-
-		vertex_cursor += chunk.vertex_count
-		index_cursor += chunk.index_span
+		c := LEVEL_TERRAIN_MESH_CHUNKS[ci].coord
+		testing.expect(t, c[0] >= 0 && c[0] < 3 && c[1] >= 0 && c[1] < 3, "in-range coord")
+		idx := int(c[1]) * 3 + int(c[0])
+		testing.expect(t, !seen[idx], "each tile appears once")
+		seen[idx] = true
 	}
-	testing.expect(t, vertex_cursor == u32(vertex_count), "pages cover every vertex")
-	testing.expect(t, index_cursor == u32(index_count), "pages cover every index")
 }
 
-// Editing a height rebuilds only the tiles whose sampled heights changed. Tiles
-// far from the edit keep their cached bytes and page ranges, so the per-page
-// upload sees no change for them.
+// Editing a height must not change topology counts: positions are generated from
+// the height field, so only the height upload changes.
 @(test)
-test_terrain_mesh_incremental_rebuild :: proc(t: ^testing.T) {
+test_terrain_mesh_topology_independent_of_heights :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	v0, i0, c0 := level_build_terrain_mesh(&terrain)
-	testing.expect(t, c0 > 4, "several tiles")
+	_, i0, c0 := level_build_terrain_mesh(&terrain)
+	testing.expect(t, i0 > 0 && c0 > 4, "several tiles")
 
-	last := &LEVEL_TERRAIN_MESH_CHUNKS[c0 - 1]
-	base := int(last.vertex_base)
-	n := int(last.vertex_count)
-	saved := make([][3]f32, n, context.allocator)
-	defer delete(saved)
-	for k in 0 ..< n do saved[k] = LEVEL_TERRAIN_MESH_VERTS[base + k].position
+	before: [LEVEL_TERRAIN_CHUNK_CAP]Core.Terrain_Mesh_Chunk
+	for ci in 0 ..< c0 do before[ci] = LEVEL_TERRAIN_MESH_CHUNKS[ci]
 
-	// Change a height that moves the first tile's first vertex.
 	testing.expect(t, level_terrain_set(&terrain, 0, 0, 7), "edit height")
-	v1, i1, c1 := level_build_terrain_mesh(&terrain)
-
-	testing.expect(t, v1 == v0 && i1 == i0 && c1 == c0, "the layout is unchanged")
-	first := &LEVEL_TERRAIN_MESH_CHUNKS[0]
-	testing.expect(t, abs(LEVEL_TERRAIN_MESH_VERTS[int(first.vertex_base)].position[1] - 7) < 1e-4,
-		"the edited tile was rebuilt")
-
-	same := true
-	for k in 0 ..< n {
-		if LEVEL_TERRAIN_MESH_VERTS[base + k].position != saved[k] {
-			same = false
-			break
-		}
+	_, i1, c1 := level_build_terrain_mesh(&terrain)
+	testing.expect(t, i1 == i0 && c1 == c0, "topology is unchanged")
+	for ci in 0 ..< c1 {
+		a := before[ci]
+		b := LEVEL_TERRAIN_MESH_CHUNKS[ci]
+		testing.expect_value(t, b.coord, a.coord)
+		testing.expect_value(t, b.size, a.size)
+		testing.expect_value(t, b.first_index, a.first_index)
+		testing.expect_value(t, b.index_count, a.index_count)
 	}
-	testing.expect(t, same, "the far tile was reused byte-for-byte")
 }
 
 // The heightmap curve remaps the normalized sample before height_scale.
@@ -310,60 +299,63 @@ test_brush_definitions_storage :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(surface.brushes), 0)
 }
 
-// test_terrain_edge_samples gathers the unique (y, z) positions of the vertices
-// an LOD references on the plane x = edge_x. Two tiles sharing a border must
-// produce the same set from both sides for the LODs to be watertight.
+// test_terrain_grid_coord mirrors the vertex shader: one index-buffer entry maps
+// to a global cell (gx,gz) = tile origin + clamped grid offset.
 @(private)
-test_terrain_edge_samples :: proc(
-	chunk_index, lod: int,
-	edge_x: f32,
-	out: ^[64][2]f32,
-) -> int {
-	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[chunk_index]
+test_terrain_grid_coord :: proc(ci, lod: int, vid: u32) -> (gx, gz: int) {
+	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[ci]
+	seg := LEVEL_TERRAIN_TILE_CELLS >> uint(lod)
+	if seg < 1 do seg = 1
+	step := 1 << uint(lod)
+	cols := seg + 1
+	i := int(vid) % cols
+	j := int(vid) / cols
+	gx0 := int(chunk.coord[0]) * LEVEL_TERRAIN_TILE_CELLS
+	gz0 := int(chunk.coord[1]) * LEVEL_TERRAIN_TILE_CELLS
+	gx = gx0 + min(i * step, int(chunk.size[0]))
+	gz = gz0 + min(j * step, int(chunk.size[1]))
+	return
+}
+
+// test_terrain_edge_rows returns the unique gz values of an LOD's vertices on the
+// plane gx == edge_gx.
+@(private)
+test_terrain_edge_rows :: proc(ci, lod, edge_gx: int, out: ^[64]int) -> int {
+	chunk := &LEVEL_TERRAIN_MESH_CHUNKS[ci]
 	first := int(chunk.first_index[lod])
 	count := int(chunk.index_count[lod])
 	n := 0
 	for k in 0 ..< count {
-		vi := LEVEL_TERRAIN_MESH_INDICES[first + k]
-		p := LEVEL_TERRAIN_MESH_VERTS[vi].position
-		if abs(p.x - edge_x) > 1e-4 do continue
+		vid := LEVEL_TERRAIN_MESH_INDICES[first + k]
+		gx, gz := test_terrain_grid_coord(ci, lod, vid)
+		if gx != edge_gx do continue
 		dup := false
 		for m in 0 ..< n {
-			if abs(out[m][0] - p.y) < 1e-4 && abs(out[m][1] - p.z) < 1e-4 {
+			if out[m] == gz {
 				dup = true
 				break
 			}
 		}
 		if dup do continue
 		if n < len(out) {
-			out[n] = {p.y, p.z}
+			out[n] = gz
 			n += 1
 		}
 	}
 	return n
 }
 
-// The LOD mesh is watertight: every LOD keeps its perimeter at the shared fine
-// border, so adjacent tiles build identical edge vertices and no skirt geometry
-// is needed.
+// Adjacent tiles at the same LOD build identical shared-edge grid coordinates, so
+// the GPU-generated surface meets without a crack along the shared edge.
 @(test)
-test_terrain_mesh_is_watertight :: proc(t: ^testing.T) {
+test_terrain_mesh_shared_edge_is_watertight :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
 	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
 
-	vertices, indices, chunk_count := level_build_terrain_mesh(&terrain)
-	testing.expect(t, vertices > 0, "the indexed mesh builds")
-	testing.expect(t, indices > 0, "the index buffer is filled")
-
-	// The heightfield is flat at y = 0, so any lower vertex would be a skirt.
-	for i in 0 ..< vertices {
-		testing.expect(t, LEVEL_TERRAIN_MESH_VERTS[i].position.y > -0.5,
-			"no skirt geometry below the surface")
-	}
-
-	// 32 cells at 16 cells per tile is a 2x2 grid.
+	_, indices, chunk_count := level_build_terrain_mesh(&terrain)
 	testing.expect_value(t, chunk_count, 4)
+	testing.expect(t, indices > 0, "the index buffer is filled")
 
 	left, right := -1, -1
 	for ci in 0 ..< chunk_count {
@@ -374,16 +366,13 @@ test_terrain_mesh_is_watertight :: proc(t: ^testing.T) {
 		testing.fail_now(t, "tile row (0..1, 0) is missing")
 	}
 
-	// LOD 0 keeps full detail across the whole tile: a 16x16 quad grid.
-	testing.expect_value(t, LEVEL_TERRAIN_MESH_CHUNKS[left].index_count[0], u32(16 * 16 * 6))
-
-	boundary_x := terrain.origin.x + f32(LEVEL_TERRAIN_TILE_CELLS) * terrain.cell_size
-	left_edge: [64][2]f32
-	right_edge: [64][2]f32
-	for lod in 0 ..< len(LEVEL_TERRAIN_MESH_CHUNKS[left].first_index) {
+	edge_gx := LEVEL_TERRAIN_TILE_CELLS
+	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
 		if LEVEL_TERRAIN_MESH_CHUNKS[left].index_count[lod] == 0 do continue
-		n0 := test_terrain_edge_samples(left, lod, boundary_x, &left_edge)
-		n1 := test_terrain_edge_samples(right, lod, boundary_x, &right_edge)
+		left_rows: [64]int
+		right_rows: [64]int
+		n0 := test_terrain_edge_rows(left, lod, edge_gx, &left_rows)
+		n1 := test_terrain_edge_rows(right, lod, edge_gx, &right_rows)
 		testing.expect(t, n0 > 0, "tile (0,0) has a shared boundary edge")
 		testing.expect_value(t, n1, n0)
 
@@ -391,14 +380,13 @@ test_terrain_mesh_is_watertight :: proc(t: ^testing.T) {
 		for a in 0 ..< n0 {
 			found := false
 			for b in 0 ..< n1 {
-				if abs(left_edge[a][0] - right_edge[b][0]) < 1e-4 &&
-				   abs(left_edge[a][1] - right_edge[b][1]) < 1e-4 {
+				if left_rows[a] == right_rows[b] {
 					found = true
 					break
 				}
 			}
 			if !found do matched = false
 		}
-		testing.expect(t, matched, "adjacent tiles share identical edge vertices")
+		testing.expect(t, matched, "adjacent tiles share identical edge grid coordinates")
 	}
 }
