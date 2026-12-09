@@ -94,6 +94,9 @@ level_doc_reset_layers :: proc() {
 	level_terrain_free(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	LEVEL_NEXT_OBJECT_ID = 0
+	// A generated material belongs to the old document's surface; the new one
+	// starts on the prototype until the user applies a graph again.
+	LEVEL_MATERIAL.applied = false
 }
 
 @(private)
@@ -224,7 +227,7 @@ level_terrain_reserve :: proc(
 	terrain.base_color = LEVEL_TERRAIN_PROTOTYPE_BASE
 	terrain.method = .Default
 	terrain.auto_lod = true
-	terrain.lod_distance = 128
+	terrain.lod_distance = 16
 	terrain.height_curve = .Linear
 	terrain.revision += 1
 	level_touch_authoring()

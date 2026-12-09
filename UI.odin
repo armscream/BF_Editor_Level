@@ -443,8 +443,10 @@ LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
 // shader clamps out-of-range grid coordinates to the tile extent, so edge tiles
 // share the full-tile template watertight.
 //
-// A terrain chunk is one square LOD tile in cells.
-LEVEL_TERRAIN_TILE_CELLS :: 16
+// A terrain chunk is one square LOD tile in cells. A 64-cell tile carries seven
+// doubling LOD levels (step 1..64): near detail stays per-cell while distant
+// terrain coarsens to one quad per tile.
+LEVEL_TERRAIN_TILE_CELLS :: 64
 
 // Topology is world-sized now that the renderer streams height pages, so the
 // editor no longer caps the index template or the tile list at the old mega
@@ -1230,12 +1232,12 @@ level_build_terrain :: proc(parent: u64) {
 	)
 	level_label(body, "level.terrain.lod.label", "LOD distance (m)", &LEVEL_LABEL_STYLE)
 	LEVEL.terrain_lod_box = level_text_box(
-		body, "level.terrain.lod", "128", &LEVEL_CONTROL_STYLE, 16,
+		body, "level.terrain.lod", "16", &LEVEL_CONTROL_STYLE, 16,
 	)
 
 	level_label(body, "level.terrain.chunks.label", "Chunks per side (square)", &LEVEL_LABEL_STYLE)
 	LEVEL.terrain_chunks_box = level_text_box(
-		body, "level.terrain.chunks", "8", &LEVEL_CONTROL_STYLE, 16,
+		body, "level.terrain.chunks", "16", &LEVEL_CONTROL_STYLE, 16,
 	)
 	LEVEL.terrain_size_label = level_label(
 		body, "level.terrain.size", "", &LEVEL_NOTE_STYLE,
@@ -2512,7 +2514,7 @@ level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
 	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
 	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
 	level_set_text(LEVEL.terrain_view.readout, fmt.tprintf("%.0f m", g.terrain_view_distance))
-	level_set_text(LEVEL.terrain_lod0_readout, fmt.tprintf("LOD0 band: %.0f chunks", g.terrain_lod0_chunks))
+	level_set_text(LEVEL.terrain_lod0_readout, fmt.tprintf("LOD0 band: %.2f chunks", g.terrain_lod0_chunks))
 }
 
 // level_sync_gfx mirrors the specular/shadow controls to the live graphics

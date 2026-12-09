@@ -83,7 +83,7 @@ test_terrain_translate_moves_surface :: proc(t: ^testing.T) {
 test_terrain_mesh_builds_uniform_lods :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
-	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
+	testing.expect(t, level_terrain_reserve(&terrain, 128, 1.0, 8.0, {0, 0, 0}), "reserve")
 
 	indices: [dynamic]u32
 	defer delete(indices)
@@ -91,10 +91,10 @@ test_terrain_mesh_builds_uniform_lods :: proc(t: ^testing.T) {
 	defer delete(chunks)
 	index_count, chunk_count := level_build_terrain_mesh(&terrain, &indices, &chunks)
 	testing.expect(t, index_count > 0, "the index buffer builds")
-	testing.expect_value(t, chunk_count, 4) // 32 cells / 16 per tile = 2x2
+	testing.expect_value(t, chunk_count, 4) // 128 cells / 64 per tile = 2x2
 
 	chunk := &chunks[0]
-	testing.expect_value(t, chunk.size, ([2]u32{16, 16}))
+	testing.expect_value(t, chunk.size, ([2]u32{64, 64}))
 	prev := u32(0)
 	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
 		seg := LEVEL_TERRAIN_TILE_CELLS >> uint(lod)
@@ -119,14 +119,14 @@ test_terrain_mesh_builds_uniform_lods :: proc(t: ^testing.T) {
 test_terrain_mesh_tiles_cover_grid :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
-	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
+	testing.expect(t, level_terrain_reserve(&terrain, 192, 1.0, 8.0, {0, 0, 0}), "reserve")
 
 	indices: [dynamic]u32
 	defer delete(indices)
 	chunks: [dynamic]Core.Terrain_Mesh_Chunk
 	defer delete(chunks)
 	_, chunk_count := level_build_terrain_mesh(&terrain, &indices, &chunks)
-	testing.expect_value(t, chunk_count, 9) // 48 cells / 16 per tile = 3x3
+	testing.expect_value(t, chunk_count, 9) // 192 cells / 64 per tile = 3x3
 
 	seen: [9]bool
 	for ci in 0 ..< chunk_count {
@@ -146,7 +146,7 @@ test_terrain_mesh_tiles_cover_grid :: proc(t: ^testing.T) {
 test_terrain_mesh_topology_independent_of_heights :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
-	testing.expect(t, level_terrain_reserve(&terrain, 48, 1.0, 8.0, {0, 0, 0}), "reserve")
+	testing.expect(t, level_terrain_reserve(&terrain, 192, 1.0, 8.0, {0, 0, 0}), "reserve")
 
 	indices: [dynamic]u32
 	defer delete(indices)
@@ -339,7 +339,7 @@ test_terrain_edge_rows :: proc(
 	chunks: []Core.Terrain_Mesh_Chunk,
 	indices: []u32,
 	ci, lod, edge_gx: int,
-	out: ^[64]int,
+	out: ^[LEVEL_TERRAIN_TILE_CELLS + 1]int,
 ) -> int {
 	chunk := &chunks[ci]
 	first := int(chunk.first_index[lod])
@@ -371,7 +371,7 @@ test_terrain_edge_rows :: proc(
 test_terrain_mesh_shared_edge_is_watertight :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
-	testing.expect(t, level_terrain_reserve(&terrain, 32, 1.0, 8.0, {0, 0, 0}), "reserve")
+	testing.expect(t, level_terrain_reserve(&terrain, 128, 1.0, 8.0, {0, 0, 0}), "reserve")
 
 	indices: [dynamic]u32
 	defer delete(indices)
@@ -393,8 +393,8 @@ test_terrain_mesh_shared_edge_is_watertight :: proc(t: ^testing.T) {
 	edge_gx := LEVEL_TERRAIN_TILE_CELLS
 	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
 		if chunks[left].index_count[lod] == 0 do continue
-		left_rows: [64]int
-		right_rows: [64]int
+		left_rows: [LEVEL_TERRAIN_TILE_CELLS + 1]int
+		right_rows: [LEVEL_TERRAIN_TILE_CELLS + 1]int
 		n0 := test_terrain_edge_rows(chunks[:], indices[:], left, lod, edge_gx, &left_rows)
 		n1 := test_terrain_edge_rows(chunks[:], indices[:], right, lod, edge_gx, &right_rows)
 		testing.expect(t, n0 > 0, "tile (0,0) has a shared boundary edge")
@@ -413,4 +413,39 @@ test_terrain_mesh_shared_edge_is_watertight :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, matched, "adjacent tiles share identical edge grid coordinates")
 	}
+}
+
+// A sculpt stroke can push the ground outside a tile's previous vertical bounds.
+// The chunk AABBs must be rebuilt so the GPU cull's frustum/distance test sees
+// the new extent instead of a stale, too-small box.
+@(test)
+test_terrain_chunk_bounds_follow_height_edits :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 128, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	indices: [dynamic]u32
+	defer delete(indices)
+	chunks: [dynamic]Core.Terrain_Mesh_Chunk
+	defer delete(chunks)
+	_, chunk_count := level_build_terrain_mesh(&terrain, &indices, &chunks)
+	testing.expect_value(t, chunk_count, 4)
+
+	edited, far := -1, -1
+	for ci in 0 ..< chunk_count {
+		if chunks[ci].coord == ([2]i32{0, 0}) do edited = ci
+		if chunks[ci].coord == ([2]i32{1, 1}) do far = ci
+	}
+	if edited < 0 || far < 0 {
+		testing.fail_now(t, "expected 2x2 tiles")
+	}
+	far_max := chunks[far].max_y
+
+	// Raise one interior sample by 100 m, well above the flat AABB.
+	testing.expect(t, level_terrain_set(&terrain, 10, 10, 100), "raise")
+	_, _ = level_build_terrain_mesh(&terrain, &indices, &chunks)
+
+	testing.expect(t, chunks[edited].max_y >= 100, "edited tile AABB grows to the new peak")
+	testing.expect_value(t, chunks[far].max_y, far_max)
+	testing.expect_value(t, chunks[far].min_y, f32(0))
 }
