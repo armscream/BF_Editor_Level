@@ -166,6 +166,9 @@ LEVEL_UI :: struct {
 	terrain_material_box:   u64,
 	terrain_size_text:      [64]u8,
 	terrain_size_len:       int,
+	terrain_pages_label:    u64,
+	terrain_pages_text:     [160]u8,
+	terrain_pages_len:      int,
 	terrain_cell_box:       u64,
 	terrain_height_box:     u64,
 	terrain_curve_combo:    u64,
@@ -1242,6 +1245,9 @@ level_build_terrain :: proc(parent: u64) {
 	LEVEL.terrain_size_label = level_label(
 		body, "level.terrain.size", "", &LEVEL_NOTE_STYLE,
 	)
+	LEVEL.terrain_pages_label = level_label(
+		body, "level.terrain.pages", "", &LEVEL_NOTE_STYLE,
+	)
 	level_label(body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE)
 	LEVEL.terrain_cell_box = level_text_box(
 		body, "level.terrain.cell", "1.0", &LEVEL_CONTROL_STYLE, 16,
@@ -1422,6 +1428,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_gfx()
 	level_sync_chunk_bounds()
 	level_sync_terrain_size()
+	level_sync_terrain_pages()
 	level_sync_terrain_material_box()
 	level_sync_layer_status()
 	level_sync_brush_details()
@@ -3053,6 +3060,34 @@ level_sync_terrain_size :: proc() {
 	for i in 0 ..< n do LEVEL.terrain_size_text[i] = text[i]
 	LEVEL.terrain_size_len = n
 	level_set_text(LEVEL.terrain_size_label, text)
+}
+
+// level_sync_terrain_pages shows the streaming page inspector: resident pages,
+// the follow window, resident chunks and the bounded GPU height memory. The
+// values come through engine_renderer_stats, so it reflects the live streamer.
+@(private)
+level_sync_terrain_pages :: proc() {
+	if LEVEL.terrain_pages_label == 0 do return
+	stats: Core.Renderer_Stats
+	text := "Stream: no resident pages"
+	if Core.engine_renderer_stats(&stats) && stats.terrain.resident_pages > 0 {
+		ts := stats.terrain
+		text = fmt.tprintf(
+			"Stream: %d/%d pages, window %dx%d, chunks %d/%d, %d LODs, %.1f MiB",
+			ts.resident_pages, ts.page_cap,
+			ts.window_pages_x, ts.window_pages_z,
+			ts.resident_chunks, ts.world_chunks,
+			ts.lod_count,
+			f64(ts.resident_bytes) / (1024.0 * 1024.0),
+		)
+	}
+	// Only rewrite the label when the text changes (an idle panel allocates
+	// nothing); the fixed buffer avoids owning the temp string.
+	n := min(len(text), len(LEVEL.terrain_pages_text))
+	if n == LEVEL.terrain_pages_len && string(LEVEL.terrain_pages_text[:n]) == text do return
+	for i in 0 ..< n do LEVEL.terrain_pages_text[i] = text[i]
+	LEVEL.terrain_pages_len = n
+	level_set_text(LEVEL.terrain_pages_label, text)
 }
 
 // level_terrain_start reserves a terrain centred on the world origin, so the grid

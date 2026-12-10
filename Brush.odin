@@ -4,6 +4,7 @@
 package BF_Editor_Level
 
 import "core:math"
+import "core:strings"
 
 import mth "../../Core/BF_Math"
 
@@ -183,16 +184,33 @@ level_brush_topology_build :: proc(
 		}
 	}
 
+	// A split can add a plane coplanar with an existing face. A duplicate
+	// half-space would be counted as a second face and corrupt the derived
+	// topology, so keep one plane per distinct half-space.
+	n := 0
+	for i in 0 ..< len(normalized) {
+		duplicate := false
+		for j in 0 ..< n {
+			if abs(normalized[i].normal[0] - normalized[j].normal[0]) <= BRUSH_PLANE_EPSILON &&
+			   abs(normalized[i].normal[1] - normalized[j].normal[1]) <= BRUSH_PLANE_EPSILON &&
+			   abs(normalized[i].normal[2] - normalized[j].normal[2]) <= BRUSH_PLANE_EPSILON &&
+			   abs(normalized[i].distance - normalized[j].distance) <= BRUSH_TOPOLOGY_EPSILON {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate do continue
+		normalized[n] = normalized[i]
+		n += 1
+	}
+	if n < 4 do return {}, .Too_Few_Planes
+
 	topology.vertices = make([dynamic][3]f32, allocator)
 	topology.indices = make([dynamic]u32, allocator)
 	topology.faces = make([dynamic]BRUSH_FACE, allocator)
 	topology.edges = make([dynamic][2]u32, allocator)
 
-	ok := false
-	defer if !ok do level_brush_topology_free(&topology)
-
 	eps2 := BRUSH_TOPOLOGY_EPSILON * BRUSH_TOPOLOGY_EPSILON
-	n := len(normalized)
 	for i in 0 ..< n {
 		for j in i + 1 ..< n {
 			for k in j + 1 ..< n {
@@ -223,12 +241,16 @@ level_brush_topology_build :: proc(
 			}
 		}
 	}
-	if len(topology.vertices) < 4 do return topology, .No_Vertices
+	if len(topology.vertices) < 4 {
+		level_brush_topology_free(&topology)
+		return topology, .No_Vertices
+	}
 
 	gathered := make([dynamic]u32, 0, 8, allocator)
 	defer delete(gathered)
 
-	for plane, plane_index in normalized {
+	for plane_index in 0 ..< n {
+		plane := normalized[plane_index]
 		clear(&gathered)
 
 		centroid: [3]f32
@@ -280,10 +302,183 @@ level_brush_topology_build :: proc(
 			brush_topology_add_edge(&topology.edges, gathered[a], gathered[(a + 1) % len(gathered)])
 		}
 	}
-	if len(topology.faces) < 4 do return topology, .Open_Solid
+	if len(topology.faces) < 4 {
+		level_brush_topology_free(&topology)
+		return topology, .Open_Solid
+	}
 
-	ok = true
 	return topology, .None
+}
+
+// level_brush_world_planes returns the brush's outward half-spaces in world
+// space. The caller owns the slice.
+@(private)
+level_brush_world_planes :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (planes: []LEVEL_PLANE, ok: bool) {
+	local, local_ok := level_brush_local_planes(brush, allocator)
+	if !local_ok do return nil, false
+	defer delete(local, allocator)
+
+	planes = make([]LEVEL_PLANE, len(local), allocator)
+	for plane, i in local {
+		normal := brush_quat_rotate(brush.rotation, plane.normal)
+		planes[i] = {
+			normal = normal,
+			distance = plane.distance + brush_dot3(normal, brush.position),
+		}
+	}
+	return planes, true
+}
+
+// level_brush_split_planes splits a convex world-space plane set by a world
+// plane. The front slice owns `dot(n, x) >= d`; the back slice owns
+// `dot(n, x) <= d`. The caller owns both slices.
+@(private)
+level_brush_split_planes :: proc(
+	planes: []LEVEL_PLANE,
+	split: LEVEL_PLANE,
+	allocator := context.allocator,
+) -> (front, back: []LEVEL_PLANE, ok: bool) {
+	length := math.sqrt(brush_dot3(split.normal, split.normal))
+	if length < BRUSH_PLANE_EPSILON do return nil, nil, false
+	inv := 1.0 / length
+	n := [3]f32{split.normal[0] * inv, split.normal[1] * inv, split.normal[2] * inv}
+	d := split.distance * inv
+
+	front = make([]LEVEL_PLANE, len(planes) + 1, allocator)
+	back = make([]LEVEL_PLANE, len(planes) + 1, allocator)
+	copy(front[:len(planes)], planes)
+	copy(back[:len(planes)], planes)
+	// Front is the outside half-space: -n . x <= -d. Back is n . x <= d.
+	front[len(planes)] = {normal = {-n[0], -n[1], -n[2]}, distance = -d}
+	back[len(planes)] = {normal = n, distance = d}
+	return front, back, true
+}
+
+@(private)
+brush_planes_have_volume :: proc(planes: []LEVEL_PLANE, allocator := context.allocator) -> bool {
+	topology, error := level_brush_topology_build(planes, allocator)
+	defer level_brush_topology_free(&topology)
+	return error == .None
+}
+
+@(private)
+level_brush_from_planes :: proc(
+	planes: []LEVEL_PLANE,
+	texture: string,
+	allocator := context.allocator,
+) -> LEVEL_BRUSH {
+	owned_texture := ""
+	if len(texture) > 0 do owned_texture = strings.clone(texture, allocator)
+	return LEVEL_BRUSH {
+		id = level_id_next(),
+		kind = .Convex,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		texture = owned_texture,
+		planes = planes,
+	}
+}
+
+// BRUSH_SPLIT is the two convex halves of a clip. A side with no volume is
+// flagged invalid and holds no owned data.
+@(private)
+BRUSH_SPLIT :: struct {
+	front:       LEVEL_BRUSH,
+	back:        LEVEL_BRUSH,
+	front_valid: bool,
+	back_valid:  bool,
+}
+
+// level_brush_clip splits a brush by a world-space plane. Each returned brush
+// owns its planes and must be freed with level_brush_free.
+@(private)
+level_brush_clip :: proc(
+	brush: ^LEVEL_BRUSH,
+	plane: LEVEL_PLANE,
+	allocator := context.allocator,
+) -> (split: BRUSH_SPLIT, ok: bool) {
+	if brush == nil do return {}, false
+	world, world_ok := level_brush_world_planes(brush, allocator)
+	if !world_ok do return {}, false
+	defer delete(world, allocator)
+
+	front_planes, back_planes, split_ok := level_brush_split_planes(world, plane, allocator)
+	if !split_ok do return {}, false
+
+	split.front_valid = brush_planes_have_volume(front_planes, allocator)
+	split.back_valid = brush_planes_have_volume(back_planes, allocator)
+	if split.front_valid {
+		split.front = level_brush_from_planes(front_planes, brush.texture, allocator)
+	} else {
+		delete(front_planes, allocator)
+	}
+	if split.back_valid {
+		split.back = level_brush_from_planes(back_planes, brush.texture, allocator)
+	} else {
+		delete(back_planes, allocator)
+	}
+	return split, true
+}
+
+// level_brush_subtract returns the convex fragments of `target` outside
+// `cutter`. It is the plane-based convex difference used by the CSG stage: each
+// cutter plane peels an outside slab from the remaining inside piece. The caller
+// owns every fragment and the returned slice.
+@(private)
+level_brush_subtract :: proc(
+	target, cutter: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (fragments: []LEVEL_BRUSH, ok: bool) {
+	if target == nil || cutter == nil do return nil, false
+	target_planes, target_ok := level_brush_world_planes(target, allocator)
+	if !target_ok do return nil, false
+	cutter_planes, cutter_ok := level_brush_world_planes(cutter, allocator)
+	if !cutter_ok {
+		delete(target_planes, allocator)
+		return nil, false
+	}
+	defer delete(cutter_planes, allocator)
+
+	remaining := make([dynamic][]LEVEL_PLANE, 0, 8, allocator)
+	append(&remaining, target_planes)
+	defer {
+		for piece in remaining do delete(piece, allocator)
+		delete(remaining)
+	}
+
+	results := make([dynamic][]LEVEL_PLANE, 0, 8, allocator)
+	defer delete(results)
+
+	for plane in cutter_planes {
+		next := make([dynamic][]LEVEL_PLANE, 0, len(remaining) + 1, allocator)
+		for piece in remaining {
+			front, back, split_ok := level_brush_split_planes(piece, plane, allocator)
+			delete(piece, allocator)
+			if !split_ok do continue
+			if brush_planes_have_volume(front, allocator) {
+				append(&results, front)
+			} else {
+				delete(front, allocator)
+			}
+			if brush_planes_have_volume(back, allocator) {
+				append(&next, back)
+			} else {
+				delete(back, allocator)
+			}
+		}
+		delete(remaining)
+		remaining = next
+	}
+
+	// Whatever is still in `remaining` is inside the cutter and is discarded by
+	// the defer. Convert the outside slabs into brushes (their planes transfer).
+	fragments = make([]LEVEL_BRUSH, len(results), allocator)
+	for planes, i in results {
+		fragments[i] = level_brush_from_planes(planes, target.texture, allocator)
+	}
+	return fragments, true
 }
 
 // level_brush_topology returns the brush's world-space solid. Local planes are
@@ -294,21 +489,11 @@ level_brush_topology :: proc(
 	brush: ^LEVEL_BRUSH,
 	allocator := context.allocator,
 ) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
-	local, ok := level_brush_local_planes(brush, allocator)
+	world, ok := level_brush_world_planes(brush, allocator)
 	if !ok {
 		if brush.kind == .Stairs do return {}, .Unsupported_Kind
 		return {}, .Too_Few_Planes
 	}
-	defer delete(local, allocator)
-
-	world := make([]LEVEL_PLANE, len(local), allocator)
 	defer delete(world, allocator)
-	for plane, i in local {
-		normal := brush_quat_rotate(brush.rotation, plane.normal)
-		world[i] = {
-			normal = normal,
-			distance = plane.distance + brush_dot3(normal, brush.position),
-		}
-	}
 	return level_brush_topology_build(world, allocator)
 }

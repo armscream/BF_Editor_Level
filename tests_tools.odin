@@ -28,6 +28,41 @@ test_terrain_method_implemented_helper :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_material_catalog_registers_variation_and_noise :: proc(t: ^testing.T) {
+	model: NG.Node_Graph
+	level_material_graph_register_catalog(&model)
+	defer level_material_test_clear(&model)
+
+	variation := NG.Graph_Find_Type(&model, LEVEL_MATERIAL_VARIATION_TYPE)
+	testing.expect(t, variation >= 0, "Texture Variation must be registered")
+	if variation >= 0 {
+		algorithm_index := level_material_config_index(
+			model.types[variation].config[:], LEVEL_MATERIAL_VARIATION_KEY,
+		)
+		testing.expect(t, algorithm_index >= 0, "the variation has an algorithm config")
+		if algorithm_index >= 0 {
+			entry := model.types[variation].config[algorithm_index]
+			// The drop-down options come from the registered type.
+			testing.expect_value(t, len(entry.options), len(LEVEL_MATERIAL_VARIATION_ALGORITHMS))
+			if v, ok := entry.value.(string); ok {
+				found := false
+				for option in entry.options do if option == v do found = true
+				testing.expect(t, found, "the default algorithm is one of the options")
+			}
+		}
+	}
+
+	testing.expect(t, NG.Graph_Find_Type(&model, "Noise") >= 0, "Noise must be registered")
+	testing.expect(t, NG.Graph_Find_Type(&model, "Normal Map") >= 0, "Normal Map must be registered")
+	for name in ([]string{"Subtract", "Divide", "Power", "Min", "Max", "Abs", "Fract"}) {
+		testing.expectf(t, NG.Graph_Find_Type(&model, name) >= 0, "%s must be registered", name)
+	}
+	for name in ([]string{"Height Blend", "Triplanar Texture", "Distance Fade", "Curvature", "Multiply Colour", "Splat Map"}) {
+		testing.expectf(t, NG.Graph_Find_Type(&model, name) >= 0, "%s must be registered", name)
+	}
+}
+
+@(test)
 test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 	model: NG.Node_Graph
 	level_material_graph_register_catalog(&model)
@@ -57,7 +92,9 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 		for want in ([]string{"UV", "Scale"}) {
 			testing.expectf(t, inputs[want], "sampler input %s", want)
 		}
-		testing.expect(t, outputs["RGBA"], "the sampler outputs RGBA")
+		testing.expect(t, outputs["RGB"], "the sampler outputs RGB")
+		testing.expect(t, outputs["A"], "the sampler outputs A")
+		testing.expect(t, !outputs["RGBA"], "the sampler has no RGBA pin")
 	}
 
 	terrain := NG.Graph_Find_Type(&model, LEVEL_MATERIAL_GRAPH_OUTPUT)
@@ -85,6 +122,10 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 				testing.expect(t, !v, "the terrain output is locked to POM")
 			}
 		}
+		testing.expect(
+			t, level_material_config_index(model.types[terrain].config[:], LEVEL_MATERIAL_POM_DEPTH_KEY) >= 0,
+			"the terrain output can set the POM depth",
+		)
 	}
 }
 
@@ -144,6 +185,53 @@ test_material_unconnected_output_uses_pin_default :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, mat.surface.roughness.op, shader_graph.Op.F32)
 	testing.expect_value(t, mat.surface.roughness.f[0], f32(0.5))
+}
+
+@(test)
+test_material_features_follow_connected_topology :: proc(t: ^testing.T) {
+	model: NG.Node_Graph
+	level_material_graph_register_catalog(&model)
+	defer level_material_test_clear(&model)
+
+	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {0, 0})
+
+	b: shader_graph.Builder
+	shader_graph.builder_init(&b)
+	defer shader_graph.builder_destroy(&b)
+
+	plain, plain_ok := level_material_graph_to_ir(&model, &b)
+	if !plain_ok || plain == nil {
+		testing.fail_now(t, "the bare output should lower")
+	}
+	testing.expect_value(t, card(plain.features), 0)
+
+	// A connected normal input is a topology bit; an unconnected emissive pin is
+	// not, even though it lowers through its pin default.
+	world := NG.Graph_Add_Typed_Node(&model, "World Position", {0, 200})
+	value := level_graph_port_id(&model, world, "Position", .Output)
+	normal := level_graph_port_id(&model, out, "Normal Tangent", .Input)
+	_ = NG.Graph_Connect(&model, world, value, out, normal, {})
+
+	b2: shader_graph.Builder
+	shader_graph.builder_init(&b2)
+	defer shader_graph.builder_destroy(&b2)
+	normal_mat, normal_ok := level_material_graph_to_ir(&model, &b2)
+	if !normal_ok || normal_mat == nil {
+		testing.fail_now(t, "the normal-mapped graph should lower")
+	}
+	testing.expect(t, .Normal_Map in normal_mat.features, "a wired normal input is keyed")
+	testing.expect(t, .Emissive not_in normal_mat.features, "an unwired pin is not keyed")
+
+	// A splat node keys the variant even before it contributes a value.
+	_ = NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 400})
+	b3: shader_graph.Builder
+	shader_graph.builder_init(&b3)
+	defer shader_graph.builder_destroy(&b3)
+	splat_mat, splat_ok := level_material_graph_to_ir(&model, &b3)
+	if !splat_ok || splat_mat == nil {
+		testing.fail_now(t, "the splat graph should lower")
+	}
+	testing.expect(t, .Splat in splat_mat.features, "a splat node is keyed")
 }
 
 @(private)

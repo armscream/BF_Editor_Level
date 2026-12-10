@@ -1,8 +1,9 @@
 // The terrain material node graph: the authoring surface of a regular material
 // graph with a terrain-specific sink (Terrain Material Output; a regular PBR
 // Material Output is registered too). A Texture Sampler samples one texture and
-// outputs RGBA, with UV and Scale as inputs; Split RGBA extracts channels. The
-// graph is dataflow, never runs at runtime, and saves beside the terrain graph.
+// outputs RGB and A, with UV and Scale as inputs; Split RGBA extracts channels
+// from a full RGBA sample. The graph is dataflow, never runs at runtime, and
+// saves beside the terrain graph.
 // Sampler packing is a graph-level action: `Atlas all samplers` packs every
 // texture into one atlas, and `Virtual texture` is graph-wide only while that
 // atlas exists; without one each sampler keeps its own switch.
@@ -35,10 +36,24 @@ LEVEL_MATERIAL_GRAPH_FILE :: "terrain_material.bgraph"
 LEVEL_MATERIAL_TEXTURE_KEY :: "Texture"
 LEVEL_MATERIAL_TEXTURE_NONE :: "(none)"
 
+// POM Depth is the per-material parallax depth in surface units (metres for
+// terrain). It is a scalar config because the emitter bakes it into the shader;
+// zero falls back to the emitter default.
+LEVEL_MATERIAL_POM_DEPTH_KEY :: "POM Depth"
+LEVEL_MATERIAL_POM_DEPTH_DEFAULT :: f32(0.04)
+
 // Graph-level sampler packing: atlas shares one texture across all samplers;
 // virtual is graph-wide while an atlas exists, otherwise per-sampler.
 LEVEL_MATERIAL_META_ATLAS :: "atlas"
 LEVEL_MATERIAL_META_VIRTUAL :: "virtual"
+
+// Texture Variation samples one texture through a repetition-breaking algorithm.
+// The algorithm names are the config's drop-down options; the lowering maps them
+// to the IR mode ids the emitter switches on (0 off, 1 bombing, 2 stochastic,
+// 3 macro).
+LEVEL_MATERIAL_VARIATION_TYPE :: "Texture Variation"
+LEVEL_MATERIAL_VARIATION_KEY :: "Algorithm"
+LEVEL_MATERIAL_VARIATION_ALGORITHMS := [?]string{"Off", "Bombing", "Stochastic", "Macro"}
 
 LEVEL_MATERIAL_FLOAT :: "float"
 LEVEL_MATERIAL_VEC2 :: "vec2"
@@ -88,6 +103,10 @@ LEVEL_MATERIAL_UI :: struct {
 	// apply_pending retries an Apply whose textures were not resident yet.
 	apply_pending:      bool,
 	apply_retry_frames: int,
+	// applied is true while a graph material owns the surface. It keeps the
+	// prototype restore in level_sync_terrain_mesh from undoing an apply of a
+	// graph that has no saved asset path yet (terrain.material_graph stays empty).
+	applied:            bool,
 }
 
 @(private)
@@ -213,7 +232,7 @@ level_material_node_double_click :: proc(
 	// inspector refresh a double click has always done.
 	if model := NG.node_graph_model(g, graph); model != nil {
 		if sampler := NG.Node_Graph_Node_Of(model, node); sampler != nil &&
-		   sampler.type_name == "Texture Sampler" {
+		   level_material_node_has_texture(sampler.type_name) {
 			LEVEL_MATERIAL.texture_node = node
 			level_dialog_request(
 				LEVEL_DIALOG_MATERIAL_TEXTURE, LEVEL_MATERIAL_TEXTURE_FILTERS[:],
@@ -223,6 +242,17 @@ level_material_node_double_click :: proc(
 		}
 	}
 	level_graph_double_click(g, LEVEL_MATERIAL.inspector)
+}
+
+// level_material_node_has_texture reports whether double-clicking a node should
+// open the texture picker.
+@(private)
+level_material_node_has_texture :: proc(type_name: string) -> bool {
+	switch type_name {
+	case "Texture Sampler", "Splat Map", "Triplanar Texture":
+		return true
+	}
+	return false
 }
 
 // level_material_texture_location opens the picker in the live asset root's
@@ -261,7 +291,7 @@ level_material_texture_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: 
 	model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph)
 	if model == nil do return
 	sampler := NG.Node_Graph_Node_Of(model, LEVEL_MATERIAL.texture_node)
-	if sampler == nil || sampler.type_name != "Texture Sampler" do return
+	if sampler == nil || !level_material_node_has_texture(sampler.type_name) do return
 
 	source := level_material_texture_source(string(path[:path_len]))
 	defer delete(source, EXT.allocator)
@@ -478,14 +508,17 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Port_Desc{lg_output("Slope", LEVEL_MATERIAL_FLOAT)},
 	))
 
-	// A sampler samples one texture and outputs its RGBA; the UV and scale are
+	// A sampler samples one texture and outputs RGB plus A; the UV and scale are
 	// inputs, so a texture holdout is a constant node, not a sampler.
-	sampler := lg_type("Texture Sampler", "Texture", "Samples one texture and outputs RGBA",
+	sampler := lg_type("Texture Sampler", "Texture", "Samples one texture and outputs RGB and A",
 		[]NG.Graph_Port_Desc{
 			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
 			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
 		},
-		[]NG.Graph_Port_Desc{lg_output("RGBA", LEVEL_MATERIAL_VEC4)},
+		[]NG.Graph_Port_Desc{
+			lg_output("RGB", LEVEL_MATERIAL_VEC3),
+			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
+		},
 		[]NG.Graph_Config_Entry{
 			{
 				key = LEVEL_MATERIAL_TEXTURE_KEY,
@@ -514,15 +547,131 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
 		},
 	))
-	// Splat Map is editor-time placement data: the RGBA channels choose which
-	// material/object goes where. It is never sampled by the rendered surface,
-	// so the material lowering treats it as a neutral value.
-	NG.Graph_Register_Type(model, lg_type("Splat Map", "Texture", "Editor-only placement masks; not sampled by the surface",
+	// Splat/Weight Map is the per-layer weight source. With a texture assigned it
+	// samples real weights; without one it lowers to neutral so an unconfigured
+	// graph still compiles.
+	splat := lg_type("Splat Map", "Texture", "Per-layer weight map; channels choose the blend (assign a texture to enable)",
 		[]NG.Graph_Port_Desc{
 			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
 			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
 		},
-		[]NG.Graph_Port_Desc{lg_output("RGBA", LEVEL_MATERIAL_VEC4)},
+		[]NG.Graph_Port_Desc{
+			lg_output("RGBA", LEVEL_MATERIAL_VEC4),
+			lg_output("RGB", LEVEL_MATERIAL_VEC3),
+			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
+		},
+		[]NG.Graph_Config_Entry{
+			{key = LEVEL_MATERIAL_TEXTURE_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_TEXTURE_NONE), hidden_in_body = true},
+		},
+	)
+	splat.preview = level_material_texture_preview
+	splat.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	NG.Graph_Register_Type(model, splat)
+
+	// Height Blend: UE-style layered blend. The weight mixes the mask with the
+	// per-layer height difference so a layer can sit proud of the one below it.
+	// The Weight output lets the same weight drive roughness/normal blends.
+	NG.Graph_Register_Type(model, lg_type("Height Blend", "Math", "Blends A and B by a mask and per-layer height; outputs the weight too",
+		[]NG.Graph_Port_Desc{
+			lg_input("Colour A", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
+			lg_input("Colour B", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{1, 1, 1})),
+			lg_input("Mask", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.5))),
+			lg_input("Height A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("Height B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		},
+		[]NG.Graph_Port_Desc{
+			lg_output("Colour", LEVEL_MATERIAL_VEC3),
+			lg_output("Weight", LEVEL_MATERIAL_FLOAT),
+		},
+		[]NG.Graph_Config_Entry{
+			{key = "Contrast", value = NG.Graph_Value(f32(1))},
+		},
+	))
+
+	// Triplanar Texture: world-aligned projection for cliffs and steep slopes.
+	// RGBA for colour/roughness/AO, Normal for a normal map (approximate blend).
+	triplanar := lg_type("Triplanar Texture", "Texture", "World-aligned projection for steep surfaces",
+		[]NG.Graph_Port_Desc{
+			lg_input("World Position", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
+			lg_input("Normal", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0, 1, 0})),
+		},
+		[]NG.Graph_Port_Desc{
+			lg_output("RGBA", LEVEL_MATERIAL_VEC4),
+			lg_output("RGB", LEVEL_MATERIAL_VEC3),
+			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
+			lg_output("Normal", LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_NORMAL_COLOUR),
+		},
+		[]NG.Graph_Config_Entry{
+			{key = LEVEL_MATERIAL_TEXTURE_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_TEXTURE_NONE), hidden_in_body = true},
+			{key = "Scale", value = NG.Graph_Value(f32(1))},
+		},
+	)
+	triplanar.preview = level_material_texture_preview
+	triplanar.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	NG.Graph_Register_Type(model, triplanar)
+
+	// Distance Fade: 0 near, 1 far, from the terrain camera distance.
+	NG.Graph_Register_Type(model, lg_type("Distance Fade", "Input", "0 near to 1 far by view distance",
+		[]NG.Graph_Port_Desc{
+			lg_input("Near", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("Far", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(100))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Fade", LEVEL_MATERIAL_FLOAT)},
+	))
+
+	// Curvature: screen-space cavity from the world normal. Convex edges are
+	// high, flat faces low; One Minus turns it into a crevice mask.
+	NG.Graph_Register_Type(model, lg_type("Curvature", "Input", "Screen-space cavity mask derived from the world normal",
+		[]NG.Graph_Port_Desc{
+			lg_input("Normal", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{0, 1, 0})),
+			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Curvature", LEVEL_MATERIAL_FLOAT)},
+	))
+
+	// Texture Variation: an inline modifier that re-samples the upstream texture
+	// (Texture Sampler -> Texture Variation -> surface). RGBA feeds colour /
+	// roughness / AO / POM height; Normal feeds a normal map with each tap's
+	// rotation undone so it stays aligned with the varied colour.
+	NG.Graph_Register_Type(model, lg_type(
+		LEVEL_MATERIAL_VARIATION_TYPE, "Texture",
+		"Re-samples the upstream texture with a repetition-breaking algorithm",
+		[]NG.Graph_Port_Desc{
+			lg_input("Texture", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
+			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
+			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{
+			lg_output("RGBA", LEVEL_MATERIAL_VEC4),
+			lg_output("RGB", LEVEL_MATERIAL_VEC3),
+			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
+			lg_output("Normal", LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_NORMAL_COLOUR),
+		},
+		[]NG.Graph_Config_Entry{
+			{
+				key = LEVEL_MATERIAL_VARIATION_KEY,
+				value = NG.Graph_Value("Bombing"),
+				options = LEVEL_MATERIAL_VARIATION_ALGORITHMS[:],
+			},
+			{key = "Cells", value = NG.Graph_Value(f32(8))},
+			{key = "Strength", value = NG.Graph_Value(f32(0.5))},
+			{key = "Seed", value = NG.Graph_Value(f32(0))},
+		},
+	))
+
+	// Noise: fractal value noise in 0..1 for macro variation and masks (the
+	// terrain auto-material's large-scale breakup). Wire Texture Coordinates
+	// (world XZ on the terrain) into Position.
+	NG.Graph_Register_Type(model, lg_type("Noise", "Math", "Fractal value noise for macro variation and masks",
+		[]NG.Graph_Port_Desc{
+			lg_input("Position", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Value", LEVEL_MATERIAL_FLOAT)},
+		[]NG.Graph_Config_Entry{
+			{key = "frequency", value = NG.Graph_Value(f32(0.05))},
+			{key = "octaves", value = NG.Graph_Value(i32(1))},
+			{key = "seed", value = NG.Graph_Value(f32(0))},
+		},
 	))
 
 	NG.Graph_Register_Type(model, lg_type("Add", "Math", "A + B",
@@ -579,6 +728,76 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Port_Desc{lg_output("Colour", LEVEL_MATERIAL_VEC3)},
 	))
 
+	// Colour-wise multiply, for tinting a sampled layer by a constant colour.
+	NG.Graph_Register_Type(model, lg_type("Multiply Colour", "Math", "Colour A * Colour B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{1, 1, 1})),
+			lg_input("B", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{1, 1, 1})),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Colour", LEVEL_MATERIAL_VEC3)},
+	))
+
+	// Scalar math the landscape masks need beyond Add/Multiply/Clamp: A - B for
+	// height differences, Power for contrast, Min/Max for mask combine, Abs for
+	// signed distance, Fract for tiling.
+	NG.Graph_Register_Type(model, lg_type("Subtract", "Math", "A - B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Divide", "Math", "A / B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Power", "Math", "A raised to B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Min", "Math", "The smaller of A and B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Max", "Math", "The larger of A and B",
+		[]NG.Graph_Port_Desc{
+			lg_input("A", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Abs", "Math", "The absolute value",
+		[]NG.Graph_Port_Desc{
+			lg_input("Value", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+	NG.Graph_Register_Type(model, lg_type("Fract", "Math", "The fractional part",
+		[]NG.Graph_Port_Desc{
+			lg_input("Value", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0))),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_MATERIAL_FLOAT)},
+	))
+
+	// Normal Map decodes an RGBA normal map (0..1) to a tangent-space normal
+	// (rgba*2-1, normalized). The variation node's Normal output already returns
+	// this form; this node covers a plain Texture Sampler.
+	NG.Graph_Register_Type(model, lg_type("Normal Map", "Texture", "Decodes an RGBA normal map to a tangent-space normal",
+		[]NG.Graph_Port_Desc{
+			lg_input("RGBA", LEVEL_MATERIAL_VEC4, NG.Graph_Value(CGUI.Colour{})),
+		},
+		[]NG.Graph_Port_Desc{lg_output("Normal", LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_NORMAL_COLOUR)},
+	))
+
 	// Both sinks take the same PBR channels; the terrain output locks SPOM to
 	// POM because a heightfield has no silhouette.
 	output_ports := []NG.Graph_Port_Desc{
@@ -601,6 +820,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Config_Entry{
 			// false = POM, true = SPOM. Terrain is always POM.
 			{key = "spom", value = NG.Graph_Value(false), read_only = true},
+			{key = LEVEL_MATERIAL_POM_DEPTH_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_POM_DEPTH_DEFAULT)},
 		},
 	))
 	NG.Graph_Register_Type(model, lg_type(
@@ -610,6 +830,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Config_Entry{
 			// false = POM, true = Silhouette POM.
 			{key = "spom", value = NG.Graph_Value(false)},
+			{key = LEVEL_MATERIAL_POM_DEPTH_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_POM_DEPTH_DEFAULT)},
 		},
 	))
 
@@ -635,20 +856,120 @@ level_material_graph_resolve_path :: proc() {
 // level_material_graph_populate_default builds the smallest useful material:
 // one sampler, its UVs and the output.
 @(private)
+level_material_template_add :: proc(gui: ^CGUI.GUI, type_name: string, x, y: f32) -> NG.Graph_Node_ID {
+	return NG.node_graph_add_typed_node(gui, LEVEL_MATERIAL.graph, type_name, CGUI.Vec2{x, y})
+}
+
+@(private)
+level_material_template_set :: proc(
+	gui: ^CGUI.GUI,
+	node: NG.Graph_Node_ID,
+	key: string,
+	value: NG.Graph_Value,
+) {
+	model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph)
+	if model == nil do return
+	NG.Graph_Set_Config_Value(model, node, key, value)
+}
+
+// level_material_template_rgb wires a texture node's RGB output into a vec3
+// input. Using the explicit RGB pin leaves the vector's channel pins folded.
+@(private)
+level_material_template_rgb :: proc(
+	gui: ^CGUI.GUI,
+	from: NG.Graph_Node_ID,
+	to: NG.Graph_Node_ID,
+	to_name: string,
+) {
+	level_material_connect(gui, from, "RGB", to, to_name)
+}
+
+// level_material_graph_populate_default builds the grass/rock/dirt auto-material:
+// each layer is a Texture Sampler -> Texture Variation tinted by a constant colour;
+// rock rises on slope, dirt on height, and a low-frequency noise perturbs the rock
+// weight for macro variation. Unassigned samplers render as their tint, so the
+// graph is useful before any texture is picked.
+@(private)
 level_material_graph_populate_default :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_MATERIAL.graph
 	if graph.index == 0 do return
-	uv := NG.node_graph_add_typed_node(gui, graph, "Texture Coordinates", CGUI.Vec2{40, 60})
-	sampler := NG.node_graph_add_typed_node(gui, graph, "Texture Sampler", CGUI.Vec2{240, 60})
-	split := NG.node_graph_add_typed_node(gui, graph, "Split RGBA", CGUI.Vec2{460, 60})
-	out := NG.node_graph_add_typed_node(
-		gui, graph, LEVEL_MATERIAL_GRAPH_OUTPUT, CGUI.Vec2{680, 60},
-	)
-	level_material_connect(gui, uv, "UV", sampler, "UV")
-	level_material_connect(gui, sampler, "RGBA", split, "RGBA")
-	level_material_connect(gui, split, "R", out, "Roughness")
-	level_material_connect(gui, split, "G", out, "Metallic")
-	level_material_connect(gui, split, "B", out, "AO")
+
+	uv := level_material_template_add(gui, "Texture Coordinates", 40, 40)
+	level_material_template_set(gui, uv, "uv_scale", NG.Graph_Value(f32(0.1)))
+	slope := level_material_template_add(gui, "Terrain Slope", 40, 160)
+	height := level_material_template_add(gui, "Terrain Height", 40, 280)
+	noise := level_material_template_add(gui, "Noise", 40, 400)
+	level_material_template_set(gui, noise, "frequency", NG.Graph_Value(f32(0.6)))
+	level_material_template_set(gui, noise, "octaves", NG.Graph_Value(i32(2)))
+	level_material_connect(gui, uv, "UV", noise, "Position")
+
+	// One textured, tinted layer: sampler -> variation -> colour multiply.
+	grass_sample := level_material_template_add(gui, "Texture Sampler", 240, 40)
+	grass_var := level_material_template_add(gui, "Texture Variation", 440, 40)
+	grass_col := level_material_template_add(gui, "Colour", 440, 150)
+	level_material_template_set(gui, grass_col, "value", NG.Graph_Value(CGUI.RGBA(0.20, 0.32, 0.10, 1)))
+	grass_tint := level_material_template_add(gui, "Multiply Colour", 660, 60)
+
+	rock_sample := level_material_template_add(gui, "Texture Sampler", 240, 200)
+	rock_var := level_material_template_add(gui, "Texture Variation", 440, 200)
+	rock_col := level_material_template_add(gui, "Colour", 440, 310)
+	level_material_template_set(gui, rock_col, "value", NG.Graph_Value(CGUI.RGBA(0.30, 0.29, 0.26, 1)))
+	rock_tint := level_material_template_add(gui, "Multiply Colour", 660, 220)
+
+	dirt_sample := level_material_template_add(gui, "Texture Sampler", 240, 360)
+	dirt_var := level_material_template_add(gui, "Texture Variation", 440, 360)
+	dirt_col := level_material_template_add(gui, "Colour", 440, 470)
+	level_material_template_set(gui, dirt_col, "value", NG.Graph_Value(CGUI.RGBA(0.30, 0.21, 0.11, 1)))
+	dirt_tint := level_material_template_add(gui, "Multiply Colour", 660, 380)
+
+	samples := [3]NG.Graph_Node_ID{grass_sample, rock_sample, dirt_sample}
+	vars := [3]NG.Graph_Node_ID{grass_var, rock_var, dirt_var}
+	tints := [3]NG.Graph_Node_ID{grass_tint, rock_tint, dirt_tint}
+	cols := [3]NG.Graph_Node_ID{grass_col, rock_col, dirt_col}
+	for i in 0 ..< 3 {
+		level_material_connect(gui, uv, "UV", samples[i], "UV")
+		level_material_connect(gui, samples[i], "RGB", vars[i], "Texture")
+		level_material_template_rgb(gui, vars[i], tints[i], "A")
+		level_material_connect(gui, cols[i], "Colour", tints[i], "B")
+	}
+
+	rock_mask := level_material_template_add(gui, "Smoothstep", 240, 520)
+	level_material_template_set(gui, rock_mask, "Edge0", NG.Graph_Value(f32(0.35)))
+	level_material_template_set(gui, rock_mask, "Edge1", NG.Graph_Value(f32(0.65)))
+	level_material_connect(gui, slope, "Slope", rock_mask, "X")
+
+	dirt_mask := level_material_template_add(gui, "Smoothstep", 240, 620)
+	level_material_template_set(gui, dirt_mask, "Edge0", NG.Graph_Value(f32(25)))
+	level_material_template_set(gui, dirt_mask, "Edge1", NG.Graph_Value(f32(40)))
+	level_material_connect(gui, height, "Height", dirt_mask, "X")
+
+	noise_off := level_material_template_add(gui, "Subtract", 240, 720)
+	level_material_template_set(gui, noise_off, "B", NG.Graph_Value(f32(0.5)))
+	level_material_connect(gui, noise, "Value", noise_off, "A")
+	noise_amp := level_material_template_add(gui, "Multiply", 420, 720)
+	level_material_template_set(gui, noise_amp, "B", NG.Graph_Value(f32(0.4)))
+	level_material_connect(gui, noise_off, "Result", noise_amp, "A")
+	rock_weight := level_material_template_add(gui, "Add", 600, 720)
+	level_material_connect(gui, rock_mask, "Result", rock_weight, "A")
+	level_material_connect(gui, noise_amp, "Result", rock_weight, "B")
+	rock_weight_clamped := level_material_template_add(gui, "Clamp", 780, 720)
+	level_material_template_set(gui, rock_weight_clamped, "Min", NG.Graph_Value(f32(0)))
+	level_material_template_set(gui, rock_weight_clamped, "Max", NG.Graph_Value(f32(1)))
+	level_material_connect(gui, rock_weight, "Result", rock_weight_clamped, "Value")
+
+	grass_rock := level_material_template_add(gui, "Blend", 900, 160)
+	level_material_connect(gui, grass_tint, "Colour", grass_rock, "A")
+	level_material_connect(gui, rock_tint, "Colour", grass_rock, "B")
+	level_material_connect(gui, rock_weight_clamped, "Result", grass_rock, "T")
+
+	with_dirt := level_material_template_add(gui, "Blend", 1100, 300)
+	level_material_connect(gui, grass_rock, "Colour", with_dirt, "A")
+	level_material_connect(gui, dirt_tint, "Colour", with_dirt, "B")
+	level_material_connect(gui, dirt_mask, "Result", with_dirt, "T")
+
+	out := level_material_template_add(gui, LEVEL_MATERIAL_GRAPH_OUTPUT, 1300, 300)
+	level_material_connect(gui, with_dirt, "Colour", out, "Base Colour")
+
 	LEVEL_MATERIAL.fitted = false
 }
 
@@ -674,7 +995,27 @@ level_material_graph_load_saved :: proc() {
 	if len(LEVEL_MATERIAL.path) == 0 || !os.exists(LEVEL_MATERIAL.path) do return
 
 	if loaded, _ := level_graph_load_path(gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL.path); loaded {
+		if model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph); model != nil {
+			level_material_migrate_config(model)
+		}
 		level_material_graph_set_status("Loaded the saved material graph.")
+	}
+}
+
+// level_material_migrate_config adds config entries a newer catalog declared to
+// nodes from an older save, so a new switch (POM Depth) appears on an existing
+// graph. Ports are left alone: removing a stale port would tear down its wires.
+@(private)
+level_material_migrate_config :: proc(model: ^NG.Node_Graph) {
+	for &node in model.nodes {
+		if !node.alive do continue
+		index := NG.Graph_Find_Type(model, node.type_name)
+		if index < 0 do continue
+		for entry in model.types[index].config {
+			if entry.read_only do continue
+			if _, has := NG.Graph_Get_Config_Value(model, node.id, entry.key); has do continue
+			NG.Graph_Set_Config_Value(model, node.id, entry.key, entry.value)
+		}
 	}
 }
 
@@ -854,6 +1195,7 @@ level_material_apply_to_terrain :: proc(quiet := false) -> LEVEL_MATERIAL_APPLY 
 		level_material_graph_set_status("Apply: the generated shader was rejected.")
 		return .Failed
 	}
+	LEVEL_MATERIAL.applied = true
 	level_material_graph_set_status("Applied the graph to the terrain surface.")
 	level_log("terrain material: applied the graph to the terrain surface\n", reveal = true)
 	return .Ok

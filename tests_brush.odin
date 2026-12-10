@@ -6,6 +6,8 @@ import "core:math"
 import "core:sync"
 import "core:testing"
 
+import mth "../../Core/BF_Math"
+
 @(private)
 brush_test_make :: proc(
 	kind: LEVEL_BRUSH_KIND,
@@ -149,6 +151,152 @@ test_brush_topology_rejects_invalid :: proc(t: ^testing.T) {
 	stairs := brush_test_make(.Stairs, {0, 0, 0}, {2, 2, 2}, 3)
 	_, unsupported := level_brush_topology(&stairs, context.allocator)
 	testing.expect_value(t, unsupported, BRUSH_TOPOLOGY_ERROR.Unsupported_Kind)
+}
+
+// brush_test_volume sums the signed tetrahedra of the outward-wound face
+// triangles, which is the volume of a closed convex solid.
+@(private)
+brush_test_volume :: proc(topology: ^BRUSH_TOPOLOGY) -> f32 {
+	volume := f32(0)
+	for face in topology.faces {
+		a := topology.vertices[topology.indices[face.first]]
+		for i in 1 ..< face.count - 1 {
+			b := topology.vertices[topology.indices[face.first + i]]
+			c := topology.vertices[topology.indices[face.first + i + 1]]
+			volume += brush_dot3(a, mth.vec3_cross(b, c)) / 6.0
+		}
+	}
+	return abs(volume)
+}
+
+@(private)
+brush_test_check_solid :: proc(
+	t: ^testing.T,
+	brush: ^LEVEL_BRUSH,
+	lo_want, hi_want: [3]f32,
+	volume_want: f32,
+	label: string,
+) {
+	topology, err := level_brush_topology(brush, context.allocator)
+	defer level_brush_topology_free(&topology)
+	testing.expectf(t, err == .None, "%s: topology error %v", label, err)
+	lo, hi := brush_test_bounds(topology.vertices[:])
+	for axis in 0 ..< 3 {
+		testing.expectf(
+			t, abs(lo[axis] - lo_want[axis]) < 1e-3,
+			"%s: lo[%d] %v != %v", label, axis, lo[axis], lo_want[axis],
+		)
+		testing.expectf(
+			t, abs(hi[axis] - hi_want[axis]) < 1e-3,
+			"%s: hi[%d] %v != %v", label, axis, hi[axis], hi_want[axis],
+		)
+	}
+	volume := brush_test_volume(&topology)
+	testing.expectf(t, abs(volume - volume_want) < 1e-2, "%s: volume %v != %v", label, volume, volume_want)
+}
+
+@(test)
+test_brush_clip_splits_box :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	split, ok := level_brush_clip(&brush, {normal = {1, 0, 0}, distance = 0}, context.allocator)
+	testing.expect(t, ok, "clip succeeds")
+	testing.expect(t, split.front_valid, "front half has volume")
+	testing.expect(t, split.back_valid, "back half has volume")
+
+	if split.front_valid {
+		defer level_brush_free(&split.front, context.allocator)
+		brush_test_check_solid(t, &split.front, {0, -1, -1}, {1, 1, 1}, 4, "front")
+	}
+	if split.back_valid {
+		defer level_brush_free(&split.back, context.allocator)
+		brush_test_check_solid(t, &split.back, {-1, -1, -1}, {0, 1, 1}, 4, "back")
+	}
+}
+
+@(test)
+test_brush_clip_tangent_keeps_one_side :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	split, ok := level_brush_clip(&brush, {normal = {1, 0, 0}, distance = 1}, context.allocator)
+	testing.expect(t, ok, "clip succeeds")
+	testing.expect(t, !split.front_valid, "the touching front side is empty")
+	testing.expect(t, split.back_valid, "the back side keeps the box")
+	if split.back_valid {
+		defer level_brush_free(&split.back, context.allocator)
+		brush_test_check_solid(t, &split.back, {-1, -1, -1}, {1, 1, 1}, 8, "back")
+	}
+}
+
+@(test)
+test_brush_clip_rejects_degenerate_plane :: proc(t: ^testing.T) {
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	_, ok := level_brush_clip(&brush, {normal = {0, 0, 0}, distance = 1}, context.allocator)
+	testing.expect(t, !ok, "a zero-normal split is rejected")
+}
+
+@(test)
+test_brush_subtract_produces_six_slabs :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	target := brush_test_make(.Box, {0, 0, 0}, {4, 4, 4}, 0)
+	cutter := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	fragments, ok := level_brush_subtract(&target, &cutter, context.allocator)
+	testing.expect(t, ok, "subtract succeeds")
+	defer {
+		for &fragment in fragments do level_brush_free(&fragment, context.allocator)
+		delete(fragments, context.allocator)
+	}
+
+	testing.expect_value(t, len(fragments), 6)
+	total := f32(0)
+	for &fragment in fragments {
+		topology, err := level_brush_topology(&fragment, context.allocator)
+		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+		total += brush_test_volume(&topology)
+		level_brush_topology_free(&topology)
+	}
+	testing.expectf(t, abs(total - 56) < 1e-2, "remaining volume %v != 56", total)
+}
+
+@(test)
+test_brush_subtract_far_cutter_keeps_target :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	target := brush_test_make(.Box, {0, 0, 0}, {4, 4, 4}, 0)
+	cutter := brush_test_make(.Box, {10, 0, 0}, {2, 2, 2}, 0)
+	fragments, ok := level_brush_subtract(&target, &cutter, context.allocator)
+	testing.expect(t, ok, "subtract succeeds")
+	defer {
+		for &fragment in fragments do level_brush_free(&fragment, context.allocator)
+		delete(fragments, context.allocator)
+	}
+
+	testing.expect_value(t, len(fragments), 1)
+	brush_test_check_solid(t, &fragments[0], {-2, -2, -2}, {2, 2, 2}, 64, "target")
+}
+
+@(test)
+test_brush_subtract_engulfing_cutter_removes_target :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	target := brush_test_make(.Box, {0, 0, 0}, {4, 4, 4}, 0)
+	cutter := brush_test_make(.Box, {0, 0, 0}, {8, 8, 8}, 0)
+	fragments, ok := level_brush_subtract(&target, &cutter, context.allocator)
+	testing.expect(t, ok, "subtract succeeds")
+	defer {
+		for &fragment in fragments do level_brush_free(&fragment, context.allocator)
+		delete(fragments, context.allocator)
+	}
+
+	testing.expect_value(t, len(fragments), 0)
 }
 
 @(test)
