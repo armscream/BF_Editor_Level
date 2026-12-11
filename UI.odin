@@ -157,7 +157,9 @@ LEVEL_UI :: struct {
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
 	terrain_live:    [11]u64,
-	sculpt_tools:    [4]u64,
+	sculpt_tools:    [6]u64,
+	decal_stamp:     u64,
+	decal_clear:     u64,
 	geometry_tools:  [2]u64,
 	geometry_combo:  u64,
 
@@ -1346,13 +1348,25 @@ level_build_sculpting :: proc(parent: u64) {
 	LEVEL.sculpt_strength = level_slider_row(body, "sculpt.strength", "Strength", {0.05, 1, 0.5, 0.05})
 	LEVEL.sculpt_falloff = level_slider_row(body, "sculpt.falloff", "Falloff", {0, 1, 0.6, 0.05})
 
+	// Micro-decal authoring: a footprint is a normal-depth mark, not geometry.
+	LEVEL.decal_stamp = level_button(
+		body, "level.sculpt.decal", "Stamp footprint", &LEVEL_BUTTON_STYLE,
+		level_decal_stamp_pressed,
+	)
+	LEVEL.decal_clear = level_button(
+		body, "level.sculpt.decal.clear", "Clear decals", &LEVEL_BUTTON_STYLE,
+		level_decal_clear_pressed,
+	)
+
 	LEVEL.sculpt_tools = {
 		LEVEL.sculpt_tool,
 		LEVEL.sculpt_radius.slider,
 		LEVEL.sculpt_strength.slider,
 		LEVEL.sculpt_falloff.slider,
+		LEVEL.decal_stamp,
+		LEVEL.decal_clear,
 	}
-	level_note(body, "Left-drag over the terrain to sculpt.")
+	level_note(body, "Left-drag over the terrain to sculpt; Stamp paints a decal.")
 }
 
 @(private)
@@ -1429,6 +1443,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_chunk_bounds()
 	level_sync_terrain_size()
 	level_sync_terrain_pages()
+	level_sync_terrain_collider()
 	level_sync_terrain_material_box()
 	level_sync_layer_status()
 	level_sync_brush_details()
@@ -1853,6 +1868,68 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	LEVEL.mesh_active = true
 }
 
+// level_sync_terrain_collider publishes the authored base+delta surface to the
+// physics module as a static height field. It runs in the same level step as the
+// render mesh, so collision and visuals share one source of truth. A rebuild is
+// deferred while a sculpt stroke is active because Box3D height-field data is
+// immutable and rebuilding every dab would hitch.
+@(private)
+level_sync_terrain_collider :: proc() {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.heights == nil || terrain.cells == 0 {
+		if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
+			_ = Core.engine_physics_heightfield_destroy(terrain.collider_handle)
+			terrain.collider_handle = Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID
+			terrain.collider_revision = 0
+		}
+		return
+	}
+	if LEVEL.sculpt_stroking do return
+	if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID &&
+	   terrain.collider_revision == terrain.revision {
+		return
+	}
+
+	// A resize or XZ move changes the collider's grid/placement; Box3D's rebuild
+	// keeps the old layout, so those cases recreate instead.
+	layout_changed := terrain.collider_handle == Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID ||
+		terrain.collider_cells != terrain.cells ||
+		terrain.collider_cell_size != terrain.cell_size ||
+		terrain.collider_origin != terrain.origin
+	if layout_changed {
+		if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
+			_ = Core.engine_physics_heightfield_destroy(terrain.collider_handle)
+			terrain.collider_handle = Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID
+		}
+		handle, result := Core.engine_physics_heightfield_create_base_delta(
+			terrain.origin,
+			terrain.cell_size,
+			terrain.cells,
+			raw_data(terrain.base),
+			raw_data(terrain.deltas),
+		)
+		if result.error == .None {
+			terrain.collider_handle = handle
+			terrain.collider_revision = terrain.revision
+			terrain.collider_cells = terrain.cells
+			terrain.collider_cell_size = terrain.cell_size
+			terrain.collider_origin = terrain.origin
+		} else if result.error != .Service_Missing {
+			level_log("terrain: physics collider create failed\n")
+		}
+		return
+	}
+
+	result := Core.engine_physics_heightfield_rebuild(
+		terrain.collider_handle, raw_data(terrain.heights),
+	)
+	if result.error == .None {
+		terrain.collider_revision = terrain.revision
+	} else if result.error != .Service_Missing {
+		level_log("terrain: physics collider rebuild failed\n")
+	}
+}
+
 // level_sync_brush_mesh publishes the solid brush preview on mesh layer 1. The
 // triangles are rebuilt with the wireframe cache, so a no-op frame only checks
 // the cached revision.
@@ -2202,6 +2279,43 @@ level_sculpt_step :: proc() {
 	}
 
 	level_terrain_sculpt(terrain, hit, radius, amount, falloff, tool)
+}
+
+// level_decal_stamp_pressed paints one normal-depth footprint at the current
+// sculpt hit. The terrain normal becomes the decal's shading perturbation so the
+// mark follows the slope, while the height field and collider stay untouched.
+@(private)
+level_decal_stamp_pressed :: proc "c" (user: rawptr, widget: u64) {
+	_ = user
+	_ = widget
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || !LEVEL.sculpt_hit do return
+
+	radius := max(level_get_slider(LEVEL.sculpt_radius.slider) * 0.5, 0.05)
+	fx := (LEVEL.sculpt_point.x - terrain.origin.x) / terrain.cell_size
+	fz := (LEVEL.sculpt_point.z - terrain.origin.z) / terrain.cell_size
+	cx := int(clamp(math.floor(fx + 0.5), 0, f32(terrain.cells)))
+	cz := int(clamp(math.floor(fz + 0.5), 0, f32(terrain.cells)))
+	normal := level_terrain_normal(terrain, cx, cz)
+
+	ok := level_terrain_decal(Terrain_Decal_Desc {
+		position = LEVEL.sculpt_point,
+		radius   = radius,
+		normal   = {normal.x, normal.z},
+		depth    = 0.25,
+		strength = 1,
+	})
+	if ok do level_log("terrain: footprint decal stamped\n")
+}
+
+@(private)
+level_decal_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
+	_ = user
+	_ = widget
+	context = runtime.default_context()
+	level_terrain_decal_clear()
+	level_log("terrain: decals cleared\n")
 }
 
 // level_splat_step paints the active layer while the left button is held in the

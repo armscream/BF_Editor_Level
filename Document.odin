@@ -215,6 +215,15 @@ LEVEL_TERRAIN :: struct {
 	// exact even after sculpting changes the centre height.
 	entity_offset:   [3]f32,
 	entity_position: [3]f32,
+	// Physics height-field collider. `collider_handle` is invalid until the first
+	// publish; `collider_revision` is the terrain revision it was built from, so a
+	// dab rebuilds it once rather than every frame. The layout fields let a move or
+	// resize force a recreate instead of an in-place rebuild.
+	collider_handle:    Core.Physics_Heightfield_Handle,
+	collider_revision:  u64,
+	collider_cells:     u32,
+	collider_cell_size: f32,
+	collider_origin:    [3]f32,
 }
 
 // level_terrain_reserve replaces the grid. Samples start flat at origin.y.
@@ -363,6 +372,9 @@ level_terrain_entity_release :: proc(terrain: ^LEVEL_TERRAIN) {
 // removing its node by index could hit an unrelated entity in the new map.
 @(private)
 level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocator) {
+	if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
+		_ = Core.engine_physics_heightfield_destroy(terrain.collider_handle)
+	}
 	if terrain.heights != nil do delete(terrain.heights, allocator)
 	if terrain.base != nil do delete(terrain.base, allocator)
 	if terrain.deltas != nil do delete(terrain.deltas, allocator)
