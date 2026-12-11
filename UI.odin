@@ -373,7 +373,7 @@ TERRAIN_QUALITY_NAMES := [6]string{
 	"Custom",
 }
 @(private)
-LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Smooth", "Flatten"}
+LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Smooth", "Flatten", "Stamp", "Squash"}
 @(private)
 LEVEL_SPLAT_CHANNEL_NAMES := [LEVEL_SPLAT_CHANNELS]string{"R", "G", "B", "A"}
 
@@ -2170,8 +2170,14 @@ level_sculpt_step :: proc() {
 	LEVEL.sculpt_hit = true
 
 	if !ptr.down {
+		was_stroking := LEVEL.sculpt_stroking
 		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
+		// A finished stem persists its delta checkpoint beside the source so the
+		// deformation survives a reload without regenerating geometry.
+		if was_stroking && level_terrain_save_delta_sidecar(terrain, EXT.allocator) {
+			level_log("terrain: deformation saved beside the terrain\n")
+		}
 		return
 	}
 
@@ -2188,7 +2194,7 @@ level_sculpt_step :: proc() {
 
 	amount := strength
 	switch tool {
-	case .Raise, .Lower:
+	case .Raise, .Lower, .Stamp, .Squash:
 		// Metres per second scaled by the brush size, so a wider brush moves more.
 		amount = strength * radius * dt * 1.5
 	case .Smooth, .Flatten:
@@ -3195,6 +3201,9 @@ level_terrain_generate :: proc(path: string) -> bool {
 	level_terrain_finish(terrain, path)
 	if level_splat_load_sidecar(terrain, EXT.allocator) {
 		level_log(fmt.tprintf("terrain: loaded splat beside %s\n", filepath.base(path)))
+	}
+	if level_terrain_load_delta_sidecar(terrain, EXT.allocator) {
+		level_log(fmt.tprintf("terrain: loaded deformation beside %s\n", filepath.base(path)))
 	}
 	level_log(
 		fmt.tprintf("terrain: generated %d x %d cells from %s\n", cells, cells, path),

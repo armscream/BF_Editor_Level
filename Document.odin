@@ -166,7 +166,21 @@ LEVEL_TERRAIN :: struct {
 	// maps to, so white becomes height_scale metres above origin.y.
 	height_scale: f32,
 	origin:       [3]f32,
+	// heights is the rendered/collided surface, always `base + deltas`. Existing
+	// readers (mesh build, raycast, camera) index it directly, so it is kept in
+	// sync by every write to `base` or `deltas`.
 	heights:      []f32,
+	// base is the undeformed height baked from the source heightmap/graph.
+	// deltas is the deterministic brush deformation layer. Deformation never
+	// rewrites topology, only these samples, so `heights = base + deltas`.
+	base:         []f32,
+	deltas:       []f32,
+	// surface_rules gate how much a brush may deform each splat layer. Layer k
+	// uses `softness = 0` for rigid rock and `softness = 1` for loose soil.
+	surface_rules: [LEVEL_SPLAT_CHANNELS]Terrain_Surface_Rule,
+	// brush_sequence is the last sequence number applied, so a replayed brush
+	// command is idempotent. It only advances when a dab actually changed data.
+	brush_sequence: u64,
 	// source is the heightmap or graph the grid came from, owned.
 	source:       string,
 	// material is the .bmat override, owned; empty means the prototype look.
@@ -219,7 +233,11 @@ level_terrain_reserve :: proc(
 
 	samples := int(cells + 1) * int(cells + 1)
 	terrain.heights = make([]f32, samples, allocator)
+	terrain.base = make([]f32, samples, allocator)
+	terrain.deltas = make([]f32, samples, allocator)
 	for &h in terrain.heights do h = origin.y
+	for &h in terrain.base do h = origin.y
+	for &d in terrain.deltas do d = 0
 	terrain.cells = cells
 	terrain.cell_size = cell_size
 	terrain.height_scale = height_scale
@@ -229,6 +247,8 @@ level_terrain_reserve :: proc(
 	terrain.auto_lod = true
 	terrain.lod_distance = 16
 	terrain.height_curve = .Linear
+	terrain.brush_sequence = 0
+	for &rule in terrain.surface_rules do rule = TERRAIN_SURFACE_RULE_DEFAULT
 	terrain.revision += 1
 	level_touch_authoring()
 
@@ -317,6 +337,8 @@ level_terrain_translate_to :: proc(terrain: ^LEVEL_TERRAIN, position: [3]f32) {
 	if !moved do return
 	if dy != 0 {
 		for &h in terrain.heights do h += dy
+		// The deformation layer is relative, so only the base moves with the grid.
+		for &h in terrain.base do h += dy
 	}
 	terrain.origin = position
 	terrain.revision += 1
@@ -342,6 +364,8 @@ level_terrain_entity_release :: proc(terrain: ^LEVEL_TERRAIN) {
 @(private)
 level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocator) {
 	if terrain.heights != nil do delete(terrain.heights, allocator)
+	if terrain.base != nil do delete(terrain.base, allocator)
+	if terrain.deltas != nil do delete(terrain.deltas, allocator)
 	if len(terrain.source) > 0 do delete(terrain.source, allocator)
 	if len(terrain.material) > 0 do delete(terrain.material, allocator)
 	if len(terrain.material_graph) > 0 do delete(terrain.material_graph, allocator)
@@ -433,7 +457,12 @@ level_terrain_set :: proc(terrain: ^LEVEL_TERRAIN, x, z: u32, height: f32) -> bo
 	if terrain.cells == 0 || terrain.heights == nil do return false
 	if x > terrain.cells || z > terrain.cells do return false
 	stride := terrain.cells + 1
-	terrain.heights[int(z) * int(stride) + int(x)] = height
+	i := int(z) * int(stride) + int(x)
+	terrain.heights[i] = height
+	// A heightmap bake defines the undeformed base; any previous deformation at
+	// this sample is discarded so `heights = base + deltas` stays exact.
+	if terrain.base != nil do terrain.base[i] = height
+	if terrain.deltas != nil do terrain.deltas[i] = 0
 	terrain.revision += 1
 	level_touch_authoring()
 	return true
@@ -617,108 +646,19 @@ level_image_value :: proc(pixels: []u8, index, bytes_per: int) -> f32 {
 	return f32(pixels[index]) / 255.0
 }
 
-// LEVEL_SCULPT_TOOL is the brush operation one dab applies.
+// LEVEL_SCULPT_TOOL is the brush operation one dab applies. Raise/Lower/Stamp/
+// Squash displace the surface; Smooth/Flatten blend toward a computed target.
 @(private)
 LEVEL_SCULPT_TOOL :: enum u8 {
 	Raise,
 	Lower,
 	Smooth,
 	Flatten,
+	Stamp,
+	Squash,
 }
 
-LEVEL_SCULPT_TOOL_COUNT :: 4
-
-// level_terrain_sculpt applies one circular dab centred at a world XZ point.
-// `radius` is metres; `falloff` blends the edge between linear (0) and smooth (1).
-// Raise/Lower treat `strength` as a height delta in metres, Smooth/Flatten as a
-// 0..1 blend toward the neighbourhood average / the centre height. Returns the
-// number of samples it changed.
-@(private)
-level_terrain_sculpt :: proc(
-	terrain: ^LEVEL_TERRAIN,
-	center: [3]f32,
-	radius: f32,
-	strength: f32,
-	falloff: f32,
-	tool: LEVEL_SCULPT_TOOL,
-) -> int {
-	if terrain.cells == 0 || terrain.heights == nil do return 0
-	if !(radius > 0) || !(strength > 0) do return 0
-
-	limit := f32(terrain.cells)
-	fx0 := (center.x - radius - terrain.origin.x) / terrain.cell_size
-	fx1 := (center.x + radius - terrain.origin.x) / terrain.cell_size
-	fz0 := (center.z - radius - terrain.origin.z) / terrain.cell_size
-	fz1 := (center.z + radius - terrain.origin.z) / terrain.cell_size
-	if fx1 < 0 || fz1 < 0 || fx0 > limit || fz0 > limit do return 0
-
-	x0 := int(clamp(math.floor(fx0), 0, limit))
-	x1 := int(clamp(math.ceil(fx1), 0, limit))
-	z0 := int(clamp(math.floor(fz0), 0, limit))
-	z1 := int(clamp(math.ceil(fz1), 0, limit))
-
-	target: f32
-	if tool == .Flatten {
-		t, ok := level_terrain_height_at(terrain, center.x, center.z)
-		if !ok do return 0
-		target = t
-	}
-
-	inv_radius := 1 / radius
-	edge := clamp(falloff, 0, 1)
-	blend := clamp(strength, 0, 1)
-	stride := int(terrain.cells + 1)
-	changed := 0
-	for z in z0 ..= z1 {
-		wz := terrain.origin.z + f32(z) * terrain.cell_size
-		for x in x0 ..= x1 {
-			wx := terrain.origin.x + f32(x) * terrain.cell_size
-			dx := wx - center.x
-			dz := wz - center.z
-			d := math.sqrt(dx * dx + dz * dz) * inv_radius
-			if d >= 1 do continue
-
-			w := 1 - d
-			w = mth.lerp(w, w * w * (3 - 2 * w), edge)
-			index := z * stride + x
-			switch tool {
-			case .Raise:
-				terrain.heights[index] += strength * w
-			case .Lower:
-				terrain.heights[index] -= strength * w
-			case .Smooth:
-				avg := level_terrain_neighbour_average(terrain, x, z)
-				terrain.heights[index] = mth.lerp(terrain.heights[index], avg, blend * w)
-			case .Flatten:
-				terrain.heights[index] = mth.lerp(terrain.heights[index], target, blend * w)
-			}
-			changed += 1
-		}
-	}
-	if changed > 0 do terrain.revision += 1
-	if changed > 0 do level_touch_authoring()
-	return changed
-}
-
-@(private)
-level_terrain_neighbour_average :: proc(terrain: ^LEVEL_TERRAIN, x, z: int) -> f32 {
-	stride := int(terrain.cells + 1)
-	limit := int(terrain.cells)
-	sum: f32 = 0
-	n := 0
-	for dz in -1 ..= 1 {
-		for dx in -1 ..= 1 {
-			if dx == 0 && dz == 0 do continue
-			nx := x + dx
-			nz := z + dz
-			if nx < 0 || nz < 0 || nx > limit || nz > limit do continue
-			sum += terrain.heights[nz * stride + nx]
-			n += 1
-		}
-	}
-	if n == 0 do return terrain.heights[z * stride + x]
-	return sum / f32(n)
-}
+LEVEL_SCULPT_TOOL_COUNT :: 6
 
 // level_terrain_raycast steps a world-space ray along the heightfield and
 // bisects the first crossing. The direction need not be normalized.

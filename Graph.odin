@@ -1000,6 +1000,9 @@ level_graph_generate :: proc() -> bool {
 	if level_splat_load_sidecar(terrain, EXT.allocator) {
 		level_log("terrain: loaded splat beside the graph\n")
 	}
+	if level_terrain_load_delta_sidecar(terrain, EXT.allocator) {
+		level_log("terrain: loaded deformation beside the graph\n")
+	}
 	LEVEL_GRAPH.fitted = false
 	level_log(
 		fmt.tprintf("terrain: generated %d x %d cells from the node graph\n", cells, cells),

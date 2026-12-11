@@ -184,6 +184,7 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		terrain := &LEVEL_DOC_VALUE.terrain
 		if terrain.heights == nil || len(terrain.heights) != len(c.after) do return false
 		copy(terrain.heights, c.after)
+		level_terrain_deltas_from_heights(terrain)
 		terrain.revision += 1
 		level_touch_authoring()
 		return true
@@ -212,6 +213,7 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		terrain := &LEVEL_DOC_VALUE.terrain
 		if terrain.heights == nil || len(terrain.heights) != len(c.before) do return false
 		copy(terrain.heights, c.before)
+		level_terrain_deltas_from_heights(terrain)
 		terrain.revision += 1
 		level_touch_authoring()
 		return true
