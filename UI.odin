@@ -446,21 +446,11 @@ LEVEL_SCULPT_RAY_MAX      :: f32(4000)
 @(private)
 LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
 
-// Terrain LOD index templates. The renderer generates positions and normals on
-// the GPU from the height field, so the CPU publishes only topology: one shared
-// uniform power-of-two index grid per LOD, reused by every tile. The vertex
-// shader clamps out-of-range grid coordinates to the tile extent, so edge tiles
-// share the full-tile template watertight.
-//
-// A terrain chunk is one square LOD tile in cells. A 64-cell tile carries seven
-// doubling LOD levels (step 1..64): near detail stays per-cell while distant
-// terrain coarsens to one quad per tile.
-LEVEL_TERRAIN_TILE_CELLS :: 64
-
-// Topology is world-sized now that the renderer streams height pages, so the
-// editor no longer caps the index template or the tile list at the old mega
-// mesh budget. The template itself stays small (one uniform grid per LOD).
-// The per-document scratch lives in LEVEL_DOC (mesh_indices / mesh_chunks).
+// LEVEL_TERRAIN_PRESET_CHUNK_CELLS is the cell span used to convert the terrain
+// quality presets' chunk-unit view distances to metres. It is a preset scale
+// only: the renderer's clipmap has no authored tiles, and the world chunk grid is
+// the project Spatial_Settings value (chunk_size * cell_size).
+LEVEL_TERRAIN_PRESET_CHUNK_CELLS :: 64
 
 // Solid brush preview: mesh layer 1, so the terrain (layer 0) and the brushes
 // are published independently and cannot overwrite each other.
@@ -2015,86 +2005,6 @@ level_terrain_normal :: proc(terrain: ^LEVEL_TERRAIN, i, j: int) -> [3]f32 {
 	return n
 }
 
-
-// level_build_terrain_mesh publishes the shared uniform LOD index grids into
-// `indices` and one chunk descriptor per tile into `chunks` (both cleared first).
-// The caller owns the buffers, so tests and the viewport can build concurrently.
-// Positions and normals are generated on the GPU from the height field, so this
-// is topology only; a sculpt edit changes heights, not this. Every tile reuses
-// the same template per LOD (the vertex shader clamps out-of-range grid
-// coordinates to the tile extent), so edge tiles stay watertight.
-@(private)
-level_build_terrain_mesh :: proc(
-	terrain: ^LEVEL_TERRAIN,
-	indices: ^[dynamic]u32,
-	chunks: ^[dynamic]Core.Terrain_Mesh_Chunk,
-) -> (index_count, chunk_count: int) {
-	clear(indices)
-	clear(chunks)
-	if terrain.cells == 0 || terrain.heights == nil do return 0, 0
-	cells := int(terrain.cells)
-	stride := cells + 1
-
-	template_offset: [Core.TERRAIN_MESH_LOD_COUNT]u32
-	template_count: [Core.TERRAIN_MESH_LOD_COUNT]u32
-	idx := 0
-	for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
-		step := 1 << uint(lod)
-		seg := LEVEL_TERRAIN_TILE_CELLS / step
-		if seg < 1 do seg = 1
-		need := seg * seg * 6
-		cols := seg + 1
-		template_offset[lod] = u32(idx)
-		template_count[lod] = u32(need)
-		for j in 0 ..< seg {
-			for i in 0 ..< seg {
-				v00 := u32(j * cols + i)
-				v10 := v00 + 1
-				v01 := v00 + u32(cols)
-				v11 := v01 + 1
-				append(indices, v00, v10, v11, v00, v11, v01)
-				idx += 6
-			}
-		}
-	}
-
-	tiles := (cells + LEVEL_TERRAIN_TILE_CELLS - 1) / LEVEL_TERRAIN_TILE_CELLS
-	for tz in 0 ..< tiles {
-		gz0 := tz * LEVEL_TERRAIN_TILE_CELLS
-		nz := min(LEVEL_TERRAIN_TILE_CELLS, cells - gz0)
-		if nz <= 0 do continue
-		for tx in 0 ..< tiles {
-			gx0 := tx * LEVEL_TERRAIN_TILE_CELLS
-			nx := min(LEVEL_TERRAIN_TILE_CELLS, cells - gx0)
-			if nx <= 0 do continue
-
-			min_y := f32(1e30)
-			max_y := f32(-1e30)
-			for j in gz0 ..= gz0 + nz {
-				row := j * stride
-				for i in gx0 ..= gx0 + nx {
-					h := terrain.heights[row + i]
-					min_y = min(min_y, h)
-					max_y = max(max_y, h)
-				}
-			}
-
-			chunk := Core.Terrain_Mesh_Chunk {
-				coord = {i32(tx), i32(tz)},
-				size  = {u32(nx), u32(nz)},
-				min_y = min_y,
-				max_y = max_y,
-			}
-			for lod in 0 ..< Core.TERRAIN_MESH_LOD_COUNT {
-				chunk.first_index[lod] = template_offset[lod]
-				chunk.index_count[lod] = template_count[lod]
-			}
-			append(chunks, chunk)
-		}
-	}
-	return idx, len(chunks)
-}
-
 // level_overlay_chunk_grid draws the MapDB project chunk boundaries on the ground
 // plane, covering the terrain's footprint or a fixed window around the origin.
 @(private)
@@ -2706,7 +2616,7 @@ level_sync_gfx :: proc() {
 
 	// Terrain quality: presets derive the chunk-unit view distance from the
 	// authored chunk edge. Editing the slider directly switches to .Custom.
-	chunk_edge := f32(LEVEL_TERRAIN_TILE_CELLS) * LEVEL_DOC_VALUE.terrain.cell_size
+	chunk_edge := f32(LEVEL_TERRAIN_PRESET_CHUNK_CELLS) * LEVEL_DOC_VALUE.terrain.cell_size
 	if idx := level_get_selected(LEVEL.terrain_quality); idx >= 0 && int(idx) < len(TERRAIN_QUALITY_NAMES) {
 		quality := Core.Terrain_Quality(idx)
 		if quality != .Custom {
