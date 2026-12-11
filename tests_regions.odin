@@ -1,6 +1,6 @@
-// Multiple authored terrain regions in one document: add/switch/remove, the
-// composite render height field, persistence and service sampling. These mutate
-// package-level document state, so they share the service-test mutex.
+// Multiple authored terrain regions in one document: add/switch/remove,
+// persistence and service sampling. These mutate package-level document state, so
+// they share the service-test mutex.
 package BF_Editor_Level
 
 import "core:os"
@@ -15,7 +15,6 @@ test_regions_cleanup :: proc() {
 		level_terrain_free(&region, context.allocator)
 	}
 	delete(LEVEL_DOC_VALUE.other_terrains)
-	level_doc_composite_clear(context.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, context.allocator)
 	LEVEL_DOC_VALUE = {}
 	LEVEL_SERVICE_STATE_VALUE = {}
@@ -63,49 +62,6 @@ terrain_regions_add_switch_remove :: proc(t: ^testing.T) {
 	testing.expect_value(t, level_terrain_region_count(), 1)
 	testing.expect_value(t, level_terrain_active().region_id, region_id)
 	testing.expect(t, !level_terrain_region_remove(0), "the last region cannot be removed")
-}
-
-@(test)
-terrain_regions_composite_matches_sources :: proc(t: ^testing.T) {
-	sync.mutex_lock(&TEST_SERVICE_MUTEX)
-	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
-	LEVEL_DOC_VALUE = {}
-	defer test_regions_cleanup()
-	old_allocator := EXT.allocator
-	EXT.allocator = context.allocator
-	defer EXT.allocator = old_allocator
-
-	LEVEL_DOC_VALUE.open = true
-	active := &LEVEL_DOC_VALUE.terrain
-	testing.expect(t, level_terrain_reserve(active, 4, 1.0, 8.0, {0, 0, 0}), "reserve")
-	testing.expect(t, level_terrain_set(active, 4, 4, 1.5))
-
-	testing.expect(t, level_terrain_region_add() != 0, "add")
-	// The new region starts flat at y=0; raise its origin corner.
-	active = level_terrain_active()
-	testing.expect(t, level_terrain_set(active, 0, 0, 2.5))
-
-	composite := level_terrain_composite_build()
-	testing.expect(t, composite != nil, "composite")
-	if composite != nil {
-		testing.expect_value(t, composite.cells, u32(9))
-		testing.expect_value(t, composite.cell_size, f32(1))
-		testing.expect(t, abs(composite.origin.x) < 1e-4 && abs(composite.origin.z) < 1e-4)
-		width := int(composite.cells) + 1
-		testing.expect_value(t, composite.heights[4 * width + 4], f32(1.5))
-		testing.expect_value(t, composite.heights[5], f32(2.5))
-	}
-
-	// A different cell size is resampled onto the composite grid instead of being
-	// dropped.
-	active.cell_size = 2
-	resampled := level_terrain_composite_build()
-	testing.expect(t, resampled != nil, "resampled composite")
-	if resampled != nil {
-		testing.expect_value(t, resampled.cell_size, f32(1))
-		// The new region's (0,0) sample sits at world x=5, now composite cell 5.
-		testing.expect(t, abs(resampled.heights[5] - 2.5) < 1e-4)
-	}
 }
 
 @(test)

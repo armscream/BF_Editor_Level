@@ -268,7 +268,6 @@ LEVEL_UI :: struct {
 	shadow_softness:       LEVEL_SLIDER,
 	terrain_quality:       u64,
 	terrain_view:          LEVEL_SLIDER,
-	terrain_lod0_readout:  u64,
 	post_save:      u64,
 	post_reset:     u64,
 	post_status:    u64,
@@ -1140,7 +1139,6 @@ level_build_post :: proc(parent: u64) {
 		body, "post.terrain_view", "Terrain view distance (m)",
 		Core.UI_Slider_Opts{min = 0, max = 8192, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 8192), step = 16},
 	)
-	LEVEL.terrain_lod0_readout = level_label(body, "level.post.terrain_lod0", "", &LEVEL_NOTE_STYLE)
 
 	LEVEL.post_save = level_button(
 		body, "level.post.save", "Save to project", &LEVEL_BUTTON_STYLE,
@@ -1242,8 +1240,8 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.pages", "", &LEVEL_NOTE_STYLE,
 	)
 
-	// Terrain regions: each region is an independent authored heightfield; the
-	// renderer composites all of them into one mesh (resampling differing grids).
+	// Terrain regions: each region is an independent authored heightfield, published
+	// to its own renderer terrain instance.
 	LEVEL.terrain_region_label = level_label(
 		body, "level.terrain.region", "", &LEVEL_NOTE_STYLE,
 	)
@@ -1823,7 +1821,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	}
 	if renderer.terrain_mesh_set_at == nil do return
 
-	signature := level_terrain_composite_signature()
+	signature := level_terrain_regions_signature()
 	if LEVEL.mesh_active &&
 	   LEVEL.mesh_version == LEVEL_DOC_VALUE.version &&
 	   LEVEL.mesh_signature == signature {
@@ -2585,7 +2583,6 @@ level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
 	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
 	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
 	level_set_text(LEVEL.terrain_view.readout, fmt.tprintf("%.0f m", g.terrain_view_distance))
-	level_set_text(LEVEL.terrain_lod0_readout, fmt.tprintf("LOD0 band: %.2f chunks", g.terrain_lod0_chunks))
 }
 
 // level_sync_gfx mirrors the specular/shadow controls to the live graphics

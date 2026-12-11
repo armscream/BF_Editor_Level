@@ -9,20 +9,6 @@ import "core:strings"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
 
-// LEVEL_DOC_COMPOSITE is the single render/collision height field built from
-// every authored region that shares the document's cell size and grid. The
-// renderer still publishes one square terrain mesh, so multiple regions composite
-// into one field; the per-region `heights` stay the authoring source of truth.
-@(private)
-LEVEL_DOC_COMPOSITE :: struct {
-	heights:    []f32,
-	cells:      u32,
-	origin:     [3]f32,
-	cell_size:  f32,
-	signature:  u64,
-	valid:      bool,
-}
-
 @(private)
 LEVEL_DOC :: struct {
 	open:    bool,
@@ -33,7 +19,6 @@ LEVEL_DOC :: struct {
 	// always the active one, so existing single-region code paths are unchanged.
 	terrain:        LEVEL_TERRAIN,
 	other_terrains: [dynamic]LEVEL_TERRAIN,
-	composite:      LEVEL_DOC_COMPOSITE,
 	surface:        LEVEL_SURFACE,
 }
 
@@ -115,7 +100,6 @@ level_doc_reset_layers :: proc() {
 	}
 	delete(LEVEL_DOC_VALUE.other_terrains)
 	LEVEL_DOC_VALUE.other_terrains = nil
-	level_doc_composite_clear(EXT.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	LEVEL_NEXT_OBJECT_ID = 0
 	// A generated material belongs to the old document's surface; the new one
@@ -446,14 +430,6 @@ level_terrain_active :: #force_inline proc() -> ^LEVEL_TERRAIN {
 }
 
 @(private)
-level_doc_composite_invalidate :: proc() {
-	LEVEL_DOC_VALUE.composite.valid = false
-	LEVEL_DOC_VALUE.composite.signature = 0
-}
-
-// level_terrain_region_set_active swaps `index` into the active slot. Region
-// order is not stable across a swap; callers key on `region_id`, not index.
-@(private)
 level_terrain_region_set_active :: proc(index: int) -> bool {
 	if index == 0 do return true
 	i := index - 1
@@ -462,7 +438,6 @@ level_terrain_region_set_active :: proc(index: int) -> bool {
 	LEVEL_DOC_VALUE.terrain = LEVEL_DOC_VALUE.other_terrains[i]
 	LEVEL_DOC_VALUE.other_terrains[i] = tmp
 	LEVEL_DOC_VALUE.version += 1
-	level_doc_composite_invalidate()
 	level_touch_authoring()
 	return true
 }
@@ -503,7 +478,6 @@ level_terrain_region_add :: proc(allocator := context.allocator) -> u64 {
 	append(&LEVEL_DOC_VALUE.other_terrains, region)
 	_ = level_terrain_region_set_active(len(LEVEL_DOC_VALUE.other_terrains))
 	LEVEL_DOC_VALUE.version += 1
-	level_doc_composite_invalidate()
 	level_touch_authoring()
 	return region.region_id
 }
@@ -527,7 +501,6 @@ level_terrain_region_remove :: proc(index: int, allocator := context.allocator) 
 		ordered_remove(&LEVEL_DOC_VALUE.other_terrains, i)
 	}
 	LEVEL_DOC_VALUE.version += 1
-	level_doc_composite_invalidate()
 	level_touch_authoring()
 	return true
 }
@@ -569,10 +542,11 @@ level_hash_mix :: #force_inline proc(h: ^u64, v: u64) {
 	h^ *= 0x100000001b3
 }
 
-// level_terrain_composite_signature hashes the layout and revision of every
-// authored region so the composite only rebuilds when one actually changed.
+// level_terrain_regions_signature hashes the layout and revision of every
+// authored region so the editor republishes the renderer instances only when a
+// region actually changed.
 @(private)
-level_terrain_composite_signature :: proc() -> u64 {
+level_terrain_regions_signature :: proc() -> u64 {
 	h: u64 = 14695981039346656037
 	count := level_terrain_region_count()
 	level_hash_mix(&h, u64(count))
@@ -587,125 +561,6 @@ level_terrain_composite_signature :: proc() -> u64 {
 		level_hash_mix(&h, region.revision)
 	}
 	return h
-}
-
-@(private)
-level_doc_composite_clear :: proc(allocator := EXT.allocator) {
-	alloc := allocator
-	if alloc.procedure == nil do alloc = context.allocator
-	if LEVEL_DOC_VALUE.composite.heights != nil {
-		delete(LEVEL_DOC_VALUE.composite.heights, alloc)
-	}
-	LEVEL_DOC_VALUE.composite = {}
-}
-
-@(private)
-level_origin_on_grid :: proc(a, base: [3]f32, cell: f32) -> bool {
-	if !(cell > 0) do return false
-	dx := (a.x - base.x) / cell
-	dz := (a.z - base.z) / cell
-	return abs(dx - f32(i32(math.round(dx)))) < 1e-3 &&
-	       abs(dz - f32(i32(math.round(dz)))) < 1e-3
-}
-
-// A composited world is capped in resolution so a fine cell size cannot turn the
-// union of far-apart regions into an enormous array.
-@(private)
-LEVEL_TERRAIN_COMPOSITE_MAX_CELLS :: 2048
-
-// level_terrain_composite_build composites every authored region into one square
-// height field for the renderer. Matching grids copy samples directly; differing
-// cell sizes or unaligned origins are bilinearly resampled onto the finest grid
-// (capped by LEVEL_TERRAIN_COMPOSITE_MAX_CELLS). Returns nil for a single region.
-@(private)
-level_terrain_composite_build :: proc(allocator := EXT.allocator) -> ^LEVEL_DOC_COMPOSITE {
-	alloc := allocator
-	if alloc.procedure == nil do alloc = context.allocator
-	count := level_terrain_region_count()
-	if count <= 1 do return nil
-
-	min_x: f32 = 1e30
-	min_z: f32 = 1e30
-	max_x: f32 = -1e30
-	max_z: f32 = -1e30
-	min_y: f32 = 1e30
-	cell: f32 = 0
-	for i in 0 ..< count {
-		region := level_terrain_region_at(i)
-		if region == nil || region.cells == 0 || region.heights == nil || !(region.cell_size > 0) {
-			return nil
-		}
-		if cell == 0 || region.cell_size < cell do cell = region.cell_size
-		span := f32(region.cells) * region.cell_size
-		min_x = min(min_x, region.origin.x)
-		max_x = max(max_x, region.origin.x + span)
-		min_z = min(min_z, region.origin.z)
-		max_z = max(max_z, region.origin.z + span)
-		min_y = min(min_y, region.origin.y)
-	}
-	if !(cell > 0) || max_x <= min_x || max_z <= min_z do return nil
-
-	span := max(max_x - min_x, max_z - min_z)
-	if span / cell > f32(LEVEL_TERRAIN_COMPOSITE_MAX_CELLS) {
-		cell = span / f32(LEVEL_TERRAIN_COMPOSITE_MAX_CELLS)
-	}
-	cells := u32(math.ceil(span / cell))
-	if cells == 0 do return nil
-	origin := [3]f32{min_x, min_y, min_z}
-
-	signature := level_terrain_composite_signature()
-	composite := &LEVEL_DOC_VALUE.composite
-	width := int(cells) + 1
-	need := width * width
-	if !composite.valid || composite.signature != signature ||
-	   composite.cells != cells || len(composite.heights) != need {
-		if len(composite.heights) != need {
-			if composite.heights != nil do delete(composite.heights, alloc)
-			composite.heights = make([]f32, need, alloc)
-		}
-		for &h in composite.heights do h = min_y
-		for i in 0 ..< count {
-			region := level_terrain_region_at(i)
-			region_span := f32(region.cells) * region.cell_size
-			if abs(region.cell_size - cell) <= 1e-4 &&
-			   level_origin_on_grid(region.origin, origin, cell) {
-				ox := int(math.round((region.origin.x - origin.x) / cell))
-				oz := int(math.round((region.origin.z - origin.z) / cell))
-				src_stride := int(region.cells) + 1
-				for j in 0 ..= int(region.cells) {
-					dst_row := (j + oz) * width
-					src_row := j * src_stride
-					for ii in 0 ..= int(region.cells) {
-						composite.heights[dst_row + ii + ox] = region.heights[src_row + ii]
-					}
-				}
-				continue
-			}
-
-			x0 := max(int(math.floor((region.origin.x - origin.x) / cell)), 0)
-			z0 := max(int(math.floor((region.origin.z - origin.z) / cell)), 0)
-			x1 := min(int(math.ceil((region.origin.x + region_span - origin.x) / cell)), int(cells))
-			z1 := min(int(math.ceil((region.origin.z + region_span - origin.z) / cell)), int(cells))
-			for cz in z0 ..= z1 {
-				wz := origin.z + f32(cz) * cell
-				if wz < region.origin.z || wz > region.origin.z + region_span do continue
-				row := cz * width
-				for cx in x0 ..= x1 {
-					wx := origin.x + f32(cx) * cell
-					if wx < region.origin.x || wx > region.origin.x + region_span do continue
-					if h, ok := level_terrain_height_at(region, wx, wz); ok {
-						composite.heights[row + cx] = h
-					}
-				}
-			}
-		}
-		composite.cells = cells
-		composite.origin = origin
-		composite.cell_size = cell
-		composite.signature = signature
-		composite.valid = true
-	}
-	return composite
 }
 
 // level_terrain_set_source records the heightmap or graph the grid came from.
