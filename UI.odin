@@ -182,6 +182,10 @@ LEVEL_UI :: struct {
 	terrain_auto_lod:       u64,
 	terrain_lod_box:        u64,
 	terrain_method_note:    u64,
+	terrain_region_label:   u64,
+	terrain_region_add:     u64,
+	terrain_region_remove:  u64,
+	terrain_region_next:    u64,
 
 	// chunk_wires toggles the chunk grid; the layer preview is always on.
 	chunk_wires: u64,
@@ -233,7 +237,7 @@ LEVEL_UI :: struct {
 	// the heightfield revision changes. LOD selection is renderer-side.
 	mesh_active:   bool,
 	mesh_version:  u64,
-	mesh_revision: u64,
+	mesh_signature: u64,
 
 	// Read-only status lines, refreshed when their signature changes.
 	terrain_status:      u64,
@@ -456,10 +460,7 @@ LEVEL_TERRAIN_TILE_CELLS :: 64
 // Topology is world-sized now that the renderer streams height pages, so the
 // editor no longer caps the index template or the tile list at the old mega
 // mesh budget. The template itself stays small (one uniform grid per LOD).
-@(private)
-LEVEL_TERRAIN_MESH_INDICES: [dynamic]u32
-@(private)
-LEVEL_TERRAIN_MESH_CHUNKS: [dynamic]Core.Terrain_Mesh_Chunk
+// The per-document scratch lives in LEVEL_DOC (mesh_indices / mesh_chunks).
 
 // Solid brush preview: mesh layer 1, so the terrain (layer 0) and the brushes
 // are published independently and cannot overwrite each other.
@@ -1250,6 +1251,24 @@ level_build_terrain :: proc(parent: u64) {
 	LEVEL.terrain_pages_label = level_label(
 		body, "level.terrain.pages", "", &LEVEL_NOTE_STYLE,
 	)
+
+	// Terrain regions: each region is an independent authored heightfield; the
+	// renderer composites all of them into one mesh (resampling differing grids).
+	LEVEL.terrain_region_label = level_label(
+		body, "level.terrain.region", "", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.terrain_region_add = level_button(
+		body, "level.terrain.region.add", "Add Region",
+		&LEVEL_BUTTON_STYLE, level_region_add_pressed,
+	)
+	LEVEL.terrain_region_remove = level_button(
+		body, "level.terrain.region.remove", "Remove Active Region",
+		&LEVEL_BUTTON_STYLE, level_region_remove_pressed,
+	)
+	LEVEL.terrain_region_next = level_button(
+		body, "level.terrain.region.next", "Next Region",
+		&LEVEL_BUTTON_STYLE, level_region_next_pressed,
+	)
 	level_label(body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE)
 	LEVEL.terrain_cell_box = level_text_box(
 		body, "level.terrain.cell", "1.0", &LEVEL_CONTROL_STYLE, 16,
@@ -1407,9 +1426,13 @@ level_step :: proc(_: rawptr) {
 	// panel is toggled off, so they refresh before the visibility gate.
 	if level_doc_refresh() do level_modes_gate()
 	// Terrain is a MapDB node: create it once a map is open and mirror the
-	// node's transform onto the heightfield before anything reads the surface.
-	level_terrain_entity_ensure(&LEVEL_DOC_VALUE.terrain)
-	level_terrain_entity_sync(&LEVEL_DOC_VALUE.terrain)
+	// node's transform onto each region's heightfield before anything reads it.
+	for i in 0 ..< level_terrain_region_count() {
+		region := level_terrain_region_at(i)
+		if region == nil do continue
+		level_terrain_entity_ensure(region)
+		level_terrain_entity_sync(region)
+	}
 	level_hierarchy_step()
 	level_modes_step()
 	level_graph_step()
@@ -1442,6 +1465,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_gfx()
 	level_sync_chunk_bounds()
 	level_sync_terrain_size()
+	level_sync_terrain_regions()
 	level_sync_terrain_pages()
 	level_sync_terrain_collider()
 	level_sync_terrain_material_box()
@@ -1807,9 +1831,10 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	}
 	terrain := &LEVEL_DOC_VALUE.terrain
 
+	signature := level_terrain_composite_signature()
 	if LEVEL.mesh_active &&
 	   LEVEL.mesh_version == LEVEL_DOC_VALUE.version &&
-	   LEVEL.mesh_revision == terrain.revision {
+	   LEVEL.mesh_signature == signature {
 		return
 	}
 	if renderer.terrain_mesh_set == nil do return
@@ -1833,8 +1858,30 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		renderer.terrain_use_prototype()
 	}
 
+	// Multiple authored regions share one renderer height field: composite them
+	// into the active grid, resampling regions with a different cell size.
+	source := terrain^
+	if composite := level_terrain_composite_build(EXT.allocator); composite != nil {
+		source = LEVEL_TERRAIN {
+			cells        = composite.cells,
+			cell_size    = composite.cell_size,
+			origin       = composite.origin,
+			heights      = composite.heights,
+			lod_distance = terrain.lod_distance,
+			auto_lod     = terrain.auto_lod,
+			revision     = composite.signature,
+		}
+	}
+
+	if LEVEL_DOC_VALUE.mesh_indices == nil {
+		LEVEL_DOC_VALUE.mesh_indices = make([dynamic]u32, 0, 4096, EXT.allocator)
+	}
+	if LEVEL_DOC_VALUE.mesh_chunks == nil {
+		LEVEL_DOC_VALUE.mesh_chunks = make([dynamic]Core.Terrain_Mesh_Chunk, 0, 256, EXT.allocator)
+	}
+
 	icount, ccount := level_build_terrain_mesh(
-		terrain, &LEVEL_TERRAIN_MESH_INDICES, &LEVEL_TERRAIN_MESH_CHUNKS,
+		&source, &LEVEL_DOC_VALUE.mesh_indices, &LEVEL_DOC_VALUE.mesh_chunks,
 	)
 	if ccount == 0 || icount == 0 {
 		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
@@ -1844,17 +1891,17 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		return
 	}
 	desc := Core.Terrain_Mesh_Desc {
-		heights      = &terrain.heights[0],
-		height_width = u32(terrain.cells) + 1,
-		cell_size    = terrain.cell_size,
-		indices      = &LEVEL_TERRAIN_MESH_INDICES[0],
+		heights      = &source.heights[0],
+		height_width = u32(source.cells) + 1,
+		cell_size    = source.cell_size,
+		indices      = &LEVEL_DOC_VALUE.mesh_indices[0],
 		index_count  = u32(icount),
-		chunks       = &LEVEL_TERRAIN_MESH_CHUNKS[0],
+		chunks       = &LEVEL_DOC_VALUE.mesh_chunks[0],
 		chunk_count  = u32(ccount),
-		origin       = terrain.origin,
-		chunk_edge   = f32(LEVEL_TERRAIN_TILE_CELLS) * terrain.cell_size,
-		lod_distance = terrain.lod_distance,
-		auto_lod     = terrain.auto_lod,
+		origin       = source.origin,
+		chunk_edge   = f32(LEVEL_TERRAIN_TILE_CELLS) * source.cell_size,
+		lod_distance = source.lod_distance,
+		auto_lod     = source.auto_lod,
 	}
 	if !renderer.terrain_mesh_set(&desc) {
 		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
@@ -1864,7 +1911,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		return
 	}
 	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
-	LEVEL.mesh_revision = terrain.revision
+	LEVEL.mesh_signature = signature
 	LEVEL.mesh_active = true
 }
 
@@ -1875,7 +1922,15 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 // immutable and rebuilding every dab would hitch.
 @(private)
 level_sync_terrain_collider :: proc() {
-	terrain := &LEVEL_DOC_VALUE.terrain
+	level_sync_terrain_collider_region(&LEVEL_DOC_VALUE.terrain)
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		level_sync_terrain_collider_region(&region)
+	}
+}
+
+// level_sync_terrain_collider_region publishes one region's base+delta surface.
+@(private)
+level_sync_terrain_collider_region :: proc(terrain: ^LEVEL_TERRAIN) {
 	if terrain.heights == nil || terrain.cells == 0 {
 		if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
 			_ = Core.engine_physics_heightfield_destroy(terrain.collider_handle)
@@ -2890,6 +2945,26 @@ level_shelved_pressed :: proc "c" (user: rawptr, widget: u64) {
 	level_log("level: this tool is shelved for now\n")
 }
 
+// Terrain region controls. Region 0 is the active region, so "remove" always
+// removes the one the tools edit; "next" cycles by stable region id.
+@(private)
+level_region_add_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = level_terrain_region_add(EXT.allocator)
+}
+
+@(private)
+level_region_remove_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = level_terrain_region_remove(0, EXT.allocator)
+}
+
+@(private)
+level_region_next_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = level_terrain_region_next()
+}
+
 // level_geometry_add places the brush type at `type_index` next to the existing
 // brushes. Returns false for a bad index.
 @(private)
@@ -3146,6 +3221,21 @@ level_sync_terrain_material_box :: proc() {
 	if level_get_text(LEVEL.terrain_material_box, buf[:]) != text {
 		level_set_text(LEVEL.terrain_material_box, text)
 	}
+}
+
+// level_sync_terrain_regions updates the region readout and enables the region
+// controls only when more than one region exists.
+@(private)
+level_sync_terrain_regions :: proc() {
+	count := level_terrain_region_count()
+	if LEVEL.terrain_region_label != 0 {
+		level_set_text(
+			LEVEL.terrain_region_label,
+			fmt.tprintf("Region %d / %d total", LEVEL_DOC_VALUE.terrain.region_id, count),
+		)
+	}
+	level_set_enabled(LEVEL.terrain_region_remove, count > 1)
+	level_set_enabled(LEVEL.terrain_region_next, count > 1)
 }
 
 // level_sync_terrain_size shows the chunk selection beside its metre span, so

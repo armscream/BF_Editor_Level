@@ -73,12 +73,35 @@ level_service_terrain_height_at :: proc(
 ) -> bool {
 	st := level_service_state(instance)
 	if st == nil || !st.active || out_height == nil do return false
-	if !LEVEL_DOC_VALUE.open || LEVEL_DOC_VALUE.terrain.heights == nil do return false
+	if !LEVEL_DOC_VALUE.open do return false
 
-	height, ok := level_terrain_height_at(&LEVEL_DOC_VALUE.terrain, x, z)
-	if !ok do return false
-	out_height^ = height
-	return true
+	// Regions never overlap by construction, but if they do the active one wins.
+	if height, ok := level_terrain_height_at(&LEVEL_DOC_VALUE.terrain, x, z); ok {
+		out_height^ = height
+		return true
+	}
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if height, ok := level_terrain_height_at(&region, x, z); ok {
+			out_height^ = height
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+level_service_region_normal :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	x, z: f32,
+) -> (normal: [3]f32, ok: bool) {
+	if terrain.heights == nil || terrain.cells == 0 || terrain.cell_size <= 0 do return {}, false
+	// level_terrain_normal samples a grid corner, so map the world position onto
+	// the nearest corner and reject anything outside the heightfield.
+	i := int(math.round((x - terrain.origin[0]) / terrain.cell_size))
+	j := int(math.round((z - terrain.origin[2]) / terrain.cell_size))
+	cells := int(terrain.cells)
+	if i < 0 || i > cells || j < 0 || j > cells do return {}, false
+	return level_terrain_normal(terrain, i, j), true
 }
 
 @(private)
@@ -89,22 +112,19 @@ level_service_terrain_normal_at :: proc(
 ) -> bool {
 	st := level_service_state(instance)
 	if st == nil || !st.active || out_normal == nil do return false
+	if !LEVEL_DOC_VALUE.open do return false
 
-	terrain := &LEVEL_DOC_VALUE.terrain
-	if !LEVEL_DOC_VALUE.open || terrain.heights == nil || terrain.cells == 0 ||
-	   terrain.cell_size <= 0 {
-		return false
+	if normal, ok := level_service_region_normal(&LEVEL_DOC_VALUE.terrain, x, z); ok {
+		out_normal^ = normal
+		return true
 	}
-
-	// level_terrain_normal samples a grid corner, so map the world position onto
-	// the nearest corner and reject anything outside the heightfield.
-	i := int(math.round((x - terrain.origin[0]) / terrain.cell_size))
-	j := int(math.round((z - terrain.origin[2]) / terrain.cell_size))
-	cells := int(terrain.cells)
-	if i < 0 || i > cells || j < 0 || j > cells do return false
-
-	out_normal^ = level_terrain_normal(terrain, i, j)
-	return true
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if normal, ok := level_service_region_normal(&region, x, z); ok {
+			out_normal^ = normal
+			return true
+		}
+	}
+	return false
 }
 
 @(private)

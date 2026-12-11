@@ -18,6 +18,11 @@ LEVEL_FILE_SECTION_DOC     :: u32(1)
 LEVEL_FILE_SECTION_TERRAIN :: u32(2)
 LEVEL_FILE_SECTION_SPLAT   :: u32(3)
 LEVEL_FILE_SECTION_BRUSHES :: u32(4)
+// Additional terrain regions beyond the active one. The legacy TERRAIN/SPLAT
+// sections still describe the active region, so older readers keep working.
+LEVEL_FILE_SECTION_REGIONS :: u32(5)
+
+LEVEL_FILE_MAX_REGIONS :: u32(256)
 
 LEVEL_FILE_MAX_TERRAIN_SAMPLES :: u32(1 << 22)
 LEVEL_FILE_MAX_BRUSHES :: u32(1 << 16)
@@ -128,6 +133,15 @@ level_file_write_terrain :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN) {
 	level_writer_string(w, terrain.source)
 	level_writer_string(w, terrain.material)
 	level_writer_string(w, terrain.material_graph)
+}
+
+@(private)
+level_file_write_region :: proc(w: ^LEVEL_WRITER, region: ^LEVEL_TERRAIN) {
+	level_writer_u64(w, region.region_id)
+	level_file_write_terrain(w, region)
+	has_splat: u8 = region.splat.texels != nil ? 1 : 0
+	level_writer_u8(w, has_splat)
+	if has_splat != 0 do level_file_write_splat(w, &region.splat)
 }
 
 @(private)
@@ -278,6 +292,32 @@ level_file_read_terrain :: proc(
 }
 
 @(private)
+level_file_read_region :: proc(
+	r: ^LEVEL_READER,
+	allocator := context.allocator,
+) -> (region: LEVEL_TERRAIN, ok: bool) {
+	region_id, id_ok := level_reader_u64(r)
+	if !id_ok do return {}, false
+	terrain, terrain_ok := level_file_read_terrain(r, allocator)
+	if !terrain_ok do return {}, false
+
+	success := false
+	defer {
+		if !success do level_terrain_free(&terrain, allocator)
+	}
+	has_splat, has_splat_ok := level_reader_u8(r)
+	if !has_splat_ok do return {}, false
+	if has_splat != 0 {
+		splat, splat_ok := level_file_read_splat(r, allocator)
+		if !splat_ok do return {}, false
+		terrain.splat = splat
+	}
+	terrain.region_id = region_id
+	success = true
+	return terrain, true
+}
+
+@(private)
 level_file_read_splat :: proc(
 	r: ^LEVEL_READER,
 	allocator := context.allocator,
@@ -407,6 +447,15 @@ level_file_save :: proc(path: string) -> bool {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLAT, &splat_writer)
 	}
 
+	if len(LEVEL_DOC_VALUE.other_terrains) > 0 {
+		regions_writer: LEVEL_WRITER
+		level_writer_u32(&regions_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
+		for &region in LEVEL_DOC_VALUE.other_terrains {
+			level_file_write_region(&regions_writer, &region)
+		}
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_REGIONS, &regions_writer)
+	}
+
 	brushes_writer: LEVEL_WRITER
 	level_writer_u32(&brushes_writer, u32(len(LEVEL_DOC_VALUE.surface.brushes)))
 	for &brush in LEVEL_DOC_VALUE.surface.brushes do level_writer_brush(&brushes_writer, &brush)
@@ -451,11 +500,14 @@ level_file_load :: proc(path: string) -> bool {
 
 	terrain: LEVEL_TERRAIN
 	surface: LEVEL_SURFACE
+	regions: [dynamic]LEVEL_TERRAIN
 	success := false
 	defer {
 		if !success {
 			level_terrain_free(&terrain, EXT.allocator)
 			level_surface_clear(&surface, EXT.allocator)
+			for &region in regions do level_terrain_free(&region, EXT.allocator)
+			delete(regions)
 		}
 	}
 
@@ -477,11 +529,26 @@ level_file_load :: proc(path: string) -> bool {
 		if !ok do return false
 		surface = value
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		count, count_ok := level_reader_u32(&reader)
+		if !count_ok || count > LEVEL_FILE_MAX_REGIONS do return false
+		regions = make([dynamic]LEVEL_TERRAIN, 0, int(count), EXT.allocator)
+		for _ in 0 ..< int(count) {
+			region, ok := level_file_read_region(&reader, EXT.allocator)
+			if !ok do return false
+			append(&regions, region)
+		}
+	}
 
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
+	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_NEXT_OBJECT_ID = next_id
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if region.region_id == 0 do region.region_id = u64(level_id_next())
+	}
 	if LEVEL_DOC_VALUE.terrain.has_entity {
 		info: Core.Map_DB_Entity_Info
 		valid := Core.engine_mapdb_get_entity(LEVEL_DOC_VALUE.terrain.entity, &info).error == .None
@@ -494,6 +561,17 @@ level_file_load :: proc(path: string) -> bool {
 		}
 	}
 	level_terrain_entity_ensure(&LEVEL_DOC_VALUE.terrain)
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if region.has_entity {
+			info: Core.Map_DB_Entity_Info
+			valid := Core.engine_mapdb_get_entity(region.entity, &info).error == .None
+			if !valid || info.name_length != 7 || string(info.name[:info.name_length]) != "Terrain" {
+				region.entity = 0
+				region.has_entity = false
+			}
+		}
+		level_terrain_entity_ensure(&region)
+	}
 	level_touch_authoring()
 	success = true
 	return true

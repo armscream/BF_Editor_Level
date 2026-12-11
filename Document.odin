@@ -9,14 +9,37 @@ import "core:strings"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
 
+// LEVEL_DOC_COMPOSITE is the single render/collision height field built from
+// every authored region that shares the document's cell size and grid. The
+// renderer still publishes one square terrain mesh, so multiple regions composite
+// into one field; the per-region `heights` stay the authoring source of truth.
+@(private)
+LEVEL_DOC_COMPOSITE :: struct {
+	heights:    []f32,
+	cells:      u32,
+	origin:     [3]f32,
+	cell_size:  f32,
+	signature:  u64,
+	valid:      bool,
+}
+
 @(private)
 LEVEL_DOC :: struct {
 	open:    bool,
 	path:    string, // owned copy of the MapDB document path
 	version: u64,    // bumped whenever the document opens, closes or moves
 
-	terrain: LEVEL_TERRAIN,
-	surface: LEVEL_SURFACE,
+	// terrain is the active region; other_terrains holds the rest. Region 0 is
+	// always the active one, so existing single-region code paths are unchanged.
+	terrain:        LEVEL_TERRAIN,
+	other_terrains: [dynamic]LEVEL_TERRAIN,
+	composite:      LEVEL_DOC_COMPOSITE,
+	// Per-document mesh-build scratch: shared LOD index templates and one chunk
+	// descriptor per composite tile. Owning it here (not a file global) lets a
+	// second document build without inheriting the previous one's ranges.
+	mesh_indices:   [dynamic]u32,
+	mesh_chunks:    [dynamic]Core.Terrain_Mesh_Chunk,
+	surface:        LEVEL_SURFACE,
 }
 
 @(private)
@@ -92,6 +115,16 @@ level_doc_reset_layers :: proc() {
 	// The document identity changed: the old terrain node went with the old map,
 	// so only free the layer (never remove an index from the new document).
 	level_terrain_free(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		level_terrain_free(&region, EXT.allocator)
+	}
+	delete(LEVEL_DOC_VALUE.other_terrains)
+	LEVEL_DOC_VALUE.other_terrains = nil
+	delete(LEVEL_DOC_VALUE.mesh_indices)
+	LEVEL_DOC_VALUE.mesh_indices = nil
+	delete(LEVEL_DOC_VALUE.mesh_chunks)
+	LEVEL_DOC_VALUE.mesh_chunks = nil
+	level_doc_composite_clear(EXT.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	LEVEL_NEXT_OBJECT_ID = 0
 	// A generated material belongs to the old document's surface; the new one
@@ -200,6 +233,9 @@ LEVEL_TERRAIN :: struct {
 	// revision bumps on any surface or look change so the viewport mesh and
 	// wireframe rebuild only when the heightfield actually moved.
 	revision:     u64,
+	// region_id is a stable identity across active-region swaps (the active
+	// region is always slot 0, so indices reorder). 0 for a legacy single region.
+	region_id:    u64,
 	// splat holds the four layer masks. It travels as a `.splat` sidecar beside
 	// the heightmap/graph and is what the material graph's Splat Map node reads.
 	splat:        LEVEL_SPLAT,
@@ -392,6 +428,293 @@ level_terrain_clear :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.alloca
 	level_terrain_entity_release(terrain)
 	level_terrain_free(terrain, allocator)
 	level_touch_authoring()
+}
+
+// level_terrain_region_count is the number of authored regions. The active
+// region is always present (it may be an empty zero grid), so the count starts
+// at one.
+@(private)
+level_terrain_region_count :: proc() -> int {
+	return 1 + len(LEVEL_DOC_VALUE.other_terrains)
+}
+
+// level_terrain_region_at returns region `index`: 0 is the active region, the
+// rest are the inactive list.
+@(private)
+level_terrain_region_at :: proc(index: int) -> ^LEVEL_TERRAIN {
+	if index == 0 do return &LEVEL_DOC_VALUE.terrain
+	i := index - 1
+	if i < 0 || i >= len(LEVEL_DOC_VALUE.other_terrains) do return nil
+	return &LEVEL_DOC_VALUE.other_terrains[i]
+}
+
+// level_terrain_active returns the region the editor tools edit.
+@(private)
+level_terrain_active :: #force_inline proc() -> ^LEVEL_TERRAIN {
+	return &LEVEL_DOC_VALUE.terrain
+}
+
+@(private)
+level_doc_composite_invalidate :: proc() {
+	LEVEL_DOC_VALUE.composite.valid = false
+	LEVEL_DOC_VALUE.composite.signature = 0
+}
+
+// level_terrain_region_set_active swaps `index` into the active slot. Region
+// order is not stable across a swap; callers key on `region_id`, not index.
+@(private)
+level_terrain_region_set_active :: proc(index: int) -> bool {
+	if index == 0 do return true
+	i := index - 1
+	if i < 0 || i >= len(LEVEL_DOC_VALUE.other_terrains) do return false
+	tmp := LEVEL_DOC_VALUE.terrain
+	LEVEL_DOC_VALUE.terrain = LEVEL_DOC_VALUE.other_terrains[i]
+	LEVEL_DOC_VALUE.other_terrains[i] = tmp
+	LEVEL_DOC_VALUE.version += 1
+	level_doc_composite_invalidate()
+	level_touch_authoring()
+	return true
+}
+
+// level_terrain_region_add creates an adjacent region (same cell size, one cell
+// gap past the active span) and makes it active. Returns the new region id, or 0.
+@(private)
+level_terrain_region_add :: proc(allocator := context.allocator) -> u64 {
+	source := &LEVEL_DOC_VALUE.terrain
+	cells: u32 = 64
+	cell_size: f32 = 1
+	height_scale: f32 = 16
+	origin: [3]f32 = {0, 0, 0}
+	if source.cells > 0 && source.heights != nil {
+		cells = source.cells
+		cell_size = source.cell_size
+		height_scale = source.height_scale
+		span := f32(source.cells) * source.cell_size
+		origin = {source.origin.x + span + source.cell_size, source.origin.y, source.origin.z}
+	}
+
+	region: LEVEL_TERRAIN
+	if !level_terrain_reserve(&region, cells, cell_size, height_scale, origin, allocator) {
+		return 0
+	}
+	if source.cells > 0 {
+		region.method = source.method
+		region.auto_lod = source.auto_lod
+		region.lod_distance = source.lod_distance
+		region.height_curve = source.height_curve
+		region.base_color = source.base_color
+	}
+	region.region_id = u64(level_id_next())
+
+	if LEVEL_DOC_VALUE.other_terrains == nil {
+		LEVEL_DOC_VALUE.other_terrains = make([dynamic]LEVEL_TERRAIN, 0, 4, allocator)
+	}
+	append(&LEVEL_DOC_VALUE.other_terrains, region)
+	_ = level_terrain_region_set_active(len(LEVEL_DOC_VALUE.other_terrains))
+	LEVEL_DOC_VALUE.version += 1
+	level_doc_composite_invalidate()
+	level_touch_authoring()
+	return region.region_id
+}
+
+// level_terrain_region_remove frees region `index`. Removing the active region
+// promotes the first inactive one; the last region cannot be removed.
+@(private)
+level_terrain_region_remove :: proc(index: int, allocator := context.allocator) -> bool {
+	count := level_terrain_region_count()
+	if count <= 1 || index < 0 || index >= count do return false
+
+	if index == 0 {
+		level_terrain_clear(&LEVEL_DOC_VALUE.terrain, allocator)
+		if len(LEVEL_DOC_VALUE.other_terrains) > 0 {
+			LEVEL_DOC_VALUE.terrain = LEVEL_DOC_VALUE.other_terrains[0]
+			ordered_remove(&LEVEL_DOC_VALUE.other_terrains, 0)
+		}
+	} else {
+		i := index - 1
+		level_terrain_clear(&LEVEL_DOC_VALUE.other_terrains[i], allocator)
+		ordered_remove(&LEVEL_DOC_VALUE.other_terrains, i)
+	}
+	LEVEL_DOC_VALUE.version += 1
+	level_doc_composite_invalidate()
+	level_touch_authoring()
+	return true
+}
+
+// level_terrain_region_next cycles the active region by ascending region id,
+// wrapping at the end.
+@(private)
+level_terrain_region_next :: proc() -> bool {
+	count := level_terrain_region_count()
+	if count <= 1 do return false
+	active_id := LEVEL_DOC_VALUE.terrain.region_id
+	best_index := -1
+	best_id := ~u64(0)
+	for i in 0 ..< count {
+		region := level_terrain_region_at(i)
+		if region == nil || region.region_id == active_id do continue
+		if region.region_id > active_id && region.region_id < best_id {
+			best_id = region.region_id
+			best_index = i
+		}
+	}
+	if best_index < 0 {
+		for i in 0 ..< count {
+			region := level_terrain_region_at(i)
+			if region == nil do continue
+			if region.region_id < best_id {
+				best_id = region.region_id
+				best_index = i
+			}
+		}
+	}
+	return best_index >= 0 && level_terrain_region_set_active(best_index)
+}
+
+// level_hash_mix folds one value into an FNV-1a hash.
+@(private)
+level_hash_mix :: #force_inline proc(h: ^u64, v: u64) {
+	h^ ~= v
+	h^ *= 0x100000001b3
+}
+
+// level_terrain_composite_signature hashes the layout and revision of every
+// authored region so the composite only rebuilds when one actually changed.
+@(private)
+level_terrain_composite_signature :: proc() -> u64 {
+	h: u64 = 14695981039346656037
+	count := level_terrain_region_count()
+	level_hash_mix(&h, u64(count))
+	for i in 0 ..< count {
+		region := level_terrain_region_at(i)
+		if region == nil do continue
+		level_hash_mix(&h, u64(region.cells))
+		level_hash_mix(&h, u64(transmute(u32)region.cell_size))
+		level_hash_mix(&h, u64(transmute(u32)region.origin.x))
+		level_hash_mix(&h, u64(transmute(u32)region.origin.y))
+		level_hash_mix(&h, u64(transmute(u32)region.origin.z))
+		level_hash_mix(&h, region.revision)
+	}
+	return h
+}
+
+@(private)
+level_doc_composite_clear :: proc(allocator := EXT.allocator) {
+	alloc := allocator
+	if alloc.procedure == nil do alloc = context.allocator
+	if LEVEL_DOC_VALUE.composite.heights != nil {
+		delete(LEVEL_DOC_VALUE.composite.heights, alloc)
+	}
+	LEVEL_DOC_VALUE.composite = {}
+}
+
+@(private)
+level_origin_on_grid :: proc(a, base: [3]f32, cell: f32) -> bool {
+	if !(cell > 0) do return false
+	dx := (a.x - base.x) / cell
+	dz := (a.z - base.z) / cell
+	return abs(dx - f32(i32(math.round(dx)))) < 1e-3 &&
+	       abs(dz - f32(i32(math.round(dz)))) < 1e-3
+}
+
+// A composited world is capped in resolution so a fine cell size cannot turn the
+// union of far-apart regions into an enormous array.
+@(private)
+LEVEL_TERRAIN_COMPOSITE_MAX_CELLS :: 2048
+
+// level_terrain_composite_build composites every authored region into one square
+// height field for the renderer. Matching grids copy samples directly; differing
+// cell sizes or unaligned origins are bilinearly resampled onto the finest grid
+// (capped by LEVEL_TERRAIN_COMPOSITE_MAX_CELLS). Returns nil for a single region.
+@(private)
+level_terrain_composite_build :: proc(allocator := EXT.allocator) -> ^LEVEL_DOC_COMPOSITE {
+	alloc := allocator
+	if alloc.procedure == nil do alloc = context.allocator
+	count := level_terrain_region_count()
+	if count <= 1 do return nil
+
+	min_x: f32 = 1e30
+	min_z: f32 = 1e30
+	max_x: f32 = -1e30
+	max_z: f32 = -1e30
+	min_y: f32 = 1e30
+	cell: f32 = 0
+	for i in 0 ..< count {
+		region := level_terrain_region_at(i)
+		if region == nil || region.cells == 0 || region.heights == nil || !(region.cell_size > 0) {
+			return nil
+		}
+		if cell == 0 || region.cell_size < cell do cell = region.cell_size
+		span := f32(region.cells) * region.cell_size
+		min_x = min(min_x, region.origin.x)
+		max_x = max(max_x, region.origin.x + span)
+		min_z = min(min_z, region.origin.z)
+		max_z = max(max_z, region.origin.z + span)
+		min_y = min(min_y, region.origin.y)
+	}
+	if !(cell > 0) || max_x <= min_x || max_z <= min_z do return nil
+
+	span := max(max_x - min_x, max_z - min_z)
+	if span / cell > f32(LEVEL_TERRAIN_COMPOSITE_MAX_CELLS) {
+		cell = span / f32(LEVEL_TERRAIN_COMPOSITE_MAX_CELLS)
+	}
+	cells := u32(math.ceil(span / cell))
+	if cells == 0 do return nil
+	origin := [3]f32{min_x, min_y, min_z}
+
+	signature := level_terrain_composite_signature()
+	composite := &LEVEL_DOC_VALUE.composite
+	width := int(cells) + 1
+	need := width * width
+	if !composite.valid || composite.signature != signature ||
+	   composite.cells != cells || len(composite.heights) != need {
+		if len(composite.heights) != need {
+			if composite.heights != nil do delete(composite.heights, alloc)
+			composite.heights = make([]f32, need, alloc)
+		}
+		for &h in composite.heights do h = min_y
+		for i in 0 ..< count {
+			region := level_terrain_region_at(i)
+			region_span := f32(region.cells) * region.cell_size
+			if abs(region.cell_size - cell) <= 1e-4 &&
+			   level_origin_on_grid(region.origin, origin, cell) {
+				ox := int(math.round((region.origin.x - origin.x) / cell))
+				oz := int(math.round((region.origin.z - origin.z) / cell))
+				src_stride := int(region.cells) + 1
+				for j in 0 ..= int(region.cells) {
+					dst_row := (j + oz) * width
+					src_row := j * src_stride
+					for ii in 0 ..= int(region.cells) {
+						composite.heights[dst_row + ii + ox] = region.heights[src_row + ii]
+					}
+				}
+				continue
+			}
+
+			x0 := max(int(math.floor((region.origin.x - origin.x) / cell)), 0)
+			z0 := max(int(math.floor((region.origin.z - origin.z) / cell)), 0)
+			x1 := min(int(math.ceil((region.origin.x + region_span - origin.x) / cell)), int(cells))
+			z1 := min(int(math.ceil((region.origin.z + region_span - origin.z) / cell)), int(cells))
+			for cz in z0 ..= z1 {
+				wz := origin.z + f32(cz) * cell
+				if wz < region.origin.z || wz > region.origin.z + region_span do continue
+				row := cz * width
+				for cx in x0 ..= x1 {
+					wx := origin.x + f32(cx) * cell
+					if wx < region.origin.x || wx > region.origin.x + region_span do continue
+					if h, ok := level_terrain_height_at(region, wx, wz); ok {
+						composite.heights[row + cx] = h
+					}
+				}
+			}
+		}
+		composite.cells = cells
+		composite.origin = origin
+		composite.cell_size = cell
+		composite.signature = signature
+		composite.valid = true
+	}
+	return composite
 }
 
 // level_terrain_set_source records the heightmap or graph the grid came from.
