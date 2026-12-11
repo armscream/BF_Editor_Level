@@ -34,11 +34,6 @@ LEVEL_DOC :: struct {
 	terrain:        LEVEL_TERRAIN,
 	other_terrains: [dynamic]LEVEL_TERRAIN,
 	composite:      LEVEL_DOC_COMPOSITE,
-	// Per-document mesh-build scratch: shared LOD index templates and one chunk
-	// descriptor per composite tile. Owning it here (not a file global) lets a
-	// second document build without inheriting the previous one's ranges.
-	mesh_indices:   [dynamic]u32,
-	mesh_chunks:    [dynamic]Core.Terrain_Mesh_Chunk,
 	surface:        LEVEL_SURFACE,
 }
 
@@ -120,10 +115,6 @@ level_doc_reset_layers :: proc() {
 	}
 	delete(LEVEL_DOC_VALUE.other_terrains)
 	LEVEL_DOC_VALUE.other_terrains = nil
-	delete(LEVEL_DOC_VALUE.mesh_indices)
-	LEVEL_DOC_VALUE.mesh_indices = nil
-	delete(LEVEL_DOC_VALUE.mesh_chunks)
-	LEVEL_DOC_VALUE.mesh_chunks = nil
 	level_doc_composite_clear(EXT.allocator)
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	LEVEL_NEXT_OBJECT_ID = 0

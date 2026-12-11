@@ -1817,9 +1817,11 @@ level_sync_overlay :: proc() {
 	LEVEL.overlay_active = true
 }
 
-// level_sync_terrain_mesh rebuilds the indexed mega mesh only when the document
-// or the terrain revision changed. Per-frame LOD selection lives in the
-// renderer, so moving the camera no longer rebuilds anything.
+// level_sync_terrain_mesh publishes every authored region as an independent
+// renderer terrain instance (region 0 is the active region at instance 0). The
+// renderer derives its own clipmap per instance from the height field, so no
+// mesh/indices are built here. Republishing is gated on the region layout and
+// revisions so a static document does not re-upload every frame.
 @(private)
 level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bool) {
 	if !wanted {
@@ -1829,7 +1831,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		}
 		return
 	}
-	terrain := &LEVEL_DOC_VALUE.terrain
+	if renderer.terrain_mesh_set_at == nil do return
 
 	signature := level_terrain_composite_signature()
 	if LEVEL.mesh_active &&
@@ -1837,11 +1839,11 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	   LEVEL.mesh_signature == signature {
 		return
 	}
-	if renderer.terrain_mesh_set == nil do return
 
 	// Feed the dedicated terrain surface pipeline the authored material: the
 	// base colour and the prototype world-aligned grid. This is the same value
 	// set a future graph-compiled material would replace.
+	terrain := &LEVEL_DOC_VALUE.terrain
 	if renderer.set_terrain_material != nil {
 		base := terrain.base_color
 		if base[3] <= 0 do base = LEVEL_TERRAIN_PROTOTYPE_BASE
@@ -1858,61 +1860,38 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		renderer.terrain_use_prototype()
 	}
 
-	// Multiple authored regions share one renderer height field: composite them
-	// into the active grid, resampling regions with a different cell size.
-	source := terrain^
-	if composite := level_terrain_composite_build(EXT.allocator); composite != nil {
-		source = LEVEL_TERRAIN {
-			cells        = composite.cells,
-			cell_size    = composite.cell_size,
-			origin       = composite.origin,
-			heights      = composite.heights,
-			lod_distance = terrain.lod_distance,
-			auto_lod     = terrain.auto_lod,
-			revision     = composite.signature,
+	count := level_terrain_region_count()
+	published := 0
+	for i in 0 ..< count {
+		if i >= Core.TERRAIN_MAX_INSTANCES do break
+		region := level_terrain_region_at(i)
+		if region == nil || region.cells == 0 || region.heights == nil || !(region.cell_size > 0) {
+			renderer.terrain_mesh_clear_at(u32(i))
+			continue
 		}
+		desc := Core.Terrain_Mesh_Desc {
+			heights      = &region.heights[0],
+			height_width = u32(region.cells) + 1,
+			cell_size    = region.cell_size,
+			origin       = region.origin,
+			lod_distance = region.lod_distance,
+			auto_lod     = region.auto_lod,
+		}
+		if renderer.terrain_mesh_set_at(u32(i), &desc) {
+			published += 1
+		} else {
+			renderer.terrain_mesh_clear_at(u32(i))
+		}
+	}
+	// Drop instances for regions that no longer exist so a removed region stops
+	// drawing.
+	for i in count ..< Core.TERRAIN_MAX_INSTANCES {
+		renderer.terrain_mesh_clear_at(u32(i))
 	}
 
-	if LEVEL_DOC_VALUE.mesh_indices == nil {
-		LEVEL_DOC_VALUE.mesh_indices = make([dynamic]u32, 0, 4096, EXT.allocator)
-	}
-	if LEVEL_DOC_VALUE.mesh_chunks == nil {
-		LEVEL_DOC_VALUE.mesh_chunks = make([dynamic]Core.Terrain_Mesh_Chunk, 0, 256, EXT.allocator)
-	}
-
-	icount, ccount := level_build_terrain_mesh(
-		&source, &LEVEL_DOC_VALUE.mesh_indices, &LEVEL_DOC_VALUE.mesh_chunks,
-	)
-	if ccount == 0 || icount == 0 {
-		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
-			renderer.terrain_mesh_clear()
-			LEVEL.mesh_active = false
-		}
-		return
-	}
-	desc := Core.Terrain_Mesh_Desc {
-		heights      = &source.heights[0],
-		height_width = u32(source.cells) + 1,
-		cell_size    = source.cell_size,
-		indices      = &LEVEL_DOC_VALUE.mesh_indices[0],
-		index_count  = u32(icount),
-		chunks       = &LEVEL_DOC_VALUE.mesh_chunks[0],
-		chunk_count  = u32(ccount),
-		origin       = source.origin,
-		chunk_edge   = f32(LEVEL_TERRAIN_TILE_CELLS) * source.cell_size,
-		lod_distance = source.lod_distance,
-		auto_lod     = source.auto_lod,
-	}
-	if !renderer.terrain_mesh_set(&desc) {
-		if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
-			renderer.terrain_mesh_clear()
-			LEVEL.mesh_active = false
-		}
-		return
-	}
 	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
 	LEVEL.mesh_signature = signature
-	LEVEL.mesh_active = true
+	LEVEL.mesh_active = published > 0
 }
 
 // level_sync_terrain_collider publishes the authored base+delta surface to the
