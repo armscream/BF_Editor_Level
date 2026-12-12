@@ -139,6 +139,8 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 	if EXT.ep == nil {
 		log.warn("[BF_Editor_Level] editor extension point not found; Level Tools is disabled")
+	} else {
+		level_register_hotkeys()
 	}
 
 	// Registration order is module-first: BF_Editor.UiStep (which applies tool
@@ -171,6 +173,7 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if EXT.ep == nil do return true
+	level_register_hotkeys()
 
 	EXT.handle = level_add_tool(
 		"level_editor", "Level Tools", "Level Editor", .Top, true,
@@ -235,6 +238,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 }
 
 module_unload :: proc(ctx: ^Core.Lib_Context) {
+	level_remove_hotkeys()
 	level_io_unregister()
 	level_undo_drop_all()
 	level_free_all()

@@ -4,6 +4,7 @@
 package BF_Editor_Level
 
 import "core:fmt"
+import "base:runtime"
 import "../../Core"
 
 LEVEL_MODE :: enum u8 {
@@ -73,6 +74,8 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 	}
 	if LEVEL_MODES.active != mode {
 		LEVEL_MODES.active = mode
+		LEVEL_MODES.last = i32(mode)
+		if LEVEL_MODES.combo != 0 do level_set_selected(LEVEL_MODES.combo, i32(mode))
 		level_log(fmt.tprintf("mode: %s\n", d.label))
 		if d.has_section do level_section_set_open(d.section, true)
 	}
@@ -88,6 +91,7 @@ level_modes_gate :: proc() {
 	level_mode_gate_group(LEVEL.sculpt_tools[:], .Sculpt)
 	level_mode_gate_group(LEVEL.splat_tools[:], .Splat)
 	level_mode_gate_group(LEVEL.geometry_tools[:], .Geometry)
+	level_apply_terrain_method_gate()
 }
 
 @(private)
@@ -98,7 +102,10 @@ level_mode_gate_group :: proc(ids: []u64, mode: LEVEL_MODE) {
 
 @(private)
 level_modes_build :: proc(parent: u64) {
-	level_label(parent, "level.mode.label", "Mode", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		parent, "level.mode.label", "Mode", &LEVEL_LABEL_STYLE,
+		"Selects the authoring tool. Terrain, Sculpt, Splat and Geometry gate their section's controls while active.",
+	)
 	items: [LEVEL_MODE_COUNT]Core.UI_Widget_String
 	for i in 0 ..< LEVEL_MODE_COUNT {
 		level_combo_item(LEVEL_MODES.modes[i].label, i, items[:])
@@ -106,7 +113,65 @@ level_modes_build :: proc(parent: u64) {
 	LEVEL_MODES.combo = level_combo(
 		parent, "level.mode", &LEVEL_CONTROL_STYLE, items[:], i32(LEVEL_MODES.active),
 	)
+	level_tip(
+		LEVEL_MODES.combo,
+		"Select / Terrain / Sculpt / Splat / Geometry. Shortcuts are configurable in Editor Settings.",
+	)
 	LEVEL_MODES.last = i32(LEVEL_MODES.active)
+}
+
+// level_shortcut_mode is the callback every mode hotkey shares. The mode is
+// passed as the user pointer, so one callback serves the whole table.
+@(private)
+level_shortcut_mode :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = widget
+	if !EXT.built do return
+	mode := LEVEL_MODE(uintptr(user))
+	if int(mode) >= LEVEL_MODE_COUNT do return
+	_ = level_mode_activate(mode)
+}
+
+@(private)
+LEVEL_MODE_HOTKEYS := [LEVEL_MODE_COUNT]struct {
+	key, label, default_spec: string,
+	mode: LEVEL_MODE,
+} {
+	{"level_mode_select", "Level: Select mode", "1", .Select},
+	{"level_mode_terrain", "Level: Terrain mode", "2", .Terrain},
+	{"level_mode_sculpt", "Level: Sculpt mode", "3", .Sculpt},
+	{"level_mode_splat", "Level: Splat mode", "4", .Splat},
+	{"level_mode_geometry", "Level: Geometry mode", "5", .Geometry},
+}
+
+// level_register_hotkeys adds the Blender-style 1..5 mode shortcuts to the
+// editor's configurable table. They appear in Editor Settings like any other
+// binding and are persisted in editor.toml.
+@(private)
+level_register_hotkeys :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 13 || ep.add_hotkey == nil do return
+	for entry in LEVEL_MODE_HOTKEYS {
+		_ = ep.add_hotkey(
+			ep.instance,
+			editor_string(entry.key),
+			editor_string(entry.label),
+			editor_string(entry.default_spec),
+			level_shortcut_mode,
+			rawptr(uintptr(entry.mode)),
+		)
+	}
+}
+
+// level_remove_hotkeys drops the mode shortcuts before unload so no callback
+// points into the unloaded extension.
+@(private)
+level_remove_hotkeys :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 13 || ep.remove_hotkey == nil do return
+	for entry in LEVEL_MODE_HOTKEYS {
+		ep.remove_hotkey(ep.instance, editor_string(entry.key))
+	}
 }
 
 // level_modes_step reconciles the combo selection with the registry. A mode that

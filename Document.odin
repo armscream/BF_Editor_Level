@@ -121,14 +121,19 @@ LEVEL_TERRAIN_PROTOTYPE_BASE :: [4]f32{0.94, 0.90, 0.62, 1}
 LEVEL_TERRAIN_PROTOTYPE_GRID_M :: f32(2.0)
 
 // LEVEL_TERRAIN_METHOD names how the mesh is built from the heightfield. A method
-// is offered in the panel only while `implemented` is true.
+// is offered in the panel only while `implemented` is true; selecting a shelved
+// method disables the Generate buttons and explains why in a tooltip.
 //
 // Only the CDLOD grid builder lives here. Voxel and other meshing strategies are
-// the concern of separate terrain modules, not this authoring extension.
+// the concern of separate terrain modules, not this authoring extension, but
+// their names are reserved so a project can select and save the intended method.
 LEVEL_TERRAIN_METHOD :: enum u8 {
 	Default,
+	Voxel,
+	Marching_Cubes,
+	Dual_Contour,
 }
-LEVEL_TERRAIN_METHOD_COUNT :: 1
+LEVEL_TERRAIN_METHOD_COUNT :: 4
 
 LEVEL_TERRAIN_METHOD_DESC :: struct {
 	label:       string,
@@ -143,6 +148,24 @@ LEVEL_TERRAIN_METHODS := [LEVEL_TERRAIN_METHOD_COUNT]LEVEL_TERRAIN_METHOD_DESC {
 		method      = .Default,
 		implemented = true,
 		description = "Regular vertices from the heightfield, auto-LOD at distance.",
+	},
+	{
+		label       = "Voxel",
+		method      = .Voxel,
+		implemented = false,
+		description = "Voxel remeshing is not implemented in this extension.",
+	},
+	{
+		label       = "Marching cubes",
+		method      = .Marching_Cubes,
+		implemented = false,
+		description = "Marching-cubes remeshing is not implemented in this extension.",
+	},
+	{
+		label       = "Dual contour",
+		method      = .Dual_Contour,
+		implemented = false,
+		description = "Dual-contour remeshing is not implemented in this extension.",
 	},
 }
 

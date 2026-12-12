@@ -542,6 +542,44 @@ level_label :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Styl
 }
 
 @(private)
+level_label_tip :: proc(
+	parent: u64, name, text: string, style: ^Core.UI_Widget_Style, tip: string,
+) -> u64 {
+	widget := level_label(parent, name, text, style)
+	level_tip(widget, tip)
+	return widget
+}
+
+@(private)
+level_button_tip :: proc(
+	parent: u64, name, text: string, style: ^Core.UI_Widget_Style,
+	callback: Core.UI_Widget_Pressed, user: rawptr, tip: string,
+) -> u64 {
+	widget := level_button(parent, name, text, style, callback, user)
+	level_tip(widget, tip)
+	return widget
+}
+
+@(private)
+level_check_tip :: proc(
+	parent: u64, name, text: string, style: ^Core.UI_Widget_Style, on: bool, tip: string,
+) -> u64 {
+	widget := level_check(parent, name, text, style, on)
+	level_tip(widget, tip)
+	return widget
+}
+
+@(private)
+level_text_box_tip :: proc(
+	parent: u64, name, text: string, style: ^Core.UI_Widget_Style,
+	max_length: i32, tip: string,
+) -> u64 {
+	widget := level_text_box(parent, name, text, style, max_length)
+	level_tip(widget, tip)
+	return widget
+}
+
+@(private)
 level_button :: proc(
 	parent: u64, name, text: string,
 	style: ^Core.UI_Widget_Style, callback: Core.UI_Widget_Pressed,
@@ -627,6 +665,15 @@ level_set_text :: proc(widget: u64, text: string) {
 	w := level_widgets()
 	if w == nil || w.set_text == nil || widget == 0 do return
 	w.set_text(w.instance, EXT.ui_ctx, widget, raw_data(text), u32(len(text)))
+}
+
+// level_tip sets hover help for a control. The facade owns a copy of the text, so
+// a temporary (fmt.tprintf) string is safe.
+@(private)
+level_tip :: proc(widget: u64, text: string) {
+	w := level_widgets()
+	if w == nil || w.set_tooltip == nil || widget == 0 do return
+	w.set_tooltip(w.instance, EXT.ui_ctx, widget, raw_data(text), u32(len(text)))
 }
 
 @(private)
@@ -776,6 +823,27 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 }
 
 @(private)
+level_section_tip :: proc(section: LEVEL_SECTION) -> string {
+	switch section {
+	case .Environment:
+		return "Sky cubemap and interior lights. Apply rebakes the environment live."
+	case .Post:
+		return "Live post chain and render quality. Save writes the post and graphics settings to the project."
+	case .Chunks:
+		return "Project-wide world grid. Changing it needs a map rebake, and saved maps need a restart."
+	case .Terrain:
+		return "Terrain generation settings, regions, material bindings and streaming status. Size fields apply on the next Generate."
+	case .Splat:
+		return "Paint up to four material layers. Left-drag over the terrain in Splat mode."
+	case .Sculpting:
+		return "Sculpt the heightfield with deterministic brushes. Left-drag over the terrain in Sculpt mode."
+	case .Geometry:
+		return "Convex brush authoring. Add a primitive, then select it in Scene Hierarchy to delete it."
+	}
+	return ""
+}
+
+@(private)
 level_section_label :: proc(section: LEVEL_SECTION, open: bool) -> string {
 	prefix := open ? "[-] " : "[+] "
 	return fmt.tprintf("%s%s", prefix, level_section_title(section))
@@ -795,6 +863,7 @@ level_section :: proc(parent: u64, section: LEVEL_SECTION, open: bool) -> u64 {
 		level_section_label(section, open), &LEVEL_SECTION_HEADER_STYLE,
 		level_section_pressed, rawptr(uintptr(s)),
 	)
+	level_tip(state.header, level_section_tip(section))
 	state.body = level_vbox(state.container, fmt.tprintf("level.section.%d.body", s), &LEVEL_BODY_STYLE)
 	if state.body == 0 do return parent
 	if !open {
@@ -896,6 +965,7 @@ level_build_panel :: proc "c" (
 	LEVEL.chunk_wires = level_check(
 		LEVEL.column, "level.chunk_wires", "Show chunk grid", &LEVEL_CHECK_STYLE, false,
 	)
+	level_tip(LEVEL.chunk_wires, "Draws the project chunk grid over the viewport.")
 	level_build_hdr(LEVEL.column)
 	level_build_post(LEVEL.column)
 	level_build_chunks(LEVEL.column)
@@ -972,7 +1042,10 @@ level_add_light_pressed :: proc "c" (user: rawptr, widget: u64) {
 @(private)
 level_build_hdr :: proc(parent: u64) {
 	body := level_section(parent, .Environment, false)
-	level_label(body, "level.hdr.preset.label", "Cubemap", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.hdr.preset.label", "Cubemap", &LEVEL_LABEL_STYLE,
+		"Preset in the project environment folder. Picking one fills the source path; Apply still rebakes.",
+	)
 	if len(LEVEL.hdr_names) > 0 {
 		items := make([dynamic]Core.UI_Widget_String, 0, len(LEVEL.hdr_names))
 		defer delete(items)
@@ -980,24 +1053,41 @@ level_build_hdr :: proc(parent: u64) {
 			append(&items, Core.UI_Widget_String{ptr = raw_data(name), len = u32(len(name))})
 		}
 		LEVEL.hdr_combo = level_combo(body, "level.hdr.preset", &LEVEL_CONTROL_STYLE, items[:], -1)
+		level_tip(LEVEL.hdr_combo, "Fills the source path from a discovered HDR/EXR preset. Press Apply to rebake.")
 	}
-	level_label(body, "level.hdr.source.label", "Source path (empty = auto)", &LEVEL_LABEL_STYLE)
-	LEVEL.hdr_box = level_text_box(body, "level.hdr.source", "", &LEVEL_CONTROL_STYLE, 512)
-	LEVEL.hdr_browse = level_button(
-		body, "level.hdr.browse", "Browse...", &LEVEL_BUTTON_STYLE, level_hdr_browse_pressed,
+	level_label_tip(
+		body, "level.hdr.source.label", "Source path (empty = auto)", &LEVEL_LABEL_STYLE,
+		"Relative to the project root. Empty uses the automatic/procedural sky.",
 	)
-	LEVEL.hdr_apply = level_button(
-		body, "level.hdr.apply", "Apply", &LEVEL_BUTTON_STYLE, level_hdr_apply_pressed,
+	LEVEL.hdr_box = level_text_box_tip(
+		body, "level.hdr.source", "", &LEVEL_CONTROL_STYLE, 512,
+		"HDR/EXR path. Empty uses the automatic/procedural sky.",
+	)
+	LEVEL.hdr_browse = level_button_tip(
+		body, "level.hdr.browse", "Browse...", &LEVEL_BUTTON_STYLE,
+		level_hdr_browse_pressed, nil, "Picks an HDR or EXR cubemap source.",
+	)
+	LEVEL.hdr_apply = level_button_tip(
+		body, "level.hdr.apply", "Apply", &LEVEL_BUTTON_STYLE,
+		level_hdr_apply_pressed, nil,
+		"Writes the source to the project and queues a live environment rebake.",
 	)
 	LEVEL.hdr_note = level_label(body, "level.hdr.note", "", &LEVEL_NOTE_STYLE)
+	level_tip(LEVEL.hdr_note, "The environment source the renderer is actually using.")
 
-	level_label(body, "level.lights.label", "Interior lights", &LEVEL_LABEL_STYLE)
-	LEVEL.add_light = level_button(
-		body, "level.add_light", "Add point light", &LEVEL_BUTTON_STYLE, level_add_light_pressed,
+	level_label_tip(
+		body, "level.lights.label", "Interior lights", &LEVEL_LABEL_STYLE,
+		"Light entities authored in the level. Edit their properties in the Inspector.",
 	)
-	level_label(
+	LEVEL.add_light = level_button_tip(
+		body, "level.add_light", "Add point light", &LEVEL_BUTTON_STYLE,
+		level_add_light_pressed, nil,
+		"Adds a warm point light at the selected object or the scene centre and selects it.",
+	)
+	level_label_tip(
 		body, "level.lights.note",
 		"Places at the selected object or the scene centre.", &LEVEL_NOTE_STYLE,
+		"The new light is selected so the Inspector and gizmo follow immediately.",
 	)
 }
 
@@ -1140,42 +1230,87 @@ level_build_post :: proc(parent: u64) {
 		Core.UI_Slider_Opts{min = 0, max = 8192, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 8192), step = 16},
 	)
 
-	LEVEL.post_save = level_button(
+	LEVEL.post_save = level_button_tip(
 		body, "level.post.save", "Save to project", &LEVEL_BUTTON_STYLE,
-		level_post_save_pressed,
+		level_post_save_pressed, nil,
+		"Writes the post chain and graphics fields shown here to config/project.toml.",
 	)
-	LEVEL.post_reset = level_button(
+	LEVEL.post_reset = level_button_tip(
 		body, "level.post.reset", "Reset to project", &LEVEL_BUTTON_STYLE,
-		level_post_reset_pressed,
+		level_post_reset_pressed, nil,
+		"Reloads the post chain and graphics fields from config/project.toml.",
 	)
 	LEVEL.post_status = level_label(body, "level.post.status", "", &LEVEL_NOTE_STYLE)
-	level_note(body, "Environment mode derives exposure from the HDR.")
+	level_label_tip(
+		body, "level.post.note", "Environment mode derives exposure from the HDR.",
+		&LEVEL_NOTE_STYLE, "Manual exposure uses the EV slider; Auto derives exposure from the environment.",
+	)
+
+	level_tip(LEVEL.exposure_combo, "Environment, Manual or Auto exposure. Manual uses the EV slider; Environment derives exposure from the HDR.")
+	level_tip(LEVEL.exposure_ev.slider, "Manual exposure compensation in EV.")
+	level_tip(LEVEL.tonemap_combo, "ACES, Reinhard or Neutral tone mapping.")
+	level_tip(LEVEL.bloom_check, "Enables the bloom stage.")
+	level_tip(LEVEL.bloom_strength.slider, "Bloom intensity multiplier.")
+	level_tip(LEVEL.ao_combo, "Off, SSAO or GTAO ambient occlusion.")
+	level_tip(LEVEL.ao_radius.slider, "World-space ambient-occlusion horizon radius in metres.")
+	level_tip(LEVEL.ao_intensity.slider, "Ambient-occlusion strength multiplier.")
+	level_tip(LEVEL.ao_power.slider, "Exponent applied to visibility; above 1 darkens creases.")
+	level_tip(LEVEL.gtao_slices.slider, "GTAO azimuth directions per pixel.")
+	level_tip(LEVEL.gtao_steps.slider, "GTAO samples marched toward each horizon.")
+	level_tip(LEVEL.aa_combo, "Anti-aliasing method. CMAA2 exposes extra controls below.")
+	level_tip(LEVEL.cmaa2_sharpness_check, "CMAA2 extra-sharpness preset: less blur, crisper edges.")
+	level_tip(LEVEL.cmaa2_geometry_check, "Adds depth-discontinuity edges so silhouettes are anti-aliased too.")
+	level_tip(LEVEL.cmaa2_edge_threshold.slider, "CMAA2 colour-edge threshold. Lower blends more edges.")
+	level_tip(LEVEL.cmaa2_threshold.slider, "CMAA2 depth-edge threshold. Lower catches more silhouettes.")
+	level_tip(LEVEL.specular_check, "Normal-variance specular anti-aliasing. Recommended on for high-frequency normals.")
+	level_tip(LEVEL.shadow_quality, "Directional shadow PCF taps: Off, Low, Medium or High.")
+	level_tip(LEVEL.shadow_angle.slider, "Apparent sun angular size in degrees; PCSS derives its penumbra from it.")
+	level_tip(LEVEL.shadow_softness.slider, "Artistic multiplier on the sun's angular size. 1 is physical.")
+	level_tip(LEVEL.terrain_quality, "Rendering quality preset. Editing the view distance below switches this to Custom.")
+	level_tip(LEVEL.terrain_view.slider, "Terrain draw distance in metres. 0 disables the distance cull. This is the single view-distance authority for fog and shadows.")
 }
 
 @(private)
 level_build_chunks :: proc(parent: u64) {
 	body := level_section(parent, .Chunks, false)
 	LEVEL.chunk_info = level_label(body, "level.chunk.info", "", &LEVEL_NOTE_STYLE)
-	level_label(body, "level.chunk.size.label", "Chunk size (cells)", &LEVEL_LABEL_STYLE)
-	LEVEL.chunk_box = level_text_box(body, "level.chunk.size", "", &LEVEL_CONTROL_STYLE, 16)
-	level_label(body, "level.chunk.cell.label", "Cell size (metres)", &LEVEL_LABEL_STYLE)
-	LEVEL.cell_box = level_text_box(body, "level.chunk.cell", "", &LEVEL_CONTROL_STYLE, 16)
-	LEVEL.cubic_check = level_check(
+	level_tip(LEVEL.chunk_info, "The loaded map and its root entity count.")
+	level_label_tip(
+		body, "level.chunk.size.label", "Chunk size (cells)", &LEVEL_LABEL_STYLE,
+		"Project-wide world chunk edge in cells. Used when a map is baked.",
+	)
+	LEVEL.chunk_box = level_text_box_tip(
+		body, "level.chunk.size", "", &LEVEL_CONTROL_STYLE, 16,
+		"Chunk size in cells, 1..4096. Apply needs a map rebake and restart.",
+	)
+	level_label_tip(
+		body, "level.chunk.cell.label", "Cell size (metres)", &LEVEL_LABEL_STYLE,
+		"Metres per cell. Together with chunk size this defines the world grid.",
+	)
+	LEVEL.cell_box = level_text_box_tip(
+		body, "level.chunk.cell", "", &LEVEL_CONTROL_STYLE, 16,
+		"Cell size in metres, 0.01..1024. Apply needs a map rebake and restart.",
+	)
+	LEVEL.cubic_check = level_check_tip(
 		body, "level.chunk.cubic", "Cubic chunks", &LEVEL_CHECK_STYLE, false,
+		"Bakes cubic (3D) chunk membership instead of a 2D grid.",
 	)
 	LEVEL.chunk_edge = level_label(body, "level.chunk.edge", "", &LEVEL_NOTE_STYLE)
 	LEVEL.chunk_warning = level_label(body, "level.chunk.warning", "", &LEVEL_NOTE_STYLE)
-	LEVEL.chunk_apply = level_button(
+	level_tip(LEVEL.chunk_warning, "The project grid is shared by every map in the project.")
+	LEVEL.chunk_apply = level_button_tip(
 		body, "level.chunk.apply", LEVEL_CHUNK_APPLY_TEXT, &LEVEL_BUTTON_STYLE,
-		level_chunks_apply_pressed,
+		level_chunks_apply_pressed, nil,
+		"First press validates and arms the change; the second press writes it to the project.",
 	)
-	LEVEL.chunk_cancel = level_button(
+	LEVEL.chunk_cancel = level_button_tip(
 		body, "level.chunk.cancel", "Cancel", &LEVEL_BUTTON_STYLE,
-		level_chunks_cancel_pressed,
+		level_chunks_cancel_pressed, nil, "Disarms a pending chunk change.",
 	)
 	level_set_enabled(LEVEL.chunk_cancel, false)
-	LEVEL.chunk_bounds = level_check(
+	LEVEL.chunk_bounds = level_check_tip(
 		body, "level.chunk.bounds", "Show chunk bounds", &LEVEL_CHECK_STYLE, false,
+		"Switches the viewport debug view to Chunk Bounds.",
 	)
 }
 
@@ -1184,32 +1319,43 @@ level_build_terrain :: proc(parent: u64) {
 	body := level_section(parent, .Terrain, false)
 	LEVEL.terrain_status = level_label(body, "level.terrain.status", "", &LEVEL_NOTE_STYLE)
 
-	nodegraph := level_button(
+	nodegraph := level_button_tip(
 		body, "level.terrain.nodegraph", "Edit Terrain Graph...",
-		&LEVEL_BUTTON_STYLE, level_terrain_nodegraph_pressed,
+		&LEVEL_BUTTON_STYLE, level_terrain_nodegraph_pressed, nil,
+		"Opens the terrain node graph. Add a Terrain Output node there and press Generate Terrain.",
 	)
-	material_graph := level_button(
+	material_graph := level_button_tip(
 		body, "level.terrain.material_graph", "Edit Terrain Material Graph...",
-		&LEVEL_BUTTON_STYLE, level_terrain_material_graph_pressed,
+		&LEVEL_BUTTON_STYLE, level_terrain_material_graph_pressed, nil,
+		"Opens the terrain material graph. Use Apply to Terrain there to bind it to this terrain.",
 	)
 
-	LEVEL.terrain_material = level_button(
+	LEVEL.terrain_material = level_button_tip(
 		body, "level.terrain.material", "Edit Terrain Material...",
-		&LEVEL_BUTTON_STYLE, level_terrain_material_pressed,
+		&LEVEL_BUTTON_STYLE, level_terrain_material_pressed, nil,
+		"Picks a cooked .bmat and uses its first material's base colour as the terrain surface colour.",
 	)
-	LEVEL.terrain_material_clear = level_button(
+	LEVEL.terrain_material_clear = level_button_tip(
 		body, "level.terrain.material.clear", "Use Prototype Material",
-		&LEVEL_BUTTON_STYLE, level_terrain_material_clear_pressed,
+		&LEVEL_BUTTON_STYLE, level_terrain_material_clear_pressed, nil,
+		"Restores the prototype surface and unbinds the terrain material graph.",
 	)
 	// The assigned material-graph asset. Read-only for now; the model field is
 	// what a drag-and-drop drop target will write when that lands.
-	level_label(body, "level.terrain.material.label", "Material", &LEVEL_LABEL_STYLE)
-	LEVEL.terrain_material_box = level_text_box(
+	level_label_tip(
+		body, "level.terrain.material.label", "Material", &LEVEL_LABEL_STYLE,
+		"The material graph bound to this terrain. Empty means the prototype surface.",
+	)
+	LEVEL.terrain_material_box = level_text_box_tip(
 		body, "level.terrain.material.asset", "", &LEVEL_CONTROL_STYLE, 64,
+		"Read-only binding. Open the material graph and use Apply to Terrain to change it.",
 	)
 
 	// A method without a builder stays selectable but generation refuses it.
-	level_label(body, "level.terrain.method.label", "Mesh method", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.terrain.method.label", "Mesh method", &LEVEL_LABEL_STYLE,
+		"How the heightfield becomes a mesh. A method without a builder disables generation.",
+	)
 	method_items: [LEVEL_TERRAIN_METHOD_COUNT]Core.UI_Widget_String
 	for i in 0 ..< LEVEL_TERRAIN_METHOD_COUNT {
 		level_combo_item(LEVEL_TERRAIN_METHODS[i].label, i, method_items[:])
@@ -1217,21 +1363,34 @@ level_build_terrain :: proc(parent: u64) {
 	LEVEL.terrain_method = level_combo(
 		body, "level.terrain.method", &LEVEL_CONTROL_STYLE, method_items[:], 0,
 	)
-	LEVEL.terrain_method_last = 0
+	if int(LEVEL_DOC_VALUE.terrain.method) < LEVEL_TERRAIN_METHOD_COUNT {
+		level_set_selected(LEVEL.terrain_method, i32(LEVEL_DOC_VALUE.terrain.method))
+	}
+	level_tip(LEVEL.terrain_method, "Mesh builder applied on the next Generate. Shelved methods are selectable but disable generation.")
+	LEVEL.terrain_method_last = -1
 	LEVEL.terrain_method_note = level_label(
 		body, "level.terrain.method.note", "", &LEVEL_NOTE_STYLE,
 	)
-	LEVEL.terrain_auto_lod = level_check(
+	LEVEL.terrain_auto_lod = level_check_tip(
 		body, "level.terrain.auto_lod", "Auto LOD at distance", &LEVEL_CHECK_STYLE, true,
+		"Lets the runtime drop terrain LOD levels with distance. Applied on the next Generate.",
 	)
-	level_label(body, "level.terrain.lod.label", "LOD distance (m)", &LEVEL_LABEL_STYLE)
-	LEVEL.terrain_lod_box = level_text_box(
+	level_label_tip(
+		body, "level.terrain.lod.label", "LOD distance (m)", &LEVEL_LABEL_STYLE,
+		"Distance where terrain LOD starts. 0 disables the distance cull.",
+	)
+	LEVEL.terrain_lod_box = level_text_box_tip(
 		body, "level.terrain.lod", "16", &LEVEL_CONTROL_STYLE, 16,
+		"LOD distance in metres. Applied on the next Generate.",
 	)
 
-	level_label(body, "level.terrain.chunks.label", "Chunks per side (square)", &LEVEL_LABEL_STYLE)
-	LEVEL.terrain_chunks_box = level_text_box(
+	level_label_tip(
+		body, "level.terrain.chunks.label", "Chunks per side (square)", &LEVEL_LABEL_STYLE,
+		"Terrain size in 16-cell chunks per side. Changing it does not resize an existing terrain; regenerate to apply.",
+	)
+	LEVEL.terrain_chunks_box = level_text_box_tip(
 		body, "level.terrain.chunks", "16", &LEVEL_CONTROL_STYLE, 16,
+		"Square terrain size in chunks. Range 1..64; each chunk is 16 cells.",
 	)
 	LEVEL.terrain_size_label = level_label(
 		body, "level.terrain.size", "", &LEVEL_NOTE_STYLE,
@@ -1239,33 +1398,49 @@ level_build_terrain :: proc(parent: u64) {
 	LEVEL.terrain_pages_label = level_label(
 		body, "level.terrain.pages", "", &LEVEL_NOTE_STYLE,
 	)
+	level_tip(LEVEL.terrain_pages_label, "Live terrain streaming statistics from the renderer.")
 
 	// Terrain regions: each region is an independent authored heightfield, published
 	// to its own renderer terrain instance.
 	LEVEL.terrain_region_label = level_label(
 		body, "level.terrain.region", "", &LEVEL_NOTE_STYLE,
 	)
-	LEVEL.terrain_region_add = level_button(
+	level_tip(LEVEL.terrain_region_label, "The region the authoring tools edit. Each region is an independent heightfield.")
+	LEVEL.terrain_region_add = level_button_tip(
 		body, "level.terrain.region.add", "Add Region",
-		&LEVEL_BUTTON_STYLE, level_region_add_pressed,
+		&LEVEL_BUTTON_STYLE, level_region_add_pressed, nil,
+		"Creates a flat region beside the active one, copying its size, cell size, height scale, method and LOD.",
 	)
-	LEVEL.terrain_region_remove = level_button(
+	LEVEL.terrain_region_remove = level_button_tip(
 		body, "level.terrain.region.remove", "Remove Active Region",
-		&LEVEL_BUTTON_STYLE, level_region_remove_pressed,
+		&LEVEL_BUTTON_STYLE, level_region_remove_pressed, nil,
+		"Deletes the active region. The last remaining region cannot be removed.",
 	)
-	LEVEL.terrain_region_next = level_button(
+	LEVEL.terrain_region_next = level_button_tip(
 		body, "level.terrain.region.next", "Next Region",
-		&LEVEL_BUTTON_STYLE, level_region_next_pressed,
+		&LEVEL_BUTTON_STYLE, level_region_next_pressed, nil,
+		"Cycles the active region in ascending stable region id.",
 	)
-	level_label(body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE)
-	LEVEL.terrain_cell_box = level_text_box(
+	level_label_tip(
+		body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE,
+		"Metres per heightfield cell. Applied on the next Generate.",
+	)
+	LEVEL.terrain_cell_box = level_text_box_tip(
 		body, "level.terrain.cell", "1.0", &LEVEL_CONTROL_STYLE, 16,
+		"Cell size in metres. Range 0.01..1024. Applied on the next Generate.",
 	)
-	level_label(body, "level.terrain.height.label", "Height scale (m)", &LEVEL_LABEL_STYLE)
-	LEVEL.terrain_height_box = level_text_box(
+	level_label_tip(
+		body, "level.terrain.height.label", "Height scale (m)", &LEVEL_LABEL_STYLE,
+		"Vertical range that a white heightmap value maps to. Applied on the next Generate.",
+	)
+	LEVEL.terrain_height_box = level_text_box_tip(
 		body, "level.terrain.height", "16", &LEVEL_CONTROL_STYLE, 16,
+		"Height scale in metres. Range 0.01..100000. Applied on the next Generate.",
 	)
-	level_label(body, "level.terrain.curve.label", "Heightmap filter", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.terrain.curve.label", "Heightmap filter", &LEVEL_LABEL_STYLE,
+		"How heightmap texels are filtered: Linear, Smooth (smoothstep), or Cubic (Catmull-Rom).",
+	)
 	curve_items: [3]Core.UI_Widget_String
 	level_combo_item("Linear", 0, curve_items[:])
 	level_combo_item("Smooth", 1, curve_items[:])
@@ -1273,15 +1448,21 @@ level_build_terrain :: proc(parent: u64) {
 	LEVEL.terrain_curve_combo = level_combo(
 		body, "level.terrain.curve", &LEVEL_CONTROL_STYLE, curve_items[:], 0,
 	)
-	LEVEL.terrain_heightmap = level_button(
+	level_tip(LEVEL.terrain_curve_combo, "Heightmap resampling filter used by Generate. Applied on the next Generate.")
+	LEVEL.terrain_heightmap = level_button_tip(
 		body, "level.terrain.heightmap", "Generate from Heightmap...",
-		&LEVEL_BUTTON_STYLE, level_heightmap_browse_pressed,
+		&LEVEL_BUTTON_STYLE, level_heightmap_browse_pressed, nil,
+		"Generates from an 8- or 16-bit PNG, resampled to the chosen chunk resolution. Existing splat and deformation sidecars load automatically.",
 	)
 	LEVEL.terrain_shelved[0] = level_button(
 		body, "level.terrain.runtime", "Generate at Runtime",
 		&LEVEL_BUTTON_STYLE, level_shelved_pressed,
 	)
-	level_note(body, "Runtime generation is not implemented yet.")
+	level_tip(LEVEL.terrain_shelved[0], "Not implemented: runtime generation is disabled. Generation is editor-time only.")
+	level_label_tip(
+		body, "level.terrain.runtime.note", "Runtime generation is not implemented yet.",
+		&LEVEL_NOTE_STYLE, "Terrain is generated in the editor and saved with the level.",
+	)
 
 	LEVEL.terrain_live = {
 		LEVEL.terrain_chunks_box,
@@ -1306,7 +1487,10 @@ level_build_splat :: proc(parent: u64) {
 	LEVEL.splat_status_key = ~u64(0)
 	LEVEL.splat_status_layer = -2
 
-	level_label(body, "level.splat.layer.label", "Layer", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.splat.layer.label", "Layer", &LEVEL_LABEL_STYLE,
+		"The material layer being painted. Channels are RGBA and stay normalised to sum to 1.",
+	)
 	items: [LEVEL_SPLAT_CHANNELS]Core.UI_Widget_String
 	for i in 0 ..< LEVEL_SPLAT_CHANNELS {
 		level_combo_item(fmt.tprintf("Layer %d (%s)", i + 1, LEVEL_SPLAT_CHANNEL_NAMES[i]), i, items[:])
@@ -1314,18 +1498,24 @@ level_build_splat :: proc(parent: u64) {
 	LEVEL.splat_layer = level_combo(
 		body, "level.splat.layer", &LEVEL_CONTROL_STYLE, items[:], 0,
 	)
+	level_tip(LEVEL.splat_layer, "Painting takes coverage from the other layers, so the four masks always sum to 1.")
 
 	LEVEL.splat_radius = level_slider_row(body, "splat.radius", "Radius (m)", {1, 64, 12, 0.5})
 	LEVEL.splat_strength = level_slider_row(body, "splat.strength", "Strength", {0.05, 1, 0.5, 0.05})
 	LEVEL.splat_falloff = level_slider_row(body, "splat.falloff", "Falloff", {0, 1, 0.6, 0.05})
+	level_tip(LEVEL.splat_radius.slider, "Splat brush radius in metres.")
+	level_tip(LEVEL.splat_strength.slider, "How quickly the active layer takes coverage per second.")
+	level_tip(LEVEL.splat_falloff.slider, "0 is a soft edge, 1 is a hard core.")
 
-	LEVEL.splat_fill = level_button(
+	LEVEL.splat_fill = level_button_tip(
 		body, "level.splat.fill", "Fill Layer", &LEVEL_BUTTON_STYLE,
-		level_splat_fill_pressed,
+		level_splat_fill_pressed, nil,
+		"Makes the selected layer cover the whole terrain.",
 	)
-	LEVEL.splat_reset = level_button(
+	LEVEL.splat_reset = level_button_tip(
 		body, "level.splat.reset", "Reset to Layer 1", &LEVEL_BUTTON_STYLE,
-		level_splat_reset_pressed,
+		level_splat_reset_pressed, nil,
+		"Restores layer 1 everywhere and clears the other three layers.",
 	)
 
 	LEVEL.splat_tools = {
@@ -1336,7 +1526,10 @@ level_build_splat :: proc(parent: u64) {
 		LEVEL.splat_fill,
 		LEVEL.splat_reset,
 	}
-	level_note(body, "Left-drag over the terrain to paint the active layer.")
+	level_label_tip(
+		body, "level.splat.note", "Left-drag over the terrain to paint the active layer.",
+		&LEVEL_NOTE_STYLE, "Requires Splat mode and a generated terrain.",
+	)
 }
 
 @(private)
@@ -1344,25 +1537,37 @@ level_build_sculpting :: proc(parent: u64) {
 	body := level_section(parent, .Sculpting, false)
 	LEVEL.sculpt_status = level_label(body, "level.sculpt.status", "", &LEVEL_NOTE_STYLE)
 
-	level_label(body, "level.sculpt.tool.label", "Brush", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.sculpt.tool.label", "Brush", &LEVEL_LABEL_STYLE,
+		"Raise/Lower move height, Smooth/Flatten blend toward a target, Stamp is a rounded bump, Squash pushes down with a rim.",
+	)
 	items: [LEVEL_SCULPT_TOOL_COUNT]Core.UI_Widget_String
 	level_combo_items(LEVEL_SCULPT_TOOL_NAMES[:], items[:])
 	LEVEL.sculpt_tool = level_combo(
 		body, "level.sculpt.tool", &LEVEL_CONTROL_STYLE, items[:], 0,
 	)
+	level_tip(LEVEL.sculpt_tool, "Raise/Lower/Smooth/Flatten/Stamp/Squash. Left-drag over the terrain to apply.")
 
 	LEVEL.sculpt_radius = level_slider_row(body, "sculpt.radius", "Radius (m)", {1, 64, 8, 0.5})
 	LEVEL.sculpt_strength = level_slider_row(body, "sculpt.strength", "Strength", {0.05, 1, 0.5, 0.05})
 	LEVEL.sculpt_falloff = level_slider_row(body, "sculpt.falloff", "Falloff", {0, 1, 0.6, 0.05})
+	level_tip(LEVEL.sculpt_radius.slider, "Brush radius in metres.")
+	level_tip(
+		LEVEL.sculpt_strength.slider,
+		"Displacement tools use metres per second scaled by radius; Smooth and Flatten use a 0..1 blend.",
+	)
+	level_tip(LEVEL.sculpt_falloff.slider, "0 is a soft edge, 1 is a hard core.")
 
 	// Micro-decal authoring: a footprint is a normal-depth mark, not geometry.
-	LEVEL.decal_stamp = level_button(
+	LEVEL.decal_stamp = level_button_tip(
 		body, "level.sculpt.decal", "Stamp footprint", &LEVEL_BUTTON_STYLE,
-		level_decal_stamp_pressed,
+		level_decal_stamp_pressed, nil,
+		"Stamps a footprint decal at the current brush cursor. Hover the terrain first; it changes shading, not height.",
 	)
-	LEVEL.decal_clear = level_button(
+	LEVEL.decal_clear = level_button_tip(
 		body, "level.sculpt.decal.clear", "Clear decals", &LEVEL_BUTTON_STYLE,
-		level_decal_clear_pressed,
+		level_decal_clear_pressed, nil,
+		"Removes every terrain decal. This is not undoable yet.",
 	)
 
 	LEVEL.sculpt_tools = {
@@ -1373,14 +1578,20 @@ level_build_sculpting :: proc(parent: u64) {
 		LEVEL.decal_stamp,
 		LEVEL.decal_clear,
 	}
-	level_note(body, "Left-drag over the terrain to sculpt; Stamp paints a decal.")
+	level_label_tip(
+		body, "level.sculpt.note", "Left-drag over the terrain to sculpt; Stamp paints a decal.",
+		&LEVEL_NOTE_STYLE, "Requires Sculpt mode and a generated terrain. Sculpt strokes are undoable and save a deformation sidecar.",
+	)
 }
 
 @(private)
 level_build_geometry :: proc(parent: u64) {
 	body := level_section(parent, .Geometry, false)
 	LEVEL.geometry_status = level_label(body, "level.geometry.status", "", &LEVEL_NOTE_STYLE)
-	level_label(body, "level.geometry.type.label", "Type", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.geometry.type.label", "Type", &LEVEL_LABEL_STYLE,
+		"Primitive brush type. New brushes are placed in a row along +X with fixed size and parameters.",
+	)
 
 	items: [LEVEL_BRUSH_TYPE_COUNT]Core.UI_Widget_String
 	for i in 0 ..< LEVEL_BRUSH_TYPE_COUNT {
@@ -1389,19 +1600,22 @@ level_build_geometry :: proc(parent: u64) {
 	LEVEL.geometry_combo = level_combo(
 		body, "level.geometry.type", &LEVEL_CONTROL_STYLE, items[:], 0,
 	)
+	level_tip(LEVEL.geometry_combo, "Box, Cylinder or Stairs. Convex and CSG brush authoring is not exposed yet.")
 	LEVEL.geometry_tools[0] = LEVEL.geometry_combo
-	LEVEL.geometry_tools[1] = level_button(
+	LEVEL.geometry_tools[1] = level_button_tip(
 		body, "level.geometry.add", "Add Brush", &LEVEL_BUTTON_STYLE,
-		level_geometry_add_pressed,
+		level_geometry_add_pressed, nil,
+		"Adds the chosen primitive at the end of the brush row. Select it in Scene Hierarchy to delete it.",
 	)
 
 	// Tool-local details for the brush selected in the Scene Hierarchy tab.
 	LEVEL.brush_detail_status = level_label(
 		body, "level.brush.details", "", &LEVEL_NOTE_STYLE,
 	)
-	LEVEL.brush_delete = level_button(
+	LEVEL.brush_delete = level_button_tip(
 		body, "level.brush.delete", "Delete Brush", &LEVEL_BUTTON_STYLE,
-		level_brush_delete_pressed,
+		level_brush_delete_pressed, nil,
+		"Deletes the brush selected in the Scene Hierarchy tab.",
 	)
 	level_set_visible(LEVEL.brush_detail_status, false)
 	level_set_visible(LEVEL.brush_delete, false)
@@ -1506,6 +1720,39 @@ level_sync_terrain_method :: proc() {
 	text := desc.description
 	if !desc.implemented do text = fmt.tprintf("%s Not implemented yet.", desc.description)
 	level_set_text(LEVEL.terrain_method_note, text)
+	level_apply_terrain_method_gate()
+}
+
+// level_terrain_method_ok reports whether the selected mesh method has a
+// builder. A shelved method keeps its row in the combo but cannot generate.
+@(private)
+level_terrain_method_ok :: proc() -> bool {
+	if LEVEL.terrain_method == 0 do return true
+	index := level_get_selected(LEVEL.terrain_method)
+	if index < 0 || int(index) >= LEVEL_TERRAIN_METHOD_COUNT do return false
+	return LEVEL_TERRAIN_METHODS[int(index)].implemented
+}
+
+// level_apply_terrain_method_gate disables the heightmap Generate button for a
+// shelved method and keeps its tooltip in step. Mode gating calls this after it
+// enables the terrain controls, so the two gates compose.
+@(private)
+level_apply_terrain_method_gate :: proc() {
+	if LEVEL.terrain_heightmap == 0 do return
+	ok := level_terrain_method_ok()
+	mode_on := LEVEL_MODES.active == .Terrain
+	level_set_enabled(LEVEL.terrain_heightmap, ok && mode_on)
+	if ok {
+		level_tip(
+			LEVEL.terrain_heightmap,
+			"Generates from an 8- or 16-bit PNG, resampled to the chosen chunk resolution. Existing splat and deformation sidecars load automatically.",
+		)
+	} else {
+		level_tip(
+			LEVEL.terrain_heightmap,
+			"Not implemented: the selected mesh method has no builder. Pick Default (grid) to generate terrain.",
+		)
+	}
 }
 
 @(private)

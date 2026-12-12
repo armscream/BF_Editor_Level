@@ -96,12 +96,14 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		{LEVEL_PAD, LEVEL_HIER_TREE_TOP, -LEVEL_PAD, -LEVEL_PAD},
 		&LEVEL_TREE_STYLE,
 	)
+	level_tip(LEVEL.hierarchy_tree, "The loaded map's entities plus authored brushes. A press selects the object in the editor.")
 
 	// Created after the tree so they draw above it.
 	LEVEL.hierarchy_add = level_button(
 		parent, "level.hierarchy.add", "+ Add",
 		&LEVEL_HIER_BUTTON_STYLE, level_hierarchy_add_pressed,
 	)
+	level_tip(LEVEL.hierarchy_add, "Adds a new empty entity or places the model selected in the Asset Browser.")
 	level_set_offsets(LEVEL.hierarchy_add, {
 		LEVEL_PAD, LEVEL_PAD, LEVEL_PAD + LEVEL_HIER_ADD_W, LEVEL_PAD + LEVEL_HIER_ADD_H,
 	})
@@ -117,6 +119,8 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		LEVEL.hierarchy_add_menu, "level.hierarchy.add.mesh", "Mesh",
 		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_add_mesh_pressed,
 	)
+	level_tip(LEVEL.hierarchy_add_entity, "Adds an empty Node entity under the map root.")
+	level_tip(LEVEL.hierarchy_add_mesh, "Places the .bmodel selected in the Asset Browser.")
 	level_hierarchy_layout_menu(LEVEL.hierarchy_add_menu, LEVEL.hierarchy_add_entity, LEVEL.hierarchy_add_mesh)
 	level_set_visible(LEVEL.hierarchy_add_menu, false)
 
@@ -131,6 +135,8 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		LEVEL.hierarchy_context, "level.hierarchy.context.duplicate", "Duplicate",
 		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_context_duplicate_pressed,
 	)
+	level_tip(LEVEL.hierarchy_context_delete, "Deletes the right-clicked entity and its subtree.")
+	level_tip(LEVEL.hierarchy_context_duplicate, "Duplicates the right-clicked entity and its subtree.")
 	level_hierarchy_layout_menu(
 		LEVEL.hierarchy_context, LEVEL.hierarchy_context_delete, LEVEL.hierarchy_context_duplicate,
 	)

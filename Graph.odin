@@ -34,6 +34,8 @@ LEVEL_GRAPH_UI :: struct {
 	graph:     CGUI.Widget_ID,
 	inspector: CGUI.Widget_ID,
 	status:    CGUI.Widget_ID,
+	generate:  CGUI.Widget_ID,
+	generate_method: i32,
 	built:     bool,
 	fitted:    bool,
 	// path is the graph file the panel reads on open and writes on save, owned.
@@ -215,7 +217,10 @@ level_graph_build :: proc "c" (
 	level_graph_toolbar_button(gui, toolbar, "New", level_graph_new_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Open...", level_graph_open_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Save", level_graph_save_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Generate Terrain", level_graph_generate_pressed)
+	LEVEL_GRAPH.generate = level_graph_toolbar_button(
+		gui, toolbar, "Generate Terrain", level_graph_generate_pressed,
+	)
+	LEVEL_GRAPH.generate_method = -2
 	runtime_button := level_graph_toolbar_button(
 		gui, toolbar, "Generate at Runtime", level_graph_shelved_pressed,
 	)
@@ -1097,8 +1102,42 @@ level_graph_panel_step :: proc(
 }
 
 @(private)
+level_graph_tooltip :: proc(id: CGUI.Widget_ID, text: string) {
+	w := EXT.widgets
+	if w == nil || w.set_tooltip == nil || id.index == 0 do return
+	w.set_tooltip(
+		w.instance, EXT.ui_ctx, level_graph_pack(id), raw_data(text), u32(len(text)),
+	)
+}
+
+@(private)
+level_graph_sync_generate_gate :: proc() {
+	gui := LEVEL_GRAPH.gui
+	if gui == nil || LEVEL_GRAPH.generate.index == 0 do return
+	index := level_get_selected(LEVEL.terrain_method)
+	if index < 0 do return
+	if index == LEVEL_GRAPH.generate_method do return
+	LEVEL_GRAPH.generate_method = index
+
+	ok := int(index) < LEVEL_TERRAIN_METHOD_COUNT && LEVEL_TERRAIN_METHODS[int(index)].implemented
+	CGUI.Widget_Set_Enabled(gui, LEVEL_GRAPH.generate, ok)
+	if ok {
+		level_graph_tooltip(
+			LEVEL_GRAPH.generate,
+			"Generate the terrain from this graph using the selected mesh method.",
+		)
+	} else {
+		level_graph_tooltip(
+			LEVEL_GRAPH.generate,
+			"Not implemented: the selected mesh method has no builder. Pick Default (grid) in Level Tools > Terrain.",
+		)
+	}
+}
+
+@(private)
 level_graph_step :: proc() {
 	if !LEVEL_GRAPH.built do return
+	level_graph_sync_generate_gate()
 	_ = level_graph_panel_step(
 		LEVEL_GRAPH.gui, LEVEL_GRAPH.panel, LEVEL_GRAPH.inspector, LEVEL_GRAPH.graph,
 		&LEVEL_GRAPH.fitted,
