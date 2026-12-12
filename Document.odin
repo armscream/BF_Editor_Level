@@ -122,12 +122,13 @@ LEVEL_TERRAIN_PROTOTYPE_GRID_M :: f32(2.0)
 
 // LEVEL_TERRAIN_METHOD names how the mesh is built from the heightfield. A method
 // is offered in the panel only while `implemented` is true.
+//
+// Only the CDLOD grid builder lives here. Voxel and other meshing strategies are
+// the concern of separate terrain modules, not this authoring extension.
 LEVEL_TERRAIN_METHOD :: enum u8 {
 	Default,
-	RTIN,
-	Voxel,
 }
-LEVEL_TERRAIN_METHOD_COUNT :: 3
+LEVEL_TERRAIN_METHOD_COUNT :: 1
 
 LEVEL_TERRAIN_METHOD_DESC :: struct {
 	label:       string,
@@ -142,16 +143,6 @@ LEVEL_TERRAIN_METHODS := [LEVEL_TERRAIN_METHOD_COUNT]LEVEL_TERRAIN_METHOD_DESC {
 		method      = .Default,
 		implemented = true,
 		description = "Regular vertices from the heightfield, auto-LOD at distance.",
-	},
-	{
-		label       = "RTIN",
-		method      = .RTIN,
-		description = "Right-triangulated irregular network (planned).",
-	},
-	{
-		label       = "Voxel",
-		method      = .Voxel,
-		description = "Voxel terrain (planned).",
 	},
 }
 

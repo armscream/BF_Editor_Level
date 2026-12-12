@@ -23,8 +23,6 @@ test_terrain_methods_have_one_implemented :: proc(t: ^testing.T) {
 @(test)
 test_terrain_method_implemented_helper :: proc(t: ^testing.T) {
 	testing.expect(t, level_terrain_method_implemented(.Default))
-	testing.expect(t, !level_terrain_method_implemented(.RTIN))
-	testing.expect(t, !level_terrain_method_implemented(.Voxel))
 }
 
 @(test)
