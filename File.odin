@@ -21,6 +21,11 @@ LEVEL_FILE_SECTION_BRUSHES :: u32(4)
 // Additional terrain regions beyond the active one. The legacy TERRAIN/SPLAT
 // sections still describe the active region, so older readers keep working.
 LEVEL_FILE_SECTION_REGIONS :: u32(5)
+// Editor-only terrain state that must not change the legacy TERRAIN/REGIONS
+// layout: the stable region id, brush sequence, per-layer surface rules and the
+// undeformed base heightfield. `heights` still holds the rendered surface; the
+// base lets the deformation layer (`deltas = heights - base`) survive a load.
+LEVEL_FILE_SECTION_TERRAIN_EXTRA :: u32(6)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -111,6 +116,24 @@ level_writer_brush :: proc(w: ^LEVEL_WRITER, brush: ^LEVEL_BRUSH) {
 	for plane in brush.planes {
 		for v in plane.normal do level_writer_f32(w, v)
 		level_writer_f32(w, plane.distance)
+	}
+}
+
+@(private)
+level_file_write_terrain_extra :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN) {
+	level_writer_u64(w, terrain.region_id)
+	level_writer_u64(w, terrain.brush_sequence)
+	for rule in terrain.surface_rules {
+		level_writer_f32(w, rule.softness)
+		level_writer_f32(w, rule.max_depth)
+	}
+	count: u32 = 0
+	if terrain.base != nil && len(terrain.base) == len(terrain.heights) {
+		count = u32(len(terrain.base))
+	}
+	level_writer_u32(w, count)
+	if count > 0 {
+		for height in terrain.base do level_writer_f32(w, height)
 	}
 }
 
@@ -239,6 +262,8 @@ level_file_read_terrain :: proc(
 	}
 
 	heights := make([]f32, int(count), allocator)
+	base: []f32
+	deltas: []f32
 	source := ""
 	material := ""
 	material_graph := ""
@@ -246,6 +271,8 @@ level_file_read_terrain :: proc(
 	defer {
 		if !success {
 			delete(heights, allocator)
+			if base != nil do delete(base, allocator)
+			if deltas != nil do delete(deltas, allocator)
 			if len(source) > 0 do delete(source, allocator)
 			if len(material) > 0 do delete(material, allocator)
 			if len(material_graph) > 0 do delete(material_graph, allocator)
@@ -257,6 +284,14 @@ level_file_read_terrain :: proc(
 		if !height_ok do return {}, false
 		heights[i] = height
 	}
+
+	// A file without the extra section has no authored deformation layer. Fold
+	// its saved surface into the base and start with zero deltas, so sculpting
+	// and undo work on every loaded terrain instead of silently doing nothing.
+	base = make([]f32, int(count), allocator)
+	deltas = make([]f32, int(count), allocator)
+	copy(base, heights)
+	for &d in deltas do d = 0
 
 	source, ok = level_reader_string(r, allocator)
 	if !ok do return {}, false
@@ -271,6 +306,8 @@ level_file_read_terrain :: proc(
 		height_scale = height_scale,
 		origin       = origin,
 		heights      = heights,
+		base         = base,
+		deltas       = deltas,
 		source       = source,
 		material     = material,
 		material_graph = material_graph,
@@ -282,6 +319,7 @@ level_file_read_terrain :: proc(
 		revision     = 1,
 		entity       = entity,
 		has_entity   = has_entity != 0,
+		surface_rules = LEVEL_TERRAIN_SURFACE_RULES_DEFAULT,
 	}
 	if int(method) < LEVEL_TERRAIN_METHOD_COUNT do terrain.method = LEVEL_TERRAIN_METHOD(method)
 	if int(curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
@@ -289,6 +327,51 @@ level_file_read_terrain :: proc(
 	}
 	success = true
 	return terrain, true
+}
+
+@(private)
+level_file_read_terrain_extra :: proc(
+	r: ^LEVEL_READER,
+	terrain: ^LEVEL_TERRAIN,
+	allocator := context.allocator,
+) -> bool {
+	region_id, id_ok := level_reader_u64(r)
+	brush_sequence, sequence_ok := level_reader_u64(r)
+	if !id_ok || !sequence_ok do return false
+
+	rules: [LEVEL_SPLAT_CHANNELS]Terrain_Surface_Rule
+	for &rule in rules {
+		softness, softness_ok := level_reader_f32(r)
+		max_depth, depth_ok := level_reader_f32(r)
+		if !softness_ok || !depth_ok do return false
+		rule = {softness = softness, max_depth = max_depth}
+	}
+
+	count, count_ok := level_reader_u32(r)
+	if !count_ok do return false
+	if count > 0 {
+		expected := (u64(terrain.cells) + 1) * (u64(terrain.cells) + 1)
+		if u64(count) != expected || count > LEVEL_FILE_MAX_TERRAIN_SAMPLES do return false
+		base := make([]f32, int(count), allocator)
+		for i in 0 ..< int(count) {
+			height, height_ok := level_reader_f32(r)
+			if !height_ok {
+				delete(base, allocator)
+				return false
+			}
+			base[i] = height
+		}
+		if terrain.base != nil do delete(terrain.base, allocator)
+		terrain.base = base
+		for i in 0 ..< min(len(terrain.deltas), len(base)) {
+			terrain.deltas[i] = terrain.heights[i] - base[i]
+		}
+	}
+
+	terrain.region_id = region_id
+	terrain.brush_sequence = brush_sequence
+	terrain.surface_rules = rules
+	return true
 }
 
 @(private)
@@ -461,6 +544,14 @@ level_file_save :: proc(path: string) -> bool {
 	for &brush in LEVEL_DOC_VALUE.surface.brushes do level_writer_brush(&brushes_writer, &brush)
 	level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSHES, &brushes_writer)
 
+	extra_writer: LEVEL_WRITER
+	level_file_write_terrain_extra(&extra_writer, &LEVEL_DOC_VALUE.terrain)
+	level_writer_u32(&extra_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		level_file_write_terrain_extra(&extra_writer, &region)
+	}
+	level_file_push_section(&sections, LEVEL_FILE_SECTION_TERRAIN_EXTRA, &extra_writer)
+
 	container_sections := make([]formats.Container_Section_Data, len(sections), EXT.allocator)
 	defer delete(container_sections, EXT.allocator)
 	for section, index in sections {
@@ -540,12 +631,25 @@ level_file_load :: proc(path: string) -> bool {
 			append(&regions, region)
 		}
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_TERRAIN_EXTRA); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_terrain_extra(&reader, &terrain, EXT.allocator) do return false
+		count, count_ok := level_reader_u32(&reader)
+		if !count_ok || int(count) != len(regions) do return false
+		for &region in regions {
+			if !level_file_read_terrain_extra(&reader, &region, EXT.allocator) do return false
+		}
+	}
 
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_NEXT_OBJECT_ID = next_id
+	// A sidecar load replaces the authored layers. Bump the document version so
+	// the render mesh republishes and the material graph restore runs even when
+	// the same map is reopened without an identity change.
+	LEVEL_DOC_VALUE.version += 1
 	for &region in LEVEL_DOC_VALUE.other_terrains {
 		if region.region_id == 0 do region.region_id = u64(level_id_next())
 	}

@@ -49,6 +49,16 @@ level_io_save :: proc "c" (
 	path, ok := level_blevel_path(bmap, EXT.allocator)
 	if !ok do return false
 	defer delete(path, EXT.allocator)
+
+	// The level owns the binding, but the graph body lives in its .bgraph asset.
+	// Flush a bound, applied graph first so the path restored on load points at
+	// the edits the user is looking at.
+	if LEVEL_MATERIAL.built && LEVEL_MATERIAL.applied && level_material_graph_is_active() {
+		if !level_material_graph_save() {
+			level_log("authoring: could not save the terrain material graph\n")
+		}
+	}
+
 	if !level_file_save(path) {
 		level_log(fmt.tprintf("authoring: could not save %s\n", path))
 		return false

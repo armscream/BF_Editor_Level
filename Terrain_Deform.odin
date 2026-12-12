@@ -38,6 +38,15 @@ Terrain_Surface_Rule :: struct {
 
 TERRAIN_SURFACE_RULE_DEFAULT :: Terrain_Surface_Rule{softness = 1, max_depth = 0}
 
+// LEVEL_TERRAIN_SURFACE_RULES_DEFAULT is the per-channel default used by a fresh
+// terrain and by a sidecar with no authored rules.
+LEVEL_TERRAIN_SURFACE_RULES_DEFAULT := [LEVEL_SPLAT_CHANNELS]Terrain_Surface_Rule {
+	{softness = 1, max_depth = 0},
+	{softness = 1, max_depth = 0},
+	{softness = 1, max_depth = 0},
+	{softness = 1, max_depth = 0},
+}
+
 // Terrain_Brush_Command is the single deterministic dab description. `center_x` /
 // `center_z` are world XZ scaled by TERRAIN_BRUSH_POSITION_SCALE. `strength` is
 // metres for displacement tools and a 0..1 blend for Smooth/Flatten. `sequence`

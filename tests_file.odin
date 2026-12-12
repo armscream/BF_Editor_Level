@@ -46,6 +46,18 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect(t, level_terrain_set(terrain, 0, 0, 9))
 	testing.expect(t, level_splat_fill(&terrain.splat, 2))
 
+	// Authored look, region identity and the deformation layer are separate from
+	// the rendered heights and must survive the round trip.
+	level_terrain_set_material(terrain, "assets/materials/terrain.bmat", {0.2, 0.4, 0.6, 1}, context.allocator)
+	level_terrain_set_material_graph(
+		terrain, "assets/graphs/terrain/terrain.bgraph", context.allocator,
+	)
+	terrain.region_id = 42
+	terrain.brush_sequence = 7
+	terrain.surface_rules[1] = {softness = 0.25, max_depth = 3}
+	terrain.heights[1] += 2
+	terrain.deltas[1] = 2
+
 	brush_index := level_brush_add_primitive(
 		&LEVEL_DOC_VALUE.surface, .Box, {1, 2, 3},
 		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 4, 6}, 7, context.allocator,
@@ -72,6 +84,21 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect_value(t, LEVEL_DOC_VALUE.terrain.cells, u32(4))
 	testing.expect(t, abs(LEVEL_DOC_VALUE.terrain.cell_size - 2) < 1e-4)
 	testing.expect(t, abs(LEVEL_DOC_VALUE.terrain.origin.y - 3) < 1e-4)
+	loaded := &LEVEL_DOC_VALUE.terrain
+	testing.expect_value(t, loaded.region_id, u64(42))
+	testing.expect_value(t, loaded.brush_sequence, u64(7))
+	testing.expect(t, abs(loaded.surface_rules[1].softness - 0.25) < 1e-4)
+	testing.expect(t, abs(loaded.surface_rules[1].max_depth - 3) < 1e-4)
+	testing.expect_value(t, loaded.material, "assets/materials/terrain.bmat")
+	testing.expect_value(t, loaded.material_graph, "assets/graphs/terrain/terrain.bgraph")
+	testing.expect(t, abs(loaded.base_color[1] - 0.4) < 1e-4)
+	if loaded.base != nil && loaded.deltas != nil {
+		testing.expect(t, abs(loaded.base[1] - 3) < 1e-4, "the undeformed base round-trips")
+		testing.expect(t, abs(loaded.deltas[1] - 2) < 1e-4, "the delta layer round-trips")
+		testing.expect(t, abs(loaded.heights[1] - 5) < 1e-4, "heights stay base plus delta")
+	} else {
+		testing.fail_now(t, "base and delta layers should be restored")
+	}
 	if height, ok := level_terrain_height_at(&LEVEL_DOC_VALUE.terrain, 10, 20); ok {
 		testing.expect(t, abs(height - 9) < 1e-4, "the raised corner round-trips")
 	} else {

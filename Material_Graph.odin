@@ -107,6 +107,11 @@ LEVEL_MATERIAL_UI :: struct {
 	// prototype restore in level_sync_terrain_mesh from undoing an apply of a
 	// graph that has no saved asset path yet (terrain.material_graph stays empty).
 	applied:            bool,
+	// restore_version records the document identity the last restore ran for;
+	// restore_attempted stops a missing or rejected graph from retrying every
+	// frame. Both reset when the active region's binding changes.
+	restore_version:   u64,
+	restore_attempted: bool,
 }
 
 @(private)
@@ -850,6 +855,10 @@ level_material_type_compatible :: proc(user_data: rawptr, from_type, to_type: st
 
 @(private)
 level_material_graph_resolve_path :: proc() {
+	if active := LEVEL_DOC_VALUE.terrain.material_graph; len(active) > 0 {
+		level_string_own(&LEVEL_MATERIAL.path, active, EXT.allocator)
+		return
+	}
 	LEVEL_MATERIAL.path = level_graph_asset_path(LEVEL_MATERIAL_GRAPH_FILE)
 }
 
@@ -1304,6 +1313,7 @@ level_material_retry_pending :: proc() {
 @(private)
 level_material_graph_step :: proc() {
 	if !LEVEL_MATERIAL.built do return
+	level_material_restore()
 	level_material_retry_pending()
 	gui := LEVEL_MATERIAL.gui
 	if !level_graph_panel_step(
@@ -1313,4 +1323,74 @@ level_material_graph_step :: proc() {
 		return
 	}
 	level_material_graph_step_settings(gui)
+}
+
+// level_material_restore re-binds the terrain's saved material graph after a
+// document load or an active-region swap. The graph asset itself lives in a
+// .bgraph file; only its path travels in the .blevel. Loading the file and
+// applying it is what makes the surface survive a restart.
+@(private)
+level_material_restore :: proc() {
+	version := level_doc_version()
+	doc_changed := LEVEL_MATERIAL.restore_version != version
+	if doc_changed {
+		LEVEL_MATERIAL.restore_version = version
+		LEVEL_MATERIAL.restore_attempted = false
+	}
+
+	active := LEVEL_DOC_VALUE.terrain.material_graph
+	if len(active) == 0 {
+		if LEVEL_MATERIAL.applied do level_material_fallback_prototype()
+		return
+	}
+
+	same := level_material_same_path(LEVEL_MATERIAL.path, active)
+	if !same do LEVEL_MATERIAL.restore_attempted = false
+	if !doc_changed && same &&
+	   (LEVEL_MATERIAL.applied || LEVEL_MATERIAL.apply_pending || LEVEL_MATERIAL.restore_attempted) {
+		return
+	}
+	LEVEL_MATERIAL.restore_attempted = true
+
+	if !same || !LEVEL_MATERIAL.applied {
+		if !os.exists(active) {
+			level_log(fmt.tprintf("terrain material: %s is missing\n", active), reveal = true)
+			level_material_fallback_prototype()
+			return
+		}
+		if loaded, _ := level_graph_load_path(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, active);
+		   loaded {
+			if model := NG.node_graph_model(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph); model != nil {
+				level_material_migrate_config(model)
+			}
+			level_string_own(&LEVEL_MATERIAL.path, active, EXT.allocator)
+			LEVEL_MATERIAL.fitted = false
+			level_material_graph_load_settings(LEVEL_MATERIAL.gui)
+		} else {
+			level_log(
+				fmt.tprintf("terrain material: could not load %s\n", active), reveal = true,
+			)
+			level_material_fallback_prototype()
+			return
+		}
+	}
+
+	switch level_material_apply_to_terrain(true) {
+	case .Ok:
+		LEVEL_MATERIAL.apply_pending = false
+	case .Retry:
+		LEVEL_MATERIAL.apply_pending = true
+		LEVEL_MATERIAL.apply_retry_frames = 0
+	case .Failed:
+		LEVEL_MATERIAL.apply_pending = false
+		level_material_fallback_prototype()
+	}
+}
+
+@(private)
+level_material_fallback_prototype :: proc() {
+	LEVEL_MATERIAL.applied = false
+	if EXT.renderer != nil && EXT.renderer.terrain_use_prototype != nil {
+		EXT.renderer.terrain_use_prototype()
+	}
 }
