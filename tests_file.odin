@@ -5,6 +5,7 @@ package BF_Editor_Level
 
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import Core "../../Core"
@@ -91,4 +92,95 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	// The persisted counter must not hand out an id that was already used.
 	next := level_id_next()
 	testing.expect(t, next > brush_id, "the next id follows the loaded counter")
+}
+
+@(test)
+test_blevel_load_for_bmap_restores_sidecar :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	old_settings := EXT.settings
+	EXT.allocator = context.allocator
+	EXT.settings = nil
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_doc_free_path()
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		EXT.settings = old_settings
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	terrain := &LEVEL_DOC_VALUE.terrain
+	testing.expect(t, level_terrain_reserve(terrain, 4, 2.0, 8.0, {10, 3, 20}))
+	testing.expect(t, level_terrain_set(terrain, 0, 0, 9))
+
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	bmap_path, join_err := filepath.join(
+		{dir, "bf_editor_level_bmap_test.bmap"}, context.allocator,
+	)
+	if join_err != nil do testing.fail_now(t, "could not build a temp path")
+	defer delete(bmap_path, context.allocator)
+	sidecar, sidecar_ok := level_blevel_path(bmap_path, context.allocator)
+	if !sidecar_ok do testing.fail_now(t, "could not derive the sidecar path")
+	defer {
+		delete(sidecar, context.allocator)
+		_ = os.remove(sidecar)
+	}
+
+	testing.expect(t, level_file_save(sidecar), "save")
+	level_doc_reset_layers()
+	LEVEL_DOC_VALUE.open = true
+	testing.expect(t, level_file_load_for_bmap(bmap_path, context.allocator), "load")
+	testing.expect_value(t, LEVEL_DOC_VALUE.terrain.cells, u32(4))
+	testing.expect_value(t, LEVEL_DOC_VALUE.terrain.origin.y, f32(3))
+}
+
+@(test)
+test_blevel_save_tracks_document_path :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	old_settings := EXT.settings
+	EXT.allocator = context.allocator
+	EXT.settings = nil
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_doc_free_path()
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		EXT.settings = old_settings
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	testing.expect(t, level_terrain_reserve(&LEVEL_DOC_VALUE.terrain, 4, 2.0, 8.0, {0, 0, 0}))
+
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	bmap_path, join_err := filepath.join(
+		{dir, "bf_editor_level_path_test.bmap"}, context.allocator,
+	)
+	if join_err != nil do testing.fail_now(t, "could not build a temp path")
+	defer delete(bmap_path, context.allocator)
+	sidecar, sidecar_ok := level_blevel_path(bmap_path, context.allocator)
+	if !sidecar_ok do testing.fail_now(t, "could not derive the sidecar path")
+	defer {
+		delete(sidecar, context.allocator)
+		_ = os.remove(sidecar)
+	}
+
+	testing.expect(t, level_io_save(nil, raw_data(bmap_path), u32(len(bmap_path))))
+	testing.expect(t, strings.equal_fold(LEVEL_DOC_VALUE.path, bmap_path), "save follows the map path")
+	testing.expect(t, os.exists(sidecar), "save wrote the sidecar")
 }

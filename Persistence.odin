@@ -5,7 +5,10 @@ package BF_Editor_Level
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:os"
+import "core:path/filepath"
+import "core:strings"
 import Core "../../Core"
 
 @(private)
@@ -42,13 +45,33 @@ level_io_save :: proc "c" (
 	_ = user
 	if bmap_path == nil || path_len == 0 || !level_doc_open() do return true
 
-	path, ok := level_blevel_path(string(bmap_path[:path_len]), EXT.allocator)
+	bmap := string(bmap_path[:path_len])
+	path, ok := level_blevel_path(bmap, EXT.allocator)
 	if !ok do return false
 	defer delete(path, EXT.allocator)
 	if !level_file_save(path) {
 		level_log(fmt.tprintf("authoring: could not save %s\n", path))
 		return false
 	}
+
+	// The editor saves into the canonical asset tree while the running document
+	// may have been opened from the live bin copy. Mirror the sidecar next to the
+	// live map too, so a restart's boot map finds its terrain without waiting for
+	// the build watcher.
+	if live := LEVEL_DOC_VALUE.path; len(live) > 0 && live != bmap {
+		if live_path, live_ok := level_blevel_path(live, EXT.allocator); live_ok {
+			defer delete(live_path, EXT.allocator)
+			if live_path != path {
+				if err := os.copy_file(live_path, path); err != nil {
+					level_log(fmt.tprintf("authoring: could not mirror %s\n", live_path))
+				}
+			}
+		}
+	}
+
+	// A Save As moves the MapDB path. Follow it here so the next document refresh
+	// sees the same identity and does not drop the layers that were just saved.
+	level_string_own(&LEVEL_DOC_VALUE.path, bmap, EXT.allocator)
 	return true
 }
 
@@ -62,18 +85,96 @@ level_io_load :: proc "c" (
 	_ = user
 	if bmap_path == nil || path_len == 0 do return true
 
-	// The .bmap load changed the document identity; drop the previous layers
-	// before the sidecar decides what to restore.
-	_ = level_doc_refresh()
+	// The .bmap load changed the document identity; level_doc_refresh drops the
+	// previous layers and restores the sidecar for the new document. Reopening the
+	// same map does not change the identity, so reload explicitly in that case.
+	changed := level_doc_refresh()
 	if !level_doc_open() do return true
+	if changed do return true
 
-	path, ok := level_blevel_path(string(bmap_path[:path_len]), EXT.allocator)
-	if !ok do return false
-	defer delete(path, EXT.allocator)
-	if !os.exists(path) do return true
-	if !level_file_load(path) {
-		level_log(fmt.tprintf("authoring: could not load %s\n", path))
+	if !level_file_load_for_bmap(LEVEL_DOC_VALUE.path, EXT.allocator) {
+		level_log(fmt.tprintf("authoring: could not load %s\n", LEVEL_DOC_VALUE.path))
 		return false
 	}
 	return true
+}
+
+// level_file_load_for_bmap restores the sidecar that belongs to `bmap_path`.
+// A missing sidecar is not an error: a map may have no authored terrain.
+@(private)
+level_file_load_for_bmap :: proc(bmap_path: string, allocator: mem.Allocator) -> bool {
+	if len(bmap_path) == 0 do return true
+	path, ok := level_blevel_path_for_load(bmap_path, allocator)
+	if !ok do return true
+	defer delete(path, allocator)
+	if !os.exists(path) do return true
+	return level_file_load(path)
+}
+
+// level_blevel_path_for_load picks the sidecar to read. Saves land in the
+// canonical project tree, so when the document was opened from the live bin copy
+// the canonical sidecar is the newer source of truth. It falls back to the copy
+// next to the map when no canonical counterpart exists.
+@(private)
+level_blevel_path_for_load :: proc(
+	bmap_path: string,
+	allocator: mem.Allocator,
+) -> (path: string, ok: bool) {
+	direct, direct_ok := level_blevel_path(bmap_path, allocator)
+	if !direct_ok do return "", false
+
+	if canonical, canonical_ok := level_canonical_bmap_path(bmap_path, allocator); canonical_ok {
+		defer delete(canonical, allocator)
+		if canonical_path, path_ok := level_blevel_path(canonical, allocator); path_ok {
+			if canonical_path != direct && os.exists(canonical_path) {
+				delete(direct, allocator)
+				return canonical_path, true
+			}
+			delete(canonical_path, allocator)
+		}
+	}
+	return direct, true
+}
+
+// level_canonical_bmap_path maps a path under the live asset root back into the
+// canonical <project>/<asset_root> tree. The editor's Save does the same remap.
+@(private)
+level_canonical_bmap_path :: proc(
+	bmap_path: string,
+	allocator: mem.Allocator,
+) -> (path: string, ok: bool) {
+	ps := EXT.settings
+	if ps == nil || len(ps.asset_root) == 0 || len(ps.asset_root_absolute) == 0 do return "", false
+	if filepath.is_abs(ps.asset_root) do return "", false
+
+	live, live_err := filepath.clean(ps.asset_root_absolute, allocator)
+	if live_err != nil {
+		if len(live) > 0 do delete(live, allocator)
+		return "", false
+	}
+	defer delete(live, allocator)
+	src, src_err := filepath.clean(bmap_path, context.temp_allocator)
+	if src_err != nil do src = bmap_path
+	if live == src || !strings.has_prefix(src, live) do return "", false
+	if len(src) > len(live) {
+		sep := src[len(live)]
+		if sep != '/' && sep != '\\' do return "", false
+	}
+
+	exe_dir, exe_err := os.get_executable_directory(context.temp_allocator)
+	if exe_err != nil do return "", false
+	project_root, root_err := filepath.join({exe_dir, "..", ".."}, context.temp_allocator)
+	if root_err != nil do return "", false
+	canonical_root, canonical_err := filepath.join({project_root, ps.asset_root}, allocator)
+	if canonical_err != nil do return "", false
+
+	rel := strings.trim_left(src[len(live):], "\\/")
+	if len(rel) == 0 {
+		delete(canonical_root, allocator)
+		return "", false
+	}
+	joined, join_err := filepath.join({canonical_root, rel}, allocator)
+	delete(canonical_root, allocator)
+	if join_err != nil do return "", false
+	return joined, true
 }

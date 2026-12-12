@@ -453,16 +453,36 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 @(private)
 level_hierarchy_label :: proc(entity_index: u32) -> string {
 	info: Core.Map_DB_Entity_Info
-	if Core.engine_mapdb_get_entity(entity_index, &info).error == .None {
-		if info.name_length > 0 {
-			return strings.clone(string(info.name[:info.name_length]), EXT.allocator)
-		}
-		return fmt.aprintf(
-			"%s #%d", level_hierarchy_kind_name(info.kind), entity_index,
-			allocator = EXT.allocator,
-		)
+	if Core.engine_mapdb_get_entity(entity_index, &info).error != .None {
+		return fmt.aprintf("Entity #%d", entity_index, allocator = EXT.allocator)
 	}
-	return fmt.aprintf("Entity #%d", entity_index, allocator = EXT.allocator)
+
+	marker := level_hierarchy_marker(&info, entity_index)
+	if info.name_length > 0 {
+		name := string(info.name[:info.name_length])
+		if len(marker) > 0 do return fmt.aprintf("%s%s", marker, name, allocator = EXT.allocator)
+		return strings.clone(name, EXT.allocator)
+	}
+	return fmt.aprintf(
+		"%s%s #%d", marker, level_hierarchy_kind_name(info.kind), entity_index,
+		allocator = EXT.allocator,
+	)
+}
+
+// level_hierarchy_marker tags rows that have a viewport billboard, so the two
+// surfaces use the same vocabulary. A root node with no render model and no
+// children is an authoring object (terrain, spline, generator).
+@(private)
+level_hierarchy_marker :: proc(info: ^Core.Map_DB_Entity_Info, entity_index: u32) -> string {
+	if info.has_light || info.kind == .Light do return "[L] "
+	if info.kind == .Prefab do return "[P] "
+	if info.has_render_model || info.has_parent do return ""
+	if Core.engine_mapdb_children(entity_index, nil, 0) != 0 do return ""
+	#partial switch info.kind {
+	case .Node, .Custom, .Audio_Source, .Particle:
+		return "[A] "
+	}
+	return ""
 }
 
 @(private)

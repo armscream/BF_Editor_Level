@@ -72,6 +72,15 @@ level_doc_refresh :: proc() -> bool {
 	level_string_own(&LEVEL_DOC_VALUE.path, path, EXT.allocator)
 	LEVEL_DOC_VALUE.version += 1
 	level_touch_authoring()
+
+	// Any document can arrive without an explicit Open (the boot map, a play
+	// child, an API load). Restore the sidecar here so terrain is never a
+	// side-effect of one specific menu action.
+	if open && len(path) > 0 {
+		if !level_file_load_for_bmap(path, EXT.allocator) {
+			level_log("authoring: could not load the terrain sidecar\n")
+		}
+	}
 	return true
 }
 
