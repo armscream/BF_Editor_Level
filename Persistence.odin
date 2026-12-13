@@ -109,16 +109,43 @@ level_io_load :: proc "c" (
 	return true
 }
 
+// level_terrain_pull_from_bmap fills the active region from the .bmap TERRAIN
+// section, but only when the sidecar did not already provide terrain, so the
+// .blevel authoring layers (splat, material, sculpt history) keep precedence when
+// present.
+@(private)
+level_terrain_pull_from_bmap :: proc() {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells != 0 && terrain.heights != nil do return
+	info: Core.Map_DB_Terrain_Info
+	if !Core.engine_mapdb_terrain_info(&info) do return
+	if info.cells == 0 || info.samples == 0 do return
+	if !level_terrain_reserve(terrain, info.cells, info.cell_size, info.height_scale, info.origin, EXT.allocator) {
+		return
+	}
+	if !Core.engine_mapdb_terrain_copy(&terrain.heights[0], u32(len(terrain.heights))) do return
+	if terrain.base != nil && len(terrain.base) == len(terrain.heights) {
+		copy(terrain.base, terrain.heights)
+	}
+	terrain.revision += 1
+	level_touch_authoring()
+}
+
 // level_file_load_for_bmap restores the sidecar that belongs to `bmap_path`.
-// A missing sidecar is not an error: a map may have no authored terrain.
+// A missing sidecar is not an error: a map may have no authored terrain. When the
+// sidecar supplied no terrain (or is absent) the active region is filled from the
+// .bmap TERRAIN section, so a map shipped without its editor sidecar still renders.
+// This is the single hook both the boot-map (level_doc_refresh) and an explicit
+// reopen (level_io_load) go through.
 @(private)
 level_file_load_for_bmap :: proc(bmap_path: string, allocator: mem.Allocator) -> bool {
 	if len(bmap_path) == 0 do return true
-	path, ok := level_blevel_path_for_load(bmap_path, allocator)
-	if !ok do return true
-	defer delete(path, allocator)
-	if !os.exists(path) do return true
-	return level_file_load(path)
+	if path, ok := level_blevel_path_for_load(bmap_path, allocator); ok {
+		defer delete(path, allocator)
+		if os.exists(path) && !level_file_load(path) do return false
+	}
+	level_terrain_pull_from_bmap()
+	return true
 }
 
 // level_blevel_path_for_load picks the sidecar to read. Saves land in the

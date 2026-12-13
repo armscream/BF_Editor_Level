@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:image"
 import "core:image/png"
+import "core:log"
 import "core:math"
 import "core:mem"
 import "core:os"
@@ -928,6 +929,7 @@ level_build_panel :: proc "c" (
 	EXT.widgets = widgets
 	EXT.panel = panel
 	EXT.built = true
+	log.info("[BF_Editor_Level] build panel: presets")
 	level_free_presets()
 	level_hierarchy_free()
 	level_free_brush_wire()
@@ -936,6 +938,7 @@ level_build_panel :: proc "c" (
 	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	level_discover_hdr_presets()
+	log.info("[BF_Editor_Level] build panel: widgets")
 
 	// Level Tools and Scene Hierarchy are tabs of one host. The tab container
 	// always fills its parent, so a wrapper panel carries the header inset the
@@ -950,6 +953,7 @@ level_build_panel :: proc "c" (
 	hierarchy_page := level_panel(tabs, "Scene Hierarchy", {0, 0, 0, 0}, &LEVEL_TAB_PAGE_STYLE)
 	if level_page == 0 || hierarchy_page == 0 do return
 	level_build_hierarchy(hierarchy_page)
+	log.info("[BF_Editor_Level] build panel: hierarchy done")
 
 	LEVEL.scroll = level_scroll(
 		level_page, "level.scroll",
@@ -962,6 +966,7 @@ level_build_panel :: proc "c" (
 
 	level_modes_init()
 	level_modes_build(LEVEL.column)
+	log.info("[BF_Editor_Level] build panel: sections")
 	LEVEL.chunk_wires = level_check(
 		LEVEL.column, "level.chunk_wires", "Show chunk grid", &LEVEL_CHECK_STYLE, false,
 	)
@@ -980,6 +985,7 @@ level_build_panel :: proc "c" (
 
 	level_load_project_fields()
 	level_load_post()
+	log.info("[BF_Editor_Level] build panel: done")
 }
 
 // level_add_light_pressed authors a light entity at the selected object (or the
@@ -1227,7 +1233,7 @@ level_build_post :: proc(parent: u64) {
 	)
 	LEVEL.terrain_view = level_slider_row(
 		body, "post.terrain_view", "Terrain view distance (m)",
-		Core.UI_Slider_Opts{min = 0, max = 8192, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 8192), step = 16},
+		Core.UI_Slider_Opts{min = 0, max = 40960, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 40960), step = 16},
 	)
 
 	LEVEL.post_save = level_button_tip(
@@ -2111,6 +2117,15 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 			origin       = region.origin,
 			lod_distance = region.lod_distance,
 			auto_lod     = region.auto_lod,
+		}
+		// Mirror the active region into the .bmap document so the runtime map owns
+		// the height source (the TERRAIN section). Runs only on a terrain change
+		// because this function is signature-gated above.
+		if i == 0 && Core.engine_mapdb_has_map() {
+			_ = Core.engine_mapdb_set_terrain(
+				region.cells, region.cell_size, region.height_scale, region.origin,
+				&region.heights[0],
+			)
 		}
 		if renderer.terrain_mesh_set_at(u32(i), &desc) {
 			published += 1
