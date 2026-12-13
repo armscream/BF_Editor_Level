@@ -10,11 +10,14 @@ import Core "../../Core"
 
 @(private)
 TEST_TERRAIN_INSTANCE_ACTIVE: [Core.TERRAIN_MAX_INSTANCES]bool
+@(private)
+TEST_TERRAIN_INSTANCE_DESC: [Core.TERRAIN_MAX_INSTANCES]Core.Terrain_Mesh_Desc
 
 @(private)
 test_terrain_instance_set_at :: proc(index: u32, desc: ^Core.Terrain_Mesh_Desc) -> bool {
 	if index >= u32(Core.TERRAIN_MAX_INSTANCES) do return false
 	TEST_TERRAIN_INSTANCE_ACTIVE[index] = true
+	if desc != nil do TEST_TERRAIN_INSTANCE_DESC[index] = desc^
 	return true
 }
 
@@ -74,4 +77,53 @@ level_sync_publishes_one_instance_per_region :: proc(t: ^testing.T) {
 	level_sync_terrain_mesh(&renderer, false)
 	testing.expect(t, !TEST_TERRAIN_INSTANCE_ACTIVE[0], "all instances cleared")
 	testing.expect(t, !LEVEL.mesh_active, "document marked inactive")
+}
+
+// A generated terrain (reserved + filled) must reach the renderer as a complete
+// full-field descriptor: heights, a (cells+1) width, cell size and origin. This
+// pins the editor's generate -> visible-surface contract at the max authoring
+// size (64 chunks of 16 cells).
+@(test)
+level_sync_publishes_generated_terrain_desc :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	LEVEL_DOC_VALUE = {}
+	defer test_regions_cleanup()
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	defer EXT.allocator = old_allocator
+	defer {
+		LEVEL.mesh_active = false
+		LEVEL.mesh_signature = 0
+		LEVEL.mesh_version = 0
+	}
+
+	LEVEL_DOC_VALUE.open = true
+	cells := u32(LEVEL_TERRAIN_CHUNKS_MAX * LEVEL_TERRAIN_CHUNK_CELLS)
+	origin := [3]f32{-100.0, 0, -100.0}
+	testing.expect(
+		t, level_terrain_reserve(&LEVEL_DOC_VALUE.terrain, cells, 2.0, 16.0, origin),
+		"reserve max terrain",
+	)
+	testing.expect(t, LEVEL_DOC_VALUE.terrain.heights != nil, "heightfield allocated")
+
+	renderer: Core.Renderer_Service_ABI
+	renderer.terrain_mesh_set_at = test_terrain_instance_set_at
+	renderer.terrain_mesh_clear_at = test_terrain_instance_clear_at
+	renderer.terrain_mesh_clear = test_terrain_instance_clear_all
+	TEST_TERRAIN_INSTANCE_ACTIVE = {}
+	TEST_TERRAIN_INSTANCE_DESC = {}
+
+	LEVEL.mesh_active = false
+	LEVEL.mesh_signature = 0
+	LEVEL.mesh_version = 0
+	level_sync_terrain_mesh(&renderer, true)
+
+	testing.expect(t, TEST_TERRAIN_INSTANCE_ACTIVE[0], "generated terrain published")
+	desc := TEST_TERRAIN_INSTANCE_DESC[0]
+	testing.expect(t, desc.heights != nil, "descriptor carries the heightfield")
+	testing.expect_value(t, desc.height_width, cells + 1)
+	testing.expect_value(t, desc.cell_size, f32(2.0))
+	testing.expect_value(t, desc.origin, origin)
+	testing.expect(t, desc.source == nil, "generated terrain uses the full field")
 }

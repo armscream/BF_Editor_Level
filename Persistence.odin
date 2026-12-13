@@ -109,6 +109,11 @@ level_io_load :: proc "c" (
 	return true
 }
 
+// Editor authoring still needs a full field for sculpt/raycast/collider, so a
+// tiled .bmap is expanded up to this cell count. Larger worlds load only in the
+// runtime (which pages the tiled source instead of materializing it).
+TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS :: u32(4096)
+
 // level_terrain_pull_from_bmap fills the active region from the .bmap TERRAIN
 // section, but only when the sidecar did not already provide terrain, so the
 // .blevel authoring layers (splat, material, sculpt history) keep precedence when
@@ -119,11 +124,32 @@ level_terrain_pull_from_bmap :: proc() {
 	if terrain.cells != 0 && terrain.heights != nil do return
 	info: Core.Map_DB_Terrain_Info
 	if !Core.engine_mapdb_terrain_info(&info) do return
-	if info.cells == 0 || info.samples == 0 do return
+	if info.cells == 0 do return
+	if info.tiled && info.cells > TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS {
+		// Page it instead of materializing: the editor renders the source and
+		// disables the tools that need a full field.
+		terrain.cells = info.cells
+		terrain.cell_size = info.cell_size
+		terrain.height_scale = info.height_scale
+		terrain.origin = info.origin
+		terrain.source_tiled = true
+		terrain.revision += 1
+		level_touch_authoring()
+		level_log(fmt.tprintf(
+			"authoring: tiled terrain %d cells loaded as a paged source (materialize cap %d)\n",
+			info.cells, TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS,
+		))
+		return
+	}
+	if !info.tiled && info.samples == 0 do return
 	if !level_terrain_reserve(terrain, info.cells, info.cell_size, info.height_scale, info.origin, EXT.allocator) {
 		return
 	}
-	if !Core.engine_mapdb_terrain_copy(&terrain.heights[0], u32(len(terrain.heights))) do return
+	if info.tiled {
+		if !Core.engine_mapdb_terrain_materialize(&terrain.heights[0], u32(len(terrain.heights))) do return
+	} else {
+		if !Core.engine_mapdb_terrain_copy(&terrain.heights[0], u32(len(terrain.heights))) do return
+	}
 	if terrain.base != nil && len(terrain.base) == len(terrain.heights) {
 		copy(terrain.base, terrain.heights)
 	}

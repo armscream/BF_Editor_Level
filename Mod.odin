@@ -173,7 +173,9 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if EXT.ep == nil do return true
+	log.info("[BF_Editor_Level] activate: hotkeys")
 	level_register_hotkeys()
+	log.info("[BF_Editor_Level] activate: Level Tools")
 
 	EXT.handle = level_add_tool(
 		"level_editor", "Level Tools", "Level Editor", .Top, true,
@@ -182,6 +184,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if EXT.handle == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Level Tools panel")
 	}
+	log.info("[BF_Editor_Level] activate: Terrain Graph")
 
 	// The graphs dock as tabs of the viewport host: whole-cell, minimised by
 	// selecting the Viewport tab, restored from the Tools menu. The terrain graph
@@ -191,12 +194,14 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: Terrain Material Graph")
 	if level_add_tool(
 		LEVEL_MATERIAL_GRAPH_TOOL_KEY, "Terrain Material Graph", "Terrain Material Graph",
 		.Center, false, 0, level_material_graph_build,
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Material Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: dialogs")
 
 	EXT.dialog_registered = level_add_dialog(LEVEL_DIALOG_HDR, level_dialog_result)
 	EXT.heightmap_dialog_registered = level_add_dialog(LEVEL_DIALOG_HEIGHTMAP, level_heightmap_dialog)
@@ -211,6 +216,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if !level_io_register() {
 		log.warn("[BF_Editor_Level] .blevel sidecar hook unavailable")
 	}
+	log.info("[BF_Editor_Level] activate: pick provider")
 
 	// The terrain has no render mesh, so it supplies the viewport pick. A hit
 	// selects its backing MapDB node, which gives it the standard Inspector,
@@ -218,6 +224,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if EXT.ep.set_pick_provider != nil {
 		_ = EXT.ep.set_pick_provider(EXT.ep, nil, level_terrain_pick_entity)
 	}
+	log.info("[BF_Editor_Level] activate: done")
 	return true
 }
 

@@ -201,6 +201,11 @@ LEVEL_TERRAIN :: struct {
 	// readers (mesh build, raycast, camera) index it directly, so it is kept in
 	// sync by every write to `base` or `deltas`.
 	heights:      []f32,
+	// source_tiled marks a region whose height source is the .bmap's paged
+	// TERRAIN_TILES section: cells/cell_size/origin describe the world but
+	// `heights` is nil. The renderer pages the source; authoring tools that need
+	// a full field (sculpt/raycast/collider) are disabled for this region.
+	source_tiled: bool,
 	// base is the undeformed height baked from the source heightmap/graph.
 	// deltas is the deterministic brush deformation layer. Deformation never
 	// rewrites topology, only these samples, so `heights = base + deltas`.

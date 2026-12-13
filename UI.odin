@@ -409,7 +409,11 @@ LEVEL_CELL_SIZE_MIN  :: f32(0.01)
 LEVEL_CELL_SIZE_MAX  :: f32(1024)
 
 LEVEL_TERRAIN_CELLS_MIN  :: 2
-LEVEL_TERRAIN_CELLS_MAX  :: 1024
+// The editor can author up to the same limit it can materialize from a tiled
+// .bmap (TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS): 4096 cells = 256 chunks. Larger
+// worlds save as the tiled section (11), so this is the max saveable size the
+// authoring UI exposes.
+LEVEL_TERRAIN_CELLS_MAX  :: 4096
 // A terrain chunk is one square LOD tile. The authoring size is expressed in
 // whole chunks so the extent always aligns with the chunked mesh, and the UI
 // shows the equivalent metre span beside it.
@@ -1396,7 +1400,7 @@ level_build_terrain :: proc(parent: u64) {
 	)
 	LEVEL.terrain_chunks_box = level_text_box_tip(
 		body, "level.terrain.chunks", "16", &LEVEL_CONTROL_STYLE, 16,
-		"Square terrain size in chunks. Range 1..64; each chunk is 16 cells.",
+		"Square terrain size in chunks. Range 1..256; each chunk is 16 cells.",
 	)
 	LEVEL.terrain_size_label = level_label(
 		body, "level.terrain.size", "", &LEVEL_NOTE_STYLE,
@@ -1629,6 +1633,7 @@ level_build_geometry :: proc(parent: u64) {
 
 level_step :: proc(_: rawptr) {
 	if !EXT.built do return
+
 
 	// The document and the viewport preview follow the level even while the
 	// panel is toggled off, so they refresh before the visibility gate.
@@ -1992,16 +1997,19 @@ level_sync_overlay :: proc() {
 
 	terrain := &LEVEL_DOC_VALUE.terrain
 	surface := &LEVEL_DOC_VALUE.surface
-	has_terrain := terrain.cells > 0 && terrain.heights != nil
+	// has_field is a real authored grid; has_surface also covers a paged tiled
+	// source, which the renderer can draw but the overlays cannot sample.
+	has_field := terrain.cells > 0 && terrain.heights != nil
+	has_surface := has_field || (terrain.cells > 0 && terrain.source_tiled)
 	has_brushes := len(surface.brushes) > 0
 	// The brush wireframe and sculpt/paint rings are always part of the layer
 	// preview; the terrain grid is a debug wireframe and only joins in the
 	// renderer's Wireframe view.
-	layer_pass := has_terrain || has_brushes || LEVEL.sculpt_hit
+	layer_pass := has_surface || has_brushes || LEVEL.sculpt_hit
 
 	// The solid terrain surface stays visible whenever terrain exists, whatever
 	// the debug line overlays are doing.
-	level_sync_terrain_mesh(renderer, has_terrain)
+	level_sync_terrain_mesh(renderer, has_surface)
 	level_sync_brush_mesh(renderer, has_brushes)
 
 	if !show_chunks && !layer_pass {
@@ -2013,14 +2021,14 @@ level_sync_overlay :: proc() {
 	count := 0
 	brush_color := [4]f32{1.8, 1.0, 0.35, 1.0}
 
-	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_terrain)
+	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_field)
 
 	// In the Wireframe view the runtime terrain wireframe already draws the
 	// mesh's actual (frustum + Hi-Z culled) chunk set. Only fall back to the
 	// editor's full-footprint grid when the runtime mesh is not the one drawing
 	// the heightfield, or the grid would paint over occlusion-culled chunks and
 	// hide the cull shape the view is meant to show.
-	if layer_pass && has_terrain && debug_view == .Wireframe && !LEVEL.mesh_active {
+	if layer_pass && has_field && debug_view == .Wireframe && !LEVEL.mesh_active {
 		level_overlay_terrain_grid(&count, terrain)
 	}
 
@@ -2074,6 +2082,13 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	}
 	if renderer.terrain_mesh_set_at == nil do return
 
+	// The BF_GPU headless terrain scaffold (BF_GPU_TERRAIN_TEST_CELLS) owns
+	// renderer instance 0 on those runs; the editor's authored region must not
+	// overwrite it, or the scaffold would only survive a few frames.
+	test_cells := os.get_env("BF_GPU_TERRAIN_TEST_CELLS", context.allocator)
+	defer delete(test_cells)
+	if len(test_cells) > 0 && test_cells != "0" do return
+
 	signature := level_terrain_regions_signature()
 	if LEVEL.mesh_active &&
 	   LEVEL.mesh_version == LEVEL_DOC_VALUE.version &&
@@ -2106,7 +2121,30 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	for i in 0 ..< count {
 		if i >= Core.TERRAIN_MAX_INSTANCES do break
 		region := level_terrain_region_at(i)
-		if region == nil || region.cells == 0 || region.heights == nil || !(region.cell_size > 0) {
+		if region == nil || region.cells == 0 || !(region.cell_size > 0) {
+			renderer.terrain_mesh_clear_at(u32(i))
+			continue
+		}
+		if region.source_tiled {
+			// A paged tiled region: hand the renderer the .bmap source directly.
+			src: Core.Terrain_Source_Desc
+			if !Core.engine_mapdb_terrain_source(&src) {
+				renderer.terrain_mesh_clear_at(u32(i))
+				continue
+			}
+			src_desc := Core.Terrain_Mesh_Desc {
+				cell_size = src.cell_size,
+				origin    = src.origin,
+				source    = &src,
+			}
+			if renderer.terrain_mesh_set_at(u32(i), &src_desc) {
+				published += 1
+			} else {
+				renderer.terrain_mesh_clear_at(u32(i))
+			}
+			continue
+		}
+		if region.heights == nil {
 			renderer.terrain_mesh_clear_at(u32(i))
 			continue
 		}
@@ -3448,6 +3486,28 @@ level_sync_terrain_pages :: proc() {
 	level_set_text(LEVEL.terrain_pages_label, text)
 }
 
+// level_ensure_map gives the level a real MapDB document so authored terrain has
+// a backing node (hierarchy row, selection/gizmo and save). A brand-new editor
+// has no document until New Level or the first generated terrain; generating
+// terrain implicitly starts an untitled level rather than silently dropping the
+// heightfield (which left it out of the hierarchy and unselectable).
+@(private)
+level_ensure_map :: proc() -> bool {
+	if Core.engine_mapdb_has_map() do return true
+	res := Core.engine_mapdb_new_bmap()
+	if res.error != .None {
+		level_log(
+			fmt.tprintf("terrain: could not start a level: %v (%s)\n", res.error, res.message),
+			reveal = true,
+		)
+		return false
+	}
+	// The new document is a different identity; drop the previous level's cached
+	// authoring layers before the fresh grid is reserved.
+	_ = level_doc_refresh()
+	return true
+}
+
 // level_terrain_start reserves a terrain centred on the world origin, so the grid
 // spans [-span/2, +span/2] on X and Z.
 @(private)
@@ -3455,6 +3515,7 @@ level_terrain_start :: proc(
 	cells: u32,
 	cell_size, height_scale: f32,
 ) -> (terrain: ^LEVEL_TERRAIN, ok: bool) {
+	level_ensure_map()
 	terrain = &LEVEL_DOC_VALUE.terrain
 	span := f32(cells) * cell_size
 	origin := [3]f32{-span * 0.5, 0, -span * 0.5}
@@ -3465,13 +3526,36 @@ level_terrain_start :: proc(
 	return terrain, true
 }
 
-// level_terrain_finish records the source and selects the fresh terrain, so its
-// gizmo appears at once.
+// level_terrain_finish records the source, selects the fresh terrain and frames
+// the viewport on it, so its node appears in the hierarchy/gizmo at once and the
+// surface is on screen instead of leaving the camera parked at the origin.
 @(private)
 level_terrain_finish :: proc(terrain: ^LEVEL_TERRAIN, source: string) {
 	level_terrain_set_source(terrain, source, EXT.allocator)
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.splat_status_key = ~u64(0)
+
+	ep := EXT.ep
+	if ep == nil do return
+	if terrain.has_entity && ep.select_entity != nil {
+		_ = ep.select_entity(ep.instance, terrain.entity)
+	}
+	if ep.set_camera_pose != nil && terrain.cells > 0 {
+		// Anchor the view at the authoritative world origin (the grid centre is
+		// (0,0,0) for a generated terrain) and stay close: the distance is capped
+		// so a large field does not fit the camera kilometres away.
+		span := f32(terrain.cells) * terrain.cell_size
+		cx := terrain.origin.x + span * 0.5
+		cz := terrain.origin.z + span * 0.5
+		center_h, center_ok := level_terrain_height_at(terrain, cx, cz)
+		if !center_ok do center_h = terrain.origin.y
+		d := clamp(span * 0.15, f32(48), f32(256))
+		_ = ep.set_camera_pose(
+			ep.instance,
+			[3]f32{cx, center_h + d * 0.6, cz + d},
+			[3]f32{cx, center_h, cz},
+		)
+	}
 }
 
 // level_terrain_read_build reads the Mesh method and LOD controls. A method

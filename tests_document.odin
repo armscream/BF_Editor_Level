@@ -108,6 +108,43 @@ test_terrain_heightmap_resample :: proc(t: ^testing.T) {
 	}
 }
 
+// A large grid (100 chunks = 1600 cells at 2 m) must resample a real heightmap
+// into actual relief, not stay flat at the reserve height. This is the authoring
+// path that produced a flat terrain when the field was big.
+@(test)
+test_terrain_large_heightmap_fill_has_relief :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+
+	cells := u32(LEVEL_TERRAIN_CHUNKS_MAX) * u32(LEVEL_TERRAIN_CHUNK_CELLS)
+	testing.expect(
+		t,
+		level_terrain_reserve(&terrain, cells, 2.0, 100.0, {-f32(cells), 0, -f32(cells)}),
+		"reserve large grid",
+	)
+
+	w, h := 256, 256
+	pixels := make([]u8, w * h)
+	defer delete(pixels)
+	for z in 0 ..< h {
+		for x in 0 ..< w {
+			// A left-to-right ramp plus a vertical ripple so relief is unambiguous.
+			v := (x * 255) / (w - 1)
+			if (z / 8) % 2 == 1 do v = v / 2
+			pixels[z * w + x] = u8(v)
+		}
+	}
+	testing.expect(t, level_terrain_fill(&terrain, pixels, w, h, 1, 8), "fill large")
+
+	min_h := f32(1e30)
+	max_h := f32(-1e30)
+	for v in terrain.heights {
+		min_h = min(min_h, v)
+		max_h = max(max_h, v)
+	}
+	testing.expect(t, max_h - min_h > 50.0, "large heightmap fill produces relief")
+}
+
 @(test)
 test_terrain_sculpt_dab :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN

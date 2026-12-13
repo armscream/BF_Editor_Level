@@ -531,12 +531,21 @@ level_file_save :: proc(path: string) -> bool {
 	}
 
 	if len(LEVEL_DOC_VALUE.other_terrains) > 0 {
-		regions_writer: LEVEL_WRITER
-		level_writer_u32(&regions_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
+		// A paged source region has no full field to serialize; the .bmap owns
+		// its heights. Write only materialized regions.
+		writable := 0
 		for &region in LEVEL_DOC_VALUE.other_terrains {
-			level_file_write_region(&regions_writer, &region)
+			if !region.source_tiled do writable += 1
 		}
-		level_file_push_section(&sections, LEVEL_FILE_SECTION_REGIONS, &regions_writer)
+		if writable > 0 {
+			regions_writer: LEVEL_WRITER
+			level_writer_u32(&regions_writer, u32(writable))
+			for &region in LEVEL_DOC_VALUE.other_terrains {
+				if region.source_tiled do continue
+				level_file_write_region(&regions_writer, &region)
+			}
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_REGIONS, &regions_writer)
+		}
 	}
 
 	brushes_writer: LEVEL_WRITER
