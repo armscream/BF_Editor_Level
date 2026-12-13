@@ -31,6 +31,7 @@ Level_IR_Ctx :: struct {
 	model:    ^NG.Node_Graph,
 	samplers: ^[dynamic]shader_graph.Sampler,
 	features: shader_graph.Features,
+	triplanar: bool,
 	depth:    int,
 	failed:   bool,
 	memo:     map[Level_IR_Key]^shader_graph.Expr,
@@ -56,6 +57,9 @@ level_material_graph_to_ir :: proc(
 		samplers = &samplers,
 		memo     = make(map[Level_IR_Key]^shader_graph.Expr, 32, b.alloc),
 	}
+	// The output's triplanar switch projects unconnected texture samplers along
+	// the world axes, so cliffs do not stretch the material.
+	ctx.triplanar = level_material_config_bool(&ctx, out, LEVEL_MATERIAL_TRIPLANAR_KEY)
 
 	mat = new(shader_graph.Material, b.alloc)
 	mat.bucket = shader_graph.Bucket {
@@ -81,7 +85,15 @@ level_material_graph_to_ir :: proc(
 	mat.pom_depth = level_material_config_f32(
 		&ctx, out, LEVEL_MATERIAL_POM_DEPTH_KEY, LEVEL_MATERIAL_POM_DEPTH_DEFAULT,
 	)
+	mat.alpha_cutoff = level_material_config_f32(
+		&ctx, out, LEVEL_MATERIAL_ALPHA_CUTOFF_KEY, LEVEL_MATERIAL_ALPHA_CUTOFF_DEFAULT,
+	)
 	mat.features = level_material_derive_features(&ctx, out)
+	// A triplanar normal is already world-space; key it so the emitter skips the
+	// tangent TBN instead of re-rotating it on slopes.
+	if level_material_expr_has(mat.surface.normal_tangent, .Triplanar_Normal) {
+		mat.features |= {.Normal_World}
+	}
 	mat.samplers = samplers[:]
 	return mat, !ctx.failed
 }
@@ -96,6 +108,7 @@ level_material_derive_features :: proc(
 	out: ^NG.Graph_Node,
 ) -> shader_graph.Features {
 	features := ctx.features
+	if ctx.triplanar do features |= {.Triplanar}
 	if level_material_port_connected(ctx, out, "Normal Tangent") do features |= {.Normal_Map}
 	if level_material_port_connected(ctx, out, "Emissive Colour") do features |= {.Emissive}
 	if level_material_port_connected(ctx, out, "POM/SPOM") do features |= {.POM}
@@ -270,13 +283,123 @@ level_material_ir_sampler_sample :: proc(
 		// still compiles; only a real texture needs descriptor binding.
 		sample = shader_graph.val(b, .Vec4, {0.8, 0.8, 0.8, 1})
 	} else {
-		uv := level_material_ir_input(ctx, node, "UV")
+		index := level_material_register_sampler(ctx, path)
 		scale := level_material_ir_input(ctx, node, "Scale")
-		uv = shader_graph.binary(b, .Mul, uv, scale)
-		sample = shader_graph.texture_sample(b, level_material_register_sampler(ctx, path), uv)
+		connected_uv := level_material_port_connected(ctx, node, "UV")
+		if ctx.triplanar && !connected_uv {
+			// The output's triplanar switch projects unconnected samplers along the
+			// world axes; an explicit UV wire opts this sampler out.
+			sample = shader_graph.triplanar_sample(
+				b, index,
+				shader_graph.input(b, .World_Pos),
+				shader_graph.input(b, .Normal),
+				scale,
+			)
+		} else {
+			//* An unconnected UV falls back to the terrain UV, not the port's (0,0)
+			//* default; otherwise Scale multiplies zero and the texture is one texel.
+			uv: ^shader_graph.Expr
+			if connected_uv {
+				uv = level_material_ir_input(ctx, node, "UV")
+			} else {
+				uv = shader_graph.input(b, .UV)
+			}
+			uv = shader_graph.binary(b, .Mul, uv, scale)
+			sample = shader_graph.texture_sample(b, index, uv)
+		}
 	}
 	ctx.memo[key] = sample
 	return sample
+}
+
+// level_material_ir_reroute forwards a reroute's input. A reroute dot has one
+// both-way port; a conversion reroute has input(s) and one output. A single
+// input is coerced to the output type (so vecN can feed a float pin or vice
+// versa); several scalar inputs combine into a vector.
+@(private)
+level_material_ir_reroute :: proc(
+	ctx: ^Level_IR_Ctx,
+	node: ^NG.Graph_Node,
+	port: ^NG.Graph_Port,
+) -> ^shader_graph.Expr {
+	inputs: [8]^shader_graph.Expr
+	count := 0
+	for &candidate in node.ports {
+		if !candidate.alive || candidate.direction == .Output do continue
+		wire_id := NG.Graph_Wire_Into(ctx.model, node.id, candidate.id)
+		if wire_id.index == 0 do continue
+		wire := NG.Node_Graph_Wire_Of(ctx.model, wire_id)
+		if wire == nil do continue
+		if count < len(inputs) do inputs[count] = level_material_ir_output(ctx, wire.from_node, wire.from_port)
+		count += 1
+	}
+	if count == 0 || inputs[0] == nil {
+		return level_material_ir_default(ctx, node, port != nil ? port.id : NG.INVALID_GRAPH_PORT_ID)
+	}
+	if node.kind != .Reroute_Convert do return inputs[0]
+
+	target := node.reroute_output_type
+	if port != nil && len(port.type) > 0 do target = port.type
+	if count == 1 do return level_material_ir_coerce(ctx, inputs[0], target)
+	return level_material_ir_combine(ctx, inputs[:min(count, len(inputs))], target)
+}
+
+// level_material_ir_coerce narrows or widens `source` to `target` for an
+// explicit conversion reroute.
+@(private)
+level_material_ir_coerce :: proc(
+	ctx: ^Level_IR_Ctx,
+	source: ^shader_graph.Expr,
+	target: string,
+) -> ^shader_graph.Expr {
+	b := ctx.b
+	if source == nil do return shader_graph.f32_expr(b, 0)
+	switch target {
+	case "float":
+		if source.type == .F32 do return source
+		return shader_graph.split(b, source, 0)
+	case "vec2":
+		#partial switch source.type {
+		case .F32: return shader_graph.compose(b, source, source, nil)
+		case .Vec3, .Vec4: return shader_graph.swizzle(b, source, "xy")
+		}
+		return source
+	case "vec3":
+		#partial switch source.type {
+		case .F32:
+			return shader_graph.compose(b, source, source, source)
+		case .Vec2:
+			x := shader_graph.split(b, source, 0)
+			y := shader_graph.split(b, source, 1)
+			return shader_graph.compose(b, x, y, shader_graph.f32_expr(b, 0))
+		case .Vec4:
+			return shader_graph.swizzle(b, source, "xyz")
+		}
+		return source
+	}
+	return source
+}
+
+// level_material_ir_combine assembles several scalar inputs into a vec2/vec3 for
+// a conversion reroute that combines pins.
+@(private)
+level_material_ir_combine :: proc(
+	ctx: ^Level_IR_Ctx,
+	inputs: []^shader_graph.Expr,
+	target: string,
+) -> ^shader_graph.Expr {
+	b := ctx.b
+	scalars := true
+	for source in inputs do if source == nil || source.type != .F32 do scalars = false
+	if scalars {
+		switch target {
+		case "vec2":
+			if len(inputs) >= 2 do return shader_graph.compose(b, inputs[0], inputs[1], nil)
+		case "vec3":
+			if len(inputs) >= 3 do return shader_graph.compose(b, inputs[0], inputs[1], inputs[2])
+		}
+	}
+	return level_material_ir_coerce(ctx, inputs[0], target)
 }
 
 @(private)
@@ -302,6 +425,13 @@ level_material_ir_output_uncached :: proc(
 	if port != nil && port.component_of.index != 0 {
 		parent := level_material_ir_output(ctx, node_id, port.component_of)
 		return shader_graph.split(b, parent, u8(port.component))
+	}
+
+	//* A reroute forwards the wire feeding it, so it is transparent to the
+	//* material; a conversion reroute's output type is already enforced by the
+	//* graph's connection policy, so the forwarded value is the right type.
+	if node.kind != .Normal {
+		return level_material_ir_reroute(ctx, node, port)
 	}
 
 	switch node.type_name {
@@ -389,13 +519,16 @@ level_material_ir_output_uncached :: proc(
 		mode := level_material_variation_mode(
 			level_material_config_string(ctx, node, LEVEL_MATERIAL_VARIATION_KEY),
 		)
+		grid := level_material_variation_grid(
+			level_material_config_string(ctx, node, LEVEL_MATERIAL_VARIATION_GRID_KEY),
+		)
 		cells := level_material_config_f32(ctx, node, "Cells", 8)
 		strength := level_material_config_f32(ctx, node, "Strength", 0.5)
 		seed := level_material_config_f32(ctx, node, "Seed", 0)
 		if is_normal {
-			return shader_graph.variation_normal(b, sampler, uv, mode, cells, strength, seed)
+			return shader_graph.variation_normal(b, sampler, uv, mode, cells, strength, seed, grid)
 		}
-		return shader_graph.variation_sample(b, sampler, uv, mode, cells, strength, seed)
+		return shader_graph.variation_sample(b, sampler, uv, mode, cells, strength, seed, grid)
 
 	case "Split RGBA":
 		rgba := level_material_ir_input(ctx, node, "RGBA")
@@ -417,7 +550,14 @@ level_material_ir_output_uncached :: proc(
 		if len(path) == 0 || path == LEVEL_MATERIAL_TEXTURE_NONE {
 			return shader_graph.val(b, .Vec4, {1, 1, 1, 1})
 		}
-		uv := level_material_ir_input(ctx, node, "UV")
+		uv: ^shader_graph.Expr
+		if level_material_port_connected(ctx, node, "UV") {
+			uv = level_material_ir_input(ctx, node, "UV")
+		} else {
+			// Match the Texture Sampler: an unconnected UV means the terrain UV,
+			// not the port's (0,0) default (which would sample one texel).
+			uv = shader_graph.input(b, .UV)
+		}
 		scale := level_material_ir_input(ctx, node, "Scale")
 		uv = shader_graph.binary(b, .Mul, uv, scale)
 		return shader_graph.texture_sample(b, level_material_register_sampler(ctx, path), uv)
@@ -569,9 +709,13 @@ level_material_ir_output_uncached :: proc(
 		scale := level_material_config_f32(ctx, node, "Scale", 1)
 		index := level_material_register_sampler(ctx, path)
 		if is_normal {
-			return shader_graph.triplanar_normal(b, index, world, normal, scale)
+			return shader_graph.triplanar_normal(
+				b, index, world, normal, shader_graph.f32_expr(b, scale),
+			)
 		}
-		return shader_graph.triplanar_sample(b, index, world, normal, scale)
+		return shader_graph.triplanar_sample(
+			b, index, world, normal, shader_graph.f32_expr(b, scale),
+		)
 
 	case "Distance Fade":
 		near := level_material_ir_input(ctx, node, "Near")
@@ -630,6 +774,11 @@ level_material_ir_default :: proc(
 	case CGUI.Vec3:
 		return shader_graph.vec3_expr(b, value.x, value.y, value.z)
 	case CGUI.Colour:
+		// A vec4 pin stores its default as a Colour; keep its alpha so a channel
+		// split can still take `.w`.
+		if port.type == LEVEL_MATERIAL_VEC4 {
+			return shader_graph.val(b, .Vec4, {value.r, value.g, value.b, value.a})
+		}
 		return shader_graph.vec3_expr(b, value.r, value.g, value.b)
 	case:
 		return shader_graph.f32_expr(b, 0)
@@ -677,6 +826,31 @@ level_material_config_int :: proc(
 	return fallback
 }
 
+@(private)
+level_material_config_bool :: proc(
+	ctx: ^Level_IR_Ctx,
+	node: ^NG.Graph_Node,
+	key: string,
+	fallback := false,
+) -> bool {
+	if value, has := NG.Graph_Get_Config_Value(ctx.model, node.id, key); has {
+		if v, ok := value.(bool); ok do return v
+	}
+	return fallback
+}
+
+@(private)
+level_material_expr_has :: proc(
+	e: ^shader_graph.Expr,
+	op: shader_graph.Op,
+) -> bool {
+	if e == nil do return false
+	if e.op == op do return true
+	return level_material_expr_has(e.a, op) ||
+		level_material_expr_has(e.b, op) ||
+		level_material_expr_has(e.c, op)
+}
+
 // level_material_register_sampler interns a path once so two outputs of one node
 // (Texture Variation's RGBA and Normal) share a bindless slot.
 @(private)
@@ -694,11 +868,23 @@ level_material_register_sampler :: proc(ctx: ^Level_IR_Ctx, path: string) -> u16
 }
 
 // level_material_variation_mode maps the drop-down label to the emitter's mode
-// id (0 off, 1 bombing, 2 stochastic, 3 macro).
+// id (0 off, 1 cells, 2 stochastic, 3 domain warp).
 @(private)
 level_material_variation_mode :: proc(name: string) -> u8 {
 	for option, i in LEVEL_MATERIAL_VARIATION_ALGORITHMS {
 		if option == name do return u8(i)
 	}
+	// Older graphs stored the domain-warp option as "Macro".
+	if name == "Macro" do return 3
 	return 1
+}
+
+// level_material_variation_grid maps the drop-down label to the lattice id
+// (0 square bilinear, 1 triangular/hex barycentric).
+@(private)
+level_material_variation_grid :: proc(name: string) -> u8 {
+	for option, i in LEVEL_MATERIAL_VARIATION_GRIDS {
+		if option == name do return u8(i)
+	}
+	return 0
 }

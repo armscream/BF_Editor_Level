@@ -61,6 +61,31 @@ test_material_catalog_registers_variation_and_noise :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_material_catalog_registers_variation_grid :: proc(t: ^testing.T) {
+	model: NG.Node_Graph
+	level_material_graph_register_catalog(&model)
+	defer level_material_test_clear(&model)
+
+	variation := NG.Graph_Find_Type(&model, LEVEL_MATERIAL_VARIATION_TYPE)
+	testing.expect(t, variation >= 0, "Texture Variation must be registered")
+	if variation >= 0 {
+		index := level_material_config_index(
+			model.types[variation].config[:], LEVEL_MATERIAL_VARIATION_GRID_KEY,
+		)
+		testing.expect(t, index >= 0, "the variation exposes a grid mode")
+		if index >= 0 {
+			entry := model.types[variation].config[index]
+			testing.expect_value(t, len(entry.options), len(LEVEL_MATERIAL_VARIATION_GRIDS))
+			if v, ok := entry.value.(string); ok {
+				found := false
+				for option in entry.options do if option == v do found = true
+				testing.expect(t, found, "the default grid is one of the options")
+			}
+		}
+	}
+}
+
+@(test)
 test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 	model: NG.Node_Graph
 	level_material_graph_register_catalog(&model)
@@ -123,6 +148,24 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 		testing.expect(
 			t, level_material_config_index(model.types[terrain].config[:], LEVEL_MATERIAL_POM_DEPTH_KEY) >= 0,
 			"the terrain output can set the POM depth",
+		)
+		testing.expect(
+			t, level_material_config_index(model.types[terrain].config[:], LEVEL_MATERIAL_TRIPLANAR_KEY) >= 0,
+			"the terrain output can switch triplanar projection",
+		)
+		testing.expect(
+			t, level_material_config_index(model.types[terrain].config[:], LEVEL_MATERIAL_ALPHA_CUTOFF_KEY) >= 0,
+			"the terrain output can set the alpha cutoff",
+		)
+	}
+	if pbr >= 0 {
+		testing.expect(
+			t, level_material_config_index(model.types[pbr].config[:], LEVEL_MATERIAL_TRIPLANAR_KEY) >= 0,
+			"the PBR output can switch triplanar projection",
+		)
+		testing.expect(
+			t, level_material_config_index(model.types[pbr].config[:], LEVEL_MATERIAL_ALPHA_CUTOFF_KEY) >= 0,
+			"the PBR output can set the alpha cutoff",
 		)
 	}
 }

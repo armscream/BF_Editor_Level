@@ -42,18 +42,28 @@ LEVEL_MATERIAL_TEXTURE_NONE :: "(none)"
 LEVEL_MATERIAL_POM_DEPTH_KEY :: "POM Depth"
 LEVEL_MATERIAL_POM_DEPTH_DEFAULT :: f32(0.04)
 
+// Alpha Cutoff is the opacity-mask discard threshold used when the Opacity Mask
+// input is connected.
+LEVEL_MATERIAL_ALPHA_CUTOFF_KEY :: "Alpha Cutoff"
+LEVEL_MATERIAL_ALPHA_CUTOFF_DEFAULT :: f32(0.5)
+
+// Triplanar is the output-node switch: unconnected Texture Sampler UVs are
+// projected along the world axes so cliffs and steep slopes do not stretch.
+LEVEL_MATERIAL_TRIPLANAR_KEY :: "Triplanar"
+
 // Graph-level sampler packing: atlas shares one texture across all samplers;
 // virtual is graph-wide while an atlas exists, otherwise per-sampler.
 LEVEL_MATERIAL_META_ATLAS :: "atlas"
 LEVEL_MATERIAL_META_VIRTUAL :: "virtual"
 
 // Texture Variation samples one texture through a repetition-breaking algorithm.
-// The algorithm names are the config's drop-down options; the lowering maps them
-// to the IR mode ids the emitter switches on (0 off, 1 bombing, 2 stochastic,
-// 3 macro).
+// `Algorithm` selects the IR mode the emitter switches on (0 off, 1 cells,
+// 2 stochastic, 3 domain warp); `Grid` selects the square or hex lattice.
 LEVEL_MATERIAL_VARIATION_TYPE :: "Texture Variation"
 LEVEL_MATERIAL_VARIATION_KEY :: "Algorithm"
-LEVEL_MATERIAL_VARIATION_ALGORITHMS := [?]string{"Off", "Bombing", "Stochastic", "Macro"}
+LEVEL_MATERIAL_VARIATION_ALGORITHMS := [?]string{"Off", "Bombing", "Stochastic", "Domain Warp"}
+LEVEL_MATERIAL_VARIATION_GRID_KEY :: "Grid"
+LEVEL_MATERIAL_VARIATION_GRIDS := [?]string{"Square", "Hexagon"}
 
 LEVEL_MATERIAL_FLOAT :: "float"
 LEVEL_MATERIAL_VEC2 :: "vec2"
@@ -640,7 +650,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	// rotation undone so it stays aligned with the varied colour.
 	NG.Graph_Register_Type(model, lg_type(
 		LEVEL_MATERIAL_VARIATION_TYPE, "Texture",
-		"Re-samples the upstream texture with a repetition-breaking algorithm",
+		"Re-samples the upstream texture with a repetition-breaking algorithm on a square or hex lattice",
 		[]NG.Graph_Port_Desc{
 			lg_input("Texture", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
 			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
@@ -657,6 +667,11 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 				key = LEVEL_MATERIAL_VARIATION_KEY,
 				value = NG.Graph_Value("Bombing"),
 				options = LEVEL_MATERIAL_VARIATION_ALGORITHMS[:],
+			},
+			{
+				key = LEVEL_MATERIAL_VARIATION_GRID_KEY,
+				value = NG.Graph_Value("Square"),
+				options = LEVEL_MATERIAL_VARIATION_GRIDS[:],
 			},
 			{key = "Cells", value = NG.Graph_Value(f32(8))},
 			{key = "Strength", value = NG.Graph_Value(f32(0.5))},
@@ -826,6 +841,8 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			// false = POM, true = SPOM. Terrain is always POM.
 			{key = "spom", value = NG.Graph_Value(false), read_only = true},
 			{key = LEVEL_MATERIAL_POM_DEPTH_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_POM_DEPTH_DEFAULT)},
+			{key = LEVEL_MATERIAL_TRIPLANAR_KEY, value = NG.Graph_Value(false)},
+			{key = LEVEL_MATERIAL_ALPHA_CUTOFF_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_ALPHA_CUTOFF_DEFAULT)},
 		},
 	))
 	NG.Graph_Register_Type(model, lg_type(
@@ -836,6 +853,8 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			// false = POM, true = Silhouette POM.
 			{key = "spom", value = NG.Graph_Value(false)},
 			{key = LEVEL_MATERIAL_POM_DEPTH_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_POM_DEPTH_DEFAULT)},
+			{key = LEVEL_MATERIAL_TRIPLANAR_KEY, value = NG.Graph_Value(false)},
+			{key = LEVEL_MATERIAL_ALPHA_CUTOFF_KEY, value = NG.Graph_Value(LEVEL_MATERIAL_ALPHA_CUTOFF_DEFAULT)},
 		},
 	))
 
@@ -1196,6 +1215,17 @@ level_material_apply_to_terrain :: proc(quiet := false) -> LEVEL_MATERIAL_APPLY 
 			return .Retry
 		}
 		sampler.bindless = index
+	}
+
+	// Queue the depth-only sibling first: the surface setter flips the renderer's
+	// pending flag after both buffers are up to date, so one apply carries both
+	// shaders and the Hi-Z prepass matches the mask.
+	depth_source := shader_graph.emit_terrain_depth_fragment(mat, EXT.allocator)
+	defer delete(depth_source, EXT.allocator)
+	if renderer.set_terrain_depth_shader_source != nil {
+		_ = renderer.set_terrain_depth_shader_source(
+			raw_data(depth_source), u32(len(depth_source)),
+		)
 	}
 
 	source := shader_graph.emit_terrain_fragment(mat, EXT.allocator)
