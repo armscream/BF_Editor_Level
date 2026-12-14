@@ -45,6 +45,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect(t, level_terrain_reserve(terrain, 4, 2.0, 8.0, {10, 3, 20}))
 	testing.expect(t, level_terrain_set(terrain, 0, 0, 9))
 	testing.expect(t, level_splat_fill(&terrain.splat, 2))
+	testing.expect(t, level_splat_set_layer_name(&terrain.splat, 2, "Rock"))
 
 	// Authored look, region identity and the deformation layer are separate from
 	// the rendered heights and must survive the round trip.
@@ -112,6 +113,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	if LEVEL_DOC_VALUE.terrain.splat.texels != nil {
 		weights := level_splat_sample(&LEVEL_DOC_VALUE.terrain.splat, 0.5, 0.5)
 		testing.expect_value(t, weights, [4]f32{0, 0, 1, 0})
+		testing.expect_value(t, level_splat_layer_name(&LEVEL_DOC_VALUE.terrain.splat, 2), "Rock")
 	} else {
 		testing.fail_now(t, "splat should round-trip")
 	}

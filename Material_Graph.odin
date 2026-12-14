@@ -488,9 +488,11 @@ level_material_graph_configure :: proc(gui: ^CGUI.GUI) {
 
 @(private)
 level_material_splat_layer_count :: proc() -> int {
-	count := int(LEVEL_DOC_VALUE.terrain.splat.layer_count)
+	// Material layers start at 1; layer 0 is the reserved base (no splat). Keep
+	// one pin available before any material layer exists so the node is usable.
+	count := int(LEVEL_DOC_VALUE.terrain.splat.layer_count) - 1
 	if count < 1 do count = 1
-	if count > LEVEL_SPLAT_MAX_LAYERS do count = LEVEL_SPLAT_MAX_LAYERS
+	if count > LEVEL_SPLAT_MAX_LAYERS - 1 do count = LEVEL_SPLAT_MAX_LAYERS - 1
 	return count
 }
 
@@ -502,7 +504,7 @@ level_material_splat_set_ports :: proc(model: ^NG.Node_Graph, node_id: NG.Graph_
 	append(&descs, lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})))
 	append(&descs, lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))))
 	for i in 0 ..< count {
-		append(&descs, lg_output(fmt.tprintf("Layer %d", i), LEVEL_MATERIAL_FLOAT))
+		append(&descs, lg_output(fmt.tprintf("Layer %d", i + 1), LEVEL_MATERIAL_FLOAT))
 	}
 	NG.Graph_Set_Ports(model, node_id, descs[:])
 }
@@ -621,7 +623,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
 		},
 		[]NG.Graph_Port_Desc{
-			lg_output("Layer 0", LEVEL_MATERIAL_FLOAT),
+			lg_output("Layer 1", LEVEL_MATERIAL_FLOAT),
 		},
 	)
 	splat.configure = level_material_splat_configure

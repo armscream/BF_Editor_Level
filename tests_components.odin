@@ -596,7 +596,7 @@ test_splat_map_layer_lowers_to_splat_layer :: proc(t: ^testing.T) {
 	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
 	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
-	layer_pin := test_output_port(&model, splat, "Layer 0")
+	layer_pin := test_output_port(&model, splat, "Layer 1")
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, layer_pin != nil && roughness != nil)
 	if layer_pin == nil || roughness == nil do return
@@ -610,7 +610,7 @@ test_splat_map_layer_lowers_to_splat_layer :: proc(t: ^testing.T) {
 	if mat == nil || mat.surface.roughness == nil do return
 	testing.expect_value(t, len(mat.samplers), 0)
 	testing.expect_value(t, mat.surface.roughness.op, shader_graph.Op.Splat_Layer)
-	testing.expect_value(t, mat.surface.roughness.component, u8(0))
+	testing.expect_value(t, mat.surface.roughness.component, u8(1))
 }
 
 // Split RGBA must map each channel output to its own component. The RGBA input
@@ -1323,7 +1323,7 @@ test_splat_map_unconnected_uv_uses_terrain_uv :: proc(t: ^testing.T) {
 	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
 	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
-	layer_pin := test_output_port(&model, splat, "Layer 0")
+	layer_pin := test_output_port(&model, splat, "Layer 1")
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, layer_pin != nil && roughness != nil)
 	if layer_pin == nil || roughness == nil do return

@@ -174,6 +174,9 @@ level_file_write_splat :: proc(w: ^LEVEL_WRITER, splat: ^LEVEL_SPLAT) {
 	level_writer_u32(w, splat.layer_count)
 	level_writer_u32(w, u32(len(splat.texels)))
 	for texel in splat.texels do level_writer_u8(w, texel)
+	for i in 0 ..< splat.layer_count {
+		level_writer_string(w, level_splat_layer_name(splat, i))
+	}
 }
 
 @(private)
@@ -431,10 +434,12 @@ level_file_read_splat :: proc(
 			}
 			texels[i] = best
 		}
-		return LEVEL_SPLAT{
+		splat := LEVEL_SPLAT{
 			width = width, height = height, layer_count = LEVEL_SPLAT_CHANNELS,
 			texels = texels, revision = 1,
-		}, true
+		}
+		level_splat_init_default_names(&splat, 0, LEVEL_SPLAT_CHANNELS)
+		return splat, true
 	}
 
 	if third == 0 || third > LEVEL_SPLAT_MAX_LAYERS do return {}, false
@@ -442,10 +447,31 @@ level_file_read_splat :: proc(
 	texels := make([]u8, int(count), allocator)
 	copy(texels, r.data[r.offset:r.offset + int(count)])
 	r.offset += int(count)
-	return LEVEL_SPLAT{
+	splat = LEVEL_SPLAT{
 		width = width, height = height, layer_count = third,
 		texels = texels, revision = 1,
-	}, true
+	}
+	if r.offset < len(r.data) {
+		for i in 0 ..< third {
+			length, length_ok := level_reader_u32(r)
+			if !length_ok || length > LEVEL_SPLAT_NAME_CAP ||
+			   int(length) > len(r.data) - r.offset {
+				delete(texels, allocator)
+				return {}, false
+			}
+			entry := &splat.names[i]
+			for k in 0 ..< int(length) do entry.buf[k] = r.data[r.offset + k]
+			entry.len = u8(length)
+			r.offset += int(length)
+		}
+		if r.offset != len(r.data) {
+			delete(texels, allocator)
+			return {}, false
+		}
+	} else {
+		level_splat_init_default_names(&splat, 0, third)
+	}
+	return splat, true
 }
 
 @(private)

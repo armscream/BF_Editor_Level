@@ -76,6 +76,25 @@ LEVEL_CONTROL_STYLE := Core.UI_Widget_Style {
 LEVEL_BUTTON_STYLE := LEVEL_CONTROL_STYLE
 
 @(private)
+LEVEL_ROW_STYLE := Core.UI_Widget_Style {
+	blank          = true,
+	no_margin      = true,
+	has_separation = true,
+	separation     = 4,
+	min_size       = {0, 16},
+	size_flags_h   = Core.UI_SIZE_FILL,
+}
+
+@(private)
+LEVEL_ROW_BUTTON_STYLE := Core.UI_Widget_Style {
+	min_size     = {0, 16},
+	size_flags_h = Core.UI_SIZE_FILL | Core.UI_SIZE_EXPAND,
+	has_margin   = true,
+	margin       = {4, 1, 4, 1},
+	text         = {size = 11, clip = true, overrun = 1},
+}
+
+@(private)
 LEVEL_CHECK_STYLE := Core.UI_Widget_Style {
 	min_size     = {0, 16},
 	size_flags_h = Core.UI_SIZE_FILL,
@@ -207,6 +226,13 @@ LEVEL_UI :: struct {
 	// Splat painting: the layer selector, brush controls and the last hit.
 	splat_layer:        u64,
 	splat_add_layer:    u64,
+	splat_delete:       u64,
+	splat_reset_layer:  u64,
+	splat_erase:        u64,
+	splat_name_box:     u64,
+	splat_name_layer:   i32,
+	splat_name_doc:     u64,
+	splat_name_layers:  u32,
 	splat_radius:       LEVEL_SLIDER,
 	splat_strength:     LEVEL_SLIDER,
 	splat_falloff:      LEVEL_SLIDER,
@@ -225,7 +251,7 @@ LEVEL_UI :: struct {
 	splat_sent_origin:   [2]f32,
 	splat_sent_span:     f32,
 	splat_sent_valid:    bool,
-	splat_tools:        [7]u64,
+	splat_tools:        [11]u64,
 	splat_point:        [3]f32,
 	splat_hit:          bool,
 	splat_stroking:     bool,
@@ -487,6 +513,13 @@ level_vbox :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u
 	w := level_widgets()
 	if w == nil || w.make_vbox == nil do return 0
 	return w.make_vbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
+}
+
+@(private)
+level_hbox :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_hbox == nil do return 0
+	return w.make_hbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
 }
 
 @(private)
@@ -830,8 +863,15 @@ level_set_combo_items :: proc(widget: u64, texts: []string) {
 }
 
 @(private)
-level_splat_layer_label :: proc(layer: int) -> string {
-	return fmt.tprintf("Layer %d (value %d)", layer + 1, layer)
+level_splat_layer_label :: proc(splat: ^LEVEL_SPLAT, layer: int) -> string {
+	if layer <= 0 {
+		name := level_splat_layer_name(splat, 0)
+		if len(name) == 0 do name = "Base"
+		return fmt.tprintf("%s (no splat)", name)
+	}
+	name := level_splat_layer_name(splat, u32(layer))
+	if len(name) == 0 do return fmt.tprintf("Layer %d", layer)
+	return name
 }
 
 @(private)
@@ -840,11 +880,11 @@ level_splat_setup_layers :: proc(select: i32) {
 	count := int(max(terrain.splat.layer_count, 1))
 	if count > LEVEL_SPLAT_MAX_LAYERS do count = LEVEL_SPLAT_MAX_LAYERS
 	names := make([dynamic]string, 0, count, context.temp_allocator)
-	for i in 0 ..< count do append(&names, level_splat_layer_label(i))
+	for i in 0 ..< count do append(&names, level_splat_layer_label(&terrain.splat, i))
 	level_set_combo_items(LEVEL.splat_layer, names[:])
 	LEVEL.splat_layers_last = i32(count)
 	index := select
-	if index < 0 || index >= i32(count) do index = 0
+	if index < 0 || index >= i32(count) do index = count > 1 ? 1 : 0
 	level_set_selected(LEVEL.splat_layer, index)
 }
 
@@ -879,7 +919,7 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 	case .Terrain:
 		return "Terrain generation settings, regions, material bindings and streaming status. Size fields apply on the next Generate."
 	case .Splat:
-		return "Paint up to four material layers. Left-drag over the terrain in Splat mode."
+		return "Paint material layers over the reserved base (no splat). Left-drag over the terrain in Splat mode."
 	case .Sculpting:
 		return "Sculpt the heightfield with deterministic brushes. Left-drag over the terrain in Sculpt mode."
 	case .Geometry:
@@ -1537,27 +1577,48 @@ level_build_splat :: proc(parent: u64) {
 	LEVEL.splat_status_key = ~u64(0)
 	LEVEL.splat_status_layer = -2
 	LEVEL.splat_layers_last = -1
+	LEVEL.splat_name_layer = -2
+	LEVEL.splat_name_doc = ~u64(0)
+	LEVEL.splat_name_layers = 0
 
 	level_label_tip(
 		body, "level.splat.layer.label", "Layer", &LEVEL_LABEL_STYLE,
-		"The material layer being painted. Each layer is one greyscale value 0..255.",
+		"The material layer being painted. Value 0 is the reserved base (no splat).",
 	)
 	count := int(max(LEVEL_DOC_VALUE.terrain.splat.layer_count, 1))
 	if count > LEVEL_SPLAT_MAX_LAYERS do count = LEVEL_SPLAT_MAX_LAYERS
 	items := make([]Core.UI_Widget_String, count, context.temp_allocator)
 	for i in 0 ..< count {
-		level_combo_item(level_splat_layer_label(i), i, items)
+		level_combo_item(level_splat_layer_label(&LEVEL_DOC_VALUE.terrain.splat, i), i, items)
 	}
+	selected := i32(0)
+	if count > 1 do selected = 1
 	LEVEL.splat_layer = level_combo(
-		body, "level.splat.layer", &LEVEL_CONTROL_STYLE, items, 0,
+		body, "level.splat.layer", &LEVEL_CONTROL_STYLE, items, selected,
 	)
 	LEVEL.splat_layers_last = i32(count)
 	level_tip(LEVEL.splat_layer, "Painting writes the active layer value into the greyscale splat map.")
 
+	add_row := level_hbox(body, "level.splat.add.row", &LEVEL_ROW_STYLE)
 	LEVEL.splat_add_layer = level_button_tip(
-		body, "level.splat.add", "Add Layer", &LEVEL_BUTTON_STYLE,
+		add_row, "level.splat.add", "Add Layer", &LEVEL_ROW_BUTTON_STYLE,
 		level_splat_add_layer_pressed, nil,
 		"Assigns the next greyscale layer value and selects it.",
+	)
+	LEVEL.splat_delete = level_button_tip(
+		add_row, "level.splat.delete", "Delete Current Layer", &LEVEL_ROW_BUTTON_STYLE,
+		level_splat_delete_pressed, nil,
+		"Removes the selected material layer and clears its texels to the base.",
+	)
+
+	LEVEL.splat_name_box = level_text_box_tip(
+		body, "level.splat.name", "", &LEVEL_CONTROL_STYLE,
+		i32(LEVEL_SPLAT_NAME_CAP), "Name of the selected layer.",
+	)
+
+	LEVEL.splat_erase = level_check_tip(
+		body, "level.splat.erase", "Erase tool", &LEVEL_CHECK_STYLE, false,
+		"Painting writes the base layer (no splat) so the brush erases coverage.",
 	)
 
 	LEVEL.splat_radius = level_slider_row(body, "splat.radius", "Radius (m)", {1, 64, 12, 0.5})
@@ -1567,24 +1628,34 @@ level_build_splat :: proc(parent: u64) {
 	level_tip(LEVEL.splat_strength.slider, "How much of the falloff footprint reaches the paint threshold.")
 	level_tip(LEVEL.splat_falloff.slider, "0 is a soft edge, 1 is a hard core.")
 
+	fill_row := level_hbox(body, "level.splat.fill.row", &LEVEL_ROW_STYLE)
 	LEVEL.splat_fill = level_button_tip(
-		body, "level.splat.fill", "Fill Layer", &LEVEL_BUTTON_STYLE,
+		fill_row, "level.splat.fill", "Fill Layer", &LEVEL_ROW_BUTTON_STYLE,
 		level_splat_fill_pressed, nil,
 		"Makes the selected layer cover the whole terrain.",
 	)
+	LEVEL.splat_reset_layer = level_button_tip(
+		fill_row, "level.splat.reset_layer", "Reset Layer", &LEVEL_ROW_BUTTON_STYLE,
+		level_splat_reset_layer_pressed, nil,
+		"Clears the selected layer's coverage back to the base layer.",
+	)
 	LEVEL.splat_reset = level_button_tip(
-		body, "level.splat.reset", "Reset to Layer 1", &LEVEL_BUTTON_STYLE,
+		fill_row, "level.splat.reset", "Reset to Layer 1", &LEVEL_ROW_BUTTON_STYLE,
 		level_splat_reset_pressed, nil,
-		"Restores layer 1 everywhere.",
+		"Makes layer 1 cover the whole terrain.",
 	)
 
 	LEVEL.splat_tools = {
 		LEVEL.splat_layer,
 		LEVEL.splat_add_layer,
+		LEVEL.splat_delete,
+		LEVEL.splat_name_box,
+		LEVEL.splat_erase,
 		LEVEL.splat_radius.slider,
 		LEVEL.splat_strength.slider,
 		LEVEL.splat_falloff.slider,
 		LEVEL.splat_fill,
+		LEVEL.splat_reset_layer,
 		LEVEL.splat_reset,
 	}
 	level_label_tip(
@@ -2697,21 +2768,29 @@ level_splat_step :: proc() {
 		return
 	}
 
-	if !LEVEL.splat_stroking do level_undo_begin_splat_stroke()
 	span := f32(terrain.cells) * terrain.cell_size
 	if !(span > 0) do return
 	u := (hit.x - terrain.origin.x) / span
 	v := (hit.z - terrain.origin.z) / span
 
+	was_stroking := LEVEL.splat_stroking
 	_ = level_stroke_dt(&LEVEL.splat_stroking, &LEVEL.splat_last_tick)
 
+	erase := level_get_checked(LEVEL.splat_erase)
 	layer := level_get_selected(LEVEL.splat_layer)
+	if erase {
+		layer = i32(LEVEL_SPLAT_BASE_LAYER)
+	} else if layer <= i32(LEVEL_SPLAT_BASE_LAYER) {
+		// The base layer is reserved (no splat): only the Erase tool writes it.
+		return
+	}
 	if layer < 0 || u32(layer) >= terrain.splat.layer_count do return
 	radius := level_get_slider(LEVEL.splat_radius.slider)
 	strength := level_get_slider(LEVEL.splat_strength.slider)
 	falloff := level_get_slider(LEVEL.splat_falloff.slider)
 	if !(radius > 0) do return
 
+	if !was_stroking do level_undo_begin_splat_stroke()
 	_ = level_splat_paint(&terrain.splat, u, v, radius / span, strength, falloff, u8(layer))
 }
 
@@ -2725,6 +2804,7 @@ level_sync_splat_status :: proc() {
 		level_splat_setup_layers(layer)
 		layer = level_get_selected(LEVEL.splat_layer)
 	}
+	level_sync_splat_name(layer)
 	key := u64(terrain.splat.width) << 32 | u64(terrain.splat.height)
 	key ~= u64(terrain.splat.layer_count) << 16
 	if key == LEVEL.splat_status_key && layer == LEVEL.splat_status_layer do return
@@ -2733,12 +2813,41 @@ level_sync_splat_status :: proc() {
 	text := "Splat: none"
 	if terrain.splat.texels != nil {
 		text = fmt.tprintf(
-			"Splat: %d x %d, %d layer(s), painting layer value %d",
+			"Splat: %d x %d, %d layer(s), painting %s",
 			terrain.splat.width, terrain.splat.height, terrain.splat.layer_count,
-			max(layer, 0),
+			level_splat_layer_label(&terrain.splat, int(max(layer, 0))),
 		)
 	}
 	level_set_text(LEVEL.splat_status, text)
+}
+
+@(private)
+level_sync_splat_name :: proc(layer: i32) {
+	if LEVEL.splat_name_box == 0 do return
+	terrain := &LEVEL_DOC_VALUE.terrain
+	doc := level_doc_version()
+	count := terrain.splat.layer_count
+	name := ""
+	valid := terrain.splat.texels != nil && layer >= 0 && u32(layer) < count
+	if valid do name = level_splat_layer_name(&terrain.splat, u32(layer))
+
+	force := layer != LEVEL.splat_name_layer ||
+		doc != LEVEL.splat_name_doc ||
+		count != LEVEL.splat_name_layers
+	if force {
+		LEVEL.splat_name_layer = layer
+		LEVEL.splat_name_doc = doc
+		LEVEL.splat_name_layers = count
+		level_set_text(LEVEL.splat_name_box, name)
+		return
+	}
+	if !valid do return
+	buf: [LEVEL_SPLAT_NAME_CAP]u8
+	text := level_get_text(LEVEL.splat_name_box, buf[:])
+	if text == name do return
+	if level_splat_set_layer_name(&terrain.splat, u32(layer), text) {
+		level_splat_setup_layers(layer)
+	}
 }
 
 @(private)
@@ -2753,6 +2862,20 @@ level_splat_add_layer_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 @(private)
+level_splat_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	layer := level_get_selected(LEVEL.splat_layer)
+	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) do return
+	if !level_splat_delete_layer(&terrain.splat, u8(layer)) do return
+	next := min(layer, i32(terrain.splat.layer_count) - 1)
+	if next < 0 do next = 0
+	level_splat_setup_layers(next)
+	level_log(fmt.tprintf("splat: deleted layer value %d\n", layer))
+}
+
+@(private)
 level_splat_fill_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	terrain := &LEVEL_DOC_VALUE.terrain
@@ -2764,12 +2887,23 @@ level_splat_fill_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 @(private)
+level_splat_reset_layer_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	layer := level_get_selected(LEVEL.splat_layer)
+	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) do return
+	if !level_splat_clear_layer(&terrain.splat, u8(layer)) do return
+	level_log(fmt.tprintf("splat: layer value %d reset\n", layer))
+}
+
+@(private)
 level_splat_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.splat.texels == nil do return
-	if level_splat_fill(&terrain.splat, 0) {
-		level_splat_setup_layers(0)
+	if level_splat_fill(&terrain.splat, 1) {
+		level_splat_setup_layers(1)
 		level_log("splat: reset to layer 1\n")
 	}
 }

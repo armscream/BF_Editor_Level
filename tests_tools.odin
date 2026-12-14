@@ -191,7 +191,7 @@ test_material_catalog_has_splat_and_terrain_inputs :: proc(t: ^testing.T) {
 		for want in ([]string{"UV", "Scale"}) {
 			testing.expectf(t, inputs[want], "splat input %s", want)
 		}
-		testing.expect(t, outputs["Layer 0"], "the splat sampler exposes a layer pin")
+		testing.expect(t, outputs["Layer 1"], "the splat sampler exposes a material layer pin")
 	}
 
 	height := NG.Graph_Find_Type(&model, "Terrain Height")
