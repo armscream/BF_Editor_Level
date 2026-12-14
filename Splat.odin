@@ -38,6 +38,52 @@ LEVEL_SPLAT :: struct {
 	revision:    u64,
 }
 
+// level_splat_target_res returns the splat resolution for a terrain: four texels
+// per terrain cell across the span, clamped to the map limits.
+@(private)
+level_splat_target_res :: proc(cells: u32, cell_size: f32) -> u32 {
+	if cells == 0 || !(cell_size > 0) do return LEVEL_SPLAT_MIN_RES
+	span := f32(cells) * cell_size
+	texel_size := cell_size * 0.25
+	res := u32(math.round(span / texel_size))
+	if res < LEVEL_SPLAT_MIN_RES do res = LEVEL_SPLAT_MIN_RES
+	if res > LEVEL_SPLAT_MAX_RES do res = LEVEL_SPLAT_MAX_RES
+	return res
+}
+
+// level_splat_resample changes the map resolution with nearest-neighbour copying
+// so existing layer placement and ids survive a resolution upgrade.
+@(private)
+level_splat_resample :: proc(
+	splat: ^LEVEL_SPLAT,
+	width, height: u32,
+	allocator := context.allocator,
+) -> bool {
+	if splat == nil || splat.texels == nil || splat.width == 0 || splat.height == 0 do return false
+	if width == 0 || height == 0 do return false
+	if width > LEVEL_SPLAT_MAX_RES || height > LEVEL_SPLAT_MAX_RES do return false
+	if splat.width == width && splat.height == height do return true
+
+	old_w := int(splat.width)
+	old_h := int(splat.height)
+	new_w := int(width)
+	new_h := int(height)
+	texels := make([]u8, new_w * new_h, allocator)
+	for y in 0 ..< new_h {
+		sy := min(int(u64(y) * u64(old_h) / u64(new_h)), old_h - 1)
+		for x in 0 ..< new_w {
+			sx := min(int(u64(x) * u64(old_w) / u64(new_w)), old_w - 1)
+			texels[y * new_w + x] = splat.texels[sy * old_w + sx]
+		}
+	}
+	delete(splat.texels, allocator)
+	splat.texels = texels
+	splat.width = width
+	splat.height = height
+	level_splat_touch(splat)
+	return true
+}
+
 // level_splat_reserve replaces the map with a fresh base-covered map. Layer 0 is
 // reserved as the base (no splat), so no material layer covers anything until it
 // is painted. The caller clamps the resolution; loading validates it.

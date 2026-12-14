@@ -313,14 +313,8 @@ level_terrain_reserve :: proc(
 	terrain.revision += 1
 	level_touch_authoring()
 
-	// A fresh terrain starts on the reserved base layer (no splat). The splat
-	// texel size is a quarter of the terrain cell size, giving four texels per
-	// cell across the world span.
-	span := f32(cells) * cell_size
-	texel_size := cell_size * 0.25
-	splat_res := u32(math.round(span / texel_size))
-	if splat_res < LEVEL_SPLAT_MIN_RES do splat_res = LEVEL_SPLAT_MIN_RES
-	if splat_res > LEVEL_SPLAT_MAX_RES do splat_res = LEVEL_SPLAT_MAX_RES
+	// A fresh terrain starts on the reserved base layer (no splat).
+	splat_res := level_splat_target_res(cells, cell_size)
 	_ = level_splat_reserve(&terrain.splat, splat_res, splat_res, allocator)
 	level_terrain_entity_ensure(terrain)
 	return true

@@ -176,6 +176,17 @@ level_file_write_region :: proc(w: ^LEVEL_WRITER, region: ^LEVEL_TERRAIN) {
 }
 
 @(private)
+level_splat_upgrade :: proc(terrain: ^LEVEL_TERRAIN) {
+	if terrain.splat.texels == nil || terrain.cells == 0 do return
+	target := level_splat_target_res(terrain.cells, terrain.cell_size)
+	if terrain.splat.width == target && terrain.splat.height == target do return
+	if !level_splat_resample(&terrain.splat, target, target, EXT.allocator) do return
+	level_log(fmt.tprintf(
+		"splat: resampled to %d x %d for %d cells\n", target, target, terrain.cells,
+	))
+}
+
+@(private)
 level_file_write_splat :: proc(w: ^LEVEL_WRITER, splat: ^LEVEL_SPLAT) {
 	level_writer_u32(w, splat.width)
 	level_writer_u32(w, splat.height)
@@ -405,6 +416,7 @@ level_file_read_region :: proc(
 		splat, splat_ok := level_file_read_splat(r, allocator)
 		if !splat_ok do return {}, false
 		terrain.splat = splat
+		level_splat_upgrade(&terrain)
 	}
 	terrain.region_id = region_id
 	success = true
@@ -692,6 +704,7 @@ level_file_load :: proc(path: string) -> bool {
 		value, ok := level_file_read_splat(&reader, EXT.allocator)
 		if !ok do return false
 		terrain.splat = value
+		level_splat_upgrade(&terrain)
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_BRUSHES); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

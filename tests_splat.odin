@@ -118,6 +118,25 @@ test_splat_paint_respects_falloff_and_strength :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_splat_resample_preserves_layers_and_placement :: proc(t: ^testing.T) {
+	splat: LEVEL_SPLAT
+	defer level_splat_clear(&splat, context.allocator)
+	testing.expect(t, level_splat_reserve(&splat, 8, 8, context.allocator))
+	testing.expect(t, level_splat_fill(&splat, 2))
+	testing.expect(t, level_splat_paint(&splat, 0.25, 0.25, 0.1, 1, 0.5, 3))
+	testing.expect(t, level_splat_set_layer_name(&splat, 3, "Sand"))
+
+	testing.expect(t, level_splat_resample(&splat, 32, 32, context.allocator))
+	testing.expect_value(t, splat.width, u32(32))
+	testing.expect_value(t, splat.height, u32(32))
+	testing.expect_value(t, len(splat.texels), 32 * 32)
+	testing.expect_value(t, splat.layer_count, u32(4))
+	testing.expect_value(t, level_splat_layer_name(&splat, 3), "Sand")
+	testing.expect_value(t, level_splat_layer_at(&splat, 0.8, 0.8), u8(2))
+	testing.expect_value(t, level_splat_layer_at(&splat, 0.25, 0.25), u8(3))
+}
+
+@(test)
 test_splat_names_can_be_renamed :: proc(t: ^testing.T) {
 	splat: LEVEL_SPLAT
 	defer level_splat_clear(&splat, context.allocator)
