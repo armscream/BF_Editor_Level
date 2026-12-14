@@ -586,45 +586,31 @@ test_height_blend_lowering :: proc(t: ^testing.T) {
 	}
 }
 
-// A Splat Map with a texture assigned is a real weight-map sample, not neutral.
+// A Splat Map layer pin lowers to the splat-layer IR op and binds no texture.
 @(test)
-test_splat_map_samples_assigned_texture :: proc(t: ^testing.T) {
+test_splat_map_layer_lowers_to_splat_layer :: proc(t: ^testing.T) {
 	model := test_component_model()
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
 	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, splat, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/weights.btex"),
-	)
-	split := NG.Graph_Add_Typed_Node(&model, "Split RGBA", {200, 0})
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
-	rgba := test_output_port(&model, splat, "RGBA")
-	split_in := test_component_port(&model, split, "RGBA")
-	testing.expect(t, rgba != nil && split_in != nil)
-	if rgba != nil && split_in != nil {
-		NG.Graph_Connect(&model, splat, rgba.id, split, split_in.id, {})
-	}
-	red := test_output_port(&model, split, "R")
+	layer_pin := test_output_port(&model, splat, "Layer 0")
 	roughness := test_component_port(&model, out, "Roughness")
-	if red != nil && roughness != nil {
-		NG.Graph_Connect(&model, split, red.id, out, roughness.id, {})
-	}
+	testing.expect(t, layer_pin != nil && roughness != nil)
+	if layer_pin == nil || roughness == nil do return
+	NG.Graph_Connect(&model, splat, layer_pin.id, out, roughness.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
 	defer shader_graph.builder_destroy(&b)
 	mat, ok := level_material_graph_to_ir(&model, &b)
 	testing.expect(t, ok)
-	if mat == nil do return
-	testing.expect_value(t, len(mat.samplers), 1)
-	if len(mat.samplers) == 1 {
-		testing.expect_value(t, mat.samplers[0].path, "textures/weights.btex")
-	}
-	if mat.surface.roughness != nil && mat.surface.roughness.a != nil {
-		testing.expect_value(t, mat.surface.roughness.a.op, shader_graph.Op.Texture_Sample)
-	}
+	if mat == nil || mat.surface.roughness == nil do return
+	testing.expect_value(t, len(mat.samplers), 0)
+	testing.expect_value(t, mat.surface.roughness.op, shader_graph.Op.Splat_Layer)
+	testing.expect_value(t, mat.surface.roughness.component, u8(0))
 }
 
 // Split RGBA must map each channel output to its own component. The RGBA input
@@ -636,17 +622,17 @@ test_split_rgba_channel_mapping :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
+	tri := NG.Graph_Add_Typed_Node(&model, "Triplanar Texture", {0, 0})
 	NG.Graph_Set_Config_Value(
-		&model, splat, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/weights.btex"),
+		&model, tri, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/weights.btex"),
 	)
 	split := NG.Graph_Add_Typed_Node(&model, "Split RGBA", {200, 0})
 
-	rgba := test_output_port(&model, splat, "RGBA")
+	rgba := test_output_port(&model, tri, "RGBA")
 	split_in := test_component_port(&model, split, "RGBA")
 	testing.expect(t, rgba != nil && split_in != nil)
 	if rgba == nil || split_in == nil do return
-	NG.Graph_Connect(&model, splat, rgba.id, split, split_in.id, {})
+	NG.Graph_Connect(&model, tri, rgba.id, split, split_in.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1173,7 +1159,7 @@ test_make_probe :: proc(model: ^NG.Node_Graph, type: string) -> (NG.Graph_Node_I
 		NG.Graph_Set_Config_Value(model, n, "value", NG.Graph_Value(CGUI.RGBA(0.13, 0.37, 0.59, 1)))
 		if p := test_output_port(model, n, "Colour"); p != nil do return n, p.id
 	case LEVEL_MATERIAL_VEC4:
-		n := NG.Graph_Add_Typed_Node(model, "Splat Map", {0, -160})
+		n := NG.Graph_Add_Typed_Node(model, "Triplanar Texture", {0, -160})
 		NG.Graph_Set_Config_Value(
 			model, n, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/probe_in.btex"),
 		)
@@ -1188,7 +1174,7 @@ test_make_probe :: proc(model: ^NG.Node_Graph, type: string) -> (NG.Graph_Node_I
 @(private)
 test_material_probe_scaffold :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID, type_name: string) {
 	switch type_name {
-	case "Texture Sampler", "Splat Map", "Triplanar Texture":
+	case "Texture Sampler", "Triplanar Texture":
 		NG.Graph_Set_Config_Value(
 			model, node, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/probe.btex"),
 		)
@@ -1326,8 +1312,8 @@ test_material_catalog_every_node_lowers :: proc(t: ^testing.T) {
 	testing.expectf(t, pins_checked > types_checked, "the catalog check should cover component pins too, got %d pins", pins_checked)
 }
 
-// Splat Map had the same unconnected-UV trap as Texture Sampler: the UV port's
-// default is (0,0), which would sample one texel instead of the terrain UV.
+// The Splat Map node's unconnected UV defaults to the terrain world UV, not the
+// port's (0,0) default, and Scale multiplies it.
 @(test)
 test_splat_map_unconnected_uv_uses_terrain_uv :: proc(t: ^testing.T) {
 	model := test_component_model()
@@ -1335,16 +1321,13 @@ test_splat_map_unconnected_uv_uses_terrain_uv :: proc(t: ^testing.T) {
 	model.policy.type_compatible = level_material_type_compatible
 
 	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, splat, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/splat.btex"),
-	)
 	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
-	splat_rgb := test_output_port(&model, splat, "RGB")
-	base := test_component_port(&model, out, "Base Colour")
-	testing.expect(t, splat_rgb != nil && base != nil)
-	if splat_rgb == nil || base == nil do return
-	NG.Graph_Connect(&model, splat, splat_rgb.id, out, base.id, {})
+	layer_pin := test_output_port(&model, splat, "Layer 0")
+	roughness := test_component_port(&model, out, "Roughness")
+	testing.expect(t, layer_pin != nil && roughness != nil)
+	if layer_pin == nil || roughness == nil do return
+	NG.Graph_Connect(&model, splat, layer_pin.id, out, roughness.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1353,10 +1336,9 @@ test_splat_map_unconnected_uv_uses_terrain_uv :: proc(t: ^testing.T) {
 	mat, ok := level_material_graph_to_ir(&model, &b)
 	testing.expect(t, ok, "the splat graph lowers")
 	if mat == nil do return
-	value := mat.surface.base_colour
-	if value != nil && value.op == .Swizzle && value.a != nil do value = value.a
-	testing.expect(t, value != nil && value.op == shader_graph.Op.Texture_Sample)
-	if value != nil && value.op == .Texture_Sample && value.a != nil {
+	value := mat.surface.roughness
+	testing.expect(t, value != nil && value.op == shader_graph.Op.Splat_Layer)
+	if value != nil && value.op == .Splat_Layer && value.a != nil {
 		testing.expect_value(t, value.a.op, shader_graph.Op.Mul)
 		if value.a.op == .Mul && value.a.a != nil {
 			testing.expect_value(t, value.a.a.op, shader_graph.Op.UV)

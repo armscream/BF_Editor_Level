@@ -120,10 +120,10 @@ test_level_undo_splat_stroke :: proc(t: ^testing.T) {
 
 	command := TEST_UNDO_STACK[0]
 	testing.expect(t, command.revert(command.user), "revert the paint stroke")
-	testing.expect_value(t, terrain.splat.texels[0], u8(255))
+	testing.expect_value(t, terrain.splat.texels[0], u8(0))
 	testing.expect_value(t, terrain.splat.texels[2], u8(0))
 	testing.expect(t, command.apply(command.user), "redo the paint stroke")
-	testing.expect_value(t, terrain.splat.texels[2], u8(255))
+	testing.expect_value(t, terrain.splat.texels[0], u8(2))
 }
 
 @(test)

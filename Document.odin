@@ -239,8 +239,8 @@ LEVEL_TERRAIN :: struct {
 	// region_id is a stable identity across active-region swaps (the active
 	// region is always slot 0, so indices reorder). 0 for a legacy single region.
 	region_id:    u64,
-	// splat holds the four layer masks. It travels as a `.splat` sidecar beside
-	// the heightmap/graph and is what the material graph's Splat Map node reads.
+	// splat holds the greyscale layer-id map. It travels in the `.blevel`
+	// authoring sidecar and is what the material graph's Splat Map node reads.
 	splat:        LEVEL_SPLAT,
 	// entity is the MapDB node that carries this terrain's world transform, so
 	// the shared gizmo, undo and Inspector drive it exactly like any other

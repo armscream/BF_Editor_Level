@@ -250,23 +250,17 @@ terrain_brush_rim :: proc(d, offset, width: f32) -> f32 {
 	return t * t * (3 - 2 * t)
 }
 
-// terrain_brush_softness blends the per-layer rules through the splat weights, so
-// an edit fades across a material boundary instead of stopping at a texel.
+// terrain_brush_softness picks the per-layer rule for the splat layer under the
+// brush, so a dab on a hard layer stays rigid and a soft layer takes the full edit.
 terrain_brush_softness :: proc(terrain: ^LEVEL_TERRAIN, wx, wz: f32) -> f32 {
 	if terrain.splat.texels == nil do return terrain.surface_rules[0].softness
 	span := f32(terrain.cells) * terrain.cell_size
 	if span <= 0 do return terrain.surface_rules[0].softness
 	u := (wx - terrain.origin.x) / span
 	v := (wz - terrain.origin.z) / span
-	weights := level_splat_sample(&terrain.splat, u, v)
-
-	total, soft: f32
-	for k in 0 ..< LEVEL_SPLAT_CHANNELS {
-		total += weights[k]
-		soft += weights[k] * terrain.surface_rules[k].softness
-	}
-	if total <= 0 do return terrain.surface_rules[0].softness
-	return soft / total
+	layer := int(level_splat_layer_at(&terrain.splat, u, v))
+	layer = clamp(layer, 0, LEVEL_SPLAT_CHANNELS - 1)
+	return terrain.surface_rules[layer].softness
 }
 
 // terrain_brush_depth_limit is the blended per-layer depth cap, falling back to
@@ -282,19 +276,13 @@ terrain_brush_depth_limit :: proc(
 	}
 	span := f32(terrain.cells) * terrain.cell_size
 	if span <= 0 do return command.max_depth
-	weights := level_splat_sample(
+	layer := int(level_splat_layer_at(
 		&terrain.splat,
 		(wx - terrain.origin.x) / span,
 		(wz - terrain.origin.z) / span,
-	)
-
-	total, weighted: f32
-	for k in 0 ..< LEVEL_SPLAT_CHANNELS {
-		if terrain.surface_rules[k].max_depth <= 0 do continue
-		total += weights[k]
-		weighted += weights[k] * terrain.surface_rules[k].max_depth
-	}
-	if total > 0 do return weighted / total
+	))
+	layer = clamp(layer, 0, LEVEL_SPLAT_CHANNELS - 1)
+	if terrain.surface_rules[layer].max_depth > 0 do return terrain.surface_rules[layer].max_depth
 	return command.max_depth
 }
 

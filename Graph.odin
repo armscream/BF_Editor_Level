@@ -1002,9 +1002,6 @@ level_graph_generate :: proc() -> bool {
 	}
 	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
 	level_terrain_finish(terrain, LEVEL_GRAPH.path)
-	if level_splat_load_sidecar(terrain, EXT.allocator) {
-		level_log("terrain: loaded splat beside the graph\n")
-	}
 	if level_terrain_load_delta_sidecar(terrain, EXT.allocator) {
 		level_log("terrain: loaded deformation beside the graph\n")
 	}

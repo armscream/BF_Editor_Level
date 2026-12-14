@@ -10,6 +10,8 @@
 
 package BF_Editor_Level
 
+import "core:strconv"
+import "core:strings"
 import CGUI "../../Modules/BF_UI/facade"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 import shader_graph "../../Shared/Shader_Graph"
@@ -543,24 +545,22 @@ level_material_ir_output_uncached :: proc(
 		return shader_graph.split(b, rgba, component)
 
 	case "Splat Map":
-		if expr, ok := level_material_ir_texture_channel(ctx, node, port); ok do return expr
-		// A weight map assigns real per-layer weights when a texture is set; an
-		// unconfigured node stays neutral so the graph still compiles.
-		path := level_material_config_string(ctx, node, LEVEL_MATERIAL_TEXTURE_KEY)
-		if len(path) == 0 || path == LEVEL_MATERIAL_TEXTURE_NONE {
-			return shader_graph.val(b, .Vec4, {1, 1, 1, 1})
+		layer: u8
+		if port != nil && strings.has_prefix(port.name, "Layer ") {
+			value, parsed := strconv.parse_int(strings.trim_space(port.name[len("Layer "):]))
+			if parsed && value >= 0 && value < LEVEL_SPLAT_MAX_LAYERS do layer = u8(value)
 		}
 		uv: ^shader_graph.Expr
 		if level_material_port_connected(ctx, node, "UV") {
 			uv = level_material_ir_input(ctx, node, "UV")
 		} else {
-			// Match the Texture Sampler: an unconnected UV means the terrain UV,
-			// not the port's (0,0) default (which would sample one texel).
+			// An unconnected UV means the terrain's world XZ, not the port's (0,0)
+			// default. The shader maps world XZ into the splat footprint.
 			uv = shader_graph.input(b, .UV)
 		}
 		scale := level_material_ir_input(ctx, node, "Scale")
 		uv = shader_graph.binary(b, .Mul, uv, scale)
-		return shader_graph.texture_sample(b, level_material_register_sampler(ctx, path), uv)
+		return shader_graph.splat_layer(b, uv, layer)
 
 	case "Add":
 		return shader_graph.binary(

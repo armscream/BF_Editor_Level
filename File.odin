@@ -171,7 +171,7 @@ level_file_write_region :: proc(w: ^LEVEL_WRITER, region: ^LEVEL_TERRAIN) {
 level_file_write_splat :: proc(w: ^LEVEL_WRITER, splat: ^LEVEL_SPLAT) {
 	level_writer_u32(w, splat.width)
 	level_writer_u32(w, splat.height)
-	level_writer_u32(w, LEVEL_SPLAT_CHANNELS)
+	level_writer_u32(w, splat.layer_count)
 	level_writer_u32(w, u32(len(splat.texels)))
 	for texel in splat.texels do level_writer_u8(w, texel)
 }
@@ -407,18 +407,45 @@ level_file_read_splat :: proc(
 ) -> (splat: LEVEL_SPLAT, ok: bool) {
 	width, width_ok := level_reader_u32(r)
 	height, height_ok := level_reader_u32(r)
-	channels, channels_ok := level_reader_u32(r)
+	third, third_ok := level_reader_u32(r)
 	count, count_ok := level_reader_u32(r)
-	if !width_ok || !height_ok || !channels_ok || !count_ok do return {}, false
-	if channels != LEVEL_SPLAT_CHANNELS || width == 0 || height == 0 do return {}, false
+	if !width_ok || !height_ok || !third_ok || !count_ok do return {}, false
+	if width == 0 || height == 0 do return {}, false
 	if width > LEVEL_SPLAT_MAX_RES || height > LEVEL_SPLAT_MAX_RES do return {}, false
-	expected := width * height * LEVEL_SPLAT_CHANNELS
-	if count != expected || int(count) > len(r.data) - r.offset do return {}, false
+	texel_count := width * height
 
+	// Legacy section: width, height, 4 channels, count = w*h*4, RGBA bytes.
+	if third == LEVEL_SPLAT_CHANNELS && count == texel_count * LEVEL_SPLAT_CHANNELS {
+		if int(count) > len(r.data) - r.offset do return {}, false
+		src := r.data[r.offset:r.offset + int(count)]
+		r.offset += int(count)
+		texels := make([]u8, int(texel_count), allocator)
+		for i in 0 ..< int(texel_count) {
+			best, best_v: u8
+			for k in 0 ..< LEVEL_SPLAT_CHANNELS {
+				v := src[i * LEVEL_SPLAT_CHANNELS + k]
+				if k == 0 || v > best_v {
+					best_v = v
+					best = u8(k)
+				}
+			}
+			texels[i] = best
+		}
+		return LEVEL_SPLAT{
+			width = width, height = height, layer_count = LEVEL_SPLAT_CHANNELS,
+			texels = texels, revision = 1,
+		}, true
+	}
+
+	if third == 0 || third > LEVEL_SPLAT_MAX_LAYERS do return {}, false
+	if count != texel_count || int(count) > len(r.data) - r.offset do return {}, false
 	texels := make([]u8, int(count), allocator)
 	copy(texels, r.data[r.offset:r.offset + int(count)])
 	r.offset += int(count)
-	return LEVEL_SPLAT{width = width, height = height, texels = texels}, true
+	return LEVEL_SPLAT{
+		width = width, height = height, layer_count = third,
+		texels = texels, revision = 1,
+	}, true
 }
 
 @(private)

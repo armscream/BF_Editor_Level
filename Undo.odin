@@ -192,7 +192,7 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		splat := &LEVEL_DOC_VALUE.terrain.splat
 		if splat.texels == nil || len(splat.texels) != len(c.after) do return false
 		copy(splat.texels, c.after)
-		level_touch_authoring()
+		level_splat_touch(splat)
 		return true
 	case LEVEL_UNDO_BRUSH_ADD:
 		return level_brush_insert_copy(&LEVEL_DOC_VALUE.surface, c.index, &c.brush, EXT.allocator)
@@ -221,7 +221,7 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		splat := &LEVEL_DOC_VALUE.terrain.splat
 		if splat.texels == nil || len(splat.texels) != len(c.before) do return false
 		copy(splat.texels, c.before)
-		level_touch_authoring()
+		level_splat_touch(splat)
 		return true
 	case LEVEL_UNDO_BRUSH_ADD:
 		surface := &LEVEL_DOC_VALUE.surface
