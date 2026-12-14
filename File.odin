@@ -636,7 +636,7 @@ level_file_save :: proc(path: string) -> bool {
 
 	if LEVEL_DOC_VALUE.has_post {
 		post_writer: LEVEL_WRITER
-		encoded := Core.post_settings_encode(LEVEL_DOC_VALUE.post)
+		encoded := Core.level_post_settings_encode(LEVEL_DOC_VALUE.post)
 		level_writer_bytes(&post_writer, encoded[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_POST, &post_writer)
 	}
@@ -681,7 +681,7 @@ level_file_load :: proc(path: string) -> bool {
 	terrain: LEVEL_TERRAIN
 	surface: LEVEL_SURFACE
 	regions: [dynamic]LEVEL_TERRAIN
-	post: Core.Renderer_Post_Settings
+	post: Core.Level_Post_Settings
 	has_post: bool
 	success := false
 	defer {
@@ -733,7 +733,7 @@ level_file_load :: proc(path: string) -> bool {
 		}
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_POST); bytes != nil {
-		value, ok := Core.post_settings_decode(bytes)
+		value, ok := Core.level_post_settings_decode(bytes)
 		if !ok do return false
 		post = value
 		has_post = true

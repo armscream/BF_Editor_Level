@@ -23,7 +23,7 @@ LEVEL_DOC :: struct {
 	// post is the level's per-level post-processing/effects override, mirroring
 	// the .bmap POST section. has_post is false when the level uses project
 	// defaults.
-	post:           Core.Renderer_Post_Settings,
+	post:           Core.Level_Post_Settings,
 	has_post:       bool,
 }
 

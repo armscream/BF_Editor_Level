@@ -59,7 +59,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	terrain.heights[1] += 2
 	terrain.deltas[1] = 2
 
-	LEVEL_DOC_VALUE.post = Core.Renderer_Post_Settings {
+	LEVEL_DOC_VALUE.post = Core.Level_Post_Settings {
 		exposure_mode = .Manual,
 		exposure_ev = 3.5,
 		tonemap = .Reinhard,

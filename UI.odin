@@ -377,8 +377,8 @@ LEVEL_UI :: struct {
 	cell_size_pending:  f32,
 	cubic_pending:      bool,
 
-	live_post:    Core.Renderer_Post_Settings,
-	project_post: Core.Renderer_Post_Settings,
+	live_post:    Core.Level_Post_Settings,
+	project_post: Core.Level_Post_Settings,
 	post_loaded:  bool,
 	post_doc_version: u64,
 
@@ -1284,57 +1284,6 @@ level_build_post :: proc(parent: u64) {
 		body, "post.ao_power", "AO power",
 		Core.UI_Slider_Opts{min = 0.25, max = 4, value = LEVEL.live_post.ao_power, step = 0.01},
 	)
-	LEVEL.gtao_slices = level_slider_row(
-		body, "post.gtao_slices", "GTAO slices",
-		Core.UI_Slider_Opts{min = 1, max = 8, value = f32(LEVEL.live_post.gtao_slices), step = 1},
-	)
-	LEVEL.gtao_steps = level_slider_row(
-		body, "post.gtao_steps", "GTAO steps",
-		Core.UI_Slider_Opts{min = 1, max = 12, value = f32(LEVEL.live_post.gtao_steps), step = 1},
-	)
-
-	level_label(body, "level.post.aa.label", "Anti-aliasing", &LEVEL_LABEL_STYLE)
-	aa_items: [7]Core.UI_Widget_String
-	level_combo_items(AA_NAMES[:], aa_items[:])
-	LEVEL.aa_combo = level_combo(
-		body, "level.post.aa", &LEVEL_CONTROL_STYLE, aa_items[:],
-		i32(LEVEL.live_post.aa),
-	)
-
-	// CMAA2 controls live in their own box so the whole group can be hidden
-	// (and leave the layout flow) when another AA mode is selected.
-	LEVEL.cmaa2_box = level_vbox(body, "level.post.cmaa2", &LEVEL_BODY_STYLE)
-	cmaa2 := LEVEL.cmaa2_box
-	if cmaa2 == 0 do cmaa2 = body
-
-	LEVEL.cmaa2_sharpness_check = level_check(
-		cmaa2, "level.post.cmaa2.sharpness", "CMAA2 extra sharpness",
-		&LEVEL_CHECK_STYLE, LEVEL.live_post.cmaa2_extra_sharpness,
-	)
-	LEVEL.cmaa2_geometry_check = level_check(
-		cmaa2, "level.post.cmaa2.geometry", "CMAA2 depth edges (silhouettes)",
-		&LEVEL_CHECK_STYLE, LEVEL.live_post.cmaa2_geometry_edges,
-	)
-	LEVEL.cmaa2_edge_threshold = level_slider_row(
-		cmaa2, "post.cmaa2.edge_threshold", "CMAA2 edge threshold",
-		Core.UI_Slider_Opts{
-			min = 0.02,
-			max = 0.15,
-			value = clamp(LEVEL.live_post.cmaa2_edge_threshold, 0.02, 0.15),
-			step = 0.001,
-		},
-	)
-	LEVEL.cmaa2_threshold = level_slider_row(
-		cmaa2, "post.cmaa2.depth_threshold", "Depth edge threshold",
-		Core.UI_Slider_Opts{
-			min = 0.002,
-			max = 0.2,
-			value = clamp(LEVEL.live_post.cmaa2_geometry_threshold, 0.002, 0.2),
-			step = 0.001,
-		},
-	)
-	LEVEL.cmaa2_visible = true
-	level_set_cmaa2_visible(LEVEL.live_post.aa == .Cmaa2)
 
 	level_label(body, "level.post.fog.label", "Height fog", &LEVEL_LABEL_STYLE)
 	LEVEL.fog_density = level_slider_row(
@@ -1416,6 +1365,59 @@ level_build_post :: proc(parent: u64) {
 		Core.UI_Slider_Opts{min = 0, max = 0.99, value = clamp(LEVEL.live_post.vignette_radius, 0, 0.99), step = 0.01},
 	)
 
+	level_label(body, "level.post.graphics.label", "Graphics options (project-wide)", &LEVEL_LABEL_STYLE)
+	LEVEL.gtao_slices = level_slider_row(
+		body, "post.gtao_slices", "GTAO slices",
+		Core.UI_Slider_Opts{min = 1, max = 8, value = f32(LEVEL.live_gfx.gtao_slices), step = 1},
+	)
+	LEVEL.gtao_steps = level_slider_row(
+		body, "post.gtao_steps", "GTAO steps",
+		Core.UI_Slider_Opts{min = 1, max = 12, value = f32(LEVEL.live_gfx.gtao_steps), step = 1},
+	)
+
+	level_label(body, "level.post.aa.label", "Anti-aliasing", &LEVEL_LABEL_STYLE)
+	aa_items: [7]Core.UI_Widget_String
+	level_combo_items(AA_NAMES[:], aa_items[:])
+	LEVEL.aa_combo = level_combo(
+		body, "level.post.aa", &LEVEL_CONTROL_STYLE, aa_items[:],
+		i32(LEVEL.live_gfx.aa),
+	)
+
+	// CMAA2 controls live in their own box so the whole group can be hidden
+	// (and leave the layout flow) when another AA mode is selected.
+	LEVEL.cmaa2_box = level_vbox(body, "level.post.cmaa2", &LEVEL_BODY_STYLE)
+	cmaa2 := LEVEL.cmaa2_box
+	if cmaa2 == 0 do cmaa2 = body
+
+	LEVEL.cmaa2_sharpness_check = level_check(
+		cmaa2, "level.post.cmaa2.sharpness", "CMAA2 extra sharpness",
+		&LEVEL_CHECK_STYLE, LEVEL.live_gfx.cmaa2_extra_sharpness,
+	)
+	LEVEL.cmaa2_geometry_check = level_check(
+		cmaa2, "level.post.cmaa2.geometry", "CMAA2 depth edges (silhouettes)",
+		&LEVEL_CHECK_STYLE, LEVEL.live_gfx.cmaa2_geometry_edges,
+	)
+	LEVEL.cmaa2_edge_threshold = level_slider_row(
+		cmaa2, "post.cmaa2.edge_threshold", "CMAA2 edge threshold",
+		Core.UI_Slider_Opts{
+			min = 0.02,
+			max = 0.15,
+			value = clamp(LEVEL.live_gfx.cmaa2_edge_threshold, 0.02, 0.15),
+			step = 0.001,
+		},
+	)
+	LEVEL.cmaa2_threshold = level_slider_row(
+		cmaa2, "post.cmaa2.depth_threshold", "Depth edge threshold",
+		Core.UI_Slider_Opts{
+			min = 0.002,
+			max = 0.2,
+			value = clamp(LEVEL.live_gfx.cmaa2_geometry_threshold, 0.002, 0.2),
+			step = 0.001,
+		},
+	)
+	LEVEL.cmaa2_visible = true
+	level_set_cmaa2_visible(LEVEL.live_gfx.aa == .Cmaa2)
+
 	level_label(body, "level.post.specular.label", "Specular", &LEVEL_LABEL_STYLE)
 	LEVEL.specular_check = level_check(
 		body, "level.post.specular_aa", "Normal-variance specular AA",
@@ -1460,7 +1462,7 @@ level_build_post :: proc(parent: u64) {
 	LEVEL.post_save = level_button_tip(
 		body, "level.post.save", "Save post to level", &LEVEL_BUTTON_STYLE,
 		level_post_save_pressed, nil,
-		"Stores the post chain in the current level and writes the graphics quality fields to config/project.toml.",
+		"Stores the level post/effects in the current level; graphics options are saved to config/project.toml.",
 	)
 	LEVEL.post_reset = level_button_tip(
 		body, "level.post.reset", "Reset to project", &LEVEL_BUTTON_STYLE,
@@ -3242,13 +3244,27 @@ level_overlay_line :: proc(
 }
 
 @(private)
+level_apply_post_to_renderer :: proc(post: ^Core.Level_Post_Settings) {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.set_post_settings == nil do return
+	base: Core.Renderer_Post_Settings
+	if renderer.post_settings != nil {
+		renderer.post_settings(&base)
+	} else if !Core.engine_renderer_post_settings(&base) {
+		return
+	}
+	full := Core.renderer_post_settings_apply_level(base, post^)
+	renderer.set_post_settings(&full)
+}
+
+@(private)
 level_load_post :: proc() {
 	renderer := EXT.renderer
 	if renderer == nil || renderer.set_post_settings == nil {
 		LEVEL.post_doc_version = level_doc_version()
 		return
 	}
-	post: Core.Renderer_Post_Settings
+	post: Core.Level_Post_Settings
 	if LEVEL_DOC_VALUE.has_post {
 		post = LEVEL_DOC_VALUE.post
 	} else if Core.engine_mapdb_post_settings(&post) {
@@ -3260,12 +3276,12 @@ level_load_post :: proc() {
 	LEVEL.live_post = post
 	LEVEL.post_loaded = true
 	LEVEL.post_doc_version = level_doc_version()
-	renderer.set_post_settings(&post)
+	level_apply_post_to_renderer(&post)
 	level_push_post(&post)
 }
 
 @(private)
-level_push_post :: proc(post: ^Core.Renderer_Post_Settings) {
+level_push_post :: proc(post: ^Core.Level_Post_Settings) {
 	level_set_selected(LEVEL.exposure_combo, i32(post.exposure_mode))
 	level_set_slider(LEVEL.exposure_ev.slider, post.exposure_ev)
 	level_set_selected(LEVEL.tonemap_combo, i32(post.tonemap))
@@ -3275,14 +3291,6 @@ level_push_post :: proc(post: ^Core.Renderer_Post_Settings) {
 	level_set_slider(LEVEL.ao_radius.slider, post.ao_radius)
 	level_set_slider(LEVEL.ao_intensity.slider, post.ao_intensity)
 	level_set_slider(LEVEL.ao_power.slider, post.ao_power)
-	level_set_slider(LEVEL.gtao_slices.slider, f32(post.gtao_slices))
-	level_set_slider(LEVEL.gtao_steps.slider, f32(post.gtao_steps))
-	level_set_selected(LEVEL.aa_combo, i32(post.aa))
-	level_set_cmaa2_visible(post.aa == .Cmaa2)
-	level_set_checked(LEVEL.cmaa2_sharpness_check, post.cmaa2_extra_sharpness)
-	level_set_checked(LEVEL.cmaa2_geometry_check, post.cmaa2_geometry_edges)
-	level_set_slider(LEVEL.cmaa2_edge_threshold.slider, post.cmaa2_edge_threshold)
-	level_set_slider(LEVEL.cmaa2_threshold.slider, post.cmaa2_geometry_threshold)
 	level_set_slider(LEVEL.fog_density.slider, post.fog_density)
 	level_set_slider(LEVEL.fog_falloff.slider, post.fog_falloff)
 	level_set_slider(LEVEL.fog_base_height.slider, post.fog_base_height)
@@ -3307,16 +3315,12 @@ level_push_post :: proc(post: ^Core.Renderer_Post_Settings) {
 }
 
 @(private)
-level_write_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
+level_write_post_readouts :: proc(post: ^Core.Level_Post_Settings) {
 	level_set_text(LEVEL.exposure_ev.readout, fmt.tprintf("%.2f EV", post.exposure_ev))
 	level_set_text(LEVEL.bloom_strength.readout, fmt.tprintf("%.2f", post.bloom_strength))
 	level_set_text(LEVEL.ao_radius.readout, fmt.tprintf("%.2f m", post.ao_radius))
 	level_set_text(LEVEL.ao_intensity.readout, fmt.tprintf("%.2f", post.ao_intensity))
 	level_set_text(LEVEL.ao_power.readout, fmt.tprintf("%.2f", post.ao_power))
-	level_set_text(LEVEL.gtao_slices.readout, fmt.tprintf("%d", post.gtao_slices))
-	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", post.gtao_steps))
-	level_set_text(LEVEL.cmaa2_threshold.readout, fmt.tprintf("%.3f", post.cmaa2_geometry_threshold))
-	level_set_text(LEVEL.cmaa2_edge_threshold.readout, fmt.tprintf("%.3f", post.cmaa2_edge_threshold))
 	level_set_text(LEVEL.fog_density.readout, fmt.tprintf("%.3f", post.fog_density))
 	level_set_text(LEVEL.fog_falloff.readout, fmt.tprintf("%.3f", post.fog_falloff))
 	level_set_text(LEVEL.fog_base_height.readout, fmt.tprintf("%.1f m", post.fog_base_height))
@@ -3339,7 +3343,7 @@ level_write_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
 }
 
 @(private)
-level_sync_post_status :: proc(post: ^Core.Renderer_Post_Settings) {
+level_sync_post_status :: proc(post: ^Core.Level_Post_Settings) {
 	if LEVEL_DOC_VALUE.has_post {
 		level_set_text(LEVEL.post_status, "Per-level override (saved with the level)")
 	} else if post^ == LEVEL.project_post {
@@ -3374,16 +3378,6 @@ level_sync_post :: proc() {
 	next.ao_radius = level_get_slider(LEVEL.ao_radius.slider)
 	next.ao_intensity = level_get_slider(LEVEL.ao_intensity.slider)
 	next.ao_power = level_get_slider(LEVEL.ao_power.slider)
-	next.gtao_slices = level_round_u32(level_get_slider(LEVEL.gtao_slices.slider))
-	next.gtao_steps = level_round_u32(level_get_slider(LEVEL.gtao_steps.slider))
-	if idx := level_get_selected(LEVEL.aa_combo); idx >= 0 && idx < len(AA_NAMES) {
-		next.aa = Core.Anti_Aliasing_Mode(idx)
-	}
-	level_set_cmaa2_visible(next.aa == .Cmaa2)
-	next.cmaa2_extra_sharpness = level_get_checked(LEVEL.cmaa2_sharpness_check)
-	next.cmaa2_geometry_edges = level_get_checked(LEVEL.cmaa2_geometry_check)
-	next.cmaa2_geometry_threshold = level_get_slider(LEVEL.cmaa2_threshold.slider)
-	next.cmaa2_edge_threshold = level_get_slider(LEVEL.cmaa2_edge_threshold.slider)
 	next.fog_density = level_get_slider(LEVEL.fog_density.slider)
 	next.fog_falloff = level_get_slider(LEVEL.fog_falloff.slider)
 	next.fog_base_height = level_get_slider(LEVEL.fog_base_height.slider)
@@ -3409,7 +3403,7 @@ level_sync_post :: proc() {
 	next.vignette_radius = level_get_slider(LEVEL.vignette_radius.slider)
 
 	if next == LEVEL.live_post do return
-	renderer.set_post_settings(&next)
+	level_apply_post_to_renderer(&next)
 	LEVEL.live_post = next
 	if level_doc_open() {
 		_ = Core.engine_mapdb_set_post_settings(&next)
@@ -3422,6 +3416,14 @@ level_sync_post :: proc() {
 
 @(private)
 level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
+	level_set_slider(LEVEL.gtao_slices.slider, f32(g.gtao_slices))
+	level_set_slider(LEVEL.gtao_steps.slider, f32(g.gtao_steps))
+	level_set_selected(LEVEL.aa_combo, i32(g.aa))
+	level_set_cmaa2_visible(g.aa == .Cmaa2)
+	level_set_checked(LEVEL.cmaa2_sharpness_check, g.cmaa2_extra_sharpness)
+	level_set_checked(LEVEL.cmaa2_geometry_check, g.cmaa2_geometry_edges)
+	level_set_slider(LEVEL.cmaa2_edge_threshold.slider, g.cmaa2_edge_threshold)
+	level_set_slider(LEVEL.cmaa2_threshold.slider, g.cmaa2_geometry_threshold)
 	level_set_checked(LEVEL.specular_check, g.specular_antialiasing)
 	level_set_selected(LEVEL.shadow_quality, i32(Core.graphics_settings_shadow_quality(g)))
 	level_set_slider(LEVEL.shadow_angle.slider, g.shadow_light_angular_deg)
@@ -3434,6 +3436,10 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 
 @(private)
 level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
+	level_set_text(LEVEL.gtao_slices.readout, fmt.tprintf("%d", g.gtao_slices))
+	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", g.gtao_steps))
+	level_set_text(LEVEL.cmaa2_threshold.readout, fmt.tprintf("%.3f", g.cmaa2_geometry_threshold))
+	level_set_text(LEVEL.cmaa2_edge_threshold.readout, fmt.tprintf("%.3f", g.cmaa2_edge_threshold))
 	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
 	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
 	level_set_text(LEVEL.terrain_view.readout, fmt.tprintf("%.0f m", g.terrain_view_distance))
@@ -3468,6 +3474,16 @@ level_sync_gfx :: proc() {
 	}
 
 	next := cur
+	next.gtao_slices = level_round_u32(level_get_slider(LEVEL.gtao_slices.slider))
+	next.gtao_steps = level_round_u32(level_get_slider(LEVEL.gtao_steps.slider))
+	if idx := level_get_selected(LEVEL.aa_combo); idx >= 0 && idx < len(AA_NAMES) {
+		next.aa = Core.Anti_Aliasing_Mode(idx)
+	}
+	level_set_cmaa2_visible(next.aa == .Cmaa2)
+	next.cmaa2_extra_sharpness = level_get_checked(LEVEL.cmaa2_sharpness_check)
+	next.cmaa2_geometry_edges = level_get_checked(LEVEL.cmaa2_geometry_check)
+	next.cmaa2_geometry_threshold = level_get_slider(LEVEL.cmaa2_threshold.slider)
+	next.cmaa2_edge_threshold = level_get_slider(LEVEL.cmaa2_edge_threshold.slider)
 	next.specular_antialiasing = level_get_checked(LEVEL.specular_check)
 	if idx := level_get_selected(LEVEL.shadow_quality); idx >= 0 && int(idx) < len(SHADOW_QUALITY_NAMES) {
 		Core.graphics_settings_set_shadow_quality(&next, Core.Shadow_Quality(idx))
@@ -3575,7 +3591,7 @@ level_load_project_fields :: proc() {
 	// The file is unreadable; fall back to the boot snapshot.
 	settings := EXT.settings
 	if settings == nil {
-		LEVEL.project_post = Core.renderer_post_settings_from_settings(Core.DEFAULT_RENDERER_SETTINGS)
+		LEVEL.project_post = Core.level_post_settings_from_settings(Core.DEFAULT_RENDERER_SETTINGS)
 		return
 	}
 	level_apply_project_values(
@@ -3584,7 +3600,7 @@ level_load_project_fields :: proc() {
 		settings.spatial_settings.cell_size,
 		settings.spatial_settings.cubic,
 	)
-	LEVEL.project_post = Core.renderer_post_settings_from_settings(settings.renderer_settings)
+	LEVEL.project_post = Core.level_post_settings_from_settings(settings.renderer_settings)
 }
 
 @(private)
@@ -3595,7 +3611,7 @@ level_apply_project_fields :: proc(ps: ^Core.Project_Settings) {
 		ps.spatial_settings.cell_size,
 		ps.spatial_settings.cubic,
 	)
-	LEVEL.project_post = Core.renderer_post_settings_from_settings(ps.renderer_settings)
+	LEVEL.project_post = Core.level_post_settings_from_settings(ps.renderer_settings)
 	level_sync_post_status(&LEVEL.live_post)
 }
 
@@ -4360,6 +4376,13 @@ level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	wrote := level_project_write({
 		set_gfx = true,
+		aa = gfx.aa,
+		cmaa2_extra_sharpness = gfx.cmaa2_extra_sharpness,
+		cmaa2_geometry_edges = gfx.cmaa2_geometry_edges,
+		cmaa2_geometry_threshold = gfx.cmaa2_geometry_threshold,
+		cmaa2_edge_threshold = gfx.cmaa2_edge_threshold,
+		gtao_slices = gfx.gtao_slices,
+		gtao_steps = gfx.gtao_steps,
 		specular_antialiasing = gfx.specular_antialiasing,
 		shadow_pcf_taps = gfx.shadow_pcf_taps,
 		shadow_light_angular_deg = gfx.shadow_light_angular_deg,
@@ -4377,15 +4400,13 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 
 	ps: Core.Project_Settings
 	if !level_project_read(&ps) do return
-	post := Core.renderer_post_settings_from_settings(ps.renderer_settings)
+	post := Core.level_post_settings_from_settings(ps.renderer_settings)
 	LEVEL.project_post = post
 	LEVEL.live_post = post
 	_ = Core.engine_mapdb_set_post_settings(nil)
 	LEVEL_DOC_VALUE.post = {}
 	LEVEL_DOC_VALUE.has_post = false
-	if renderer := EXT.renderer; renderer != nil && renderer.set_post_settings != nil {
-		renderer.set_post_settings(&post)
-	}
+	level_apply_post_to_renderer(&post)
 	level_push_post(&post)
 
 	// Graphics-quality fields live on the same renderer_settings block.
@@ -4393,6 +4414,13 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
 		renderer.graphics_settings(&gfx)
 	}
+	gfx.aa                       = ps.renderer_settings.aa
+	gfx.cmaa2_extra_sharpness    = ps.renderer_settings.cmaa2_extra_sharpness
+	gfx.cmaa2_geometry_edges     = ps.renderer_settings.cmaa2_geometry_edges
+	gfx.cmaa2_geometry_threshold = ps.renderer_settings.cmaa2_geometry_threshold
+	gfx.cmaa2_edge_threshold     = ps.renderer_settings.cmaa2_edge_threshold
+	gfx.gtao_slices              = ps.renderer_settings.gtao_slices
+	gfx.gtao_steps               = ps.renderer_settings.gtao_steps
 	gfx.specular_antialiasing    = ps.renderer_settings.specular_antialiasing
 	gfx.shadow_pcf_taps          = ps.renderer_settings.shadow_pcf_taps
 	gfx.shadow_light_angular_deg = ps.renderer_settings.shadow_light_angular_deg
@@ -4643,6 +4671,13 @@ Level_Project_Patch :: struct {
 
 	// Graphics-quality fields (top-level renderer settings, not the post chain).
 	set_gfx:                  bool,
+	aa:                       Core.Anti_Aliasing_Mode,
+	cmaa2_extra_sharpness:    bool,
+	cmaa2_geometry_edges:     bool,
+	cmaa2_geometry_threshold: f32,
+	cmaa2_edge_threshold:     f32,
+	gtao_slices:              u32,
+	gtao_steps:               u32,
 	specular_antialiasing:    bool,
 	shadow_pcf_taps:          u32,
 	shadow_light_angular_deg: f32,
@@ -4720,6 +4755,13 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.spatial_settings.cubic      = patch.cubic
 	}
 	if patch.set_gfx {
+		next.renderer_settings.aa                       = patch.aa
+		next.renderer_settings.cmaa2_extra_sharpness    = patch.cmaa2_extra_sharpness
+		next.renderer_settings.cmaa2_geometry_edges     = patch.cmaa2_geometry_edges
+		next.renderer_settings.cmaa2_geometry_threshold = patch.cmaa2_geometry_threshold
+		next.renderer_settings.cmaa2_edge_threshold     = patch.cmaa2_edge_threshold
+		next.renderer_settings.gtao_slices              = patch.gtao_slices
+		next.renderer_settings.gtao_steps               = patch.gtao_steps
 		next.renderer_settings.specular_antialiasing    = patch.specular_antialiasing
 		next.renderer_settings.shadow_pcf_taps          = patch.shadow_pcf_taps
 		next.renderer_settings.shadow_light_angular_deg = patch.shadow_light_angular_deg

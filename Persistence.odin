@@ -188,12 +188,10 @@ level_post_sync_on_load :: proc() {
 	if LEVEL_DOC_VALUE.has_post {
 		post := LEVEL_DOC_VALUE.post
 		_ = Core.engine_mapdb_set_post_settings(&post)
-		if renderer := EXT.renderer; renderer != nil && renderer.set_post_settings != nil {
-			renderer.set_post_settings(&post)
-		}
+		level_apply_post_to_renderer(&post)
 		return
 	}
-	post: Core.Renderer_Post_Settings
+	post: Core.Level_Post_Settings
 	if Core.engine_mapdb_post_settings(&post) {
 		LEVEL_DOC_VALUE.post = post
 		LEVEL_DOC_VALUE.has_post = true
