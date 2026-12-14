@@ -480,6 +480,9 @@ level_hierarchy_marker :: proc(info: ^Core.Map_DB_Entity_Info, entity_index: u32
 	if Core.engine_mapdb_children(entity_index, nil, 0) != 0 do return ""
 	#partial switch info.kind {
 	case .Node, .Custom, .Audio_Source, .Particle:
+		if info.name_length == 7 && string(info.name[:info.name_length]) == "Terrain" {
+			return "[T] "
+		}
 		return "[A] "
 	}
 	return ""
