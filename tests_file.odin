@@ -59,6 +59,24 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	terrain.heights[1] += 2
 	terrain.deltas[1] = 2
 
+	LEVEL_DOC_VALUE.post = Core.Renderer_Post_Settings {
+		exposure_mode = .Manual,
+		exposure_ev = 3.5,
+		tonemap = .Reinhard,
+		bloom = false,
+		bloom_strength = 1.2,
+		fog_density = 0.02,
+		fog_color = {0.4, 0.5, 0.7},
+		color_saturation = 1.3,
+		color_contrast = 1.1,
+		color_brightness = -0.05,
+		color_gamma = 0.9,
+		color_tint = {1.05, 0.95, 1.0},
+		vignette_intensity = 0.3,
+		vignette_radius = 0.65,
+	}
+	LEVEL_DOC_VALUE.has_post = true
+
 	brush_index := level_brush_add_primitive(
 		&LEVEL_DOC_VALUE.surface, .Box, {1, 2, 3},
 		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 4, 6}, 7, context.allocator,
@@ -92,6 +110,12 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect(t, abs(loaded.surface_rules[1].max_depth - 3) < 1e-4)
 	testing.expect_value(t, loaded.material, "assets/materials/terrain.bmat")
 	testing.expect_value(t, loaded.material_graph, "assets/graphs/terrain/terrain.bgraph")
+	testing.expect(t, LEVEL_DOC_VALUE.has_post, "post section round-trips")
+	testing.expect_value(t, LEVEL_DOC_VALUE.post.tonemap, Core.Tonemap_Mode.Reinhard)
+	testing.expect_value(t, LEVEL_DOC_VALUE.post.fog_color, [3]f32{0.4, 0.5, 0.7})
+	testing.expect_value(t, LEVEL_DOC_VALUE.post.color_saturation, f32(1.3))
+	testing.expect_value(t, LEVEL_DOC_VALUE.post.color_contrast, f32(1.1))
+	testing.expect_value(t, LEVEL_DOC_VALUE.post.vignette_intensity, f32(0.3))
 	testing.expect(t, abs(loaded.base_color[1] - 0.4) < 1e-4)
 	if loaded.base != nil && loaded.deltas != nil {
 		testing.expect(t, abs(loaded.base[1] - 3) < 1e-4, "the undeformed base round-trips")

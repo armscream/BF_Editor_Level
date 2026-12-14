@@ -20,6 +20,11 @@ LEVEL_DOC :: struct {
 	terrain:        LEVEL_TERRAIN,
 	other_terrains: [dynamic]LEVEL_TERRAIN,
 	surface:        LEVEL_SURFACE,
+	// post is the level's per-level post-processing/effects override, mirroring
+	// the .bmap POST section. has_post is false when the level uses project
+	// defaults.
+	post:           Core.Renderer_Post_Settings,
+	has_post:       bool,
 }
 
 @(private)
@@ -109,8 +114,12 @@ level_doc_reset_layers :: proc() {
 	}
 	delete(LEVEL_DOC_VALUE.other_terrains)
 	LEVEL_DOC_VALUE.other_terrains = nil
+	// Deleted layers belong to the old document's undo history.
+	level_terrain_tombstone_clear()
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	LEVEL_NEXT_OBJECT_ID = 0
+	LEVEL_DOC_VALUE.post = {}
+	LEVEL_DOC_VALUE.has_post = false
 	// A generated material belongs to the old document's surface; the new one
 	// starts on the prototype until the user applies a graph again.
 	LEVEL_MATERIAL.applied = false
@@ -248,6 +257,10 @@ LEVEL_TERRAIN :: struct {
 	// and can be moved through the fallback path).
 	entity:       u32,
 	has_entity:   bool,
+	// deleted is set when the backing node disappeared through the editor's
+	// generic entity delete path. The layer is dropped on this step instead of
+	// having level_terrain_entity_ensure recreate the node and resurrect it.
+	deleted:      bool,
 	// entity_offset is `origin - entity_position` at the last sync. The node's
 	// transform is the grid *centre* (a natural gizmo pivot); the offset lets a
 	// move be converted back into the grid origin incrementally, which stays
@@ -313,14 +326,21 @@ level_terrain_reserve :: proc(
 	return true
 }
 
-// level_terrain_entity_ensure creates the backing MapDB node when a map is open.
-// The node is a plain `.Node` with a transform: it carries the terrain's world
-// position so the shared gizmo/undo/Inspector can drive it like any other
-// object. The heightfield mirrors the node's position (see entity_sync).
+// level_terrain_entity_ensure creates (or adopts) the backing MapDB node when a
+// map is open. The node is a plain `.Node` with a transform: it carries the
+// terrain's world position so the shared gizmo/undo/Inspector can drive it like
+// any other object. A loaded `.bmap` already has that node, so it is adopted by
+// name rather than duplicated.
 @(private)
 level_terrain_entity_ensure :: proc(terrain: ^LEVEL_TERRAIN) {
-	if terrain.has_entity || terrain.heights == nil do return
+	if terrain.has_entity || terrain.deleted || terrain.heights == nil do return
 	if !Core.engine_mapdb_has_map() do return
+	if index, found := level_terrain_entity_find_unclaimed(); found {
+		terrain.entity = index
+		terrain.has_entity = true
+		_ = level_terrain_entity_bind(terrain)
+		return
+	}
 	centre := level_terrain_center(terrain)
 	res, index := Core.engine_mapdb_add_entity(Core.Map_DB_Entity_Desc {
 		name          = "Terrain",
@@ -334,9 +354,67 @@ level_terrain_entity_ensure :: proc(terrain: ^LEVEL_TERRAIN) {
 	if res.error == .None {
 		terrain.entity = index
 		terrain.has_entity = true
-		terrain.entity_position = centre
-		terrain.entity_offset = terrain.origin - centre
+		_ = level_terrain_entity_bind(terrain)
 	}
+}
+
+// level_terrain_entity_find_unclaimed returns an existing map "Terrain" node
+// that no authored region owns. A sidecar-less .bmap still carries the node, so
+// adopting it avoids a duplicate row and lets the Inspector move the loaded
+// heightfield.
+@(private)
+level_terrain_entity_find_unclaimed :: proc() -> (u32, bool) {
+	count := Core.engine_mapdb_roots(nil, 0)
+	if count == 0 do return 0, false
+	roots := make([]u32, int(count), context.temp_allocator)
+	n := Core.engine_mapdb_roots(raw_data(roots), u32(len(roots)))
+	if n > u32(len(roots)) do n = u32(len(roots))
+	for root in roots[:n] {
+		info: Core.Map_DB_Entity_Info
+		if Core.engine_mapdb_get_entity(root, &info).error != .None do continue
+		if info.has_render_model do continue
+		if info.name_length != 7 || string(info.name[:info.name_length]) != "Terrain" do continue
+		if level_terrain_entity_claimed(root) do continue
+		return root, true
+	}
+	return 0, false
+}
+
+@(private)
+level_terrain_entity_claimed :: proc(entity: u32) -> bool {
+	if LEVEL_DOC_VALUE.terrain.has_entity && LEVEL_DOC_VALUE.terrain.entity == entity do return true
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if region.has_entity && region.entity == entity do return true
+	}
+	return false
+}
+
+// level_terrain_entity_bind initialises the incremental move bookkeeping from
+// the node and the authored grid origin. The grid origin is authoritative after
+// a sidecar load (the node's transform is only its gizmo handle), so the node is
+// re-placed at the grid centre. This is why a reload never teleports the terrain:
+// the first gizmo move is applied as a delta against the saved origin.
+@(private)
+level_terrain_entity_bind :: proc(terrain: ^LEVEL_TERRAIN) -> bool {
+	if !terrain.has_entity do return false
+	info: Core.Map_DB_Entity_Info
+	if Core.engine_mapdb_get_entity(terrain.entity, &info).error != .None {
+		terrain.entity = 0
+		terrain.has_entity = false
+		return false
+	}
+	centre := level_terrain_center(terrain)
+	position := info.has_world ? info.world_position : info.transform.position
+	if position != centre {
+		_ = Core.engine_mapdb_set_entity_transform(terrain.entity, Core.Map_DB_Transform {
+			position = centre,
+			rotation = quaternion(x = 0, y = 0, z = 0, w = 1),
+			scale    = {1, 1, 1},
+		})
+	}
+	terrain.entity_position = centre
+	terrain.entity_offset = terrain.origin - centre
+	return true
 }
 
 // level_terrain_entity_sync copies the backing node's world position onto the
@@ -347,8 +425,12 @@ level_terrain_entity_sync :: proc(terrain: ^LEVEL_TERRAIN) {
 	if !terrain.has_entity do return
 	info: Core.Map_DB_Entity_Info
 	if Core.engine_mapdb_get_entity(terrain.entity, &info).error != .None {
-		terrain.entity = 0
+		// The backing node was removed through the editor's generic delete path
+		// (Delete key or hierarchy context menu). Keep the entity index and mark
+		// the layer so level_terrain_apply_deletions moves it to a tombstone; the
+		// editor's undo re-adds the node with the same index, which restores it.
 		terrain.has_entity = false
+		terrain.deleted = true
 		return
 	}
 	position := info.has_world ? info.world_position : info.transform.position
@@ -375,6 +457,155 @@ level_terrain_entity_sync :: proc(terrain: ^LEVEL_TERRAIN) {
 	level_terrain_translate_to(terrain, target_origin)
 	terrain.entity_position = position
 	terrain.entity_offset = terrain.origin - position
+}
+
+// LEVEL_TERRAIN_TOMBSTONE keeps a deleted layer alive so the editor's undo,
+// which re-adds the backing MapDB node with the same entity index, can restore
+// the heightfield. `entity` is the key; the terrain owns its slices until the
+// tombstone is restored, dropped or evicted.
+@(private)
+LEVEL_TERRAIN_TOMBSTONE :: struct {
+	entity:  u32,
+	terrain: LEVEL_TERRAIN,
+}
+
+// Cap retained tombstones so a long editing session cannot hold unbounded
+// heightfield memory. The oldest is evicted first; a single oversized layer is
+// still kept so the most recent delete stays undoable.
+@(private)
+LEVEL_TOMBSTONE_BUDGET_BYTES :: 256 * 1024 * 1024
+
+@(private)
+LEVEL_TERRAIN_TOMBSTONES: [dynamic]LEVEL_TERRAIN_TOMBSTONE
+
+@(private)
+level_terrain_tombstone_bytes :: proc(terrain: ^LEVEL_TERRAIN) -> int {
+	return (len(terrain.heights) + len(terrain.base) + len(terrain.deltas)) * size_of(f32) +
+		len(terrain.splat.texels)
+}
+
+// level_terrain_tombstone_clear frees every retained layer. It runs when the
+// document identity changes, because the old map's undo history is gone too.
+@(private)
+level_terrain_tombstone_clear :: proc() {
+	for &tombstone in LEVEL_TERRAIN_TOMBSTONES {
+		level_terrain_free(&tombstone.terrain, EXT.allocator)
+	}
+	delete(LEVEL_TERRAIN_TOMBSTONES)
+	LEVEL_TERRAIN_TOMBSTONES = nil
+}
+
+// level_terrain_tombstone_take moves a region's layer out of the document and
+// into the tombstone list, leaving the source empty. The physics collider is
+// destroyed: a restored region rebuilds it from its revision.
+@(private)
+level_terrain_tombstone_take :: proc(terrain: ^LEVEL_TERRAIN) {
+	entity := terrain.entity
+	if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
+		_ = Core.engine_physics_heightfield_destroy(terrain.collider_handle)
+		terrain.collider_handle = Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID
+	}
+	terrain.collider_revision = 0
+	terrain.has_entity = false
+	terrain.deleted = false
+	terrain.entity = entity
+
+	if LEVEL_TERRAIN_TOMBSTONES == nil {
+		LEVEL_TERRAIN_TOMBSTONES = make([dynamic]LEVEL_TERRAIN_TOMBSTONE, 0, 4, EXT.allocator)
+	}
+	append(&LEVEL_TERRAIN_TOMBSTONES, LEVEL_TERRAIN_TOMBSTONE{entity = entity, terrain = terrain^})
+	terrain^ = {}
+
+	total: int
+	for &tombstone in LEVEL_TERRAIN_TOMBSTONES {
+		total += level_terrain_tombstone_bytes(&tombstone.terrain)
+	}
+	for len(LEVEL_TERRAIN_TOMBSTONES) > 1 && total > LEVEL_TOMBSTONE_BUDGET_BYTES {
+		total -= level_terrain_tombstone_bytes(&LEVEL_TERRAIN_TOMBSTONES[0].terrain)
+		level_terrain_free(&LEVEL_TERRAIN_TOMBSTONES[0].terrain, EXT.allocator)
+		ordered_remove(&LEVEL_TERRAIN_TOMBSTONES, 0)
+	}
+}
+
+// level_terrain_tombstone_restore puts a layer back when its node reappears. The
+// editor's undo restores the captured node with the same entity index, so this
+// is the single Ctrl+Z path for "delete terrain". A tombstone whose index was
+// reused by a non-terrain node is dropped (its undo record is gone).
+@(private)
+level_terrain_tombstone_restore :: proc() {
+	for i := len(LEVEL_TERRAIN_TOMBSTONES) - 1; i >= 0; i -= 1 {
+		tombstone := &LEVEL_TERRAIN_TOMBSTONES[i]
+		info: Core.Map_DB_Entity_Info
+		if Core.engine_mapdb_get_entity(tombstone.entity, &info).error != .None do continue
+
+		is_terrain := info.name_length == 7 &&
+			string(info.name[:info.name_length]) == "Terrain" &&
+			!info.has_render_model
+		if !is_terrain {
+			level_terrain_free(&tombstone.terrain, EXT.allocator)
+			ordered_remove(&LEVEL_TERRAIN_TOMBSTONES, i)
+			continue
+		}
+		if level_terrain_entity_claimed(tombstone.entity) do continue
+
+		entity := tombstone.entity
+		terrain := tombstone.terrain
+		ordered_remove(&LEVEL_TERRAIN_TOMBSTONES, i)
+		terrain.entity = entity
+		terrain.has_entity = true
+		terrain.deleted = false
+
+		active := &LEVEL_DOC_VALUE.terrain
+		if active.cells == 0 && active.heights == nil && !active.source_tiled && !active.has_entity {
+			active^ = terrain
+			_ = level_terrain_entity_bind(active)
+		} else {
+			if LEVEL_DOC_VALUE.other_terrains == nil {
+				LEVEL_DOC_VALUE.other_terrains = make([dynamic]LEVEL_TERRAIN, 0, 4, EXT.allocator)
+			}
+			append(&LEVEL_DOC_VALUE.other_terrains, terrain)
+			_ = level_terrain_entity_bind(&LEVEL_DOC_VALUE.other_terrains[len(LEVEL_DOC_VALUE.other_terrains) - 1])
+		}
+		LEVEL_DOC_VALUE.version += 1
+		level_touch_authoring()
+	}
+}
+
+// level_terrain_apply_deletions tombstones regions whose backing nodes were
+// deleted, promotes a surviving region when the active one goes, and clears the
+// .bmap TERRAIN section when no active field remains (so a save after the delete
+// does not carry it). The layers stay mated with their entity index so undo can
+// restore them.
+@(private)
+level_terrain_apply_deletions :: proc() {
+	deleted_any := false
+	// Drop inactive deletions first so a promoted region is never itself marked
+	// deleted (a multi-selection delete can remove every backing node in one
+	// frame).
+	for i := len(LEVEL_DOC_VALUE.other_terrains) - 1; i >= 0; i -= 1 {
+		region := &LEVEL_DOC_VALUE.other_terrains[i]
+		if !region.deleted do continue
+		level_terrain_tombstone_take(region)
+		ordered_remove(&LEVEL_DOC_VALUE.other_terrains, i)
+		LEVEL_DOC_VALUE.version += 1
+		level_touch_authoring()
+		deleted_any = true
+	}
+	if LEVEL_DOC_VALUE.terrain.deleted {
+		level_terrain_tombstone_take(&LEVEL_DOC_VALUE.terrain)
+		if len(LEVEL_DOC_VALUE.other_terrains) > 0 {
+			LEVEL_DOC_VALUE.terrain = LEVEL_DOC_VALUE.other_terrains[0]
+			ordered_remove(&LEVEL_DOC_VALUE.other_terrains, 0)
+		}
+		LEVEL_DOC_VALUE.version += 1
+		level_touch_authoring()
+		deleted_any = true
+	}
+	// With no active field left, also clear the .bmap TERRAIN section. Otherwise a
+	// reload without the sidecar would pull the deleted terrain back.
+	if deleted_any && LEVEL_DOC_VALUE.terrain.cells == 0 && Core.engine_mapdb_has_map() {
+		_ = Core.engine_mapdb_set_terrain(0, 0, 0, {}, nil)
+	}
 }
 
 // level_terrain_translate_to moves the heightfield so its origin sits at
@@ -922,6 +1153,45 @@ level_terrain_raycast :: proc(
 		t += step
 	}
 	return false
+}
+
+// level_terrain_ray_xz_exit bounds a world-space ray by the heightfield's XZ
+// footprint. Picking uses it instead of a fixed distance so a camera framed far
+// from a large terrain still hits it, without marching an unbounded ray. The
+// returned distance is in metres (the direction is normalized first).
+@(private)
+level_terrain_ray_xz_exit :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	origin, direction: [3]f32,
+) -> (t_max: f32, ok: bool) {
+	if terrain.cells == 0 || !(terrain.cell_size > 0) do return 0, false
+	length := math.sqrt(
+		direction.x * direction.x + direction.y * direction.y + direction.z * direction.z,
+	)
+	if !(length > 1e-6) do return 0, false
+	dir := [3]f32{direction.x / length, direction.y / length, direction.z / length}
+
+	span := f32(terrain.cells) * terrain.cell_size
+	lo := [2]f32{terrain.origin.x, terrain.origin.z}
+	hi := [2]f32{terrain.origin.x + span, terrain.origin.z + span}
+	t_near := f32(0)
+	t_far := f32(3.4e38)
+	for axis in 0 ..< 2 {
+		origin_axis := axis == 0 ? origin.x : origin.z
+		dir_axis := axis == 0 ? dir.x : dir.z
+		if abs(dir_axis) < 1e-6 {
+			if origin_axis < lo[axis] || origin_axis > hi[axis] do return 0, false
+			continue
+		}
+		a := (lo[axis] - origin_axis) / dir_axis
+		b := (hi[axis] - origin_axis) / dir_axis
+		if a > b do a, b = b, a
+		t_near = max(t_near, a)
+		t_far = min(t_far, b)
+		if t_near > t_far do return 0, false
+	}
+	if t_far < 0 do return 0, false
+	return max(t_far, 0), true
 }
 
 // LEVEL_PLANE is one half-space of a convex brush: dot(normal, p) <= distance

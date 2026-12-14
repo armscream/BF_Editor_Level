@@ -289,3 +289,20 @@ level_material_config_index :: proc(entries: []NG.Graph_Config_Entry, key: strin
 	}
 	return -1
 }
+
+// Regression: the sculpt ray must unproject relative to the 3D viewport cell. Using
+// the whole window silently offsets the brush whenever docked panels shrink or move
+// the cell. The cell centre is NDC (0,0); the corners are +/-1.
+@(test)
+test_viewport_ndc_uses_viewport_cell :: proc(t: ^testing.T) {
+	cell := [4]f32{100, 50, 400, 200}
+
+	center := level_viewport_ndc(cell[0] + cell[2] * 0.5, cell[1] + cell[3] * 0.5, cell)
+	testing.expect(t, abs(center.x) < 1e-6 && abs(center.y) < 1e-6, "cell centre is NDC origin")
+
+	top_left := level_viewport_ndc(cell[0], cell[1], cell)
+	testing.expect(t, abs(top_left.x + 1) < 1e-6 && abs(top_left.y - 1) < 1e-6, "top-left is (-1, 1)")
+
+	bottom_right := level_viewport_ndc(cell[0] + cell[2], cell[1] + cell[3], cell)
+	testing.expect(t, abs(bottom_right.x - 1) < 1e-6 && abs(bottom_right.y + 1) < 1e-6, "bottom-right is (1, -1)")
+}

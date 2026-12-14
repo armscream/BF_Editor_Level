@@ -5,6 +5,7 @@
 // they are independent of the shared document and run in parallel.
 package BF_Editor_Level
 
+import "core:sync"
 import "core:testing"
 
 @(test)
@@ -223,6 +224,63 @@ test_terrain_raycast :: proc(t: ^testing.T) {
 		t, !level_terrain_raycast(&terrain, {200, 20, 200}, {0, -1, 0}, 100, &hit),
 		"off-grid ray misses",
 	)
+}
+
+// Picking bounds its march by the heightfield footprint rather than a fixed
+// distance, so a camera far from a large terrain can still click it.
+@(test)
+test_terrain_ray_xz_exit_bounds_pick :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	// 16 cells * 1 m = 16 m span on each axis, starting at the origin.
+	testing.expect(t, level_terrain_reserve(&terrain, 16, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	// A -Z ray from z = 50 enters the footprint at z = 16 (t = 34) and leaves at
+	// z = 0 (t = 50). The exit distance is what the pick march must not exceed.
+	exit, ok := level_terrain_ray_xz_exit(&terrain, {8, 100, 50}, {0, 0, -1})
+	testing.expect(t, ok, "a ray through the footprint is bounded")
+	testing.expect(t, abs(exit - 50) < 1e-3, "exit distance reaches the far edge")
+
+	// A parallel ray outside the X footprint never reaches the grid.
+	_, miss := level_terrain_ray_xz_exit(&terrain, {100, 100, 50}, {0, 0, -1})
+	testing.expect(t, !miss, "an off-footprint ray has no exit distance")
+}
+
+// A delete moves the layer, not frees it, so the editor undo (which re-adds the
+// node with the same entity index) can restore the heightfield.
+@(test)
+test_terrain_tombstone_take_preserves_layer :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	defer {
+		level_terrain_tombstone_clear()
+		EXT.allocator = old_allocator
+	}
+
+	terrain: LEVEL_TERRAIN
+	testing.expect(t, level_terrain_reserve(&terrain, 4, 2.0, 8.0, {10, 3, 20}), "reserve")
+	testing.expect(t, level_terrain_set(&terrain, 0, 0, 9), "set")
+	terrain.entity = 7
+	terrain.has_entity = true
+	terrain.deleted = true
+
+	level_terrain_tombstone_take(&terrain)
+
+	testing.expect(t, terrain.heights == nil, "the source layer is released")
+	testing.expect(t, !terrain.has_entity, "the source no longer claims a node")
+	testing.expect_value(t, len(LEVEL_TERRAIN_TOMBSTONES), 1)
+	if len(LEVEL_TERRAIN_TOMBSTONES) == 1 {
+		testing.expect_value(t, LEVEL_TERRAIN_TOMBSTONES[0].entity, u32(7))
+		testing.expect(t, LEVEL_TERRAIN_TOMBSTONES[0].terrain.heights != nil, "layer retained")
+		if h, ok := level_terrain_height_at(&LEVEL_TERRAIN_TOMBSTONES[0].terrain, 10, 20); ok {
+			testing.expect_value(t, h, f32(9))
+		} else {
+			testing.fail_now(t, "retained layer should still sample")
+		}
+	}
 }
 
 @(test)

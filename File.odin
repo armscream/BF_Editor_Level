@@ -26,6 +26,9 @@ LEVEL_FILE_SECTION_REGIONS :: u32(5)
 // undeformed base heightfield. `heights` still holds the rendered surface; the
 // base lets the deformation layer (`deltas = heights - base`) survive a load.
 LEVEL_FILE_SECTION_TERRAIN_EXTRA :: u32(6)
+// Per-level post-processing/effects settings (exposure, tonemap, bloom, AO, AA,
+// fog, colour grading). Absent when the level uses project defaults.
+LEVEL_FILE_SECTION_POST :: u32(7)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -97,6 +100,11 @@ level_writer_f32 :: proc(w: ^LEVEL_WRITER, value: f32) {
 level_writer_string :: proc(w: ^LEVEL_WRITER, value: string) {
 	level_writer_u32(w, u32(len(value)))
 	for i in 0 ..< len(value) do append(&w.buf, value[i])
+}
+
+@(private)
+level_writer_bytes :: proc(w: ^LEVEL_WRITER, data: []u8) {
+	append(&w.buf, ..data)
 }
 
 @(private)
@@ -614,6 +622,13 @@ level_file_save :: proc(path: string) -> bool {
 	}
 	level_file_push_section(&sections, LEVEL_FILE_SECTION_TERRAIN_EXTRA, &extra_writer)
 
+	if LEVEL_DOC_VALUE.has_post {
+		post_writer: LEVEL_WRITER
+		encoded := Core.post_settings_encode(LEVEL_DOC_VALUE.post)
+		level_writer_bytes(&post_writer, encoded[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_POST, &post_writer)
+	}
+
 	container_sections := make([]formats.Container_Section_Data, len(sections), EXT.allocator)
 	defer delete(container_sections, EXT.allocator)
 	for section, index in sections {
@@ -654,6 +669,8 @@ level_file_load :: proc(path: string) -> bool {
 	terrain: LEVEL_TERRAIN
 	surface: LEVEL_SURFACE
 	regions: [dynamic]LEVEL_TERRAIN
+	post: Core.Renderer_Post_Settings
+	has_post: bool
 	success := false
 	defer {
 		if !success {
@@ -702,11 +719,19 @@ level_file_load :: proc(path: string) -> bool {
 			if !level_file_read_terrain_extra(&reader, &region, EXT.allocator) do return false
 		}
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_POST); bytes != nil {
+		value, ok := Core.post_settings_decode(bytes)
+		if !ok do return false
+		post = value
+		has_post = true
+	}
 
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
 	LEVEL_DOC_VALUE.other_terrains = regions
+	LEVEL_DOC_VALUE.post = post
+	LEVEL_DOC_VALUE.has_post = has_post
 	LEVEL_NEXT_OBJECT_ID = next_id
 	// A sidecar load replaces the authored layers. Bump the document version so
 	// the render mesh republishes and the material graph restore runs even when
@@ -727,6 +752,7 @@ level_file_load :: proc(path: string) -> bool {
 		}
 	}
 	level_terrain_entity_ensure(&LEVEL_DOC_VALUE.terrain)
+	_ = level_terrain_entity_bind(&LEVEL_DOC_VALUE.terrain)
 	for &region in LEVEL_DOC_VALUE.other_terrains {
 		if region.has_entity {
 			info: Core.Map_DB_Entity_Info
@@ -737,6 +763,7 @@ level_file_load :: proc(path: string) -> bool {
 			}
 		}
 		level_terrain_entity_ensure(&region)
+		_ = level_terrain_entity_bind(&region)
 	}
 	level_touch_authoring()
 	success = true

@@ -176,7 +176,7 @@ LEVEL_UI :: struct {
 
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
-	terrain_live:    [11]u64,
+	terrain_live:    [13]u64,
 	sculpt_tools:    [6]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
@@ -199,9 +199,12 @@ LEVEL_UI :: struct {
 	terrain_material_clear: u64,
 	terrain_method:         u64,
 	terrain_method_last:    i32,
+	terrain_fields_key:     u64,
 	terrain_auto_lod:       u64,
 	terrain_lod_box:        u64,
 	terrain_method_note:    u64,
+	terrain_detail:         LEVEL_SLIDER,
+	terrain_regenerate:     u64,
 	terrain_region_label:   u64,
 	terrain_region_add:     u64,
 	terrain_region_remove:  u64,
@@ -300,12 +303,34 @@ LEVEL_UI :: struct {
 	cmaa2_geometry_check:  u64,
 	cmaa2_threshold:       LEVEL_SLIDER,
 	cmaa2_edge_threshold:  LEVEL_SLIDER,
+	// Fog.
+	fog_density:      LEVEL_SLIDER,
+	fog_falloff:      LEVEL_SLIDER,
+	fog_base_height:  LEVEL_SLIDER,
+	fog_start:        LEVEL_SLIDER,
+	fog_max_distance: LEVEL_SLIDER,
+	fog_color_r:      LEVEL_SLIDER,
+	fog_color_g:      LEVEL_SLIDER,
+	fog_color_b:      LEVEL_SLIDER,
+	fog_sun_scatter:  LEVEL_SLIDER,
+	fog_anisotropy:   LEVEL_SLIDER,
+	// Colour grading / camera look.
+	color_saturation:  LEVEL_SLIDER,
+	color_contrast:    LEVEL_SLIDER,
+	color_brightness:  LEVEL_SLIDER,
+	color_gamma:       LEVEL_SLIDER,
+	color_tint_r:      LEVEL_SLIDER,
+	color_tint_g:      LEVEL_SLIDER,
+	color_tint_b:      LEVEL_SLIDER,
+	vignette_intensity: LEVEL_SLIDER,
+	vignette_radius:    LEVEL_SLIDER,
 	specular_check:        u64,
 	shadow_quality:        u64,
 	shadow_angle:          LEVEL_SLIDER,
 	shadow_softness:       LEVEL_SLIDER,
 	terrain_quality:       u64,
 	terrain_view:          LEVEL_SLIDER,
+	terrain_lod_bias_label: u64,
 	post_save:      u64,
 	post_reset:     u64,
 	post_status:    u64,
@@ -355,6 +380,7 @@ LEVEL_UI :: struct {
 	live_post:    Core.Renderer_Post_Settings,
 	project_post: Core.Renderer_Post_Settings,
 	post_loaded:  bool,
+	post_doc_version: u64,
 
 	// Graphics-quality controls (specular AA + shadow filtering). These live on
 	// the top-level GPU runtime settings, not the post chain, so they are
@@ -937,7 +963,7 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 	case .Environment:
 		return "Sky cubemap and interior lights. Apply rebakes the environment live."
 	case .Post:
-		return "Live post chain and render quality. Save writes the post and graphics settings to the project."
+		return "Per-level post chain and render quality. Post saves with the level; graphics quality saves to the project."
 	case .Chunks:
 		return "Project-wide world grid. Changing it needs a map rebake, and saved maps need a restart."
 	case .Terrain:
@@ -1310,6 +1336,86 @@ level_build_post :: proc(parent: u64) {
 	LEVEL.cmaa2_visible = true
 	level_set_cmaa2_visible(LEVEL.live_post.aa == .Cmaa2)
 
+	level_label(body, "level.post.fog.label", "Height fog", &LEVEL_LABEL_STYLE)
+	LEVEL.fog_density = level_slider_row(
+		body, "post.fog_density", "Fog density",
+		Core.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.fog_density, 0, 1), step = 0.001},
+	)
+	LEVEL.fog_falloff = level_slider_row(
+		body, "post.fog_falloff", "Fog falloff",
+		Core.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.fog_falloff, 0, 1), step = 0.005},
+	)
+	LEVEL.fog_base_height = level_slider_row(
+		body, "post.fog_base_height", "Fog base height (m)",
+		Core.UI_Slider_Opts{min = -4096, max = 4096, value = clamp(LEVEL.live_post.fog_base_height, -4096, 4096), step = 0.5},
+	)
+	LEVEL.fog_start = level_slider_row(
+		body, "post.fog_start", "Fog start (m)",
+		Core.UI_Slider_Opts{min = 0, max = 65536, value = clamp(LEVEL.live_post.fog_start, 0, 65536), step = 16},
+	)
+	LEVEL.fog_max_distance = level_slider_row(
+		body, "post.fog_max_distance", "Fog max distance (m)",
+		Core.UI_Slider_Opts{min = 1, max = 65536, value = clamp(LEVEL.live_post.fog_max_distance, 1, 65536), step = 16},
+	)
+	LEVEL.fog_color_r = level_slider_row(
+		body, "post.fog_color_r", "Fog colour R",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[0], 0, 4), step = 0.01},
+	)
+	LEVEL.fog_color_g = level_slider_row(
+		body, "post.fog_color_g", "Fog colour G",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[1], 0, 4), step = 0.01},
+	)
+	LEVEL.fog_color_b = level_slider_row(
+		body, "post.fog_color_b", "Fog colour B",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[2], 0, 4), step = 0.01},
+	)
+	LEVEL.fog_sun_scatter = level_slider_row(
+		body, "post.fog_sun_scatter", "Fog sun scatter",
+		Core.UI_Slider_Opts{min = 0, max = 10, value = clamp(LEVEL.live_post.fog_sun_scatter, 0, 10), step = 0.05},
+	)
+	LEVEL.fog_anisotropy = level_slider_row(
+		body, "post.fog_anisotropy", "Fog anisotropy",
+		Core.UI_Slider_Opts{min = -0.95, max = 0.95, value = clamp(LEVEL.live_post.fog_anisotropy, -0.95, 0.95), step = 0.01},
+	)
+
+	level_label(body, "level.post.grade.label", "Colour grading", &LEVEL_LABEL_STYLE)
+	LEVEL.color_saturation = level_slider_row(
+		body, "post.color_saturation", "Saturation",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_saturation, 0, 4), step = 0.01},
+	)
+	LEVEL.color_contrast = level_slider_row(
+		body, "post.color_contrast", "Contrast",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_contrast, 0, 4), step = 0.01},
+	)
+	LEVEL.color_brightness = level_slider_row(
+		body, "post.color_brightness", "Brightness",
+		Core.UI_Slider_Opts{min = -1, max = 1, value = clamp(LEVEL.live_post.color_brightness, -1, 1), step = 0.01},
+	)
+	LEVEL.color_gamma = level_slider_row(
+		body, "post.color_gamma", "Gamma",
+		Core.UI_Slider_Opts{min = 0.1, max = 4, value = clamp(LEVEL.live_post.color_gamma, 0.1, 4), step = 0.01},
+	)
+	LEVEL.color_tint_r = level_slider_row(
+		body, "post.color_tint_r", "Tint R",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[0], 0, 4), step = 0.01},
+	)
+	LEVEL.color_tint_g = level_slider_row(
+		body, "post.color_tint_g", "Tint G",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[1], 0, 4), step = 0.01},
+	)
+	LEVEL.color_tint_b = level_slider_row(
+		body, "post.color_tint_b", "Tint B",
+		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[2], 0, 4), step = 0.01},
+	)
+	LEVEL.vignette_intensity = level_slider_row(
+		body, "post.vignette_intensity", "Vignette intensity",
+		Core.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.vignette_intensity, 0, 1), step = 0.01},
+	)
+	LEVEL.vignette_radius = level_slider_row(
+		body, "post.vignette_radius", "Vignette radius",
+		Core.UI_Slider_Opts{min = 0, max = 0.99, value = clamp(LEVEL.live_post.vignette_radius, 0, 0.99), step = 0.01},
+	)
+
 	level_label(body, "level.post.specular.label", "Specular", &LEVEL_LABEL_STYLE)
 	LEVEL.specular_check = level_check(
 		body, "level.post.specular_aa", "Normal-variance specular AA",
@@ -1343,16 +1449,23 @@ level_build_post :: proc(parent: u64) {
 		body, "post.terrain_view", "Terrain view distance (m)",
 		Core.UI_Slider_Opts{min = 0, max = 40960, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 40960), step = 16},
 	)
+	LEVEL.terrain_lod_bias_label = level_label(
+		body, "level.post.terrain_lod_bias", "", &LEVEL_NOTE_STYLE,
+	)
+	level_tip(
+		LEVEL.terrain_lod_bias_label,
+		"Preset LOD bias: High 0, Medium -1, Low -2. Negative biases coarsen the near terrain mesh by that many LOD levels (uniform triangle reduction).",
+	)
 
 	LEVEL.post_save = level_button_tip(
-		body, "level.post.save", "Save to project", &LEVEL_BUTTON_STYLE,
+		body, "level.post.save", "Save post to level", &LEVEL_BUTTON_STYLE,
 		level_post_save_pressed, nil,
-		"Writes the post chain and graphics fields shown here to config/project.toml.",
+		"Stores the post chain in the current level and writes the graphics quality fields to config/project.toml.",
 	)
 	LEVEL.post_reset = level_button_tip(
 		body, "level.post.reset", "Reset to project", &LEVEL_BUTTON_STYLE,
 		level_post_reset_pressed, nil,
-		"Reloads the post chain and graphics fields from config/project.toml.",
+		"Clears this level's post override and reloads the post defaults from config/project.toml.",
 	)
 	LEVEL.post_status = level_label(body, "level.post.status", "", &LEVEL_NOTE_STYLE)
 	level_label_tip(
@@ -1382,6 +1495,25 @@ level_build_post :: proc(parent: u64) {
 	level_tip(LEVEL.shadow_softness.slider, "Artistic multiplier on the sun's angular size. 1 is physical.")
 	level_tip(LEVEL.terrain_quality, "Rendering quality preset. Editing the view distance below switches this to Custom.")
 	level_tip(LEVEL.terrain_view.slider, "Terrain draw distance in metres. 0 disables the distance cull. This is the single view-distance authority for fog and shadows.")
+	level_tip(LEVEL.fog_density.slider, "Height fog density. 0 disables fog.")
+	level_tip(LEVEL.fog_falloff.slider, "How quickly fog density drops with height.")
+	level_tip(LEVEL.fog_base_height.slider, "World height where fog is densest.")
+	level_tip(LEVEL.fog_start.slider, "Distance before fog starts accumulating.")
+	level_tip(LEVEL.fog_max_distance.slider, "Farthest distance fog integrates to.")
+	level_tip(LEVEL.fog_color_r.slider, "Fog ambient scatter colour (red channel).")
+	level_tip(LEVEL.fog_color_g.slider, "Fog ambient scatter colour (green channel).")
+	level_tip(LEVEL.fog_color_b.slider, "Fog ambient scatter colour (blue channel).")
+	level_tip(LEVEL.fog_sun_scatter.slider, "How strongly the key light scatters through the fog.")
+	level_tip(LEVEL.fog_anisotropy.slider, "Henyey-Greenstein phase anisotropy; positive scatters forward toward the sun.")
+	level_tip(LEVEL.color_saturation.slider, "Display-referred saturation. 1 is neutral, 0 is greyscale.")
+	level_tip(LEVEL.color_contrast.slider, "Display-referred contrast around mid-grey. 1 is neutral.")
+	level_tip(LEVEL.color_brightness.slider, "Additive brightness offset after tonemapping. 0 is neutral.")
+	level_tip(LEVEL.color_gamma.slider, "Display gamma. 1 is neutral, below 1 raises midtones.")
+	level_tip(LEVEL.color_tint_r.slider, "Per-channel colour tint / white balance (red).")
+	level_tip(LEVEL.color_tint_g.slider, "Per-channel colour tint / white balance (green).")
+	level_tip(LEVEL.color_tint_b.slider, "Per-channel colour tint / white balance (blue).")
+	level_tip(LEVEL.vignette_intensity.slider, "Corner darkening strength. 0 disables vignetting.")
+	level_tip(LEVEL.vignette_radius.slider, "Normalized distance where the vignette begins (1 is the corner).")
 }
 
 @(private)
@@ -1497,6 +1629,14 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.lod", "16", &LEVEL_CONTROL_STYLE, 16,
 		"LOD distance in metres. Applied on the next Generate.",
 	)
+	LEVEL.terrain_detail = level_slider_row(
+		body, "terrain.detail", "Mesh detail",
+		Core.UI_Slider_Opts{min = 0.05, max = 2.0, value = 0.5, step = 0.05},
+	)
+	level_tip(
+		LEVEL.terrain_detail.slider,
+		"Terrain mesh density. Below 0.5 each step coarsens the near mesh by a whole LOD (doubles the sample spacing, quarters the triangle count), so lowering it reduces triangles uniformly at every distance. Applied live and saved with Save to project.",
+	)
 
 	level_label_tip(
 		body, "level.terrain.chunks.label", "Chunks per side (square)", &LEVEL_LABEL_STYLE,
@@ -1568,6 +1708,11 @@ level_build_terrain :: proc(parent: u64) {
 		&LEVEL_BUTTON_STYLE, level_heightmap_browse_pressed, nil,
 		"Generates from an 8- or 16-bit PNG, resampled to the chosen chunk resolution. Existing splat and deformation sidecars load automatically.",
 	)
+	LEVEL.terrain_regenerate = level_button_tip(
+		body, "level.terrain.regenerate", "Regenerate Terrain",
+		&LEVEL_BUTTON_STYLE, level_terrain_regenerate_pressed, nil,
+		"Re-runs generation with the values above and the existing source (heightmap or terrain graph). Keeps the terrain position and material bindings.",
+	)
 	LEVEL.terrain_shelved[0] = level_button(
 		body, "level.terrain.runtime", "Generate at Runtime",
 		&LEVEL_BUTTON_STYLE, level_shelved_pressed,
@@ -1584,12 +1729,14 @@ level_build_terrain :: proc(parent: u64) {
 		LEVEL.terrain_height_box,
 		LEVEL.terrain_curve_combo,
 		LEVEL.terrain_heightmap,
+		LEVEL.terrain_regenerate,
 		nodegraph,
 		material_graph,
 		LEVEL.terrain_material,
 		LEVEL.terrain_method,
 		LEVEL.terrain_auto_lod,
 		LEVEL.terrain_lod_box,
+		LEVEL.terrain_detail.slider,
 	}
 	for id in LEVEL.terrain_shelved do level_set_enabled(id, false)
 }
@@ -1783,6 +1930,12 @@ level_step :: proc(_: rawptr) {
 	// The document and the viewport preview follow the level even while the
 	// panel is toggled off, so they refresh before the visibility gate.
 	if level_doc_refresh() do level_modes_gate()
+	if level_doc_version() != LEVEL.post_doc_version {
+		level_load_post()
+	}
+	// Undo re-adds a deleted Terrain node with the same entity index; restore the
+	// retained layer before the sync loop so it is usable again this frame.
+	level_terrain_tombstone_restore()
 	// Terrain is a MapDB node: create it once a map is open and mirror the
 	// node's transform onto each region's heightfield before anything reads it.
 	for i in 0 ..< level_terrain_region_count() {
@@ -1791,6 +1944,9 @@ level_step :: proc(_: rawptr) {
 		level_terrain_entity_ensure(region)
 		level_terrain_entity_sync(region)
 	}
+	// A delete through the generic entity path vanished the node; drop the layer
+	// here, after every region had a chance to observe the removal.
+	level_terrain_apply_deletions()
 	level_hierarchy_step()
 	level_modes_step()
 	level_graph_step()
@@ -1823,6 +1979,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_gfx()
 	level_sync_chunk_bounds()
 	level_sync_terrain_size()
+	level_sync_terrain_fields()
 	level_sync_terrain_regions()
 	level_sync_terrain_pages()
 	level_sync_terrain_collider()
@@ -1898,6 +2055,7 @@ level_apply_terrain_method_gate :: proc() {
 	ok := level_terrain_method_ok()
 	mode_on := LEVEL_MODES.active == .Terrain
 	level_set_enabled(LEVEL.terrain_heightmap, ok && mode_on)
+	if LEVEL.terrain_regenerate != 0 do level_set_enabled(LEVEL.terrain_regenerate, ok && mode_on)
 	if ok {
 		level_tip(
 			LEVEL.terrain_heightmap,
@@ -2634,7 +2792,7 @@ level_pick_terrain :: proc(
 	   ptr.y < rect[1] || ptr.y > rect[1] + rect[3] {
 		return
 	}
-	origin, direction, ray_ok := level_pointer_ray(ptr)
+	origin, direction, ray_ok := level_pointer_ray(ptr, rect)
 	if !ray_ok do return
 	ok = level_terrain_raycast(terrain, origin, direction, LEVEL_SCULPT_RAY_MAX, &hit)
 	return
@@ -2964,12 +3122,38 @@ level_terrain_pick_entity :: proc "c" (
 	context = runtime.default_context()
 	_ = user
 	if out_entity_index == nil do return false
-	terrain := &LEVEL_DOC_VALUE.terrain
-	if !terrain.has_entity || terrain.cells == 0 || terrain.heights == nil do return false
-	hit: [3]f32
-	limit := max_distance > 0 ? max_distance : LEVEL_SCULPT_RAY_MAX
-	if !level_terrain_raycast(terrain, origin, direction, limit, &hit) do return false
-	out_entity_index^ = terrain.entity
+
+	// Every authored region is a candidate; pick the nearest crossing. Regions
+	// with only a paged source cannot be sampled here, so they are skipped.
+	best_entity: u32
+	best_distance: f32
+	have_hit := false
+	for i in 0 ..< level_terrain_region_count() {
+		terrain := level_terrain_region_at(i)
+		if terrain == nil || !terrain.has_entity || terrain.cells == 0 || terrain.heights == nil {
+			continue
+		}
+		limit := max_distance
+		if !(limit > 0) {
+			// The editor passes 0 for "unbounded". Bound the march to the grid's
+			// XZ footprint instead of a fixed distance: an auto-framed large terrain
+			// sits much farther than LEVEL_SCULPT_RAY_MAX from the camera and could
+			// not be clicked.
+			exit, exit_ok := level_terrain_ray_xz_exit(terrain, origin, direction)
+			if !exit_ok do continue
+			limit = exit
+		}
+		hit: [3]f32
+		if !level_terrain_raycast(terrain, origin, direction, limit, &hit) do continue
+		distance := mth.vec3_len(mth.vec3_sub(hit, origin))
+		if !have_hit || distance < best_distance {
+			have_hit = true
+			best_distance = distance
+			best_entity = terrain.entity
+		}
+	}
+	if !have_hit do return false
+	out_entity_index^ = best_entity
 	return true
 }
 
@@ -2990,11 +3174,21 @@ level_viewport_rect :: proc() -> ([4]f32, bool) {
 	return rect, true
 }
 
-// level_pointer_ray unprojects the pointer through the active camera. The scene
-// fills the window, so NDC uses the window size, not the viewport cell.
+// level_viewport_ndc maps a window-space pointer into the camera NDC of the 3D
+// viewport cell. Docked panels cover the rest of the window, so pointer positions
+// must be remapped relative to the cell, not the whole window.
+@(private)
+level_viewport_ndc :: #force_inline proc(x, y: f32, cell: [4]f32) -> [2]f32 {
+	return {(x - cell[0]) / cell[2] * 2 - 1, 1 - (y - cell[1]) / cell[3] * 2}
+}
+
+// level_pointer_ray unprojects the pointer through the active camera. The 3D pass
+// renders into the viewport cell (the camera aspect follows the cell), so NDC is
+// relative to that cell, exactly like the core editor's viewport ray.
 @(private)
 level_pointer_ray :: proc(
 	ptr: Core.UI_Pointer_State,
+	cell: [4]f32,
 ) -> (origin, direction: [3]f32, ok: bool) {
 	renderer := EXT.renderer
 	if renderer == nil || renderer.active_camera_view_proj == nil do return {}, {}, false
@@ -3003,10 +3197,9 @@ level_pointer_ray :: proc(
 	inverse, invertible := mth.mat4_inverse(vp)
 	if !invertible do return {}, {}, false
 
-	ndc_x := ptr.x / ptr.width * 2 - 1
-	ndc_y := 1 - ptr.y / ptr.height * 2
-	near := mth.mat4_unproject_point(inverse, {ndc_x, ndc_y, 0, 1})
-	far := mth.mat4_unproject_point(inverse, {ndc_x, ndc_y, 1, 1})
+	ndc := level_viewport_ndc(ptr.x, ptr.y, cell)
+	near := mth.mat4_unproject_point(inverse, {ndc.x, ndc.y, 0, 1})
+	far := mth.mat4_unproject_point(inverse, {ndc.x, ndc.y, 1, 1})
 	origin = near
 	direction = {far.x - near.x, far.y - near.y, far.z - near.z}
 	return origin, direction, true
@@ -3051,10 +3244,24 @@ level_overlay_line :: proc(
 @(private)
 level_load_post :: proc() {
 	renderer := EXT.renderer
-	if renderer == nil || renderer.post_settings == nil do return
-	renderer.post_settings(&LEVEL.live_post)
+	if renderer == nil || renderer.set_post_settings == nil {
+		LEVEL.post_doc_version = level_doc_version()
+		return
+	}
+	post: Core.Renderer_Post_Settings
+	if LEVEL_DOC_VALUE.has_post {
+		post = LEVEL_DOC_VALUE.post
+	} else if Core.engine_mapdb_post_settings(&post) {
+		LEVEL_DOC_VALUE.post = post
+		LEVEL_DOC_VALUE.has_post = true
+	} else {
+		post = LEVEL.project_post
+	}
+	LEVEL.live_post = post
 	LEVEL.post_loaded = true
-	level_push_post(&LEVEL.live_post)
+	LEVEL.post_doc_version = level_doc_version()
+	renderer.set_post_settings(&post)
+	level_push_post(&post)
 }
 
 @(private)
@@ -3076,6 +3283,25 @@ level_push_post :: proc(post: ^Core.Renderer_Post_Settings) {
 	level_set_checked(LEVEL.cmaa2_geometry_check, post.cmaa2_geometry_edges)
 	level_set_slider(LEVEL.cmaa2_edge_threshold.slider, post.cmaa2_edge_threshold)
 	level_set_slider(LEVEL.cmaa2_threshold.slider, post.cmaa2_geometry_threshold)
+	level_set_slider(LEVEL.fog_density.slider, post.fog_density)
+	level_set_slider(LEVEL.fog_falloff.slider, post.fog_falloff)
+	level_set_slider(LEVEL.fog_base_height.slider, post.fog_base_height)
+	level_set_slider(LEVEL.fog_start.slider, post.fog_start)
+	level_set_slider(LEVEL.fog_max_distance.slider, post.fog_max_distance)
+	level_set_slider(LEVEL.fog_color_r.slider, post.fog_color[0])
+	level_set_slider(LEVEL.fog_color_g.slider, post.fog_color[1])
+	level_set_slider(LEVEL.fog_color_b.slider, post.fog_color[2])
+	level_set_slider(LEVEL.fog_sun_scatter.slider, post.fog_sun_scatter)
+	level_set_slider(LEVEL.fog_anisotropy.slider, post.fog_anisotropy)
+	level_set_slider(LEVEL.color_saturation.slider, post.color_saturation)
+	level_set_slider(LEVEL.color_contrast.slider, post.color_contrast)
+	level_set_slider(LEVEL.color_brightness.slider, post.color_brightness)
+	level_set_slider(LEVEL.color_gamma.slider, post.color_gamma)
+	level_set_slider(LEVEL.color_tint_r.slider, post.color_tint[0])
+	level_set_slider(LEVEL.color_tint_g.slider, post.color_tint[1])
+	level_set_slider(LEVEL.color_tint_b.slider, post.color_tint[2])
+	level_set_slider(LEVEL.vignette_intensity.slider, post.vignette_intensity)
+	level_set_slider(LEVEL.vignette_radius.slider, post.vignette_radius)
 	level_write_post_readouts(post)
 	level_sync_post_status(post)
 }
@@ -3091,14 +3317,36 @@ level_write_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
 	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", post.gtao_steps))
 	level_set_text(LEVEL.cmaa2_threshold.readout, fmt.tprintf("%.3f", post.cmaa2_geometry_threshold))
 	level_set_text(LEVEL.cmaa2_edge_threshold.readout, fmt.tprintf("%.3f", post.cmaa2_edge_threshold))
+	level_set_text(LEVEL.fog_density.readout, fmt.tprintf("%.3f", post.fog_density))
+	level_set_text(LEVEL.fog_falloff.readout, fmt.tprintf("%.3f", post.fog_falloff))
+	level_set_text(LEVEL.fog_base_height.readout, fmt.tprintf("%.1f m", post.fog_base_height))
+	level_set_text(LEVEL.fog_start.readout, fmt.tprintf("%.0f m", post.fog_start))
+	level_set_text(LEVEL.fog_max_distance.readout, fmt.tprintf("%.0f m", post.fog_max_distance))
+	level_set_text(LEVEL.fog_color_r.readout, fmt.tprintf("%.2f", post.fog_color[0]))
+	level_set_text(LEVEL.fog_color_g.readout, fmt.tprintf("%.2f", post.fog_color[1]))
+	level_set_text(LEVEL.fog_color_b.readout, fmt.tprintf("%.2f", post.fog_color[2]))
+	level_set_text(LEVEL.fog_sun_scatter.readout, fmt.tprintf("%.2f", post.fog_sun_scatter))
+	level_set_text(LEVEL.fog_anisotropy.readout, fmt.tprintf("%.2f", post.fog_anisotropy))
+	level_set_text(LEVEL.color_saturation.readout, fmt.tprintf("%.2f", post.color_saturation))
+	level_set_text(LEVEL.color_contrast.readout, fmt.tprintf("%.2f", post.color_contrast))
+	level_set_text(LEVEL.color_brightness.readout, fmt.tprintf("%+.2f", post.color_brightness))
+	level_set_text(LEVEL.color_gamma.readout, fmt.tprintf("%.2f", post.color_gamma))
+	level_set_text(LEVEL.color_tint_r.readout, fmt.tprintf("%.2f", post.color_tint[0]))
+	level_set_text(LEVEL.color_tint_g.readout, fmt.tprintf("%.2f", post.color_tint[1]))
+	level_set_text(LEVEL.color_tint_b.readout, fmt.tprintf("%.2f", post.color_tint[2]))
+	level_set_text(LEVEL.vignette_intensity.readout, fmt.tprintf("%.2f", post.vignette_intensity))
+	level_set_text(LEVEL.vignette_radius.readout, fmt.tprintf("%.2f", post.vignette_radius))
 }
 
 @(private)
 level_sync_post_status :: proc(post: ^Core.Renderer_Post_Settings) {
-	level_set_text(
-		LEVEL.post_status,
-		post^ == LEVEL.project_post ? "Matches config/project.toml" : "Unsaved changes",
-	)
+	if LEVEL_DOC_VALUE.has_post {
+		level_set_text(LEVEL.post_status, "Per-level override (saved with the level)")
+	} else if post^ == LEVEL.project_post {
+		level_set_text(LEVEL.post_status, "Using project defaults")
+	} else {
+		level_set_text(LEVEL.post_status, "Preview only (no level open)")
+	}
 }
 
 @(private)
@@ -3136,10 +3384,38 @@ level_sync_post :: proc() {
 	next.cmaa2_geometry_edges = level_get_checked(LEVEL.cmaa2_geometry_check)
 	next.cmaa2_geometry_threshold = level_get_slider(LEVEL.cmaa2_threshold.slider)
 	next.cmaa2_edge_threshold = level_get_slider(LEVEL.cmaa2_edge_threshold.slider)
+	next.fog_density = level_get_slider(LEVEL.fog_density.slider)
+	next.fog_falloff = level_get_slider(LEVEL.fog_falloff.slider)
+	next.fog_base_height = level_get_slider(LEVEL.fog_base_height.slider)
+	next.fog_start = level_get_slider(LEVEL.fog_start.slider)
+	next.fog_max_distance = level_get_slider(LEVEL.fog_max_distance.slider)
+	next.fog_color = [3]f32{
+		level_get_slider(LEVEL.fog_color_r.slider),
+		level_get_slider(LEVEL.fog_color_g.slider),
+		level_get_slider(LEVEL.fog_color_b.slider),
+	}
+	next.fog_sun_scatter = level_get_slider(LEVEL.fog_sun_scatter.slider)
+	next.fog_anisotropy = level_get_slider(LEVEL.fog_anisotropy.slider)
+	next.color_saturation = level_get_slider(LEVEL.color_saturation.slider)
+	next.color_contrast = level_get_slider(LEVEL.color_contrast.slider)
+	next.color_brightness = level_get_slider(LEVEL.color_brightness.slider)
+	next.color_gamma = level_get_slider(LEVEL.color_gamma.slider)
+	next.color_tint = [3]f32{
+		level_get_slider(LEVEL.color_tint_r.slider),
+		level_get_slider(LEVEL.color_tint_g.slider),
+		level_get_slider(LEVEL.color_tint_b.slider),
+	}
+	next.vignette_intensity = level_get_slider(LEVEL.vignette_intensity.slider)
+	next.vignette_radius = level_get_slider(LEVEL.vignette_radius.slider)
 
 	if next == LEVEL.live_post do return
 	renderer.set_post_settings(&next)
 	LEVEL.live_post = next
+	if level_doc_open() {
+		_ = Core.engine_mapdb_set_post_settings(&next)
+		LEVEL_DOC_VALUE.post = next
+		LEVEL_DOC_VALUE.has_post = true
+	}
 	level_write_post_readouts(&next)
 	level_sync_post_status(&next)
 }
@@ -3152,6 +3428,7 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 	level_set_slider(LEVEL.shadow_softness.slider, g.shadow_softness)
 	level_set_selected(LEVEL.terrain_quality, i32(Core.graphics_settings_terrain_quality(g)))
 	level_set_slider(LEVEL.terrain_view.slider, g.terrain_view_distance)
+	level_set_slider(LEVEL.terrain_detail.slider, g.terrain_lod_subdivide)
 	level_write_gfx_readouts(g)
 }
 
@@ -3160,6 +3437,16 @@ level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
 	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
 	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
 	level_set_text(LEVEL.terrain_view.readout, fmt.tprintf("%.0f m", g.terrain_view_distance))
+	mult := f32(math.pow(2.0, f64(g.terrain_lod_bias)))
+	effective := g.terrain_lod_subdivide * mult
+	base := Core.terrain_lod_base_level(effective)
+	step := u64(1) << uint(base)
+	tris := u64(1) << uint(2 * base)
+	level_set_text(
+		LEVEL.terrain_detail.readout,
+		fmt.tprintf("near LOD +%d: step %dx, 1/%dx tris", base, step, tris),
+	)
+	level_set_text(LEVEL.terrain_lod_bias_label, fmt.tprintf("Mesh LOD bias: %+.0f", g.terrain_lod_bias))
 }
 
 // level_sync_gfx mirrors the specular/shadow controls to the live graphics
@@ -3187,6 +3474,7 @@ level_sync_gfx :: proc() {
 	}
 	next.shadow_light_angular_deg = level_get_slider(LEVEL.shadow_angle.slider)
 	next.shadow_softness = level_get_slider(LEVEL.shadow_softness.slider)
+	next.terrain_lod_subdivide = level_get_slider(LEVEL.terrain_detail.slider)
 
 	// Terrain quality: presets derive the chunk-unit view distance from the
 	// authored chunk edge. Editing the slider directly switches to .Custom.
@@ -3286,14 +3574,17 @@ level_load_project_fields :: proc() {
 
 	// The file is unreadable; fall back to the boot snapshot.
 	settings := EXT.settings
-	if settings == nil do return
+	if settings == nil {
+		LEVEL.project_post = Core.renderer_post_settings_from_settings(Core.DEFAULT_RENDERER_SETTINGS)
+		return
+	}
 	level_apply_project_values(
 		settings.renderer_settings.environment_hdr,
 		settings.spatial_settings.chunk_size,
 		settings.spatial_settings.cell_size,
 		settings.spatial_settings.cubic,
 	)
-	LEVEL.project_post = level_post_from_settings(settings.renderer_settings)
+	LEVEL.project_post = Core.renderer_post_settings_from_settings(settings.renderer_settings)
 }
 
 @(private)
@@ -3304,7 +3595,7 @@ level_apply_project_fields :: proc(ps: ^Core.Project_Settings) {
 		ps.spatial_settings.cell_size,
 		ps.spatial_settings.cubic,
 	)
-	LEVEL.project_post = level_post_from_settings(ps.renderer_settings)
+	LEVEL.project_post = Core.renderer_post_settings_from_settings(ps.renderer_settings)
 	level_sync_post_status(&LEVEL.live_post)
 }
 
@@ -3321,47 +3612,6 @@ level_sync_hdr_selection :: proc(path: string) {
 	LEVEL.hdr_combo_last = idx
 }
 
-@(private)
-level_post_from_settings :: proc(r: Core.Renderer_Settings) -> Core.Renderer_Post_Settings {
-	return Core.Renderer_Post_Settings {
-		exposure_mode  = r.exposure_mode,
-		exposure_ev    = r.exposure_ev,
-		tonemap        = r.tonemap,
-		bloom          = r.bloom,
-		bloom_strength = r.bloom_strength,
-		ao_mode        = r.ao_mode,
-		ao_radius      = r.ao_radius,
-		ao_intensity   = r.ao_intensity,
-		ao_power       = r.ao_power,
-		gtao_slices    = r.gtao_slices,
-		gtao_steps     = r.gtao_steps,
-		aa             = r.aa,
-		cmaa2_extra_sharpness = r.cmaa2_extra_sharpness,
-		cmaa2_geometry_edges = r.cmaa2_geometry_edges,
-		cmaa2_geometry_threshold = r.cmaa2_geometry_threshold,
-		cmaa2_edge_threshold = r.cmaa2_edge_threshold,
-	}
-}
-
-@(private)
-level_post_into_settings :: proc(r: ^Core.Renderer_Settings, post: Core.Renderer_Post_Settings) {
-	r.exposure_mode  = post.exposure_mode
-	r.exposure_ev    = post.exposure_ev
-	r.tonemap        = post.tonemap
-	r.bloom          = post.bloom
-	r.bloom_strength = post.bloom_strength
-	r.ao_mode        = post.ao_mode
-	r.ao_radius      = post.ao_radius
-	r.ao_intensity   = post.ao_intensity
-	r.ao_power       = post.ao_power
-	r.gtao_slices    = post.gtao_slices
-	r.gtao_steps     = post.gtao_steps
-	r.aa             = post.aa
-	r.cmaa2_extra_sharpness = post.cmaa2_extra_sharpness
-	r.cmaa2_geometry_edges = post.cmaa2_geometry_edges
-	r.cmaa2_geometry_threshold = post.cmaa2_geometry_threshold
-	r.cmaa2_edge_threshold = post.cmaa2_edge_threshold
-}
 
 // level_chunk_summary keeps the two fixed-height lines under the chunk fields
 // stable: the derived chunk edge and either the project-wide or rebake warning.
@@ -3701,6 +3951,44 @@ level_sync_terrain_regions :: proc() {
 	level_set_enabled(LEVEL.terrain_region_next, count > 1)
 }
 
+// level_sync_terrain_fields seeds the generation controls from the active region
+// when that region's authored configuration changes (load, region switch,
+// regenerate). It never overwrites a value the user is typing: the key only moves
+// when the terrain itself does.
+@(private)
+level_sync_terrain_fields :: proc() {
+	if LEVEL.terrain_chunks_box == 0 || LEVEL.terrain_cell_box == 0 do return
+	terrain := &LEVEL_DOC_VALUE.terrain
+
+	key: u64 = 14695981039346656037
+	level_hash_mix(&key, u64(terrain.cells))
+	level_hash_mix(&key, u64(transmute(u32)terrain.cell_size))
+	level_hash_mix(&key, u64(transmute(u32)terrain.height_scale))
+	level_hash_mix(&key, u64(terrain.height_curve))
+	level_hash_mix(&key, u64(terrain.method))
+	level_hash_mix(&key, terrain.auto_lod ? 1 : 0)
+	level_hash_mix(&key, u64(transmute(u32)terrain.lod_distance))
+	level_hash_mix(&key, terrain.region_id)
+	if LEVEL.terrain_fields_key == key do return
+	LEVEL.terrain_fields_key = key
+	if terrain.cells == 0 do return
+
+	chunks := terrain.cells / LEVEL_TERRAIN_CHUNK_CELLS
+	if chunks * LEVEL_TERRAIN_CHUNK_CELLS < terrain.cells do chunks += 1
+	if chunks < 1 do chunks = 1
+	level_set_text(LEVEL.terrain_chunks_box, fmt.tprintf("%d", chunks))
+	level_set_text(LEVEL.terrain_cell_box, fmt.tprintf("%.4g", terrain.cell_size))
+	level_set_text(LEVEL.terrain_height_box, fmt.tprintf("%.4g", terrain.height_scale))
+	if int(terrain.height_curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
+		level_set_selected(LEVEL.terrain_curve_combo, i32(terrain.height_curve))
+	}
+	if int(terrain.method) < LEVEL_TERRAIN_METHOD_COUNT {
+		level_set_selected(LEVEL.terrain_method, i32(terrain.method))
+	}
+	level_set_checked(LEVEL.terrain_auto_lod, terrain.auto_lod)
+	level_set_text(LEVEL.terrain_lod_box, fmt.tprintf("%.4g", terrain.lod_distance))
+}
+
 // level_sync_terrain_size shows the chunk selection beside its metre span, so
 // the square extent is legible without computing it by hand.
 @(private)
@@ -3803,6 +4091,27 @@ level_terrain_start :: proc(
 	return terrain, true
 }
 
+// level_terrain_frame_camera anchors the viewport at the terrain centre from a
+// capped near distance. Generation and a sidecar reload both use it so a large
+// field is not fitted whole (which flings the camera kilometres away and makes
+// the surface look flat or disappear past the far plane).
+@(private)
+level_terrain_frame_camera :: proc(terrain: ^LEVEL_TERRAIN) {
+	ep := EXT.ep
+	if ep == nil || ep.set_camera_pose == nil || terrain.cells == 0 do return
+	span := f32(terrain.cells) * terrain.cell_size
+	cx := terrain.origin.x + span * 0.5
+	cz := terrain.origin.z + span * 0.5
+	center_h, center_ok := level_terrain_height_at(terrain, cx, cz)
+	if !center_ok do center_h = terrain.origin.y
+	d := clamp(span * 0.15, f32(48), f32(256))
+	_ = ep.set_camera_pose(
+		ep.instance,
+		[3]f32{cx, center_h + d * 0.6, cz + d},
+		[3]f32{cx, center_h, cz},
+	)
+}
+
 // level_terrain_finish records the source, selects the fresh terrain and frames
 // the viewport on it, so its node appears in the hierarchy/gizmo at once and the
 // surface is on screen instead of leaving the camera parked at the origin.
@@ -3815,25 +4124,91 @@ level_terrain_finish :: proc(terrain: ^LEVEL_TERRAIN, source: string) {
 
 	ep := EXT.ep
 	if ep == nil do return
+	// The fill moved the centre height, so re-seat the gizmo handle on the
+	// authored origin before selecting it.
+	_ = level_terrain_entity_bind(terrain)
 	if terrain.has_entity && ep.select_entity != nil {
 		_ = ep.select_entity(ep.instance, terrain.entity)
 	}
-	if ep.set_camera_pose != nil && terrain.cells > 0 {
-		// Anchor the view at the authoritative world origin (the grid centre is
-		// (0,0,0) for a generated terrain) and stay close: the distance is capped
-		// so a large field does not fit the camera kilometres away.
-		span := f32(terrain.cells) * terrain.cell_size
-		cx := terrain.origin.x + span * 0.5
-		cz := terrain.origin.z + span * 0.5
-		center_h, center_ok := level_terrain_height_at(terrain, cx, cz)
-		if !center_ok do center_h = terrain.origin.y
-		d := clamp(span * 0.15, f32(48), f32(256))
-		_ = ep.set_camera_pose(
-			ep.instance,
-			[3]f32{cx, center_h + d * 0.6, cz + d},
-			[3]f32{cx, center_h, cz},
-		)
+	level_terrain_frame_camera(terrain)
+}
+
+@(private)
+level_terrain_regenerate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	_ = level_terrain_regenerate()
+}
+
+// level_terrain_regenerate re-runs the existing source with the current field
+// values, preserving the terrain's world position and material bindings. Editing
+// the size, cell size, height scale, filter or mesh method and pressing this is
+// the "update values" path.
+@(private)
+level_terrain_regenerate :: proc() -> bool {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.heights == nil {
+		level_log("terrain: generate a terrain before regenerating\n", reveal = true)
+		return false
 	}
+	if len(terrain.source) == 0 {
+		level_log("terrain: this terrain has no source to regenerate from\n", reveal = true)
+		return false
+	}
+
+	// The generators clear and replace the active terrain, so clone what must
+	// survive the round trip.
+	source := strings.clone(terrain.source, EXT.allocator)
+	defer delete(source, EXT.allocator)
+	material := strings.clone(terrain.material, EXT.allocator)
+	defer if len(material) > 0 do delete(material, EXT.allocator)
+	material_graph := strings.clone(terrain.material_graph, EXT.allocator)
+	defer if len(material_graph) > 0 do delete(material_graph, EXT.allocator)
+	base_color := terrain.base_color
+	region_id := terrain.region_id
+	old_center := level_terrain_center(terrain)
+	old_floor := terrain.origin.y
+
+	is_graph := filepath.ext(source) == ".bgraph"
+	generated: bool
+	if is_graph {
+		if LEVEL_GRAPH.gui == nil || LEVEL_GRAPH.graph.index == 0 {
+			level_log(
+				"terrain: open the Terrain Graph once to regenerate from it\n", reveal = true,
+			)
+			return false
+		}
+		generated = level_graph_generate()
+	} else {
+		generated = level_terrain_generate(source)
+	}
+	if !generated do return false
+
+	fresh := &LEVEL_DOC_VALUE.terrain
+	if len(material) > 0 do level_terrain_set_material(fresh, material, base_color, EXT.allocator)
+	if len(material_graph) > 0 {
+		level_terrain_set_material_graph(fresh, material_graph, EXT.allocator)
+	}
+	fresh.region_id = region_id
+
+	// Keep the same world centre and floor height even when the new size differs.
+	span := f32(fresh.cells) * fresh.cell_size
+	target_origin := [3]f32{old_center.x - span * 0.5, old_floor, old_center.z - span * 0.5}
+	level_terrain_translate_to(fresh, target_origin)
+	_ = level_terrain_entity_bind(fresh)
+	level_terrain_frame_camera(fresh)
+	LEVEL_DOC_VALUE.version += 1
+	level_touch_authoring()
+
+	level_log(
+		fmt.tprintf(
+			"terrain: regenerated %d x %d cells from %s\n",
+			fresh.cells, fresh.cells, fresh.source,
+		),
+		reveal = true,
+	)
+	return true
 }
 
 // level_terrain_read_build reads the Mesh method and LOD controls. A method
@@ -3968,23 +4343,32 @@ level_hdr_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
 @(private)
 level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
+	if !level_doc_open() {
+		level_log("level: open a level to save post settings\n", reveal = true)
+		return
+	}
+	if !Core.engine_mapdb_set_post_settings(&LEVEL.live_post) {
+		level_log("level: could not store post settings on the level\n", reveal = true)
+		return
+	}
+	LEVEL_DOC_VALUE.post = LEVEL.live_post
+	LEVEL_DOC_VALUE.has_post = true
+
 	gfx := LEVEL.live_gfx
 	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
 		renderer.graphics_settings(&gfx)
 	}
 	wrote := level_project_write({
-		set_post = true,
-		post = LEVEL.live_post,
 		set_gfx = true,
 		specular_antialiasing = gfx.specular_antialiasing,
 		shadow_pcf_taps = gfx.shadow_pcf_taps,
 		shadow_light_angular_deg = gfx.shadow_light_angular_deg,
 		shadow_softness = gfx.shadow_softness,
+		terrain_lod_subdivide = gfx.terrain_lod_subdivide,
 	})
 	if !wrote do return
-	LEVEL.project_post = LEVEL.live_post
 	level_sync_post_status(&LEVEL.live_post)
-	level_log("level: post settings saved to config/project.toml\n", reveal = true)
+	level_log("level: post settings stored in the level; graphics settings saved to config/project.toml\n", reveal = true)
 }
 
 @(private)
@@ -3993,9 +4377,12 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 
 	ps: Core.Project_Settings
 	if !level_project_read(&ps) do return
-	post := level_post_from_settings(ps.renderer_settings)
+	post := Core.renderer_post_settings_from_settings(ps.renderer_settings)
 	LEVEL.project_post = post
 	LEVEL.live_post = post
+	_ = Core.engine_mapdb_set_post_settings(nil)
+	LEVEL_DOC_VALUE.post = {}
+	LEVEL_DOC_VALUE.has_post = false
 	if renderer := EXT.renderer; renderer != nil && renderer.set_post_settings != nil {
 		renderer.set_post_settings(&post)
 	}
@@ -4010,12 +4397,13 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	gfx.shadow_pcf_taps          = ps.renderer_settings.shadow_pcf_taps
 	gfx.shadow_light_angular_deg = ps.renderer_settings.shadow_light_angular_deg
 	gfx.shadow_softness          = ps.renderer_settings.shadow_softness
+	gfx.terrain_lod_subdivide    = ps.renderer_settings.terrain_lod_subdivide
 	LEVEL.live_gfx = gfx
 	if renderer := EXT.renderer; renderer != nil && renderer.set_graphics_settings != nil {
 		renderer.set_graphics_settings(&gfx)
 	}
 	level_push_gfx(&gfx)
-	level_log("level: post settings reset to config/project.toml\n", reveal = true)
+	level_log("level: post settings reset to project defaults\n", reveal = true)
 }
 
 // level_chunks_apply_pressed validates the fields and arms a confirmation; the
@@ -4253,15 +4641,13 @@ Level_Project_Patch :: struct {
 	cell_size:  f32,
 	cubic:      bool,
 
-	set_post: bool,
-	post:     Core.Renderer_Post_Settings,
-
 	// Graphics-quality fields (top-level renderer settings, not the post chain).
 	set_gfx:                  bool,
 	specular_antialiasing:    bool,
 	shadow_pcf_taps:          u32,
 	shadow_light_angular_deg: f32,
 	shadow_softness:          f32,
+	terrain_lod_subdivide:    f32,
 }
 
 @(private)
@@ -4333,12 +4719,12 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.spatial_settings.cell_size  = patch.cell_size
 		next.spatial_settings.cubic      = patch.cubic
 	}
-	if patch.set_post do level_post_into_settings(&next.renderer_settings, patch.post)
 	if patch.set_gfx {
 		next.renderer_settings.specular_antialiasing    = patch.specular_antialiasing
 		next.renderer_settings.shadow_pcf_taps          = patch.shadow_pcf_taps
 		next.renderer_settings.shadow_light_angular_deg = patch.shadow_light_angular_deg
 		next.renderer_settings.shadow_softness          = patch.shadow_softness
+		next.renderer_settings.terrain_lod_subdivide    = patch.terrain_lod_subdivide
 	}
 
 	if !Core.save_project_settings_into(&next, path) {

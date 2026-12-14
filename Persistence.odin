@@ -171,7 +171,33 @@ level_file_load_for_bmap :: proc(bmap_path: string, allocator: mem.Allocator) ->
 		if os.exists(path) && !level_file_load(path) do return false
 	}
 	level_terrain_pull_from_bmap()
+	level_post_sync_on_load()
+	// Restoring a level must put the viewport on the terrain it just loaded, not
+	// leave the camera where the editor's whole-scene auto-frame would fling it.
+	level_terrain_frame_camera(&LEVEL_DOC_VALUE.terrain)
 	return true
+}
+
+// level_post_sync_on_load reconciles the authoring post cache with the .bmap
+// document. A sidecar post section is the editor's authored override and is
+// pushed into the document (so a .bmap save keeps the runtime in sync) and the
+// renderer. Without one, the map's own POST section fills the cache; when
+// neither has a post the project defaults stay in effect.
+@(private)
+level_post_sync_on_load :: proc() {
+	if LEVEL_DOC_VALUE.has_post {
+		post := LEVEL_DOC_VALUE.post
+		_ = Core.engine_mapdb_set_post_settings(&post)
+		if renderer := EXT.renderer; renderer != nil && renderer.set_post_settings != nil {
+			renderer.set_post_settings(&post)
+		}
+		return
+	}
+	post: Core.Renderer_Post_Settings
+	if Core.engine_mapdb_post_settings(&post) {
+		LEVEL_DOC_VALUE.post = post
+		LEVEL_DOC_VALUE.has_post = true
+	}
 }
 
 // level_blevel_path_for_load picks the sidecar to read. Saves land in the

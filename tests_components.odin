@@ -936,8 +936,8 @@ test_reroute_conversion_rebuilds_channels :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 3)
 }
 
-// The inspector of a reroute offers its types, and once the output has channels
-// it offers the split and the clear beside them.
+// The inspector of a reroute offers its types in the node's own Properties
+// section, and once the output has channels it offers split and clear there.
 @(test)
 test_reroute_inspector_offers_conversion :: proc(t: ^testing.T) {
 	model := test_component_model()
@@ -953,7 +953,6 @@ test_reroute_inspector_offers_conversion :: proc(t: ^testing.T) {
 	has_inputs, has_output, has_split, has_clear := false, false, false, false
 	desc := NG.Graph_Inspector_Build(&model)
 	for tab in desc.tabs {
-		if tab.key != "reroute" {continue}
 		for section in tab.sections {
 			for field in section.fields {
 				#partial switch field.source {
@@ -973,7 +972,6 @@ test_reroute_inspector_offers_conversion :: proc(t: ^testing.T) {
 	has_split, has_clear = false, false
 	desc = NG.Graph_Inspector_Build(&model)
 	for tab in desc.tabs {
-		if tab.key != "reroute" {continue}
 		for section in tab.sections {
 			for field in section.fields {
 				#partial switch field.source {
