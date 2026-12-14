@@ -16,7 +16,7 @@ LEVEL_SPLAT_MAX_LAYERS :: 256
 LEVEL_SPLAT_BASE_LAYER :: u8(0)
 LEVEL_SPLAT_NAME_CAP :: 48
 LEVEL_SPLAT_MIN_RES :: u32(16)
-LEVEL_SPLAT_MAX_RES :: u32(1024)
+LEVEL_SPLAT_MAX_RES :: u32(4096)
 
 LEVEL_SPLAT_Layer_Name :: struct {
 	buf: [LEVEL_SPLAT_NAME_CAP]u8,
@@ -221,19 +221,32 @@ level_splat_sample_layer :: proc(splat: ^LEVEL_SPLAT, u, v: f32, layer: u8) -> f
 	return level_splat_layer_at(splat, u, v) == layer ? 1 : 0
 }
 
-// level_splat_falloff turns normalized distance into a brush weight. `falloff`
-// pulls the weight toward the centre (0 = soft, 1 = hard core).
+// level_splat_falloff turns normalized distance into a brush weight. Falloff 0
+// fades smoothly from the centre; falloff 1 keeps a full-strength core over 85%
+// of the radius and drops over the last 15%. Falls to zero at d = 1.
 @(private)
 level_splat_falloff :: proc(d, falloff: f32) -> f32 {
 	if d >= 1 do return 0
-	w := 1 - d
-	w = w * w * (3 - 2 * w)
-	return f32(math.pow(f64(w), f64(1 + clamp(falloff, 0, 1) * 3)))
+	core := clamp(falloff, 0, 1) * 0.85
+	if d <= core do return 1
+	t := (d - core) / max(1 - core, 1e-4)
+	w := t * t * (3 - 2 * t)
+	return 1 - w
+}
+
+// 4x4 ordered dither, used to turn continuous brush weight into soft coverage
+// in the single-value layer-id map. Each value is in (0, 1).
+@(private)
+LEVEL_SPLAT_BAYER4 := [16]f32 {
+	0.03125, 0.53125, 0.15625, 0.65625,
+	0.78125, 0.28125, 0.90625, 0.40625,
+	0.21875, 0.71875, 0.09375, 0.59375,
+	0.96875, 0.46875, 0.84375, 0.34375,
 }
 
 // level_splat_paint applies one brush dab to `layer` at UV (u, v). `radius_uv`
 // is the brush radius as a fraction of the terrain span; `amount` is 0..1 and
-// controls how much of the falloff footprint reaches the threshold.
+// scales coverage across the falloff footprint.
 @(private)
 level_splat_paint :: proc(
 	splat: ^LEVEL_SPLAT,
@@ -241,7 +254,7 @@ level_splat_paint :: proc(
 	layer: u8,
 ) -> bool {
 	if splat.texels == nil || splat.width == 0 || splat.height == 0 do return false
-	if !(radius_uv > 0) || amount == 0 do return false
+	if !(radius_uv > 0) || !(amount > 0) do return false
 
 	w := int(splat.width)
 	h := int(splat.height)
@@ -256,7 +269,7 @@ level_splat_paint :: proc(
 	y1 := min(int(math.ceil(cy + ry)), h - 1)
 	if x0 > x1 || y0 > y1 do return false
 
-	threshold := 1 - clamp(amount, 0, 1)
+	strength := clamp(amount, 0, 1)
 	changed := false
 	for y in y0 ..= y1 {
 		for x in x0 ..= x1 {
@@ -264,8 +277,8 @@ level_splat_paint :: proc(
 			dy := (f32(y) + 0.5 - cy) / ry
 			d := math.sqrt(dx * dx + dy * dy)
 			if d >= 1 do continue
-			weight := level_splat_falloff(d, falloff)
-			if weight <= threshold do continue
+			coverage := level_splat_falloff(d, falloff) * strength
+			if coverage <= LEVEL_SPLAT_BAYER4[(y & 3) * 4 + (x & 3)] do continue
 			if splat.texels[y * w + x] == layer do continue
 			splat.texels[y * w + x] = layer
 			changed = true

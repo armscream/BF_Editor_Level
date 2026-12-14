@@ -81,6 +81,43 @@ test_splat_paint_fills_the_layer_without_adding_coverage_elsewhere :: proc(t: ^t
 }
 
 @(test)
+test_splat_paint_respects_radius :: proc(t: ^testing.T) {
+	small, large: LEVEL_SPLAT
+	defer level_splat_clear(&small, context.allocator)
+	defer level_splat_clear(&large, context.allocator)
+	testing.expect(t, level_splat_reserve(&small, 96, 96, context.allocator))
+	testing.expect(t, level_splat_reserve(&large, 96, 96, context.allocator))
+
+	testing.expect(t, level_splat_paint(&small, 0.5, 0.5, 0.08, 1, 0, 1))
+	testing.expect(t, level_splat_paint(&large, 0.5, 0.5, 0.25, 1, 0, 1))
+	small_count, large_count := 0, 0
+	for texel in small.texels do if texel == 1 do small_count += 1
+	for texel in large.texels do if texel == 1 do large_count += 1
+	testing.expectf(t, large_count > small_count, "radius changes the footprint")
+}
+
+@(test)
+test_splat_paint_respects_falloff_and_strength :: proc(t: ^testing.T) {
+	soft, hard, weak: LEVEL_SPLAT
+	defer level_splat_clear(&soft, context.allocator)
+	defer level_splat_clear(&hard, context.allocator)
+	defer level_splat_clear(&weak, context.allocator)
+	testing.expect(t, level_splat_reserve(&soft, 96, 96, context.allocator))
+	testing.expect(t, level_splat_reserve(&hard, 96, 96, context.allocator))
+	testing.expect(t, level_splat_reserve(&weak, 96, 96, context.allocator))
+
+	testing.expect(t, level_splat_paint(&soft, 0.5, 0.5, 0.35, 1, 0, 1))
+	testing.expect(t, level_splat_paint(&hard, 0.5, 0.5, 0.35, 1, 1, 1))
+	testing.expect(t, level_splat_paint(&weak, 0.5, 0.5, 0.35, 0.25, 0, 1))
+	soft_count, hard_count, weak_count := 0, 0, 0
+	for texel in soft.texels do if texel == 1 do soft_count += 1
+	for texel in hard.texels do if texel == 1 do hard_count += 1
+	for texel in weak.texels do if texel == 1 do weak_count += 1
+	testing.expectf(t, hard_count > soft_count, "falloff sharpens the footprint")
+	testing.expectf(t, soft_count > weak_count, "strength scales coverage")
+}
+
+@(test)
 test_splat_names_can_be_renamed :: proc(t: ^testing.T) {
 	splat: LEVEL_SPLAT
 	defer level_splat_clear(&splat, context.allocator)

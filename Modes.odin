@@ -31,6 +31,10 @@ LEVEL_MODE_REGISTRY :: struct {
 	active: LEVEL_MODE,
 	combo:  u64,
 	last:   i32, // the combo index last applied, so a poll sees a real change
+	// Splat mode switches the viewport to the Splat Map overlay and restores
+	// the previous view when leaving.
+	splat_view_stash: bool,
+	splat_view_prev:  Core.Debug_View,
 }
 
 @(private)
@@ -66,6 +70,24 @@ level_mode_implemented :: proc(mode: LEVEL_MODE) -> bool {
 }
 
 @(private)
+level_mode_view_follow :: proc(prev, mode: LEVEL_MODE) {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.set_debug_view == nil || renderer.get_debug_view == nil {
+		return
+	}
+	if mode == .Splat && prev != .Splat {
+		LEVEL_MODES.splat_view_prev = renderer.get_debug_view()
+		LEVEL_MODES.splat_view_stash = true
+		renderer.set_debug_view(.Splatmap)
+	} else if prev == .Splat && mode != .Splat && LEVEL_MODES.splat_view_stash {
+		LEVEL_MODES.splat_view_stash = false
+		if renderer.get_debug_view() == .Splatmap {
+			renderer.set_debug_view(LEVEL_MODES.splat_view_prev)
+		}
+	}
+}
+
+@(private)
 level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 	d := &LEVEL_MODES.modes[int(mode)]
 	if !level_mode_selectable(mode) {
@@ -73,11 +95,13 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 		return false
 	}
 	if LEVEL_MODES.active != mode {
+		prev := LEVEL_MODES.active
 		LEVEL_MODES.active = mode
 		LEVEL_MODES.last = i32(mode)
 		if LEVEL_MODES.combo != 0 do level_set_selected(LEVEL_MODES.combo, i32(mode))
 		level_log(fmt.tprintf("mode: %s\n", d.label))
 		if d.has_section do level_section_set_open(d.section, true)
+		level_mode_view_follow(prev, mode)
 	}
 	level_modes_gate()
 	return true

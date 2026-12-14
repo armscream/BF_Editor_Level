@@ -875,17 +875,41 @@ level_splat_layer_label :: proc(splat: ^LEVEL_SPLAT, layer: int) -> string {
 }
 
 @(private)
+level_splat_material_count :: proc(terrain: ^LEVEL_TERRAIN) -> int {
+	count := int(terrain.splat.layer_count) - 1
+	if count < 0 do count = 0
+	if count > LEVEL_SPLAT_MAX_LAYERS - 1 do count = LEVEL_SPLAT_MAX_LAYERS - 1
+	return count
+}
+
+// level_splat_selected_layer maps the material-only combo index to its layer id.
+// Returns the reserved base (0) when no material layer is selected.
+@(private)
+level_splat_selected_layer :: proc() -> i32 {
+	index := level_get_selected(LEVEL.splat_layer)
+	if index < 0 do return i32(LEVEL_SPLAT_BASE_LAYER)
+	layer := index + 1
+	if u32(layer) >= LEVEL_DOC_VALUE.terrain.splat.layer_count {
+		return i32(LEVEL_SPLAT_BASE_LAYER)
+	}
+	return layer
+}
+
+@(private)
 level_splat_setup_layers :: proc(select: i32) {
 	terrain := &LEVEL_DOC_VALUE.terrain
-	count := int(max(terrain.splat.layer_count, 1))
-	if count > LEVEL_SPLAT_MAX_LAYERS do count = LEVEL_SPLAT_MAX_LAYERS
+	count := level_splat_material_count(terrain)
 	names := make([dynamic]string, 0, count, context.temp_allocator)
-	for i in 0 ..< count do append(&names, level_splat_layer_label(&terrain.splat, i))
+	for i in 0 ..< count {
+		append(&names, level_splat_layer_label(&terrain.splat, i + 1))
+	}
 	level_set_combo_items(LEVEL.splat_layer, names[:])
-	LEVEL.splat_layers_last = i32(count)
-	index := select
-	if index < 0 || index >= i32(count) do index = count > 1 ? 1 : 0
-	level_set_selected(LEVEL.splat_layer, index)
+	LEVEL.splat_layers_last = i32(max(terrain.splat.layer_count, 1))
+	index := int(select) - 1
+	if select <= 0 || index < 0 || index >= count {
+		index = count > 0 ? 0 : -1
+	}
+	if index >= 0 do level_set_selected(LEVEL.splat_layer, i32(index))
 }
 
 @(private)
@@ -1585,18 +1609,17 @@ level_build_splat :: proc(parent: u64) {
 		body, "level.splat.layer.label", "Layer", &LEVEL_LABEL_STYLE,
 		"The material layer being painted. Value 0 is the reserved base (no splat).",
 	)
-	count := int(max(LEVEL_DOC_VALUE.terrain.splat.layer_count, 1))
-	if count > LEVEL_SPLAT_MAX_LAYERS do count = LEVEL_SPLAT_MAX_LAYERS
+	count := level_splat_material_count(&LEVEL_DOC_VALUE.terrain)
 	items := make([]Core.UI_Widget_String, count, context.temp_allocator)
 	for i in 0 ..< count {
-		level_combo_item(level_splat_layer_label(&LEVEL_DOC_VALUE.terrain.splat, i), i, items)
+		level_combo_item(level_splat_layer_label(&LEVEL_DOC_VALUE.terrain.splat, i + 1), i, items)
 	}
-	selected := i32(0)
-	if count > 1 do selected = 1
+	selected := i32(-1)
+	if count > 0 do selected = 0
 	LEVEL.splat_layer = level_combo(
 		body, "level.splat.layer", &LEVEL_CONTROL_STYLE, items, selected,
 	)
-	LEVEL.splat_layers_last = i32(count)
+	LEVEL.splat_layers_last = i32(max(LEVEL_DOC_VALUE.terrain.splat.layer_count, 1))
 	level_tip(LEVEL.splat_layer, "Painting writes the active layer value into the greyscale splat map.")
 
 	add_row := level_hbox(body, "level.splat.add.row", &LEVEL_ROW_STYLE)
@@ -2114,10 +2137,7 @@ level_sync_splat_render :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	}
 	span := f32(terrain.cells) * terrain.cell_size
 	if !(span > 0) do return
-	active := i32(0)
-	if sel := level_get_selected(LEVEL.splat_layer); sel >= 0 {
-		active = min(sel, i32(terrain.splat.layer_count) - 1)
-	}
+	active := level_splat_selected_layer()
 	doc := level_doc_version()
 	if LEVEL.splat_sent_valid &&
 	   LEVEL.splat_sent_revision == terrain.splat.revision &&
@@ -2777,7 +2797,7 @@ level_splat_step :: proc() {
 	_ = level_stroke_dt(&LEVEL.splat_stroking, &LEVEL.splat_last_tick)
 
 	erase := level_get_checked(LEVEL.splat_erase)
-	layer := level_get_selected(LEVEL.splat_layer)
+	layer := level_splat_selected_layer()
 	if erase {
 		layer = i32(LEVEL_SPLAT_BASE_LAYER)
 	} else if layer <= i32(LEVEL_SPLAT_BASE_LAYER) {
@@ -2797,12 +2817,15 @@ level_splat_step :: proc() {
 @(private)
 level_sync_splat_status :: proc() {
 	if LEVEL.splat_status == 0 do return
+	level_slider_readout(LEVEL.splat_radius, "%.1f m")
+	level_slider_readout(LEVEL.splat_strength, "%.2f")
+	level_slider_readout(LEVEL.splat_falloff, "%.2f")
 	terrain := &LEVEL_DOC_VALUE.terrain
 	count := i32(max(terrain.splat.layer_count, 1))
-	layer := level_get_selected(LEVEL.splat_layer)
+	layer := level_splat_selected_layer()
 	if count != LEVEL.splat_layers_last {
 		level_splat_setup_layers(layer)
-		layer = level_get_selected(LEVEL.splat_layer)
+		layer = level_splat_selected_layer()
 	}
 	level_sync_splat_name(layer)
 	key := u64(terrain.splat.width) << 32 | u64(terrain.splat.height)
@@ -2812,10 +2835,14 @@ level_sync_splat_status :: proc() {
 	LEVEL.splat_status_layer = layer
 	text := "Splat: none"
 	if terrain.splat.texels != nil {
+		painting := "no material layer"
+		if layer > 0 {
+			painting = level_splat_layer_label(&terrain.splat, int(layer))
+		}
 		text = fmt.tprintf(
-			"Splat: %d x %d, %d layer(s), painting %s",
-			terrain.splat.width, terrain.splat.height, terrain.splat.layer_count,
-			level_splat_layer_label(&terrain.splat, int(max(layer, 0))),
+			"Splat: %d x %d, %d material layer(s), painting %s",
+			terrain.splat.width, terrain.splat.height,
+			level_splat_material_count(terrain), painting,
 		)
 	}
 	level_set_text(LEVEL.splat_status, text)
@@ -2828,7 +2855,7 @@ level_sync_splat_name :: proc(layer: i32) {
 	doc := level_doc_version()
 	count := terrain.splat.layer_count
 	name := ""
-	valid := terrain.splat.texels != nil && layer >= 0 && u32(layer) < count
+	valid := terrain.splat.texels != nil && layer > 0 && u32(layer) < count
 	if valid do name = level_splat_layer_name(&terrain.splat, u32(layer))
 
 	force := layer != LEVEL.splat_name_layer ||
@@ -2866,7 +2893,7 @@ level_splat_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.splat.texels == nil do return
-	layer := level_get_selected(LEVEL.splat_layer)
+	layer := level_splat_selected_layer()
 	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) do return
 	if !level_splat_delete_layer(&terrain.splat, u8(layer)) do return
 	next := min(layer, i32(terrain.splat.layer_count) - 1)
@@ -2880,8 +2907,9 @@ level_splat_fill_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.splat.texels == nil do return
-	layer := level_get_selected(LEVEL.splat_layer)
-	if layer < 0 || u32(layer) >= terrain.splat.layer_count do return
+	layer := level_splat_selected_layer()
+	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) do return
+	if u32(layer) >= terrain.splat.layer_count do return
 	if !level_splat_fill(&terrain.splat, u8(layer)) do return
 	level_log(fmt.tprintf("splat: layer value %d filled\n", layer))
 }
@@ -2891,7 +2919,7 @@ level_splat_reset_layer_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.splat.texels == nil do return
-	layer := level_get_selected(LEVEL.splat_layer)
+	layer := level_splat_selected_layer()
 	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) do return
 	if !level_splat_clear_layer(&terrain.splat, u8(layer)) do return
 	level_log(fmt.tprintf("splat: layer value %d reset\n", layer))

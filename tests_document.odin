@@ -15,6 +15,8 @@ test_terrain_heightfield_storage :: proc(t: ^testing.T) {
 	testing.expect(t, level_terrain_reserve(&terrain, 4, 2.0, 8.0, {10, 3, 20}), "reserve")
 	testing.expect_value(t, terrain.cells, u32(4))
 	testing.expect_value(t, terrain.height_scale, f32(8))
+	testing.expect_value(t, terrain.splat.width, u32(16))
+	testing.expect_value(t, terrain.splat.height, u32(16))
 
 	// A fresh grid is flat at origin.y.
 	if h, ok := level_terrain_height_at(&terrain, 10, 20); ok {
