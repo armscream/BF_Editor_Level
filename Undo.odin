@@ -109,6 +109,27 @@ LEVEL_UNDO_PCG_EDIT :: struct {
 }
 
 @(private)
+LEVEL_UNDO_PREFAB_ADD :: struct {
+	index:    int,
+	instance: LEVEL_PREFAB_INSTANCE,
+	hooks:    LEVEL_PREFAB_INSTANCE_HOOKS,
+}
+
+@(private)
+LEVEL_UNDO_PREFAB_REMOVE :: struct {
+	index:    int,
+	instance: LEVEL_PREFAB_INSTANCE,
+	hooks:    LEVEL_PREFAB_INSTANCE_HOOKS,
+}
+
+@(private)
+LEVEL_UNDO_PREFAB_EDIT :: struct {
+	before: LEVEL_PREFAB_INSTANCE,
+	after:  LEVEL_PREFAB_INSTANCE,
+	hooks:  LEVEL_PREFAB_INSTANCE_HOOKS,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
@@ -124,6 +145,9 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_PCG_ADD,
 	LEVEL_UNDO_PCG_REMOVE,
 	LEVEL_UNDO_PCG_EDIT,
+	LEVEL_UNDO_PREFAB_ADD,
+	LEVEL_UNDO_PREFAB_REMOVE,
+	LEVEL_UNDO_PREFAB_EDIT,
 }
 
 @(private)
@@ -220,6 +244,13 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_PCG_EDIT:
 		level_pcg_generator_free(&c.before, EXT.allocator)
 		level_pcg_generator_free(&c.after, EXT.allocator)
+	case LEVEL_UNDO_PREFAB_ADD:
+		level_prefab_instance_free(&c.instance, EXT.allocator)
+	case LEVEL_UNDO_PREFAB_REMOVE:
+		level_prefab_instance_free(&c.instance, EXT.allocator)
+	case LEVEL_UNDO_PREFAB_EDIT:
+		level_prefab_instance_free(&c.before, EXT.allocator)
+		level_prefab_instance_free(&c.after, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -419,6 +450,151 @@ level_undo_push_pcg_edit :: proc(
 }
 
 @(private)
+level_undo_push_prefab_add :: proc(
+	index: int,
+	hooks_arg: ^LEVEL_PREFAB_INSTANCE_HOOKS = nil,
+) -> bool {
+	instances := &LEVEL_DOC_VALUE.prefabs
+	if index < 0 || index >= len(instances^) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PREFAB_ADD {
+		index    = index,
+		instance = level_prefab_instance_clone(&instances^[index], EXT.allocator),
+		hooks    = level_prefab_instance_resolve_hooks(hooks_arg),
+	}
+	return level_undo_push(command, "Place prefab")
+}
+
+@(private)
+level_undo_push_prefab_remove :: proc(
+	index: int,
+	instance: LEVEL_PREFAB_INSTANCE,
+	hooks_arg: ^LEVEL_PREFAB_INSTANCE_HOOKS = nil,
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PREFAB_REMOVE {
+		index    = index,
+		instance = instance,
+		hooks    = level_prefab_instance_resolve_hooks(hooks_arg),
+	}
+	return level_undo_push(command, "Delete prefab")
+}
+
+@(private)
+level_undo_push_prefab_edit :: proc(
+	before, after: LEVEL_PREFAB_INSTANCE,
+	hooks_arg: ^LEVEL_PREFAB_INSTANCE_HOOKS = nil,
+	label := "Edit prefab instance",
+) -> bool {
+	if before.id == CoreEditor.LEVEL_OBJECT_ID_INVALID || before.id != after.id {
+		before_local := before
+		after_local := after
+		level_prefab_instance_free(&before_local, EXT.allocator)
+		level_prefab_instance_free(&after_local, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PREFAB_EDIT {
+		before = before,
+		after  = after,
+		hooks  = level_prefab_instance_resolve_hooks(hooks_arg),
+	}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_prefab_instance_insert_at :: proc(
+	index: int,
+	instance: LEVEL_PREFAB_INSTANCE,
+	allocator := context.allocator,
+) -> bool {
+	instances := &LEVEL_DOC_VALUE.prefabs
+	if instances^ == nil do instances^ = make([dynamic]LEVEL_PREFAB_INSTANCE, 0, 4, allocator)
+	if index < 0 do return false
+	insert_index := index
+	if insert_index > len(instances^) do insert_index = len(instances^)
+	append(instances, LEVEL_PREFAB_INSTANCE{})
+	for i := len(instances^) - 1; i > insert_index; i -= 1 {
+		instances^[i] = instances^[i - 1]
+	}
+	instances^[insert_index] = instance
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_prefab_instance_revive_for_undo :: proc(
+	command_instance: ^LEVEL_PREFAB_INSTANCE,
+	hooks: ^LEVEL_PREFAB_INSTANCE_HOOKS,
+) -> (instance: LEVEL_PREFAB_INSTANCE, ok: bool) {
+	instance = level_prefab_instance_clone(command_instance, EXT.allocator)
+	if level_prefab_instance_spawn(&instance, hooks) != .None {
+		level_prefab_instance_free(&instance, EXT.allocator)
+		return {}, false
+	}
+	return instance, true
+}
+
+@(private)
+level_undo_prefab_insert_command :: proc(
+	index: ^int,
+	command_instance: ^LEVEL_PREFAB_INSTANCE,
+	hooks: ^LEVEL_PREFAB_INSTANCE_HOOKS,
+) -> bool {
+	instance, ok := level_prefab_instance_revive_for_undo(command_instance, hooks)
+	if !ok do return false
+	if !level_prefab_instance_insert_at(index^, instance, EXT.allocator) {
+		level_prefab_instance_free(&instance, EXT.allocator)
+		return false
+	}
+	inserted_index := level_prefab_instance_index_by_id(instance.id)
+	if inserted_index < 0 do return false
+	level_prefab_instance_free(command_instance, EXT.allocator)
+	command_instance^ = level_prefab_instance_clone(&LEVEL_DOC_VALUE.prefabs[inserted_index], EXT.allocator)
+	return true
+}
+
+@(private)
+level_undo_prefab_remove_command :: proc(
+	command_instance: ^LEVEL_PREFAB_INSTANCE,
+	hooks: ^LEVEL_PREFAB_INSTANCE_HOOKS,
+) -> bool {
+	index := level_prefab_instance_index_by_id(command_instance.id)
+	if index < 0 do return false
+	instances := &LEVEL_DOC_VALUE.prefabs
+	_ = level_prefab_instance_remove_mapping_entities(
+		instances^[index].entities[:], command_instance.id, hooks^,
+	)
+	level_prefab_instance_free(&instances^[index], EXT.allocator)
+	ordered_remove(instances, index)
+	if LEVEL.selected_prefab_id == command_instance.id do level_prefab_selection_clear()
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_prefab_instance_apply_edit :: proc(
+	command_instance: ^LEVEL_PREFAB_INSTANCE,
+	old_transform, new_transform: Core.Map_DB_Transform,
+	hooks: LEVEL_PREFAB_INSTANCE_HOOKS,
+) -> bool {
+	index := level_prefab_instance_index_by_id(command_instance.id)
+	if index < 0 do return false
+	live := &LEVEL_DOC_VALUE.prefabs[index]
+	view := live^
+	hooks_local := hooks
+	_ = level_prefab_instance_apply_transform_delta(&view, old_transform, new_transform, &hooks_local)
+	next := level_prefab_instance_clone(command_instance, EXT.allocator)
+	if next.entities != nil do delete(next.entities)
+	next.entities = live.entities
+	live.entities = nil
+	level_prefab_instance_free(live, EXT.allocator)
+	live^ = next
+	level_touch_authoring()
+	return true
+}
+
+@(private)
 level_spline_insert_copy :: proc(
 	splines: ^[dynamic]LEVEL_SPLINE,
 	index: int,
@@ -580,6 +756,12 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)
 	case LEVEL_UNDO_PCG_EDIT:
 		return level_pcg_generator_replace_with_clone(c.before.id, &c.after)
+	case LEVEL_UNDO_PREFAB_ADD:
+		return level_undo_prefab_insert_command(&c.index, &c.instance, &c.hooks)
+	case LEVEL_UNDO_PREFAB_REMOVE:
+		return level_undo_prefab_remove_command(&c.instance, &c.hooks)
+	case LEVEL_UNDO_PREFAB_EDIT:
+		return level_prefab_instance_apply_edit(&c.after, c.before.transform, c.after.transform, c.hooks)
 	}
 	return false
 }
@@ -667,6 +849,12 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, c.index, &c.generator, EXT.allocator)
 	case LEVEL_UNDO_PCG_EDIT:
 		return level_pcg_generator_replace_with_clone(c.before.id, &c.before)
+	case LEVEL_UNDO_PREFAB_ADD:
+		return level_undo_prefab_remove_command(&c.instance, &c.hooks)
+	case LEVEL_UNDO_PREFAB_REMOVE:
+		return level_undo_prefab_insert_command(&c.index, &c.instance, &c.hooks)
+	case LEVEL_UNDO_PREFAB_EDIT:
+		return level_prefab_instance_apply_edit(&c.before, c.after.transform, c.before.transform, c.hooks)
 	}
 	return false
 }

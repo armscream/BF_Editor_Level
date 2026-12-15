@@ -46,6 +46,9 @@ LEVEL_FILE_SECTION_PCG_GENERATORS :: u32(11)
 // Additive PCG generator extras: model asset references and the stable-ID ↔
 // committed MapDB entity mapping, aligned with the PCG_GENERATORS order.
 LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS :: u32(12)
+// Prefab instance authoring records: source path, placement transform and the
+// stable-ID ↔ MapDB entity mapping for the unpacked entities.
+LEVEL_FILE_SECTION_PREFABS :: u32(13)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -57,6 +60,8 @@ LEVEL_FILE_MAX_PCG_GENERATORS :: u32(1 << 12)
 LEVEL_FILE_MAX_PCG_INPUTS :: u32(64)
 LEVEL_FILE_MAX_PCG_ASSETS :: u32(64)
 LEVEL_FILE_MAX_PCG_COMMITTED :: u32(4096)
+LEVEL_FILE_MAX_PREFAB_INSTANCES :: u32(1 << 10)
+LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -484,6 +489,125 @@ level_file_read_pcg_generators :: proc(
 	}
 	success = true
 	return generators, true
+}
+
+@(private)
+level_file_write_map_transform :: proc(w: ^LEVEL_WRITER, transform: ^Core.Map_DB_Transform) {
+	for v in transform.position do level_writer_f32(w, v)
+	level_writer_f32(w, transform.rotation.x)
+	level_writer_f32(w, transform.rotation.y)
+	level_writer_f32(w, transform.rotation.z)
+	level_writer_f32(w, transform.rotation.w)
+	for v in transform.scale do level_writer_f32(w, v)
+}
+
+@(private)
+level_file_read_map_transform :: proc(r: ^LEVEL_READER) -> (transform: Core.Map_DB_Transform, ok: bool) {
+	for i in 0 ..< 3 {
+		value, value_ok := level_reader_f32(r)
+		if !value_ok do return {}, false
+		transform.position[i] = value
+	}
+	rotation: [4]f32
+	for i in 0 ..< 4 {
+		value, value_ok := level_reader_f32(r)
+		if !value_ok do return {}, false
+		rotation[i] = value
+	}
+	transform.rotation = quaternion(x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3])
+	for i in 0 ..< 3 {
+		value, value_ok := level_reader_f32(r)
+		if !value_ok do return {}, false
+		transform.scale[i] = value
+	}
+	return transform, true
+}
+
+@(private)
+level_file_write_prefab_instances :: proc(w: ^LEVEL_WRITER, instances: []LEVEL_PREFAB_INSTANCE) {
+	level_writer_u32(w, u32(len(instances)))
+	for &instance in instances {
+		level_writer_u64(w, u64(instance.id))
+		level_writer_u64(w, u64(instance.id >> 64))
+		level_writer_string(w, instance.name)
+		level_writer_string(w, instance.source)
+		level_file_write_map_transform(w, &instance.transform)
+		level_writer_u32(w, u32(len(instance.entities)))
+		for &entry in instance.entities {
+			level_writer_u64(w, u64(entry.stable_id))
+			level_writer_u64(w, u64(entry.stable_id >> 64))
+			level_writer_u32(w, entry.entity_index)
+			level_writer_u8(w, entry.is_root ? 1 : 0)
+		}
+	}
+}
+
+@(private)
+level_file_read_prefab_instances :: proc(
+	r: ^LEVEL_READER,
+	allocator := context.allocator,
+) -> (instances: [dynamic]LEVEL_PREFAB_INSTANCE, ok: bool) {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || count > LEVEL_FILE_MAX_PREFAB_INSTANCES do return nil, false
+	if count == 0 do return nil, true
+	instances = make([dynamic]LEVEL_PREFAB_INSTANCE, 0, int(count), allocator)
+	success := false
+	defer if !success do level_prefab_instances_clear(&instances, allocator)
+
+	for _ in 0 ..< int(count) {
+		id_low, low_ok := level_reader_u64(r)
+		id_high, high_ok := level_reader_u64(r)
+		if !low_ok || !high_ok do return nil, false
+		name, name_ok := level_reader_string(r, allocator)
+		if !name_ok do return nil, false
+		source, source_ok := level_reader_string(r, allocator)
+		if !source_ok {
+			if len(name) > 0 do delete(name, allocator)
+			return nil, false
+		}
+		transform, transform_ok := level_file_read_map_transform(r)
+		if !transform_ok {
+			if len(name) > 0 do delete(name, allocator)
+			if len(source) > 0 do delete(source, allocator)
+			return nil, false
+		}
+		entity_count, entity_count_ok := level_reader_u32(r)
+		if !entity_count_ok || entity_count > LEVEL_FILE_MAX_PREFAB_ENTITIES {
+			if len(name) > 0 do delete(name, allocator)
+			if len(source) > 0 do delete(source, allocator)
+			return nil, false
+		}
+		entities: [dynamic]LEVEL_PREFAB_INSTANCE_ENTITY
+		if entity_count > 0 {
+			entities = make([dynamic]LEVEL_PREFAB_INSTANCE_ENTITY, 0, int(entity_count), allocator)
+			for _ in 0 ..< int(entity_count) {
+				stable_low, stable_low_ok := level_reader_u64(r)
+				stable_high, stable_high_ok := level_reader_u64(r)
+				entity_index, entity_ok := level_reader_u32(r)
+				root, root_ok := level_reader_u8(r)
+				if !stable_low_ok || !stable_high_ok || !entity_ok || !root_ok || root > 1 {
+					delete(entities)
+					if len(name) > 0 do delete(name, allocator)
+					if len(source) > 0 do delete(source, allocator)
+					return nil, false
+				}
+				append(&entities, LEVEL_PREFAB_INSTANCE_ENTITY {
+					stable_id    = CoreEditor.Level_Object_ID((u128(stable_high) << 64) | u128(stable_low)),
+					entity_index = entity_index,
+					is_root      = root != 0,
+				})
+			}
+		}
+		append(&instances, LEVEL_PREFAB_INSTANCE {
+			id        = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+			name      = name,
+			source    = source,
+			transform = transform,
+			entities  = entities,
+		})
+	}
+	success = true
+	return instances, true
 }
 
 @(private)
@@ -1121,6 +1245,12 @@ level_file_save :: proc(path: string) -> bool {
 		}
 	}
 
+	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
+		prefabs_writer: LEVEL_WRITER
+		level_file_write_prefab_instances(&prefabs_writer, LEVEL_DOC_VALUE.prefabs[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_PREFABS, &prefabs_writer)
+	}
+
 	extra_writer: LEVEL_WRITER
 	level_file_write_terrain_extra(&extra_writer, &LEVEL_DOC_VALUE.terrain)
 	level_writer_u32(&extra_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
@@ -1177,6 +1307,7 @@ level_file_load :: proc(path: string) -> bool {
 	surface: LEVEL_SURFACE
 	splines: [dynamic]LEVEL_SPLINE
 	generators: [dynamic]LEVEL_PCG_GENERATOR
+	prefabs: [dynamic]LEVEL_PREFAB_INSTANCE
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
 	has_post: bool
@@ -1187,6 +1318,7 @@ level_file_load :: proc(path: string) -> bool {
 			level_surface_clear(&surface, EXT.allocator)
 			level_spline_clear(&splines, EXT.allocator)
 			level_pcg_generators_clear(&generators, EXT.allocator)
+			level_prefab_instances_clear(&prefabs, EXT.allocator)
 			for &region in regions do level_terrain_free(&region, EXT.allocator)
 			delete(regions)
 		}
@@ -1237,6 +1369,12 @@ level_file_load :: proc(path: string) -> bool {
 		reader := LEVEL_READER{data = bytes}
 		if !level_file_read_pcg_generator_extras(&reader, &generators, EXT.allocator) do return false
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PREFABS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_prefab_instances(&reader, EXT.allocator)
+		if !ok do return false
+		prefabs = value
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		count, count_ok := level_reader_u32(&reader)
@@ -1273,6 +1411,7 @@ level_file_load :: proc(path: string) -> bool {
 	LEVEL_DOC_VALUE.surface = surface
 	LEVEL_DOC_VALUE.splines = splines
 	LEVEL_DOC_VALUE.generators = generators
+	LEVEL_DOC_VALUE.prefabs = prefabs
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_DOC_VALUE.post = post
 	LEVEL_DOC_VALUE.has_post = has_post

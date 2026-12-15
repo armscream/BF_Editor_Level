@@ -4,11 +4,14 @@ package BF_Editor_Level
 
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 
 import Core "../../Core"
+import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 
 PREFAB_TEST_RECORD :: struct {
@@ -234,6 +237,392 @@ test_prefab_cycle_is_detected :: proc(t: ^testing.T) {
 	defer if entities != nil do delete(entities, context.allocator)
 	testing.expect_value(t, error, PREFAB_ERROR.Cycle)
 	testing.expect_value(t, len(state.records), 0)
+}
+
+@(private)
+PREFAB_TEST_ENTITY :: struct {
+	name:          string,
+	transform:     Core.Map_DB_Transform,
+	has_transform: bool,
+	has_parent:    bool,
+	parent:        u32,
+	alive:         bool,
+}
+
+@(private)
+PREFAB_TEST_WORLD :: struct {
+	entities:     [dynamic]PREFAB_TEST_ENTITY,
+	remove_count: int,
+	set_count:    int,
+}
+
+@(private)
+prefab_test_world_free :: proc(world: ^PREFAB_TEST_WORLD) {
+	for &entity in world.entities {
+		if len(entity.name) > 0 do delete(entity.name, EXT.allocator)
+	}
+	delete(world.entities)
+	world^ = {}
+}
+
+@(private)
+prefab_test_world_spawn :: proc(
+	user: rawptr,
+	desc: Core.Map_DB_Entity_Desc,
+) -> (Core.Map_DB_Service_Result, u32) {
+	world := cast(^PREFAB_TEST_WORLD)user
+	index := u32(len(world.entities))
+	append(&world.entities, PREFAB_TEST_ENTITY {
+		name          = strings.clone(desc.name, EXT.allocator),
+		transform     = desc.transform,
+		has_transform = desc.has_transform,
+		has_parent    = desc.has_parent,
+		parent        = desc.parent,
+		alive         = true,
+	})
+	return {}, index
+}
+
+@(private)
+prefab_test_world_remove :: proc(
+	user: rawptr,
+	entity_index: u32,
+) -> Core.Map_DB_Service_Result {
+	world := cast(^PREFAB_TEST_WORLD)user
+	if int(entity_index) >= len(world.entities) do return Core.Map_DB_Service_Result{error = .Not_Found}
+	world.entities[entity_index].alive = false
+	for &entity, index in world.entities {
+		if index == int(entity_index) do continue
+		if entity.alive && entity.has_parent && entity.parent == entity_index {
+			entity.alive = false
+		}
+	}
+	world.remove_count += 1
+	return {}
+}
+
+@(private)
+prefab_test_world_get :: proc(
+	user: rawptr,
+	entity_index: u32,
+	out: ^Core.Map_DB_Entity_Info,
+) -> Core.Map_DB_Service_Result {
+	world := cast(^PREFAB_TEST_WORLD)user
+	if int(entity_index) >= len(world.entities) || !world.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Not_Found}
+	}
+	entity := &world.entities[entity_index]
+	out^ = {
+		entity_index  = entity_index,
+		parent        = entity.parent,
+		has_parent    = entity.has_parent,
+		transform     = entity.transform,
+		has_transform = entity.has_transform,
+	}
+	if len(entity.name) > 0 {
+		out.name = raw_data(entity.name)
+		out.name_length = u32(len(entity.name))
+	}
+	return {}
+}
+
+@(private)
+prefab_test_world_set_transform :: proc(
+	user: rawptr,
+	entity_index: u32,
+	transform: Core.Map_DB_Transform,
+) -> Core.Map_DB_Service_Result {
+	world := cast(^PREFAB_TEST_WORLD)user
+	if int(entity_index) >= len(world.entities) || !world.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Not_Found}
+	}
+	world.entities[entity_index].transform = transform
+	world.entities[entity_index].has_transform = true
+	world.set_count += 1
+	return {}
+}
+
+@(private)
+prefab_test_world_hooks :: proc(world: ^PREFAB_TEST_WORLD) -> LEVEL_PREFAB_INSTANCE_HOOKS {
+	return LEVEL_PREFAB_INSTANCE_HOOKS {
+		user          = world,
+		spawn         = prefab_test_world_spawn,
+		remove        = prefab_test_world_remove,
+		get           = prefab_test_world_get,
+		set_transform = prefab_test_world_set_transform,
+	}
+}
+
+@(private)
+prefab_test_instance_file :: proc(t: ^testing.T) -> string {
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	name := fmt.aprintf("bf_prefab_instance_%v.bprefab", time.tick_now(), allocator = context.allocator)
+	defer delete(name, context.allocator)
+	path, join_err := filepath.join({dir, name}, context.allocator)
+	if join_err != nil do testing.fail_now(t, "could not build a temp path")
+	return path
+}
+
+@(test)
+test_prefab_instance_transform_math :: proc(t: ^testing.T) {
+	identity := level_prefab_transform_identity()
+	parent := Core.Map_DB_Transform {
+		position = {10, 2, -3},
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		scale    = {2, 2, 2},
+	}
+	child := Core.Map_DB_Transform {
+		position = {1, 0, 0},
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		scale    = {1, 1, 1},
+	}
+	combined := level_prefab_transform_mul(parent, child)
+	testing.expect(t, abs(combined.position.x - 12) < 1e-4)
+	testing.expect(t, abs(combined.position.y - 2) < 1e-4)
+	testing.expect(t, abs(combined.position.z + 3) < 1e-4)
+
+	inverse, inverse_ok := level_prefab_transform_inverse(parent)
+	testing.expect(t, inverse_ok)
+	if inverse_ok {
+		round_trip := level_prefab_transform_mul(parent, inverse)
+		testing.expect(t, level_prefab_transform_equal(round_trip, identity))
+	}
+
+	relocated := parent
+	relocated.position = {15, 2, -3}
+	moved, moved_ok := level_prefab_transform_apply_delta(child, parent, relocated)
+	testing.expect(t, moved_ok)
+	testing.expect(t, abs(moved.position.x - 6) < 1e-4, "delta moves the child by the parent-only offset")
+}
+
+@(test)
+test_prefab_instance_place_transform_and_persist :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	old_settings := EXT.settings
+	EXT.allocator = context.allocator
+	EXT.settings = nil
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_prefab_edit_release()
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		EXT.settings = old_settings
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	prefab_path := prefab_test_instance_file(t)
+	defer delete(prefab_path, context.allocator)
+	defer { _ = os.remove(prefab_path) }
+	prefab := prefab_test_build("Instance")
+	defer prefab_destroy(&prefab)
+	testing.expect(t, prefab_save(&prefab, prefab_path), "prefab saves")
+
+	world := PREFAB_TEST_WORLD{}
+	defer prefab_test_world_free(&world)
+	hooks := prefab_test_world_hooks(&world)
+
+	id, placed := level_prefab_instance_place(prefab_path, "Inst", {10, 0, 0}, &hooks)
+	testing.expect(t, placed, "instance places")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 1)
+	if !placed do return
+	instance := &LEVEL_DOC_VALUE.prefabs[0]
+	testing.expect_value(t, instance.id, id)
+	testing.expect_value(t, instance.name, "Inst")
+	testing.expect_value(t, instance.source, prefab_path)
+	testing.expect_value(t, len(instance.entities), 3)
+	testing.expect_value(t, len(world.entities), 3)
+	if len(instance.entities) == 3 && len(world.entities) == 3 {
+		testing.expect(t, instance.entities[0].is_root, "the prefab root is marked")
+		testing.expect(t, !instance.entities[1].is_root, "children keep parent links")
+		testing.expect_value(t, world.entities[0].parent, u32(0))
+		testing.expect(t, world.entities[1].has_parent)
+		testing.expect_value(t, world.entities[1].parent, u32(0))
+		testing.expect(t, strings.has_prefix(world.entities[0].name, "Prefab #"), "spawned names carry the instance prefix")
+		testing.expect(t, abs(world.entities[0].transform.position.x - 10) < 1e-4)
+	}
+
+	test_prefab_instance_transform_math(t)
+
+	before_entities := make([]LEVEL_PREFAB_INSTANCE_ENTITY, len(instance.entities), context.allocator)
+	defer delete(before_entities, context.allocator)
+	copy(before_entities, instance.entities[:])
+
+	next := instance.transform
+	next.position = {20, 5, 0}
+	applied := level_prefab_instance_set_transform(instance, next, &hooks)
+	testing.expect_value(t, applied, 1)
+	testing.expect(t, abs(world.entities[0].transform.position.x - 20) < 1e-4)
+	testing.expect(t, abs(world.entities[0].transform.position.y - 5) < 1e-4)
+	testing.expect(t, abs(world.entities[1].transform.position.x - 2) < 1e-4, "children keep their local transform")
+
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	blevel_path, join_err := filepath.join({dir, "bf_prefab_instance_test.blevel"}, context.allocator)
+	if join_err != nil do testing.fail_now(t, "could not build blevel path")
+	defer delete(blevel_path, context.allocator)
+	defer { _ = os.remove(blevel_path) }
+
+	testing.expect(t, level_file_save(blevel_path), "blevel saves")
+	level_doc_reset_layers()
+	LEVEL_DOC_VALUE.open = true
+	testing.expect(t, level_file_load(blevel_path), "blevel loads")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 1)
+	if len(LEVEL_DOC_VALUE.prefabs) == 1 {
+		loaded := &LEVEL_DOC_VALUE.prefabs[0]
+		testing.expect_value(t, loaded.id, id)
+		testing.expect_value(t, loaded.name, "Inst")
+		testing.expect_value(t, loaded.source, prefab_path)
+		testing.expect(t, abs(loaded.transform.position.x - 20) < 1e-4)
+		testing.expect_value(t, len(loaded.entities), 3)
+		for entry, index in loaded.entities {
+			testing.expect_value(t, entry.stable_id, before_entities[index].stable_id)
+			testing.expect_value(t, entry.entity_index, before_entities[index].entity_index)
+			testing.expect_value(t, entry.is_root, before_entities[index].is_root)
+		}
+	}
+}
+
+@(test)
+test_prefab_instance_edit_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	prefab_path := prefab_test_instance_file(t)
+	defer delete(prefab_path, context.allocator)
+	defer { _ = os.remove(prefab_path) }
+	prefab := prefab_test_build("Instance")
+	defer prefab_destroy(&prefab)
+	testing.expect(t, prefab_save(&prefab, prefab_path), "prefab saves")
+
+	world := PREFAB_TEST_WORLD{}
+	defer prefab_test_world_free(&world)
+	hooks := prefab_test_world_hooks(&world)
+
+	id, placed := level_prefab_instance_place(prefab_path, "Inst", {1, 0, 0}, &hooks)
+	testing.expect(t, placed, "instance places")
+	if !placed do return
+	instance := &LEVEL_DOC_VALUE.prefabs[0]
+	before := level_prefab_instance_clone(instance, EXT.allocator)
+	next := instance.transform
+	next.position = {7, 0, 0}
+	_ = level_prefab_instance_set_transform(instance, next, &hooks)
+	after := level_prefab_instance_clone(instance, EXT.allocator)
+	testing.expect(t, level_undo_push_prefab_edit(before, after, &hooks, "Edit prefab instance"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert edit")
+	instance = &LEVEL_DOC_VALUE.prefabs[level_prefab_instance_index_by_id(id)]
+	testing.expect(t, abs(instance.transform.position.x - 1) < 1e-4)
+	testing.expect(t, abs(world.entities[0].transform.position.x - 1) < 1e-4, "root entity follows undo")
+	testing.expect(t, command.apply(command.user), "redo edit")
+	instance = &LEVEL_DOC_VALUE.prefabs[level_prefab_instance_index_by_id(id)]
+	testing.expect(t, abs(instance.transform.position.x - 7) < 1e-4)
+	testing.expect(t, abs(world.entities[0].transform.position.x - 7) < 1e-4, "root entity follows redo")
+}
+
+@(test)
+test_prefab_instance_add_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	prefab_path := prefab_test_instance_file(t)
+	defer delete(prefab_path, context.allocator)
+	defer { _ = os.remove(prefab_path) }
+	prefab := prefab_test_build("Instance")
+	defer prefab_destroy(&prefab)
+	testing.expect(t, prefab_save(&prefab, prefab_path), "prefab saves")
+
+	world := PREFAB_TEST_WORLD{}
+	defer prefab_test_world_free(&world)
+	hooks := prefab_test_world_hooks(&world)
+
+	id, placed := level_prefab_instance_place(prefab_path, "Inst", {4, 0, 0}, &hooks)
+	testing.expect(t, placed, "instance places")
+	if !placed do return
+	testing.expect(t, level_undo_push_prefab_add(0, &hooks), "add undo pushes")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "undo place removes the instance")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 0)
+	testing.expect(t, !world.entities[0].alive, "spawned root removed")
+	testing.expect(t, command.apply(command.user), "redo place recreates the instance")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 1)
+	if len(LEVEL_DOC_VALUE.prefabs) == 1 {
+		instance := &LEVEL_DOC_VALUE.prefabs[0]
+		testing.expect_value(t, instance.id, id)
+		testing.expect_value(t, len(instance.entities), 3)
+		for entry in instance.entities {
+			testing.expect(t, world.entities[entry.entity_index].alive)
+		}
+	}
+}
+
+@(test)
+test_prefab_instance_delete_undo_preserves_ids :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	prefab_path := prefab_test_instance_file(t)
+	defer delete(prefab_path, context.allocator)
+	defer { _ = os.remove(prefab_path) }
+	prefab := prefab_test_build("Instance")
+	defer prefab_destroy(&prefab)
+	testing.expect(t, prefab_save(&prefab, prefab_path), "prefab saves")
+
+	world := PREFAB_TEST_WORLD{}
+	defer prefab_test_world_free(&world)
+	hooks := prefab_test_world_hooks(&world)
+
+	id, placed := level_prefab_instance_place(prefab_path, "Inst", {3, 0, 0}, &hooks)
+	testing.expect(t, placed, "instance places")
+	if !placed do return
+	stable := [3]CoreEditor.Level_Object_ID {
+		LEVEL_DOC_VALUE.prefabs[0].entities[0].stable_id,
+		LEVEL_DOC_VALUE.prefabs[0].entities[1].stable_id,
+		LEVEL_DOC_VALUE.prefabs[0].entities[2].stable_id,
+	}
+	LEVEL.selected_prefab_id = id
+	testing.expect(t, level_prefab_instance_delete(id, &hooks), "delete succeeds")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 0)
+	testing.expect(t, !world.entities[1].alive, "root subtree removed")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "undo delete recreates the instance")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 1)
+	if len(LEVEL_DOC_VALUE.prefabs) != 1 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[0]
+	testing.expect_value(t, instance.id, id)
+	testing.expect_value(t, len(instance.entities), 3)
+	for entry, index in instance.entities {
+		testing.expect_value(t, entry.stable_id, stable[index])
+		testing.expect(t, world.entities[entry.entity_index].alive, "recreated entity is live")
+	}
+	testing.expect(t, abs(instance.transform.position.x - 3) < 1e-4)
+	testing.expect(t, command.apply(command.user), "redo delete")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 0)
+	testing.expect(t, command.revert(command.user), "undo delete again")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 1)
 }
 
 @(test)

@@ -31,6 +31,7 @@ LEVEL_PANEL_MIN_W   :: f32(260)
 LEVEL_DIALOG_HDR       :: u64(0x4C45_5645_4C01)
 LEVEL_DIALOG_HEIGHTMAP :: u64(0x4C45_5645_4C02)
 LEVEL_DIALOG_MATERIAL  :: u64(0x4C45_5645_4C04)
+LEVEL_DIALOG_PREFAB    :: u64(0x4C45_5645_4C0A)
 
 @(private)
 LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
@@ -161,8 +162,9 @@ LEVEL_SECTION :: enum u8 {
 	Geometry,
 	Splines,
 	PCG,
+	Prefabs,
 }
-LEVEL_SECTION_COUNT :: 9
+LEVEL_SECTION_COUNT :: 10
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -175,6 +177,7 @@ LEVEL_HIERARCHY_KIND :: enum u8 {
 	Spline,
 	SplinePoint,
 	Generator,
+	PrefabInstance,
 }
 
 LEVEL_SECTION_STATE :: struct {
@@ -245,6 +248,23 @@ LEVEL_SPLINE_FIELDS :: struct {
 }
 
 @(private)
+LEVEL_PREFAB_FIELDS :: struct {
+	visible:     bool,
+	pos_label:   u64,
+	pos_row:     u64,
+	pos:         [3]u64,
+	rot_label:   u64,
+	rot_row:     u64,
+	rot:         [4]u64,
+	scale_label: u64,
+	scale_row:   u64,
+	scale:       [3]u64,
+	edit_active: bool,
+	edit_id:     CoreEditor.Level_Object_ID,
+	edit_before: LEVEL_PREFAB_INSTANCE,
+}
+
+@(private)
 LEVEL_UI :: struct {
 	scroll: u64,
 	column: u64,
@@ -279,6 +299,16 @@ LEVEL_UI :: struct {
 	// PCG authoring section.
 	hierarchy_generator_signature: u64,
 	selected_generator_id: CoreEditor.Level_Object_ID,
+
+	// Prefab instance authoring section.
+	hierarchy_prefab_signature: u64,
+	selected_prefab_id:         CoreEditor.Level_Object_ID,
+	prefab_status:              u64,
+	prefab_place:               u64,
+	prefab_delete:              u64,
+	prefab_fields:              LEVEL_PREFAB_FIELDS,
+	prefab_place_point:         [3]f32,
+	prefab_place_have:          bool,
 	last_spline_id:        CoreEditor.Level_Object_ID,
 	pcg_status:            u64,
 	pcg_add:               u64,
@@ -1150,6 +1180,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Geometry:    return "Geometry"
 	case .Splines:     return "Splines"
 	case .PCG:         return "PCG"
+	case .Prefabs:     return "Prefabs"
 	}
 	return ""
 }
@@ -1175,6 +1206,8 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Cubic Bezier splines. Create a spline, edit points and tangents, and select points in Scene Hierarchy for the shared gizmo."
 	case .PCG:
 		return "Procedural content generators. Create a generator, edit its PCG graph, and evaluate deterministic preview points on overlay layer 2."
+	case .Prefabs:
+		return "Place .bprefab assets as persisted instances. Instances unpack ordinary MapDB entities and edit their placement transform."
 	}
 	return ""
 }
@@ -1411,6 +1444,74 @@ level_brush_edit_release :: proc() {
 }
 
 @(private)
+level_set_prefab_fields_visible :: proc(visible: bool) {
+	f := &LEVEL.prefab_fields
+	f.visible = visible
+	for widget in ([17]u64{
+		f.pos_label, f.pos_row, f.pos[0], f.pos[1], f.pos[2],
+		f.rot_label, f.rot_row, f.rot[0], f.rot[1], f.rot[2], f.rot[3],
+		f.scale_label, f.scale_row, f.scale[0], f.scale[1], f.scale[2],
+		0,
+	}) {
+		if widget != 0 do level_set_visible(widget, visible)
+	}
+}
+
+@(private)
+level_prefab_field_focused :: proc(focused: u64) -> bool {
+	if focused == 0 do return false
+	f := &LEVEL.prefab_fields
+	for widget in f.pos do if focused == widget do return true
+	for widget in f.rot do if focused == widget do return true
+	for widget in f.scale do if focused == widget do return true
+	return false
+}
+
+@(private)
+level_prefab_edit_begin :: proc(instance: ^LEVEL_PREFAB_INSTANCE) {
+	f := &LEVEL.prefab_fields
+	if f.edit_active && f.edit_id == instance.id do return
+	if f.edit_active do level_prefab_edit_finish()
+	f.edit_active = true
+	f.edit_id = instance.id
+	f.edit_before = level_prefab_instance_clone(instance, EXT.allocator)
+}
+
+@(private)
+level_prefab_edit_finish :: proc() {
+	f := &LEVEL.prefab_fields
+	if !f.edit_active do return
+	before := f.edit_before
+	f.edit_before = {}
+	f.edit_active = false
+	f.edit_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+
+	index := level_prefab_instance_index_by_id(before.id)
+	if index < 0 {
+		level_prefab_instance_free(&before, EXT.allocator)
+		return
+	}
+	live := &LEVEL_DOC_VALUE.prefabs[index]
+	if level_prefab_transform_equal(before.transform, live.transform) {
+		level_prefab_instance_free(&before, EXT.allocator)
+		return
+	}
+	after := level_prefab_instance_clone(live, EXT.allocator)
+	_ = level_undo_push_prefab_edit(before, after, nil, "Edit prefab instance")
+}
+
+@(private)
+level_prefab_edit_release :: proc() {
+	f := &LEVEL.prefab_fields
+	if f.edit_active {
+		level_prefab_instance_free(&f.edit_before, EXT.allocator)
+		f.edit_before = {}
+		f.edit_active = false
+		f.edit_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	}
+}
+
+@(private)
 level_set_spline_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.spline_fields
 	f.visible = visible
@@ -1506,6 +1607,7 @@ level_build_panel :: proc "c" (
 	LEVEL = {}
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_generator_signature = ~u64(0)
+	LEVEL.hierarchy_prefab_signature = ~u64(0)
 	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	level_pcg_state_ensure()
@@ -1552,6 +1654,7 @@ level_build_panel :: proc "c" (
 	level_build_geometry(LEVEL.column)
 	level_build_splines(LEVEL.column)
 	level_build_pcg(LEVEL.column)
+	level_build_prefabs(LEVEL.column)
 	level_modes_gate()
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.geometry_status_key = -1
@@ -2695,6 +2798,128 @@ level_build_pcg :: proc(parent: u64) {
 }
 
 @(private)
+level_build_prefabs :: proc(parent: u64) {
+	body := level_section(parent, .Prefabs, false)
+	LEVEL.prefab_status = level_label(body, "level.prefab.status", "Prefabs: none", &LEVEL_NOTE_STYLE)
+	level_label_tip(
+		body, "level.prefab.note",
+		"Place a .bprefab asset as an instance. Instances persist in .blevel and unpack ordinary MapDB entities.",
+		&LEVEL_NOTE_STYLE,
+		"The instance row lives under Prefabs in Scene Hierarchy. Edit its transform here; the spawned entity root follows.",
+	)
+	LEVEL.prefab_place = level_button_tip(
+		body, "level.prefab.place", "Place Prefab...", &LEVEL_BUTTON_STYLE,
+		level_prefab_place_pressed, nil,
+		"Picks a .bprefab and places an instance at the last terrain point under the viewport cursor (or the origin).",
+	)
+	LEVEL.prefab_delete = level_button_tip(
+		body, "level.prefab.delete", "Delete Instance", &LEVEL_BUTTON_STYLE,
+		level_prefab_delete_pressed, nil,
+		"Deletes the prefab instance selected in Scene Hierarchy and removes its spawned entities.",
+	)
+
+	fields := &LEVEL.prefab_fields
+	fields.pos_label = level_label_tip(
+		body, "level.prefab.pos.label", "Position (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Instance placement position in metres. Root entities move with this transform.",
+	)
+	fields.pos_row = level_hbox(body, "level.prefab.pos.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		fields.pos[i] = level_text_box_tip(
+			fields.pos_row, fmt.tprintf("level.prefab.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Placement position axis in metres.",
+		)
+	}
+	fields.rot_label = level_label_tip(
+		body, "level.prefab.rot.label", "Rotation (x, y, z, w)", &LEVEL_LABEL_STYLE,
+		"Instance rotation quaternion. The values are normalised when written.",
+	)
+	fields.rot_row = level_hbox(body, "level.prefab.rot.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 4 {
+		fields.rot[i] = level_text_box_tip(
+			fields.rot_row, fmt.tprintf("level.prefab.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Quaternion component (x, y, z, w), not Euler degrees.",
+		)
+	}
+	fields.scale_label = level_label_tip(
+		body, "level.prefab.scale.label", "Scale (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Instance scale factors.",
+	)
+	fields.scale_row = level_hbox(body, "level.prefab.scale.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		fields.scale[i] = level_text_box_tip(
+			fields.scale_row, fmt.tprintf("level.prefab.scale.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Scale factor along this axis.",
+		)
+	}
+	level_set_prefab_fields_visible(false)
+}
+
+@(private)
+LEVEL_PREFAB_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("Prefabs"), pattern = cstring("bprefab")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+level_prefab_place_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_doc_open() {
+		level_log("prefab: open a level first\n", reveal = true)
+		return
+	}
+	level_dialog_request(
+		LEVEL_DIALOG_PREFAB, LEVEL_PREFAB_FILTERS[:], level_dialog_location("assets/prefabs"),
+		"prefab: ",
+	)
+}
+
+@(private)
+level_prefab_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	if !level_doc_open() {
+		level_log("prefab: open a level first\n", reveal = true)
+		return
+	}
+	source := level_pcg_project_relative(string(path[:path_len]))
+	position: [3]f32
+	if LEVEL.prefab_place_have do position = LEVEL.prefab_place_point
+	id, ok := level_prefab_instance_place(source, "", position, nil)
+	if !ok {
+		level_log(fmt.tprintf("prefab: could not place %s\n", source), reveal = true)
+		delete(source, EXT.allocator)
+		return
+	}
+	delete(source, EXT.allocator)
+	_ = level_prefab_selection_set(id)
+	if index := level_prefab_instance_index_by_id(id); index >= 0 {
+		_ = level_undo_push_prefab_add(index)
+	}
+	level_log(fmt.tprintf("prefab: placed instance #%v\n", u64(id)), reveal = true)
+}
+
+@(private)
+level_prefab_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_prefab_selection_prune()
+	if LEVEL.selected_prefab_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		level_log("prefab: select a prefab instance in Scene Hierarchy first\n", reveal = true)
+		return
+	}
+	if !level_prefab_instance_delete(LEVEL.selected_prefab_id, nil) {
+		level_log("prefab: delete failed\n", reveal = true)
+		return
+	}
+	level_log("prefab: deleted instance\n", reveal = true)
+}
+
+@(private)
 level_pcg_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
@@ -3079,6 +3304,93 @@ level_sync_pcg_status :: proc() {
 	}
 }
 
+@(private)
+level_sync_prefab_fields :: proc() {
+	f := &LEVEL.prefab_fields
+	if f.pos_row == 0 do return
+	level_prefab_selection_prune()
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 {
+		level_prefab_edit_finish()
+		if f.visible do level_set_prefab_fields_visible(false)
+		return
+	}
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	if !f.visible do level_set_prefab_fields_visible(true)
+
+	focused := level_focused()
+	if f.edit_active && (f.edit_id != instance.id || !level_prefab_field_focused(focused)) {
+		level_prefab_edit_finish()
+	}
+
+	pos := instance.transform.position
+	rot := [4]f32 {
+		instance.transform.rotation.x, instance.transform.rotation.y,
+		instance.transform.rotation.z, instance.transform.rotation.w,
+	}
+	scale := instance.transform.scale
+	changed := false
+	for i in 0 ..< 3 {
+		if level_field_parse(f.pos[i], focused, &pos[i], 3) do changed = true
+	}
+	for i in 0 ..< 4 {
+		if level_field_parse(f.rot[i], focused, &rot[i], 4) do changed = true
+	}
+	for i in 0 ..< 3 {
+		if level_field_parse(f.scale[i], focused, &scale[i], 3) do changed = true
+	}
+	if !changed do return
+	level_prefab_edit_begin(instance)
+	next := instance.transform
+	next.position = pos
+	next.rotation = level_brush_quat_normalize(
+		quaternion(x = rot[0], y = rot[1], z = rot[2], w = rot[3]),
+	)
+	for i in 0 ..< 3 do next.scale[i] = max(scale[i], 0.01)
+	_ = level_prefab_instance_set_transform(instance, next, nil)
+}
+
+@(private)
+level_prefab_track_cursor :: proc() {
+	hit, _, ok := level_pick_terrain(&LEVEL_DOC_VALUE.terrain)
+	if !ok do return
+	LEVEL.prefab_place_point = hit
+	LEVEL.prefab_place_have = true
+}
+
+@(private)
+level_sync_prefab_status :: proc() {
+	if LEVEL.prefab_status == 0 do return
+	level_prefab_track_cursor()
+	level_sync_prefab_fields()
+
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	has_selected := index >= 0
+	level_set_enabled(LEVEL.prefab_place, level_doc_open())
+	level_set_enabled(LEVEL.prefab_delete, has_selected)
+	if !has_selected {
+		count := len(LEVEL_DOC_VALUE.prefabs)
+		if count == 0 {
+			level_set_text(LEVEL.prefab_status, "Prefabs: none")
+		} else {
+			level_set_text(
+				LEVEL.prefab_status,
+				fmt.tprintf("Prefabs: %d instance(s) (select a row in Scene Hierarchy)", count),
+			)
+		}
+		return
+	}
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	label := level_prefab_instance_label(instance, context.temp_allocator)
+	level_set_text(
+		LEVEL.prefab_status,
+		fmt.tprintf(
+			"Prefabs: %s (%d entities, %s)",
+			label, len(instance.entities), filepath.base(instance.source),
+		),
+	)
+}
+
 level_step :: proc(_: rawptr) {
 	if !EXT.built do return
 
@@ -3151,6 +3463,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_spline_status()
 	level_sync_spline_fields()
 	level_sync_pcg_status()
+	level_sync_prefab_status()
 	level_sync_sculpt()
 	level_sync_splat_status()
 	level_sync_terrain_method()

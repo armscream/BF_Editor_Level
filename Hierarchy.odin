@@ -189,14 +189,17 @@ level_hierarchy_step :: proc() {
 	brush_signature := level_surface_signature()
 	spline_signature := level_spline_signature()
 	generator_signature := level_pcg_generator_signature()
+	prefab_signature := level_prefab_instance_signature()
 	if revision != LEVEL.hierarchy_revision ||
 	   brush_signature != LEVEL.hierarchy_brush_signature ||
 	   spline_signature != LEVEL.hierarchy_spline_signature ||
-	   generator_signature != LEVEL.hierarchy_generator_signature {
+	   generator_signature != LEVEL.hierarchy_generator_signature ||
+	   prefab_signature != LEVEL.hierarchy_prefab_signature {
 		LEVEL.hierarchy_revision = revision
 		LEVEL.hierarchy_brush_signature = brush_signature
 		LEVEL.hierarchy_spline_signature = spline_signature
 		LEVEL.hierarchy_generator_signature = generator_signature
+		LEVEL.hierarchy_prefab_signature = prefab_signature
 		level_hierarchy_save_expansion()
 		level_hierarchy_rebuild()
 	}
@@ -217,6 +220,7 @@ level_hierarchy_step :: proc() {
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
+				level_prefab_selection_clear()
 				if ep != nil && ep.select_entity != nil {
 					_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[index])
 				}
@@ -225,6 +229,7 @@ level_hierarchy_step :: proc() {
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
+				level_prefab_selection_clear()
 				if ep != nil {
 					if ep.select_entity != nil {
 						_ = ep.select_entity(ep.instance, owner)
@@ -255,6 +260,7 @@ level_hierarchy_step :: proc() {
 				mods := level_pointer().mods
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
+				level_prefab_selection_clear()
 				if (mods & CoreUI.UI_MOD_CTRL) != 0 {
 					_ = level_brush_selection_toggle(id)
 				} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
@@ -277,6 +283,7 @@ level_hierarchy_step :: proc() {
 				}
 				level_brush_selection_clear()
 				level_pcg_selection_clear()
+				level_prefab_selection_clear()
 				if !level_spline_selection_set(id, point) {
 					LEVEL.hierarchy_selected = -1
 					level_tree_set_selected(tree, -1)
@@ -288,7 +295,20 @@ level_hierarchy_step :: proc() {
 				id := LEVEL.hierarchy_object_ids[index]
 				level_brush_selection_clear()
 				level_spline_selection_clear()
+				level_prefab_selection_clear()
 				if !level_pcg_selection_set(id) {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+				}
+				if ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
+			case .PrefabInstance:
+				id := LEVEL.hierarchy_object_ids[index]
+				level_brush_selection_clear()
+				level_spline_selection_clear()
+				level_pcg_selection_clear()
+				if !level_prefab_selection_set(id) {
 					LEVEL.hierarchy_selected = -1
 					level_tree_set_selected(tree, -1)
 				}
@@ -299,6 +319,7 @@ level_hierarchy_step :: proc() {
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
+				level_prefab_selection_clear()
 				if ep != nil && ep.clear_selection != nil {
 					ep.clear_selection(ep.instance)
 				}
@@ -312,6 +333,7 @@ level_hierarchy_step :: proc() {
 		if len(LEVEL.selected_brush_ids) > 0 do level_brush_selection_clear()
 		if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_spline_selection_clear()
 		if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_pcg_selection_clear()
+		if LEVEL.selected_prefab_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_prefab_selection_clear()
 		keep_row := false
 		if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
 			index := int(LEVEL.hierarchy_selected)
@@ -526,6 +548,7 @@ level_hierarchy_find_row :: proc(
 		if kind == .Brush && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if (kind == .Spline || kind == .SplinePoint) && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if kind == .Generator && LEVEL.hierarchy_object_ids[i] != object_id do continue
+		if kind == .PrefabInstance && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if kind == .SplinePoint && LEVEL.hierarchy_point_indices[i] != point_index do continue
 		if kind != .Component && kind != .System do return i
 		if LEVEL.hierarchy_keys[i] == key && LEVEL.hierarchy_instances[i] == instance do return i
@@ -553,7 +576,7 @@ level_hierarchy_rebuild :: proc() {
 		saved_kind = LEVEL.hierarchy_kinds[sel]
 		saved_entity = LEVEL.hierarchy_entities[sel]
 		if saved_kind == .Brush || saved_kind == .Spline || saved_kind == .SplinePoint ||
-		   saved_kind == .Generator {
+		   saved_kind == .Generator || saved_kind == .PrefabInstance {
 			saved_object_id = LEVEL.hierarchy_object_ids[sel]
 		}
 		if saved_kind == .SplinePoint do saved_point_index = LEVEL.hierarchy_point_indices[sel]
@@ -660,6 +683,29 @@ if len(LEVEL_DOC_VALUE.generators) > 0 {
 				level_hierarchy_record(
 					label, u32(0), LEVEL_HIERARCHY_KIND.Generator,
 					generator.id, -1, "", "", false,
+				)
+			}
+		}
+	}
+
+	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
+		group_label := "Prefabs"
+		group := level_tree_add(tree, group_label, -1)
+		if group >= 0 {
+			level_hierarchy_record(
+				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+			)
+			for &instance in LEVEL_DOC_VALUE.prefabs {
+				label := level_prefab_instance_label(&instance, EXT.allocator)
+				row := level_tree_add(tree, label, group)
+				if row < 0 {
+					delete(label, EXT.allocator)
+					continue
+				}
+				level_hierarchy_record(
+					label, u32(0), LEVEL_HIERARCHY_KIND.PrefabInstance,
+					instance.id, -1, "", "", false,
 				)
 			}
 		}
@@ -916,7 +962,7 @@ level_spline_signature :: proc() -> u64 {
 @(private)
 level_hierarchy_kind_is_authoring :: proc(kind: LEVEL_HIERARCHY_KIND) -> bool {
 	#partial switch kind {
-	case .Brush, .Group, .Spline, .SplinePoint, .Generator:
+	case .Brush, .Group, .Spline, .SplinePoint, .Generator, .PrefabInstance:
 		return true
 	}
 	return false
