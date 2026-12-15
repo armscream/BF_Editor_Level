@@ -471,11 +471,13 @@ LEVEL_CELL_SIZE_MIN  :: f32(0.01)
 LEVEL_CELL_SIZE_MAX  :: f32(1024)
 
 LEVEL_TERRAIN_CELLS_MIN  :: 2
-// The editor can author up to the same limit it can materialize from a tiled
-// .bmap (TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS): 4096 cells = 256 chunks. Larger
-// worlds save as the tiled section (11), so this is the max saveable size the
-// authoring UI exposes.
-LEVEL_TERRAIN_CELLS_MAX  :: 4096
+// The authoring cap is now the tiled .bmap limit, not the materialize cap:
+// worlds up to 65536 cells (4096 chunks) generate straight into the paged
+// TERRAIN_TILES section. Up to TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS (4096 cells
+// = 256 chunks) the field stays materialized so sculpt/raycast/collider work; a
+// larger grid is generated tiled and paged from disk, like a huge map loaded
+// from a .bmap, with the full-field tools disabled.
+LEVEL_TERRAIN_CELLS_MAX  :: 65536
 // A terrain chunk is one square LOD tile. The authoring size is expressed in
 // whole chunks so the extent always aligns with the chunked mesh, and the UI
 // shows the equivalent metre span beside it.
@@ -512,10 +514,9 @@ LEVEL_SCULPT_RAY_MAX      :: f32(4000)
 @(private)
 LEVEL_OVERLAY_VERTS: [LEVEL_OVERLAY_CAP]Core.Overlay_Line_Vertex
 
-// LEVEL_TERRAIN_PRESET_CHUNK_CELLS is the cell span used to convert the terrain
-// quality presets' chunk-unit view distances to metres. It is a preset scale
-// only: the renderer's clipmap has no authored tiles, and the world chunk grid is
-// the project Spatial_Settings value (chunk_size * cell_size).
+// LEVEL_TERRAIN_PRESET_CHUNK_CELLS is the fallback cell span used to convert the
+// terrain quality presets' chunk-unit view distances to metres when the project
+// Spatial_Settings chunk edge is unavailable.
 LEVEL_TERRAIN_PRESET_CHUNK_CELLS :: 64
 
 // Solid brush preview: mesh layer 1, so the terrain (layer 0) and the brushes
@@ -1646,7 +1647,7 @@ level_build_terrain :: proc(parent: u64) {
 	)
 	LEVEL.terrain_chunks_box = level_text_box_tip(
 		body, "level.terrain.chunks", "16", &LEVEL_CONTROL_STYLE, 16,
-		"Square terrain size in chunks. Range 1..256; each chunk is 16 cells.",
+		"Square terrain size in chunks. Range 1..4096; each chunk is 16 cells. Above 256 chunks (4096 cells) the terrain is generated tiled and paged from disk.",
 	)
 	LEVEL.terrain_size_label = level_label(
 		body, "level.terrain.size", "", &LEVEL_NOTE_STYLE,
@@ -1949,6 +1950,9 @@ level_step :: proc(_: rawptr) {
 	// A delete through the generic entity path vanished the node; drop the layer
 	// here, after every region had a chance to observe the removal.
 	level_terrain_apply_deletions()
+	// Poll a background tiled generation and install it when it finishes. Runs even
+	// while the panel is hidden so a build always completes.
+	level_terrain_generation_step()
 	level_hierarchy_step()
 	level_modes_step()
 	level_graph_step()
@@ -2073,6 +2077,8 @@ level_apply_terrain_method_gate :: proc() {
 
 @(private)
 level_sync_layer_status :: proc() {
+	// While generating, the progress poll owns the terrain status line.
+	if level_terrain_generation_active() do return
 	if LEVEL.terrain_status != 0 {
 		terrain := &LEVEL_DOC_VALUE.terrain
 		key := u64(0)
@@ -2420,6 +2426,13 @@ level_sync_overlay :: proc() {
 	LEVEL.overlay_active = true
 }
 
+// LEVEL_MESH_REGION0_SOURCE remembers whether instance 0 was last published from
+// a paged tiled source. A tiled->materialized transition must stop that instance's
+// build worker before set_terrain frees the document tiles; only then is clearing
+// (which also drops decals) necessary.
+@(private)
+LEVEL_MESH_REGION0_SOURCE: bool
+
 // level_sync_terrain_mesh publishes every authored region as an independent
 // renderer terrain instance (region 0 is the active region at instance 0). The
 // renderer derives its own clipmap per instance from the height field, so no
@@ -2432,6 +2445,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 			renderer.terrain_mesh_clear()
 			LEVEL.mesh_active = false
 		}
+		LEVEL_MESH_REGION0_SOURCE = false
 		return
 	}
 	if renderer.terrain_mesh_set_at == nil do return
@@ -2449,6 +2463,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	   LEVEL.mesh_signature == signature {
 		return
 	}
+	was_source := LEVEL_MESH_REGION0_SOURCE
 
 	// Feed the dedicated terrain surface pipeline the authored material: the
 	// base colour and the prototype world-aligned grid. This is the same value
@@ -2514,6 +2529,11 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		// the height source (the TERRAIN section). Runs only on a terrain change
 		// because this function is signature-gated above.
 		if i == 0 && Core.engine_mapdb_has_map() {
+			// Coming from a paged tiled source: set_terrain frees its tiles, so stop
+			// this instance's build worker first so it cannot read the freed scratch.
+			if was_source && renderer.terrain_mesh_clear_at != nil {
+				renderer.terrain_mesh_clear_at(u32(i))
+			}
 			_ = Core.engine_mapdb_set_terrain(
 				region.cells, region.cell_size, region.height_scale, region.origin,
 				&region.heights[0],
@@ -2531,6 +2551,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 		renderer.terrain_mesh_clear_at(u32(i))
 	}
 
+	LEVEL_MESH_REGION0_SOURCE = LEVEL_DOC_VALUE.terrain.source_tiled
 	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
 	LEVEL.mesh_signature = signature
 	LEVEL.mesh_active = published > 0
@@ -3414,6 +3435,26 @@ level_sync_post :: proc() {
 	level_sync_post_status(&next)
 }
 
+// level_terrain_chunk_edge is the world chunk edge in metres (project
+// Spatial_Settings chunk_size * cell_size), or a preset fallback when unset.
+@(private)
+level_terrain_chunk_edge :: proc() -> f32 {
+	if ps := EXT.settings; ps != nil {
+		edge := Core.spatial_chunk_edge(ps.spatial_settings.chunk_size, ps.spatial_settings.cell_size)
+		if edge > 0 do return edge
+	}
+	return f32(LEVEL_TERRAIN_PRESET_CHUNK_CELLS) * LEVEL_DOC_VALUE.terrain.cell_size
+}
+
+// level_terrain_view_readout shows the terrain draw distance in metres and in
+// world chunks, since the chunk grid is how far the streamer loads/unloads.
+@(private)
+level_terrain_view_readout :: proc(metres: f32) -> string {
+	edge := level_terrain_chunk_edge()
+	if edge > 0 do return fmt.tprintf("%.0f m (~%.1f chunks)", metres, metres / edge)
+	return fmt.tprintf("%.0f m", metres)
+}
+
 @(private)
 level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 	level_set_slider(LEVEL.gtao_slices.slider, f32(g.gtao_slices))
@@ -3442,7 +3483,7 @@ level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
 	level_set_text(LEVEL.cmaa2_edge_threshold.readout, fmt.tprintf("%.3f", g.cmaa2_edge_threshold))
 	level_set_text(LEVEL.shadow_angle.readout, fmt.tprintf("%.2f deg", g.shadow_light_angular_deg))
 	level_set_text(LEVEL.shadow_softness.readout, fmt.tprintf("%.2f", g.shadow_softness))
-	level_set_text(LEVEL.terrain_view.readout, fmt.tprintf("%.0f m", g.terrain_view_distance))
+	level_set_text(LEVEL.terrain_view.readout, level_terrain_view_readout(g.terrain_view_distance))
 	mult := f32(math.pow(2.0, f64(g.terrain_lod_bias)))
 	effective := g.terrain_lod_subdivide * mult
 	base := Core.terrain_lod_base_level(effective)
@@ -3492,9 +3533,10 @@ level_sync_gfx :: proc() {
 	next.shadow_softness = level_get_slider(LEVEL.shadow_softness.slider)
 	next.terrain_lod_subdivide = level_get_slider(LEVEL.terrain_detail.slider)
 
-	// Terrain quality: presets derive the chunk-unit view distance from the
-	// authored chunk edge. Editing the slider directly switches to .Custom.
-	chunk_edge := f32(LEVEL_TERRAIN_PRESET_CHUNK_CELLS) * LEVEL_DOC_VALUE.terrain.cell_size
+	// Terrain quality: presets derive the chunk-unit view distance from the world
+	// chunk edge (the same grid the streaming controller uses). Editing the slider
+	// directly switches to .Custom.
+	chunk_edge := level_terrain_chunk_edge()
 	if idx := level_get_selected(LEVEL.terrain_quality); idx >= 0 && int(idx) < len(TERRAIN_QUALITY_NAMES) {
 		quality := Core.Terrain_Quality(idx)
 		if quality != .Custom {
@@ -4154,6 +4196,11 @@ level_terrain_regenerate_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
 	_ = widget
+	// While a background build runs this button cancels it.
+	if level_terrain_generation_active() {
+		level_terrain_generation_cancel()
+		return
+	}
 	_ = level_terrain_regenerate()
 }
 
@@ -4164,7 +4211,7 @@ level_terrain_regenerate_pressed :: proc "c" (user: rawptr, widget: u64) {
 @(private)
 level_terrain_regenerate :: proc() -> bool {
 	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.cells == 0 || terrain.heights == nil {
+	if terrain.cells == 0 || (terrain.heights == nil && !terrain.source_tiled) {
 		level_log("terrain: generate a terrain before regenerating\n", reveal = true)
 		return false
 	}
@@ -4200,6 +4247,9 @@ level_terrain_regenerate :: proc() -> bool {
 		generated = level_terrain_generate(source)
 	}
 	if !generated do return false
+	// A tiled generation runs in the background; its install step applies the
+	// carried material and framing, so there is nothing synchronous to do here.
+	if level_terrain_generation_active() do return true
 
 	fresh := &LEVEL_DOC_VALUE.terrain
 	if len(material) > 0 do level_terrain_set_material(fresh, material, base_color, EXT.allocator)
@@ -4209,9 +4259,13 @@ level_terrain_regenerate :: proc() -> bool {
 	fresh.region_id = region_id
 
 	// Keep the same world centre and floor height even when the new size differs.
-	span := f32(fresh.cells) * fresh.cell_size
-	target_origin := [3]f32{old_center.x - span * 0.5, old_floor, old_center.z - span * 0.5}
-	level_terrain_translate_to(fresh, target_origin)
+	// A tiled region is built at a centred origin its .bmap tiles carry, so
+	// translating the editor grid would desync it from the rendered source.
+	if !fresh.source_tiled {
+		span := f32(fresh.cells) * fresh.cell_size
+		target_origin := [3]f32{old_center.x - span * 0.5, old_floor, old_center.z - span * 0.5}
+		level_terrain_translate_to(fresh, target_origin)
+	}
 	_ = level_terrain_entity_bind(fresh)
 	level_terrain_frame_camera(fresh)
 	LEVEL_DOC_VALUE.version += 1
@@ -4272,6 +4326,10 @@ level_terrain_generate :: proc(path: string) -> bool {
 	if !fields_ok do return false
 	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return false
+	if level_terrain_generation_active() {
+		level_log("terrain: a generation is already running\n", reveal = true)
+		return false
+	}
 
 	saved := context.allocator
 	img, err := png.load_from_file(path, {}, EXT.allocator)
@@ -4280,7 +4338,9 @@ level_terrain_generate :: proc(path: string) -> bool {
 		level_log(fmt.tprintf("terrain: could not load %s\n", filepath.base(path)), reveal = true)
 		return false
 	}
-	defer image.destroy(img, EXT.allocator)
+	// The tiled build takes ownership of `img`; every other path frees it here.
+	transferred := false
+	defer if !transferred do image.destroy(img, EXT.allocator)
 
 	if img.width <= 0 || img.height <= 0 || img.channels < 1 {
 		level_log("terrain: the heightmap has no pixels\n", reveal = true)
@@ -4289,6 +4349,19 @@ level_terrain_generate :: proc(path: string) -> bool {
 	if img.depth != 8 && img.depth != 16 {
 		level_log("terrain: heightmap must be an 8- or 16-bit PNG\n", reveal = true)
 		return false
+	}
+
+	// Above the materialize cap, resample the image straight into the paged .bmap
+	// tiled section instead of allocating a full flat field. This runs in the
+	// background and keeps `img` alive until it finishes.
+	if cells > TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS {
+		state := LEVEL_TILED_SAMPLE{image = img}
+		started := level_terrain_generate_tiled(
+			cells, cell_size, height_scale, state, path,
+			method, auto_lod, lod_distance, curve,
+		)
+		if started do transferred = true
+		return started
 	}
 
 	terrain, started := level_terrain_start(cells, cell_size, height_scale)

@@ -135,6 +135,10 @@ level_terrain_pull_from_bmap :: proc() {
 		terrain.source_tiled = true
 		terrain.revision += 1
 		level_touch_authoring()
+		// Adopt the saved "Terrain" node (or create one) so a reloaded huge map is
+		// still selectable and movable in the hierarchy.
+		level_terrain_entity_ensure(terrain)
+		_ = level_terrain_entity_bind(terrain)
 		level_log(fmt.tprintf(
 			"authoring: tiled terrain %d cells loaded as a paged source (materialize cap %d)\n",
 			info.cells, TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS,

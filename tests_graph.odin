@@ -129,3 +129,26 @@ test_graph_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "the loaded graph should evaluate")
 	testing.expect_value(t, height, f32(0.4))
 }
+
+@(test)
+test_graph_snapshot_isolated_from_live_model :: proc(t: ^testing.T) {
+	graph := test_graph_model()
+	defer NG.Graph_Free_Storage(&graph)
+
+	source := NG.Graph_Add_Typed_Node(&graph, "Constant", {0, 0})
+	output := NG.Graph_Add_Typed_Node(&graph, LEVEL_GRAPH_OUTPUT_TYPE, {200, 0})
+	NG.Graph_Set_Config_Value(&graph, source, "value", NG.Graph_Value(f32(0.25)))
+	testing.expect(t, test_graph_wire(t, &graph, source, "Value", output, "Height").index != 0, "connect")
+
+	snap, ok := level_tiled_graph_snapshot(&graph)
+	testing.expect(t, ok && snap != nil, "snapshot")
+	if !ok do return
+	defer level_tiled_graph_free(snap)
+
+	// Mutating the live model after the snapshot must not affect the build source.
+	NG.Graph_Set_Config_Value(&graph, source, "value", NG.Graph_Value(f32(0.75)))
+
+	height, sampled := level_graph_sample(snap, 0, 0, 0, 0)
+	testing.expect(t, sampled, "the snapshot should evaluate")
+	testing.expect_value(t, height, f32(0.25))
+}

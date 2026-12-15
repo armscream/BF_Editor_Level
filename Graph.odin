@@ -959,6 +959,10 @@ level_graph_fbm :: proc(
 
 @(private)
 level_graph_generate :: proc() -> bool {
+	if level_terrain_generation_active() {
+		level_log("terrain: a generation is already running\n", reveal = true)
+		return false
+	}
 	gui := LEVEL_GRAPH.gui
 	graph := NG.node_graph_of(gui, LEVEL_GRAPH.graph)
 	if graph == nil do return false
@@ -972,6 +976,16 @@ level_graph_generate :: proc() -> bool {
 	if !fields_ok do return false
 	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return false
+
+	// Above the materialize cap a flat f32 field (heights + base + deltas) would
+	// not fit, so sample the graph straight into the paged .bmap tiled section.
+	if cells > TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS {
+		state := LEVEL_TILED_SAMPLE{graph = graph}
+		return level_terrain_generate_tiled(
+			cells, cell_size, height_scale, state, LEVEL_GRAPH.path,
+			method, auto_lod, lod_distance, .Linear,
+		)
+	}
 
 	terrain, started := level_terrain_start(cells, cell_size, height_scale)
 	if !started do return false
@@ -1017,6 +1031,7 @@ level_graph_generate :: proc() -> bool {
 @(private)
 level_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
+	if level_terrain_generation_active() do return
 	if LEVEL_GRAPH.graph.index == 0 do return
 	if !NG.node_graph_load(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, "graph version=1 kind=\"Terrain\"\n") do return
 	NG.node_graph_set_kind(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, LEVEL_GRAPH_KIND)
@@ -1027,6 +1042,7 @@ level_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 @(private)
 level_graph_open_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
+	if level_terrain_generation_active() do return
 	level_dialog_request(
 		LEVEL_DIALOG_GRAPH, LEVEL_GRAPH_FILTERS[:],
 		level_dialog_location("assets/graphs/terrain"), "terrain graph: ",
@@ -1131,9 +1147,22 @@ level_graph_sync_generate_gate :: proc() {
 	}
 }
 
+// level_graph_set_frozen disables (or re-enables) the live node graph widget. A
+// background terrain generation samples the graph on its worker, so the graph must
+// not be editable until the build finishes.
+@(private)
+level_graph_set_frozen :: proc(frozen: bool) {
+	gui := LEVEL_GRAPH.gui
+	if gui == nil || LEVEL_GRAPH.graph.index == 0 do return
+	CGUI.Widget_Set_Enabled(gui, LEVEL_GRAPH.graph, !frozen)
+}
+
 @(private)
 level_graph_step :: proc() {
 	if !LEVEL_GRAPH.built do return
+	// The graph is frozen while a background build samples it; leave the widget
+	// and its gate untouched until the build ends.
+	if level_terrain_generation_active() do return
 	level_graph_sync_generate_gate()
 	_ = level_graph_panel_step(
 		LEVEL_GRAPH.gui, LEVEL_GRAPH.panel, LEVEL_GRAPH.inspector, LEVEL_GRAPH.graph,

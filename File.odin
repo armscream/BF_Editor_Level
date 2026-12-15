@@ -29,6 +29,11 @@ LEVEL_FILE_SECTION_TERRAIN_EXTRA :: u32(6)
 // Per-level post-processing/effects settings (exposure, tonemap, bloom, AO, AA,
 // fog, colour grading). Absent when the level uses project defaults.
 LEVEL_FILE_SECTION_POST :: u32(7)
+// Editor metadata for a paged tiled region (cells/size/origin/material/source):
+// the legacy TERRAIN section only describes a materialized field, so a tiled
+// region's title data would otherwise be lost. Absent for materialized levels,
+// where TERRAIN already carries everything; old readers skip the section.
+LEVEL_FILE_SECTION_TERRAIN_META :: u32(8)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -143,6 +148,28 @@ level_file_write_terrain_extra :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN
 	if count > 0 {
 		for height in terrain.base do level_writer_f32(w, height)
 	}
+}
+
+// level_file_write_terrain_meta persists the fields the legacy TERRAIN section
+// omits for a paged tiled region (which has no heights). New readers apply it on
+// load; older readers skip the unknown section and fall back to the .bmap tiles.
+@(private)
+level_file_write_terrain_meta :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN) {
+	level_writer_u32(w, terrain.cells)
+	level_writer_f32(w, terrain.cell_size)
+	level_writer_f32(w, terrain.height_scale)
+	for v in terrain.origin do level_writer_f32(w, v)
+	for v in terrain.base_color do level_writer_f32(w, v)
+	level_writer_u8(w, u8(terrain.method))
+	level_writer_u8(w, terrain.auto_lod ? 1 : 0)
+	level_writer_u8(w, u8(terrain.height_curve))
+	level_writer_u8(w, terrain.source_tiled ? 1 : 0)
+	level_writer_f32(w, terrain.lod_distance)
+	level_writer_u32(w, terrain.entity)
+	level_writer_u8(w, terrain.has_entity ? 1 : 0)
+	level_writer_string(w, terrain.source)
+	level_writer_string(w, terrain.material)
+	level_writer_string(w, terrain.material_graph)
 }
 
 @(private)
@@ -349,6 +376,80 @@ level_file_read_terrain :: proc(
 	}
 	success = true
 	return terrain, true
+}
+
+// level_file_read_terrain_meta applies a paged tiled region's persisted editor
+// metadata (written by level_file_write_terrain_meta) onto `terrain`.
+@(private)
+level_file_read_terrain_meta :: proc(
+	r: ^LEVEL_READER,
+	terrain: ^LEVEL_TERRAIN,
+	allocator := context.allocator,
+) -> bool {
+	cells, cells_ok := level_reader_u32(r)
+	cell_size, size_ok := level_reader_f32(r)
+	height_scale, scale_ok := level_reader_f32(r)
+	if !cells_ok || !size_ok || !scale_ok do return false
+
+	origin: [3]f32
+	for &v in origin {
+		value, ok := level_reader_f32(r)
+		if !ok do return false
+		v = value
+	}
+	base_color: [4]f32
+	for &v in base_color {
+		value, ok := level_reader_f32(r)
+		if !ok do return false
+		v = value
+	}
+	method, method_ok := level_reader_u8(r)
+	auto_lod, auto_ok := level_reader_u8(r)
+	curve, curve_ok := level_reader_u8(r)
+	tiled, tiled_ok := level_reader_u8(r)
+	lod, lod_ok := level_reader_f32(r)
+	entity, entity_ok := level_reader_u32(r)
+	has_entity, flag_ok := level_reader_u8(r)
+	if !method_ok || !auto_ok || !curve_ok || !tiled_ok || !lod_ok || !entity_ok || !flag_ok {
+		return false
+	}
+	source, source_ok := level_reader_string(r, allocator)
+	if !source_ok do return false
+	material, material_ok := level_reader_string(r, allocator)
+	if !material_ok {
+		if len(source) > 0 do delete(source, allocator)
+		return false
+	}
+	material_graph, graph_ok := level_reader_string(r, allocator)
+	if !graph_ok {
+		if len(source) > 0 do delete(source, allocator)
+		if len(material) > 0 do delete(material, allocator)
+		return false
+	}
+
+	if len(terrain.source) > 0 do delete(terrain.source, allocator)
+	if len(terrain.material) > 0 do delete(terrain.material, allocator)
+	if len(terrain.material_graph) > 0 do delete(terrain.material_graph, allocator)
+	terrain.cells = cells
+	terrain.cell_size = cell_size
+	terrain.height_scale = height_scale
+	terrain.origin = origin
+	terrain.base_color = base_color
+	terrain.method = .Default
+	if int(method) < LEVEL_TERRAIN_METHOD_COUNT do terrain.method = LEVEL_TERRAIN_METHOD(method)
+	terrain.auto_lod = auto_lod != 0
+	terrain.height_curve = .Linear
+	if int(curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
+		terrain.height_curve = LEVEL_TERRAIN_HEIGHT_CURVE(curve)
+	}
+	terrain.source_tiled = tiled != 0
+	terrain.lod_distance = lod
+	terrain.entity = entity
+	terrain.has_entity = has_entity != 0
+	terrain.source = source
+	terrain.material = material
+	terrain.material_graph = material_graph
+	return true
 }
 
 @(private)
@@ -603,6 +704,14 @@ level_file_save :: proc(path: string) -> bool {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLAT, &splat_writer)
 	}
 
+	// A paged tiled region has no heights, so the TERRAIN section above was
+	// skipped; carry its grid/material/source so a reload can restore it.
+	if LEVEL_DOC_VALUE.terrain.source_tiled {
+		meta_writer: LEVEL_WRITER
+		level_file_write_terrain_meta(&meta_writer, &LEVEL_DOC_VALUE.terrain)
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_TERRAIN_META, &meta_writer)
+	}
+
 	if len(LEVEL_DOC_VALUE.other_terrains) > 0 {
 		// A paged source region has no full field to serialize; the .bmap owns
 		// its heights. Write only materialized regions.
@@ -731,6 +840,10 @@ level_file_load :: proc(path: string) -> bool {
 		for &region in regions {
 			if !level_file_read_terrain_extra(&reader, &region, EXT.allocator) do return false
 		}
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_TERRAIN_META); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_terrain_meta(&reader, &terrain, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_POST); bytes != nil {
 		value, ok := Core.level_post_settings_decode(bytes)

@@ -5,6 +5,7 @@ package BF_Editor_Level
 
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import Core "../../Core"
 import mth "../../Core/BF_Math"
@@ -106,6 +107,9 @@ level_doc_free_path :: proc() {
 
 @(private)
 level_doc_reset_layers :: proc() {
+	// A background tiled build belongs to the old document; discard it before the
+	// layers it would install into are gone.
+	level_terrain_generation_discard()
 	// The document identity changed: the old terrain node went with the old map,
 	// so only free the layer (never remove an index from the new document).
 	level_terrain_free(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
@@ -228,6 +232,10 @@ LEVEL_TERRAIN :: struct {
 	brush_sequence: u64,
 	// source is the heightmap or graph the grid came from, owned.
 	source:       string,
+	// tiles_tmp is the owned scratch file backing a generated tiled region's
+	// packed payload. Empty for materialized regions and for tiled regions loaded
+	// from a .bmap (MapDB streams those from the map file itself).
+	tiles_tmp:    string,
 	// material is the .bmat override, owned; empty means the prototype look.
 	material:     string,
 	// material_graph is the assigned terrain material-graph asset (the .bgraph the
@@ -327,7 +335,9 @@ level_terrain_reserve :: proc(
 // name rather than duplicated.
 @(private)
 level_terrain_entity_ensure :: proc(terrain: ^LEVEL_TERRAIN) {
-	if terrain.has_entity || terrain.deleted || terrain.heights == nil do return
+	if terrain.has_entity || terrain.deleted do return
+	// A tiled source has no `heights` but is still a selectable world object.
+	if terrain.heights == nil && !terrain.source_tiled do return
 	if !Core.engine_mapdb_has_map() do return
 	if index, found := level_terrain_entity_find_unclaimed(); found {
 		terrain.entity = index
@@ -647,6 +657,10 @@ level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocat
 	if terrain.base != nil do delete(terrain.base, allocator)
 	if terrain.deltas != nil do delete(terrain.deltas, allocator)
 	if len(terrain.source) > 0 do delete(terrain.source, allocator)
+	if len(terrain.tiles_tmp) > 0 {
+		os.remove(terrain.tiles_tmp)
+		delete(terrain.tiles_tmp, allocator)
+	}
 	if len(terrain.material) > 0 do delete(terrain.material, allocator)
 	if len(terrain.material_graph) > 0 do delete(terrain.material_graph, allocator)
 	level_splat_clear(&terrain.splat, allocator)
@@ -708,8 +722,10 @@ level_terrain_region_add :: proc(allocator := context.allocator) -> u64 {
 	cell_size: f32 = 1
 	height_scale: f32 = 16
 	origin: [3]f32 = {0, 0, 0}
-	if source.cells > 0 && source.heights != nil {
-		cells = source.cells
+	if source.cells > 0 {
+		// A new region is always materialized, so clamp to the field cap even next
+		// to a huge tiled region (whose span still positions the origin).
+		cells = min(source.cells, TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS)
 		cell_size = source.cell_size
 		height_scale = source.height_scale
 		span := f32(source.cells) * source.cell_size

@@ -119,7 +119,9 @@ test_terrain_large_heightmap_fill_has_relief :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)
 
-	cells := u32(LEVEL_TERRAIN_CHUNKS_MAX) * u32(LEVEL_TERRAIN_CHUNK_CELLS)
+	// The largest grid that is still materialized as a flat field; anything bigger
+	// generates tiled and has no `heights` to fill.
+	cells := TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS
 	testing.expect(
 		t,
 		level_terrain_reserve(&terrain, cells, 2.0, 100.0, {-f32(cells), 0, -f32(cells)}),

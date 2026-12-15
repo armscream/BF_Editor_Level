@@ -99,7 +99,8 @@ level_sync_publishes_generated_terrain_desc :: proc(t: ^testing.T) {
 	}
 
 	LEVEL_DOC_VALUE.open = true
-	cells := u32(LEVEL_TERRAIN_CHUNKS_MAX * LEVEL_TERRAIN_CHUNK_CELLS)
+	// Largest materialized grid; a bigger one is tiled (no full `heights`).
+	cells := TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS
 	origin := [3]f32{-100.0, 0, -100.0}
 	testing.expect(
 		t, level_terrain_reserve(&LEVEL_DOC_VALUE.terrain, cells, 2.0, 16.0, origin),
