@@ -228,6 +228,15 @@ brush_plane_from_points :: proc(points: [][3]f32) -> (plane: LEVEL_PLANE, ok: bo
 }
 
 @(private)
+level_brush_face_index_by_id :: proc(brush: ^LEVEL_BRUSH, face_id: u32) -> int {
+	if brush == nil || face_id == 0 do return -1
+	for face, index in brush.faces {
+		if face.id == face_id do return index
+	}
+	return -1
+}
+
+@(private)
 brush_face_loop :: proc(brush: ^LEVEL_BRUSH, face: LEVEL_BRUSH_FACE) -> [][3]f32 {
 	if brush == nil do return nil
 	first := int(face.first)
@@ -802,6 +811,54 @@ level_brush_subtract :: proc(
 		level_brush_inherit_faces(&fragments[i], target, allocator)
 	}
 	return fragments, true
+}
+
+// level_brush_hollow turns a convex brush into convex wall pieces by subtracting
+// an inner solid inset by `thickness` from every face plane. Stairs is unsupported
+// because it is a composite of boxes. The caller owns the returned slice.
+@(private)
+level_brush_hollow :: proc(
+	brush: ^LEVEL_BRUSH,
+	thickness: f32,
+	allocator := context.allocator,
+) -> (pieces: []LEVEL_BRUSH, ok: bool) {
+	if brush == nil || !(thickness > 0) do return nil, false
+	if brush.kind == .Stairs do return nil, false
+	outer_planes, outer_ok := level_brush_world_planes(brush, allocator)
+	if !outer_ok do return nil, false
+	defer delete(outer_planes, allocator)
+
+	inner_planes := make([]LEVEL_PLANE, len(outer_planes), allocator)
+	for plane, i in outer_planes {
+		length := math.sqrt(brush_dot3(plane.normal, plane.normal))
+		if length < BRUSH_PLANE_EPSILON {
+			delete(inner_planes, allocator)
+			return nil, false
+		}
+		inv := 1.0 / length
+		normal := [3]f32 {
+			plane.normal[0] * inv,
+			plane.normal[1] * inv,
+			plane.normal[2] * inv,
+		}
+		inner_planes[i] = {normal = normal, distance = plane.distance * inv - thickness}
+	}
+	if !brush_planes_have_volume(inner_planes, allocator) {
+		delete(inner_planes, allocator)
+		return nil, false
+	}
+
+	inner := level_brush_from_planes(inner_planes, brush.texture, allocator)
+	defer level_brush_free(&inner, allocator)
+	result, sub_ok := level_brush_subtract(brush, &inner, allocator)
+	if !sub_ok do return nil, false
+	if len(result) == 0 {
+		delete(result, allocator)
+		return nil, false
+	}
+	pieces = result
+	for &piece in pieces do _ = level_brush_recenter_convex(&piece, allocator)
+	return pieces, true
 }
 
 BRUSH_CSG_MAX_PIECES :: 256

@@ -464,6 +464,69 @@ test_level_undo_brush_property_edit :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_level_undo_brush_face_edit :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	index := level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	if index < 0 do return
+	brush := &surface.brushes[index]
+	face_id := brush.faces[0].id
+	before := level_brush_state_capture(brush, context.allocator)
+
+	face := &brush.faces[0]
+	level_string_own(&face.material, "brick", context.allocator)
+	face.uv_u = {1, 0, 0}
+	face.uv_v = {0, 1, 0}
+	face.uv_scale = {2, 3}
+	face.uv_offset = {0.5, 0.25}
+	face.uv_rotation = 0.5
+	face.flags = 4
+	after := level_brush_state_capture(brush, context.allocator)
+	testing.expect(t, !level_brush_state_equal(before, after), "face edit changes state")
+
+	before_slice := make([]LEVEL_BRUSH_STATE, 1, context.allocator)
+	after_slice := make([]LEVEL_BRUSH_STATE, 1, context.allocator)
+	before_slice[0] = before
+	after_slice[0] = after
+	testing.expect(t, level_undo_push_brush_group(before_slice, after_slice, "Edit brush face"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert face edit")
+	reverted := &LEVEL_DOC_VALUE.surface.brushes[index]
+	face_index := level_brush_face_index_by_id(reverted, face_id)
+	testing.expect(t, face_index >= 0, "face id survives undo")
+	if face_index >= 0 {
+		restored := reverted.faces[face_index]
+		testing.expect_value(t, restored.material, "")
+		testing.expect_value(t, restored.uv_scale, [2]f32{1, 1})
+		testing.expect_value(t, restored.flags, u32(0))
+	}
+
+	testing.expect(t, command.apply(command.user), "redo face edit")
+	redone := &LEVEL_DOC_VALUE.surface.brushes[index]
+	face_index = level_brush_face_index_by_id(redone, face_id)
+	testing.expect(t, face_index >= 0, "face id survives redo")
+	if face_index >= 0 {
+		face = &redone.faces[face_index]
+		testing.expect_value(t, face.material, "brick")
+		testing.expect_value(t, face.uv_scale, [2]f32{2, 3})
+		testing.expect_value(t, face.uv_offset, [2]f32{0.5, 0.25})
+		testing.expect(t, abs(face.uv_rotation - 0.5) < 1e-5)
+		testing.expect_value(t, face.flags, u32(4))
+	}
+}
+
+@(test)
 test_level_undo_brush_duplicate :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
@@ -669,6 +732,39 @@ test_level_brush_visibility_toggle :: proc(t: ^testing.T) {
 	for brush in surface.brushes do testing.expect(t, !brush.hidden)
 	testing.expect(t, command.apply(command.user), "redo visibility")
 	for brush in surface.brushes do testing.expect(t, brush.hidden)
+}
+
+@(test)
+test_level_brush_hollow_selection_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {4, 4, 4}, 0,
+		context.allocator,
+	)
+	original_id := surface.brushes[0].id
+	level_brush_selection_set(original_id)
+
+	replaced, produced, failed := level_brush_hollow_selected(0.5)
+	testing.expect_value(t, replaced, 1)
+	testing.expect_value(t, produced, 6)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, len(surface.brushes), 6)
+	for brush in surface.brushes do testing.expect(t, brush.id != original_id, "outer replaced")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert hollow")
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 do testing.expect_value(t, surface.brushes[0].id, original_id)
+	testing.expect(t, command.apply(command.user), "redo hollow")
+	testing.expect_value(t, len(surface.brushes), 6)
 }
 
 @(test)

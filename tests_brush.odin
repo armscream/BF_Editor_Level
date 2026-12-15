@@ -462,6 +462,64 @@ test_brush_union_boxes :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_brush_hollow_box_shell_and_metadata :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {4, 4, 4}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 2)
+	testing.expect(t, face_index >= 0, "outer +X face exists")
+	if face_index >= 0 {
+		brush.faces[face_index].material = strings.clone("brick", context.allocator)
+		brush.faces[face_index].uv_scale = {3, 4}
+	}
+
+	pieces, ok := level_brush_hollow(&brush, 0.5, context.allocator)
+	testing.expect(t, ok, "box hollows into walls")
+	defer {
+		for &piece in pieces do level_brush_free(&piece, context.allocator)
+		if pieces != nil do delete(pieces, context.allocator)
+	}
+	testing.expect_value(t, len(pieces), 6)
+	total := f32(0)
+	found_outer := false
+	for &piece in pieces {
+		testing.expect_value(t, piece.kind, LEVEL_BRUSH_KIND.Convex)
+		topology, err := level_brush_topology(&piece, context.allocator)
+		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+		total += brush_test_volume(&topology)
+		level_brush_topology_free(&topology)
+		outer := brush_test_find_world_face(&piece, {1, 0, 0}, 2)
+		if outer >= 0 && piece.faces[outer].material == "brick" {
+			found_outer = true
+			testing.expect_value(t, piece.faces[outer].uv_scale, [2]f32{3, 4})
+		}
+	}
+	testing.expectf(t, abs(total - 37) < 1e-2, "shell volume %v != 37", total)
+	testing.expect(t, found_outer, "outer face metadata survives hollow")
+}
+
+@(test)
+test_brush_hollow_rejects_invalid_input :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	box := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&box, context.allocator)
+	_, too_thick := level_brush_hollow(&box, 1.5, context.allocator)
+	testing.expect(t, !too_thick, "thickness that removes the core is rejected")
+	_, zero := level_brush_hollow(&box, 0, context.allocator)
+	testing.expect(t, !zero, "zero thickness is rejected")
+
+	stairs := brush_test_make(.Stairs, {0, 0, 0}, {2, 2, 2}, 3)
+	defer level_brush_free(&stairs, context.allocator)
+	_, unsupported := level_brush_hollow(&stairs, 0.2, context.allocator)
+	testing.expect(t, !unsupported, "stairs are unsupported")
+}
+
+@(test)
 test_brush_wire_cache_builds_edges :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)

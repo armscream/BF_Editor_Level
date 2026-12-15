@@ -220,6 +220,37 @@ LEVEL_BRUSH_FIELDS :: struct {
 	edit_before:   LEVEL_BRUSH_STATE,
 }
 
+// LEVEL_BRUSH_FACE_FIELDS edits one face of the single selected brush. The
+// widgets stay hidden for zero or multiple selection or a brush with no faces.
+@(private)
+LEVEL_BRUSH_FACE_FIELDS :: struct {
+	visible:         bool,
+	combo_label:     u64,
+	face_combo:      u64,
+	face_last:       i32,
+	face_brush_id:   CoreEditor.Level_Object_ID,
+	face_id:         u32,
+	face_sig:        u64,
+	material_label:  u64,
+	material_box:    u64,
+	uv_u_label:      u64,
+	uv_u_row:        u64,
+	uv_u:            [3]u64,
+	uv_v_label:      u64,
+	uv_v_row:        u64,
+	uv_v:            [3]u64,
+	uv_scale_label:  u64,
+	uv_scale_row:    u64,
+	uv_scale:        [2]u64,
+	uv_offset_label: u64,
+	uv_offset_row:   u64,
+	uv_offset:       [2]u64,
+	uv_rot_label:    u64,
+	uv_rot_box:      u64,
+	flags_label:     u64,
+	flags_box:       u64,
+}
+
 // LEVEL_SPLINE_FIELDS is the numeric editor for the selected spline point.
 @(private)
 LEVEL_SPLINE_FIELDS :: struct {
@@ -284,8 +315,9 @@ LEVEL_UI :: struct {
 	geometry_combo:  u64,
 	geometry_sides:  u64,
 	geometry_steps:  u64,
-	brush_fields:    LEVEL_BRUSH_FIELDS,
-	brush_duplicate: u64,
+	brush_fields:      LEVEL_BRUSH_FIELDS,
+	brush_face_fields: LEVEL_BRUSH_FACE_FIELDS,
+	brush_duplicate:   u64,
 	brush_wire_check: u64,
 	brush_fill_check: u64,
 
@@ -299,6 +331,9 @@ LEVEL_UI :: struct {
 	brush_subtract:          u64,
 	brush_union:             u64,
 	brush_intersect:         u64,
+	brush_hollow_label:      u64,
+	brush_hollow_thickness:  u64,
+	brush_hollow:            u64,
 	brush_visibility:        u64,
 
 	// PCG authoring section.
@@ -1413,8 +1448,27 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 }
 
 @(private)
+level_set_brush_face_fields_visible :: proc(visible: bool) {
+	f := &LEVEL.brush_face_fields
+	f.visible = visible
+	for widget in ([29]u64{
+		f.combo_label, f.face_combo,
+		f.material_label, f.material_box,
+		f.uv_u_label, f.uv_u_row, f.uv_u[0], f.uv_u[1], f.uv_u[2],
+		f.uv_v_label, f.uv_v_row, f.uv_v[0], f.uv_v[1], f.uv_v[2],
+		f.uv_scale_label, f.uv_scale_row, f.uv_scale[0], f.uv_scale[1],
+		f.uv_offset_label, f.uv_offset_row, f.uv_offset[0], f.uv_offset[1],
+		f.uv_rot_label, f.uv_rot_box,
+		f.flags_label, f.flags_box,
+		0, 0, 0,
+	}) {
+		if widget != 0 do level_set_visible(widget, visible)
+	}
+}
+
+@(private)
 level_set_brush_ops_visible :: proc(visible: bool) {
-	for widget in ([10]u64{
+	for widget in ([13]u64{
 		LEVEL.brush_clip_axis_label,
 		LEVEL.brush_clip_axis,
 		LEVEL.brush_clip_offset_label,
@@ -1425,6 +1479,9 @@ level_set_brush_ops_visible :: proc(visible: bool) {
 		LEVEL.brush_subtract,
 		LEVEL.brush_union,
 		LEVEL.brush_intersect,
+		LEVEL.brush_hollow_label,
+		LEVEL.brush_hollow_thickness,
+		LEVEL.brush_hollow,
 	}) {
 		level_set_visible(widget, visible)
 	}
@@ -1439,6 +1496,14 @@ level_brush_field_focused :: proc(focused: u64) -> bool {
 	for widget in f.pos do if focused == widget do return true
 	for widget in f.rot do if focused == widget do return true
 	for widget in f.size do if focused == widget do return true
+	ff := &LEVEL.brush_face_fields
+	if focused == ff.material_box || focused == ff.uv_rot_box || focused == ff.flags_box {
+		return true
+	}
+	for widget in ff.uv_u do if focused == widget do return true
+	for widget in ff.uv_v do if focused == widget do return true
+	for widget in ff.uv_scale do if focused == widget do return true
+	for widget in ff.uv_offset do if focused == widget do return true
 	return false
 }
 
@@ -2750,6 +2815,19 @@ level_build_geometry :: proc(parent: u64) {
 		level_brush_intersect_pressed, nil,
 		"Intersects the selected convex brushes into one convex brush. Leaves the selection unchanged when the brushes do not overlap.",
 	)
+	LEVEL.brush_hollow_label = level_label_tip(
+		body, "level.brush.hollow.label", "Hollow thickness (m)", &LEVEL_LABEL_STYLE,
+		"Wall thickness in metres for Hollow. Must be smaller than half the brush size.",
+	)
+	LEVEL.brush_hollow_thickness = level_text_box_tip(
+		body, "level.brush.hollow.thickness", "0.25", &LEVEL_FIELD_STYLE, 32,
+		"Wall thickness in metres for Hollow. Must be smaller than half the brush size.",
+	)
+	LEVEL.brush_hollow = level_button_tip(
+		body, "level.brush.hollow", "Hollow Brush", &LEVEL_BUTTON_STYLE,
+		level_brush_hollow_pressed, nil,
+		"Replaces every selected convex brush with convex wall pieces inset by the wall thickness. Stairs brushes are unsupported.",
+	)
 	level_set_visible(LEVEL.brush_detail_status, false)
 	level_set_visible(LEVEL.brush_duplicate, false)
 	level_set_visible(LEVEL.brush_delete, false)
@@ -2808,6 +2886,89 @@ level_build_geometry :: proc(parent: u64) {
 	level_set_brush_fields_visible(false)
 	level_set_brush_param_visible(false)
 	level_set_brush_size_visible(false)
+
+	// Face details for the single selected brush. The face selector keeps a
+	// stable face ID through geometry edits; the fields edit that face's material
+	// and planar UV projection under the same coalesced brush edit session.
+	ff := &LEVEL.brush_face_fields
+	ff.combo_label = level_label_tip(
+		body, "level.brush.face.label", "Face", &LEVEL_LABEL_STYLE,
+		"Selects the brush face whose material and planar UV projection are edited. Face IDs stay stable through geometry edits.",
+	)
+	empty_face_items := [1]CoreUI.UI_Widget_String{{}}
+	ff.face_combo = level_combo(body, "level.brush.face", &LEVEL_CONTROL_STYLE, empty_face_items[:], -1)
+	level_tip(ff.face_combo, "Selects the brush face whose material and planar UV projection are edited. Face IDs stay stable through geometry edits.")
+	ff.face_last = -1
+	ff.face_sig = ~u64(0)
+	ff.material_label = level_label_tip(
+		body, "level.brush.face.material.label", "Face material", &LEVEL_LABEL_STYLE,
+		"Material path or key for this face. Empty falls back to the brush's material.",
+	)
+	ff.material_box = level_text_box_tip(
+		body, "level.brush.face.material", "", &LEVEL_FIELD_STYLE, 256,
+		"Material path or key for this face. Empty falls back to the brush's material.",
+	)
+	ff.uv_u_label = level_label_tip(
+		body, "level.brush.face.uv_u.label", "UV U axis (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Planar UV U direction in brush-local space.",
+	)
+	ff.uv_u_row = level_hbox(body, "level.brush.face.uv_u.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		ff.uv_u[i] = level_text_box_tip(
+			ff.uv_u_row, fmt.tprintf("level.brush.face.uv_u.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Planar UV U axis component.",
+		)
+	}
+	ff.uv_v_label = level_label_tip(
+		body, "level.brush.face.uv_v.label", "UV V axis (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Planar UV V direction in brush-local space.",
+	)
+	ff.uv_v_row = level_hbox(body, "level.brush.face.uv_v.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		ff.uv_v[i] = level_text_box_tip(
+			ff.uv_v_row, fmt.tprintf("level.brush.face.uv_v.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Planar UV V axis component.",
+		)
+	}
+	ff.uv_scale_label = level_label_tip(
+		body, "level.brush.face.uv_scale.label", "UV scale (u, v)", &LEVEL_LABEL_STYLE,
+		"Texture repeats per metre along the rotated U and V axes.",
+	)
+	ff.uv_scale_row = level_hbox(body, "level.brush.face.uv_scale.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 2 {
+		ff.uv_scale[i] = level_text_box_tip(
+			ff.uv_scale_row, fmt.tprintf("level.brush.face.uv_scale.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"UV scale factor along this axis.",
+		)
+	}
+	ff.uv_offset_label = level_label_tip(
+		body, "level.brush.face.uv_offset.label", "UV offset (u, v)", &LEVEL_LABEL_STYLE,
+		"Offset added to the projected UVs after scale.",
+	)
+	ff.uv_offset_row = level_hbox(body, "level.brush.face.uv_offset.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 2 {
+		ff.uv_offset[i] = level_text_box_tip(
+			ff.uv_offset_row, fmt.tprintf("level.brush.face.uv_offset.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"UV offset along this axis.",
+		)
+	}
+	ff.uv_rot_label = level_label_tip(
+		body, "level.brush.face.uv_rot.label", "UV rotation (rad)", &LEVEL_LABEL_STYLE,
+		"Rotation in radians applied to the planar UV axes before scale and offset.",
+	)
+	ff.uv_rot_box = level_text_box_tip(
+		body, "level.brush.face.uv_rot", "", &LEVEL_FIELD_STYLE, 24,
+		"Rotation in radians applied to the planar UV axes before scale and offset.",
+	)
+	ff.flags_label = level_label_tip(
+		body, "level.brush.face.flags.label", "Face flags", &LEVEL_LABEL_STYLE,
+		"Authoring flag bits stored with the face record (reserved for tool use).",
+	)
+	ff.flags_box = level_text_box_tip(
+		body, "level.brush.face.flags", "", &LEVEL_FIELD_STYLE, 24,
+		"Authoring flag bits stored with the face record (reserved for tool use).",
+	)
+	level_set_brush_face_fields_visible(false)
 }
 
 @(private)
@@ -3684,6 +3845,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_layer_status()
 	level_sync_brush_details()
 	level_sync_brush_fields()
+	level_sync_brush_faces()
 	level_sync_spline_status()
 	level_sync_spline_fields()
 	level_sync_pcg_status()
@@ -4489,6 +4651,156 @@ if changed {
 level_touch_authoring()
 }
 
+@(private)
+level_brush_face_signature :: proc(brush: ^LEVEL_BRUSH) -> u64 {
+	sig := u64(14695981039346656037)
+	mix :: proc(hash: u64, value: u64) -> u64 {
+		return (hash ~ value) * 1099511628211
+	}
+	sig = mix(sig, u64(brush.id))
+	sig = mix(sig, u64(len(brush.faces)))
+	for face in brush.faces {
+		sig = mix(sig, u64(face.id))
+		for c in face.material do sig = mix(sig, u64(c))
+		sig = mix(sig, 0xFF)
+	}
+	return sig
+}
+
+// level_sync_brush_faces edits the selected face's material and planar UV data
+// for the single selected brush. It shares the brush field focus session so edits
+// coalesce into one undo command.
+@(private)
+level_sync_brush_faces :: proc() {
+	ff := &LEVEL.brush_face_fields
+	if ff.face_combo == 0 do return
+	level_brush_selection_prune()
+	single := len(LEVEL.selected_brush_ids) == 1
+	index := -1
+	if single do index = level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if index < 0 do single = false
+	brush: ^LEVEL_BRUSH
+	if single do brush = &LEVEL_DOC_VALUE.surface.brushes[index]
+	has_faces := single && len(brush.faces) > 0
+	if ff.visible != has_faces do level_set_brush_face_fields_visible(has_faces)
+	if !has_faces {
+		ff.face_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		ff.face_id = 0
+		ff.face_sig = ~u64(0)
+		ff.face_last = -1
+		return
+	}
+	if ff.face_brush_id != brush.id {
+		ff.face_brush_id = brush.id
+		ff.face_id = 0
+		ff.face_sig = ~u64(0)
+		ff.face_last = -1
+	}
+
+	sig := level_brush_face_signature(brush)
+	if sig != ff.face_sig {
+		names := make([dynamic]string, 0, len(brush.faces), context.temp_allocator)
+		for face, i in brush.faces {
+			if len(face.material) > 0 {
+				append(&names, fmt.tprintf("Face %d (%s)", i + 1, face.material))
+			} else {
+				append(&names, fmt.tprintf("Face %d", i + 1))
+			}
+		}
+		level_set_combo_items(ff.face_combo, names[:])
+		ff.face_sig = sig
+		face_index := level_brush_face_index_by_id(brush, ff.face_id)
+		if face_index < 0 {
+			face_index = 0
+			ff.face_id = brush.faces[0].id
+		}
+		ff.face_last = i32(face_index)
+		level_set_selected(ff.face_combo, ff.face_last)
+	} else {
+		selected := level_get_selected(ff.face_combo)
+		if selected != ff.face_last {
+			if selected >= 0 && int(selected) < len(brush.faces) {
+				ff.face_last = selected
+				ff.face_id = brush.faces[int(selected)].id
+			} else {
+				level_set_selected(ff.face_combo, ff.face_last)
+			}
+		}
+	}
+
+	face_index := level_brush_face_index_by_id(brush, ff.face_id)
+	if face_index < 0 {
+		face_index = 0
+		ff.face_id = brush.faces[0].id
+		ff.face_last = 0
+		level_set_selected(ff.face_combo, 0)
+	}
+	face := &brush.faces[face_index]
+	focused := level_focused()
+
+	material_changed := false
+	material_buf: [256]u8
+	material_text := ""
+	if focused == ff.material_box {
+		material_text = level_get_text(ff.material_box, material_buf[:])
+		if material_text != face.material do material_changed = true
+	} else {
+		if level_get_text(ff.material_box, material_buf[:]) != face.material {
+			level_set_text(ff.material_box, face.material)
+		}
+	}
+
+	uv_u := face.uv_u
+	uv_v := face.uv_v
+	uv_scale := face.uv_scale
+	uv_offset := face.uv_offset
+	uv_rotation := face.uv_rotation
+	changed := false
+	for i in 0 ..< 3 {
+		if level_field_parse(ff.uv_u[i], focused, &uv_u[i], 3) do changed = true
+		if level_field_parse(ff.uv_v[i], focused, &uv_v[i], 3) do changed = true
+	}
+	for i in 0 ..< 2 {
+		if level_field_parse(ff.uv_scale[i], focused, &uv_scale[i], 3) do changed = true
+		if level_field_parse(ff.uv_offset[i], focused, &uv_offset[i], 3) do changed = true
+	}
+	if level_field_parse(ff.uv_rot_box, focused, &uv_rotation, 3) do changed = true
+
+	flags := face.flags
+	flags_changed := false
+	if focused == ff.flags_box {
+		buf: [32]u8
+		text := strings.trim_space(level_get_text(ff.flags_box, buf[:]))
+		if parsed, ok := strconv.parse_int(text); ok && parsed >= 0 {
+			next := u32(parsed & 0xFFFFFFFF)
+			if next != face.flags {
+				flags = next
+				flags_changed = true
+			}
+		}
+	} else {
+		buf: [32]u8
+		text := fmt.tprintf("%d", face.flags)
+		if level_get_text(ff.flags_box, buf[:]) != text {
+			level_set_text(ff.flags_box, text)
+		}
+	}
+
+	if !changed && !material_changed && !flags_changed do return
+	level_brush_edit_begin(brush)
+	face = &brush.faces[face_index]
+	if material_changed do level_string_own(&face.material, material_text, EXT.allocator)
+	if changed {
+		face.uv_u = uv_u
+		face.uv_v = uv_v
+		face.uv_scale = uv_scale
+		face.uv_offset = uv_offset
+		face.uv_rotation = uv_rotation
+	}
+	if changed || flags_changed do face.flags = flags
+	level_touch_authoring()
+}
+
 // level_brush_duplicate_selected copies every selected brush beside the source
 // with a fresh stable id and selects the copies. The copies are undoable as one
 // add-many command.
@@ -4689,6 +5001,87 @@ level_brush_clip_selected :: proc(
 
 	level_touch_authoring()
 	_ = level_undo_push_brush_replace(entries[:], "Clip brushes")
+	level_brush_selection_clear()
+	for id in produced_ids do _ = level_brush_selection_add(id)
+	for id in failed_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	return replaced, produced, failed
+}
+
+@(private)
+level_brush_hollow_selected :: proc(thickness: f32) -> (replaced, produced, failed: int) {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return 0, 0, 0
+	if !(thickness > 0) do return 0, 0, 0
+	surface := &LEVEL_DOC_VALUE.surface
+
+	indices := make([dynamic]int, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(indices)
+	for &brush, index in surface.brushes {
+		if level_brush_selection_has(brush.id) do append(&indices, index)
+	}
+	if len(indices) == 0 do return 0, 0, 0
+
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 0, len(indices), EXT.allocator)
+	produced_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(indices) * 4, EXT.allocator)
+	defer delete(produced_ids)
+	failed_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(indices), EXT.allocator)
+	defer delete(failed_ids)
+
+	for ii := len(indices) - 1; ii >= 0; ii -= 1 {
+		index := indices[ii]
+		if index < 0 || index >= len(surface.brushes) do continue
+		brush := &surface.brushes[index]
+		brush_id := brush.id
+		pieces, hollow_ok := level_brush_hollow(brush, thickness, EXT.allocator)
+		if !hollow_ok {
+			append(&failed_ids, brush_id)
+			failed += 1
+			continue
+		}
+
+		before := level_brush_clone(brush, EXT.allocator)
+		after := make([]LEVEL_BRUSH, len(pieces), EXT.allocator)
+		for &piece, i in pieces do after[i] = level_brush_clone(&piece, EXT.allocator)
+		if !level_brush_replace_span(surface, index, 1, pieces, EXT.allocator) {
+			level_brush_free(&before, EXT.allocator)
+			for &brush_after in after do level_brush_free(&brush_after, EXT.allocator)
+			delete(after, EXT.allocator)
+			for &piece in pieces do level_brush_free(&piece, EXT.allocator)
+			delete(pieces, EXT.allocator)
+			continue
+		}
+		for &piece in pieces {
+			append(&produced_ids, piece.id)
+			level_brush_free(&piece, EXT.allocator)
+		}
+		delete(pieces, EXT.allocator)
+		append(&entries, LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
+			before_index = index,
+			before       = before,
+			after        = after,
+		})
+		replaced += 1
+		produced += len(after)
+	}
+
+	if len(entries) == 0 {
+		delete(entries)
+		return 0, 0, failed
+	}
+
+	for i in 0 ..< len(entries) / 2 {
+		j := len(entries) - 1 - i
+		entries[i], entries[j] = entries[j], entries[i]
+	}
+	delta := 0
+	for &entry in entries {
+		entry.after_index = entry.before_index + delta
+		delta += len(entry.after) - 1
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_replace(entries[:], "Hollow brushes")
 	level_brush_selection_clear()
 	for id in produced_ids do _ = level_brush_selection_add(id)
 	for id in failed_ids do _ = level_brush_selection_add(id)
@@ -5107,6 +5500,35 @@ level_brush_intersect_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 	level_log("geometry: intersected selected brushes into one convex brush\n", true)
+}
+
+@(private)
+level_brush_hollow_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	thickness := f32(0.25)
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(LEVEL.brush_hollow_thickness, buf[:]))
+	if len(text) > 0 {
+		if parsed, ok := strconv.parse_f32(text); ok do thickness = parsed
+	}
+	if !(thickness > 0) {
+		level_log("geometry: hollow thickness must be positive\n", true)
+		return
+	}
+	replaced, produced, failed := level_brush_hollow_selected(thickness)
+	if replaced == 0 && failed == 0 {
+		level_log("geometry: select a brush to hollow\n", true)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: hollowed %d brush(es) into %d convex piece(s) (%d failed)\n",
+			replaced, produced, failed,
+		),
+		true,
+	)
 }
 
 @(private)
