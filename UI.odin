@@ -149,6 +149,8 @@ LEVEL_HIERARCHY_KIND :: enum u8 {
 	Entity,
 	Brush,
 	Group,
+	Component,
+	System,
 }
 
 LEVEL_SECTION_STATE :: struct {
@@ -408,6 +410,10 @@ LEVEL_UI :: struct {
 	hierarchy_entities: [dynamic]u32,
 	hierarchy_kinds:    [dynamic]LEVEL_HIERARCHY_KIND,
 	hierarchy_brush_ids: [dynamic]Core.Level_Object_ID,
+	hierarchy_keys:    [dynamic]string,
+	hierarchy_instances: [dynamic]string,
+	hierarchy_has_children: [dynamic]bool,
+	hierarchy_collapsed: map[u32]bool,
 	hierarchy_revision: u64,
 	hierarchy_brush_signature: u64,
 	hierarchy_selected: i32,
@@ -603,6 +609,20 @@ level_tree_set_selected :: proc(tree: u64, index: i32) {
 	w := level_widgets()
 	if w == nil || w.tree_set_selected == nil || tree == 0 do return
 	w.tree_set_selected(w.instance, EXT.ui_ctx, tree, index)
+}
+
+@(private)
+level_tree_expanded :: proc(tree: u64, index: i32) -> bool {
+	w := level_widgets()
+	if w == nil || w.tree_expanded == nil || tree == 0 do return false
+	return w.tree_expanded(w.instance, EXT.ui_ctx, tree, index)
+}
+
+@(private)
+level_tree_set_expanded :: proc(tree: u64, index: i32, expanded: bool) {
+	w := level_widgets()
+	if w == nil || w.tree_set_expanded == nil || tree == 0 do return
+	w.tree_set_expanded(w.instance, EXT.ui_ctx, tree, index, expanded)
 }
 
 @(private)

@@ -91,6 +91,14 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	LEVEL.hierarchy_entities = make([dynamic]u32, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_kinds = make([dynamic]LEVEL_HIERARCHY_KIND, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 16, EXT.allocator)
+	LEVEL.selected_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 8, EXT.allocator)
+	LEVEL.brush_gizmo_start_states = make([dynamic]LEVEL_BRUSH_STATE, 0, 8, EXT.allocator)
+	LEVEL.brush_gizmo_rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	LEVEL.brush_gizmo_scale = {1, 1, 1}
+	LEVEL.hierarchy_keys = make([dynamic]string, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_instances = make([dynamic]string, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_has_children = make([dynamic]bool, 0, 64, EXT.allocator)
+	LEVEL.hierarchy_collapsed = make(map[u32]bool, EXT.allocator)
 	LEVEL.hierarchy_tree = level_tree(
 		parent, "level.hierarchy.tree",
 		{LEVEL_PAD, LEVEL_HIER_TREE_TOP, -LEVEL_PAD, -LEVEL_PAD},
@@ -176,6 +184,7 @@ level_hierarchy_step :: proc() {
 	if revision != LEVEL.hierarchy_revision || brush_signature != LEVEL.hierarchy_brush_signature {
 		LEVEL.hierarchy_revision = revision
 		LEVEL.hierarchy_brush_signature = brush_signature
+		level_hierarchy_save_expansion()
 		level_hierarchy_rebuild()
 	}
 
@@ -192,18 +201,60 @@ level_hierarchy_step :: proc() {
 			index := int(selected)
 			switch LEVEL.hierarchy_kinds[index] {
 			case .Entity:
-				LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+				level_brush_selection_clear()
 				if ep != nil && ep.select_entity != nil {
 					_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[index])
+				}
+			case .Component, .System:
+				owner := LEVEL.hierarchy_entities[index]
+				level_brush_selection_clear()
+				if ep != nil {
+					if ep.select_entity != nil {
+						_ = ep.select_entity(ep.instance, owner)
+					}
+					if ep.api_version >= 17 {
+						key := LEVEL.hierarchy_keys[index]
+						if LEVEL.hierarchy_kinds[index] == .Component {
+							instance := LEVEL.hierarchy_instances[index]
+							if ep.focus_inspector_component != nil {
+								_ = ep.focus_inspector_component(
+									ep.instance, owner,
+									Core.Editor_String{data = raw_data(key), len = u32(len(key))},
+									Core.Editor_String{data = raw_data(instance), len = u32(len(instance))},
+								)
+							}
+						} else if ep.focus_inspector_system != nil {
+							_ = ep.focus_inspector_system(
+								ep.instance, owner,
+								Core.Editor_String{data = raw_data(key), len = u32(len(key))},
+							)
+						}
+					}
 				}
 			case .Brush:
 				// An authoring object has no MapDB entity: drop the entity
 				// selection (and its gizmo) instead of mirroring a stale one.
-				LEVEL.selected_brush_id = LEVEL.hierarchy_brush_ids[index]
+				id := LEVEL.hierarchy_brush_ids[index]
+				mods := level_pointer().mods
+				if (mods & Core.UI_MOD_CTRL) != 0 {
+					_ = level_brush_selection_toggle(id)
+				} else if (mods & Core.UI_MOD_SHIFT) != 0 {
+					_ = level_brush_selection_add(id)
+				} else {
+					level_brush_selection_set(id)
+				}
+				if len(LEVEL.selected_brush_ids) == 0 {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+				}
 				if ep != nil && ep.clear_selection != nil {
 					ep.clear_selection(ep.instance)
 				}
 			case .Group:
+				level_brush_selection_clear()
+				if ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
 			}
 		}
 	}
@@ -211,18 +262,27 @@ level_hierarchy_step :: proc() {
 	if ep == nil || ep.selected_entity == nil do return
 	entity: u32
 	if ep.selected_entity(ep.instance, &entity) {
-		if index := level_hierarchy_find(entity); index >= 0 && i32(index) != LEVEL.hierarchy_selected {
-			LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
-			LEVEL.hierarchy_selected = i32(index)
-			level_tree_set_selected(tree, i32(index))
+		if len(LEVEL.selected_brush_ids) > 0 do level_brush_selection_clear()
+		keep_row := false
+		if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
+			index := int(LEVEL.hierarchy_selected)
+			kind := LEVEL.hierarchy_kinds[index]
+			keep_row = (kind == .Component || kind == .System) &&
+				LEVEL.hierarchy_entities[index] == entity
+		}
+		if !keep_row {
+			if index := level_hierarchy_find(entity); index >= 0 && i32(index) != LEVEL.hierarchy_selected {
+				level_brush_selection_clear()
+				LEVEL.hierarchy_selected = i32(index)
+				level_tree_set_selected(tree, i32(index))
+			}
 		}
 	} else if LEVEL.hierarchy_selected >= 0 {
 		// The editor dropped its selection (a viewport click on empty space). A
 		// brush row has no entity selection by design, so it keeps the highlight.
 		index := int(LEVEL.hierarchy_selected)
-		is_entity_row := index < len(LEVEL.hierarchy_kinds) &&
-			LEVEL.hierarchy_kinds[index] == .Entity
-		if is_entity_row {
+		kind := LEVEL.hierarchy_kinds[index] if index < len(LEVEL.hierarchy_kinds) else LEVEL_HIERARCHY_KIND.Group
+		if kind != .Brush && kind != .Group {
 			LEVEL.hierarchy_selected = -1
 			level_tree_set_selected(tree, -1)
 		}
@@ -368,9 +428,84 @@ level_hierarchy_context_duplicate_pressed :: proc "c" (user: rawptr, widget: u64
 }
 
 @(private)
+level_hierarchy_record :: proc(
+	name: string,
+	entity: u32,
+	kind: LEVEL_HIERARCHY_KIND,
+	brush_id: Core.Level_Object_ID,
+	key, instance: string,
+	has_children: bool,
+) {
+	append(&LEVEL.hierarchy_names, name)
+	append(&LEVEL.hierarchy_entities, entity)
+	append(&LEVEL.hierarchy_kinds, kind)
+	append(&LEVEL.hierarchy_brush_ids, brush_id)
+	append(&LEVEL.hierarchy_keys, len(key) > 0 ? strings.clone(key, EXT.allocator) : "")
+	append(&LEVEL.hierarchy_instances, len(instance) > 0 ? strings.clone(instance, EXT.allocator) : "")
+	append(&LEVEL.hierarchy_has_children, has_children)
+}
+
+@(private)
+level_hierarchy_save_expansion :: proc() {
+	tree := LEVEL.hierarchy_tree
+	if tree == 0 do return
+	for i in 0 ..< len(LEVEL.hierarchy_kinds) {
+		if LEVEL.hierarchy_kinds[i] != .Entity || !LEVEL.hierarchy_has_children[i] do continue
+		entity := LEVEL.hierarchy_entities[i]
+		if level_tree_expanded(tree, i32(i)) {
+			if _, found := LEVEL.hierarchy_collapsed[entity]; found {
+				delete_key(&LEVEL.hierarchy_collapsed, entity)
+			}
+		} else {
+			LEVEL.hierarchy_collapsed[entity] = true
+		}
+	}
+}
+
+@(private)
+level_hierarchy_find_row :: proc(
+	kind: LEVEL_HIERARCHY_KIND,
+	entity: u32,
+	brush_id: Core.Level_Object_ID,
+	key, instance: string,
+) -> int {
+	for i in 0 ..< len(LEVEL.hierarchy_kinds) {
+		if LEVEL.hierarchy_kinds[i] != kind || LEVEL.hierarchy_entities[i] != entity do continue
+		if kind == .Brush && LEVEL.hierarchy_brush_ids[i] != brush_id do continue
+		if kind != .Component && kind != .System do return i
+		if LEVEL.hierarchy_keys[i] == key && LEVEL.hierarchy_instances[i] == instance do return i
+	}
+	return -1
+}
+
+@(private)
 level_hierarchy_rebuild :: proc() {
 	tree := LEVEL.hierarchy_tree
 	if tree == 0 do return
+
+	saved_valid := false
+	saved_kind: LEVEL_HIERARCHY_KIND
+	saved_entity: u32
+	saved_brush_id: Core.Level_Object_ID
+	saved_key_buf: [96]u8
+	saved_key_len := 0
+	saved_inst_buf: [96]u8
+	saved_inst_len := 0
+	if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
+		saved_valid = true
+		sel := int(LEVEL.hierarchy_selected)
+		saved_kind = LEVEL.hierarchy_kinds[sel]
+		saved_entity = LEVEL.hierarchy_entities[sel]
+		if saved_kind == .Brush do saved_brush_id = LEVEL.hierarchy_brush_ids[sel]
+		if key := LEVEL.hierarchy_keys[sel]; len(key) > 0 {
+			saved_key_len = min(len(key), len(saved_key_buf))
+			copy(saved_key_buf[:saved_key_len], key[:saved_key_len])
+		}
+		if instance := LEVEL.hierarchy_instances[sel]; len(instance) > 0 {
+			saved_inst_len = min(len(instance), len(saved_inst_buf))
+			copy(saved_inst_buf[:saved_inst_len], instance[:saved_inst_len])
+		}
+	}
 
 	level_tree_clear(tree)
 	level_hierarchy_clear_names()
@@ -383,10 +518,10 @@ level_hierarchy_rebuild :: proc() {
 		group_label := "Brushes"
 		group := level_tree_add(tree, group_label, -1)
 		if group >= 0 {
-			append(&LEVEL.hierarchy_names, strings.clone(group_label, EXT.allocator))
-			append(&LEVEL.hierarchy_entities, u32(0))
-			append(&LEVEL.hierarchy_kinds, LEVEL_HIERARCHY_KIND.Group)
-			append(&LEVEL.hierarchy_brush_ids, Core.LEVEL_OBJECT_ID_INVALID)
+			level_hierarchy_record(
+				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+				Core.LEVEL_OBJECT_ID_INVALID, "", "", true,
+			)
 			for brush in surface.brushes {
 				label := fmt.aprintf(
 					"%s #%v", level_brush_kind_name(brush.kind), u64(brush.id),
@@ -397,23 +532,35 @@ level_hierarchy_rebuild :: proc() {
 					delete(label, EXT.allocator)
 					continue
 				}
-				append(&LEVEL.hierarchy_names, label)
-				append(&LEVEL.hierarchy_entities, u32(0))
-				append(&LEVEL.hierarchy_kinds, LEVEL_HIERARCHY_KIND.Brush)
-				append(&LEVEL.hierarchy_brush_ids, brush.id)
+				level_hierarchy_record(
+					label, u32(0), LEVEL_HIERARCHY_KIND.Brush,
+					brush.id, "", "", false,
+				)
 			}
 		}
 	}
 
 	root_count := Core.engine_mapdb_roots(nil, 0)
-	if root_count == 0 do return
+	if root_count > 0 {
+		roots := make([]u32, int(root_count), EXT.allocator)
+		defer delete(roots, EXT.allocator)
+		count := Core.engine_mapdb_roots(raw_data(roots), u32(len(roots)))
+		if count < u32(len(roots)) do roots = roots[:count]
+		for root in roots {
+			level_hierarchy_add(root, -1, 0)
+		}
+	}
 
-	roots := make([]u32, int(root_count), EXT.allocator)
-	defer delete(roots, EXT.allocator)
-	count := Core.engine_mapdb_roots(raw_data(roots), u32(len(roots)))
-	if count < u32(len(roots)) do roots = roots[:count]
-	for root in roots {
-		level_hierarchy_add(root, -1, 0)
+	if saved_valid {
+		restored := level_hierarchy_find_row(
+			saved_kind, saved_entity, saved_brush_id,
+			string(saved_key_buf[:saved_key_len]),
+			string(saved_inst_buf[:saved_inst_len]),
+		)
+		if restored >= 0 {
+			LEVEL.hierarchy_selected = i32(restored)
+			level_tree_set_selected(tree, i32(restored))
+		}
 	}
 }
 
@@ -430,24 +577,107 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 		delete(label, EXT.allocator)
 		return
 	}
-	append(&LEVEL.hierarchy_names, label)
-	append(&LEVEL.hierarchy_entities, entity_index)
-	append(&LEVEL.hierarchy_kinds, LEVEL_HIERARCHY_KIND.Entity)
-	append(&LEVEL.hierarchy_brush_ids, Core.LEVEL_OBJECT_ID_INVALID)
+	level_hierarchy_record(
+		label, entity_index, LEVEL_HIERARCHY_KIND.Entity,
+		Core.LEVEL_OBJECT_ID_INVALID, "", "", false,
+	)
+	has_children := false
+
+	component_count := Core.engine_mapdb_component_count(entity_index)
+	for i in 0 ..< component_count {
+		info: Core.Map_DB_Component_Info
+		if Core.engine_mapdb_component_at(entity_index, i, &info).error != .None do continue
+		type_key := string(info.type_key[:info.type_key_length])
+		instance := string(info.name[:info.name_length])
+		row_label := level_component_row_label(EXT.schemas, type_key, instance)
+		row := level_tree_add(LEVEL.hierarchy_tree, row_label, index)
+		if row < 0 {
+			delete(row_label, EXT.allocator)
+			continue
+		}
+		level_hierarchy_record(
+			row_label, entity_index, LEVEL_HIERARCHY_KIND.Component,
+			Core.LEVEL_OBJECT_ID_INVALID, type_key, instance, false,
+		)
+		has_children = true
+	}
+
+	system_count := Core.engine_mapdb_system_count(entity_index)
+	for i in 0 ..< system_count {
+		info: Core.Map_DB_System_Info
+		if Core.engine_mapdb_system_at(entity_index, i, &info).error != .None do continue
+		system_key := string(info.type_key[:info.type_key_length])
+		row_label := level_system_row_label(EXT.schemas, system_key, info.enabled)
+		row := level_tree_add(LEVEL.hierarchy_tree, row_label, index)
+		if row < 0 {
+			delete(row_label, EXT.allocator)
+			continue
+		}
+		level_hierarchy_record(
+			row_label, entity_index, LEVEL_HIERARCHY_KIND.System,
+			Core.LEVEL_OBJECT_ID_INVALID, system_key, "", false,
+		)
+		has_children = true
+	}
 
 	// Most nodes are leaves or have a handful of children; only a wide parent
 	// needs a heap buffer, so the walk stays allocation-free in the common case.
 	children: [64]u32
 	count := Core.engine_mapdb_children(entity_index, &children[0], u32(len(children)))
 	if count <= u32(len(children)) {
-		for i in 0 ..< count do level_hierarchy_add(children[i], index, depth + 1)
-		return
+		for i in 0 ..< count {
+			level_hierarchy_add(children[i], index, depth + 1)
+			has_children = true
+		}
+	} else {
+		wide := make([]u32, int(count), EXT.allocator)
+		defer delete(wide, EXT.allocator)
+		n := Core.engine_mapdb_children(entity_index, raw_data(wide), u32(len(wide)))
+		if n > u32(len(wide)) do n = u32(len(wide))
+		for i in 0 ..< n {
+			level_hierarchy_add(wide[i], index, depth + 1)
+			has_children = true
+		}
 	}
-	wide := make([]u32, int(count), EXT.allocator)
-	defer delete(wide, EXT.allocator)
-	n := Core.engine_mapdb_children(entity_index, raw_data(wide), u32(len(wide)))
-	if n > u32(len(wide)) do n = u32(len(wide))
-	for i in 0 ..< n do level_hierarchy_add(wide[i], index, depth + 1)
+	LEVEL.hierarchy_has_children[index] = has_children
+	if has_children {
+		if collapsed, ok := LEVEL.hierarchy_collapsed[entity_index]; ok && collapsed {
+			level_tree_set_expanded(LEVEL.hierarchy_tree, index, false)
+		}
+	}
+}
+
+level_component_row_label :: proc(
+	schemas: ^Core.Schema_Registry,
+	type_key, instance: string,
+) -> string {
+	name := type_key
+	if schemas != nil && schemas.initialized {
+		if schema := Core.component_schema_find(&schemas.components, type_key); schema != nil && len(schema.display_name) > 0 {
+			name = schema.display_name
+		}
+	}
+	if len(instance) > 0 {
+		return fmt.aprintf("%s: %s", name, instance, allocator = EXT.allocator)
+	}
+	return strings.clone(name, EXT.allocator)
+}
+
+level_system_row_label :: proc(
+	schemas: ^Core.Schema_Registry,
+	system_key: string,
+	enabled: bool,
+) -> string {
+	name := system_key
+	if schemas != nil && schemas.initialized {
+		if schema := Core.system_schema_find(&schemas.systems, system_key); schema != nil && len(schema.display_name) > 0 {
+			name = schema.display_name
+		}
+	}
+	return fmt.aprintf(
+		"%s System: %s", enabled ? "[x]" : "[ ]", name,
+		allocator = EXT.allocator,
+	)
 }
 
 @(private)
@@ -517,6 +747,15 @@ level_hierarchy_clear_names :: proc() {
 	clear(&LEVEL.hierarchy_entities)
 	clear(&LEVEL.hierarchy_kinds)
 	clear(&LEVEL.hierarchy_brush_ids)
+	for key in LEVEL.hierarchy_keys {
+		if len(key) > 0 do delete(key, EXT.allocator)
+	}
+	clear(&LEVEL.hierarchy_keys)
+	for instance in LEVEL.hierarchy_instances {
+		if len(instance) > 0 do delete(instance, EXT.allocator)
+	}
+	clear(&LEVEL.hierarchy_instances)
+	clear(&LEVEL.hierarchy_has_children)
 }
 
 // level_surface_signature is a cheap fingerprint of the brush set. The tree
@@ -553,22 +792,112 @@ level_brush_index_by_id :: proc(id: Core.Level_Object_ID) -> int {
 }
 
 @(private)
+level_brush_selection_ensure :: proc() {
+	if LEVEL.selected_brush_ids == nil {
+		LEVEL.selected_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 8, EXT.allocator)
+	}
+}
+
+@(private)
+level_brush_selection_clear :: proc() {
+	clear(&LEVEL.selected_brush_ids)
+	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+}
+
+@(private)
+level_brush_selection_find :: proc(id: Core.Level_Object_ID) -> int {
+	for existing, i in LEVEL.selected_brush_ids {
+		if existing == id do return i
+	}
+	return -1
+}
+
+@(private)
+level_brush_selection_has :: proc(id: Core.Level_Object_ID) -> bool {
+	return id != Core.LEVEL_OBJECT_ID_INVALID && level_brush_selection_find(id) >= 0
+}
+
+@(private)
+level_brush_selection_set :: proc(id: Core.Level_Object_ID) {
+	level_brush_selection_clear()
+	_ = level_brush_selection_add(id)
+}
+
+@(private)
+level_brush_selection_add :: proc(id: Core.Level_Object_ID) -> bool {
+	if id == Core.LEVEL_OBJECT_ID_INVALID do return false
+	if level_brush_index_by_id(id) < 0 do return false
+	level_brush_selection_ensure()
+	if !level_brush_selection_has(id) do append(&LEVEL.selected_brush_ids, id)
+	LEVEL.selected_brush_id = id
+	return true
+}
+
+@(private)
+level_brush_selection_toggle :: proc(id: Core.Level_Object_ID) -> bool {
+	if id == Core.LEVEL_OBJECT_ID_INVALID do return false
+	if index := level_brush_selection_find(id); index >= 0 {
+		ordered_remove(&LEVEL.selected_brush_ids, index)
+		if LEVEL.selected_brush_id == id {
+			if len(LEVEL.selected_brush_ids) > 0 {
+				LEVEL.selected_brush_id = LEVEL.selected_brush_ids[len(LEVEL.selected_brush_ids) - 1]
+			} else {
+				LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+			}
+		}
+		return LEVEL.selected_brush_id == id
+	}
+	return level_brush_selection_add(id)
+}
+
+@(private)
+level_brush_selection_prune :: proc() {
+	for i := len(LEVEL.selected_brush_ids) - 1; i >= 0; i -= 1 {
+		if level_brush_index_by_id(LEVEL.selected_brush_ids[i]) < 0 {
+			ordered_remove(&LEVEL.selected_brush_ids, i)
+		}
+	}
+	if LEVEL.selected_brush_id != Core.LEVEL_OBJECT_ID_INVALID &&
+	   level_brush_index_by_id(LEVEL.selected_brush_id) < 0 {
+		LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+	}
+	if LEVEL.selected_brush_id == Core.LEVEL_OBJECT_ID_INVALID &&
+	   len(LEVEL.selected_brush_ids) > 0 {
+		LEVEL.selected_brush_id = LEVEL.selected_brush_ids[len(LEVEL.selected_brush_ids) - 1]
+	}
+}
+
+@(private)
 level_hierarchy_free :: proc() {
 	// Drop the borrowed row labels before freeing them: the tree may outlive
 	// this call during teardown.
 	level_tree_clear(LEVEL.hierarchy_tree)
 	level_hierarchy_clear_names()
+	level_brush_gizmo_release()
+	delete(LEVEL.brush_gizmo_start_states)
+	LEVEL.brush_gizmo_start_states = nil
+	delete(LEVEL.selected_brush_ids)
+	LEVEL.selected_brush_ids = nil
 	delete(LEVEL.hierarchy_names)
 	delete(LEVEL.hierarchy_entities)
 	delete(LEVEL.hierarchy_kinds)
 	delete(LEVEL.hierarchy_brush_ids)
+	delete(LEVEL.hierarchy_keys)
+	delete(LEVEL.hierarchy_instances)
+	delete(LEVEL.hierarchy_has_children)
+	delete(LEVEL.hierarchy_collapsed)
 	LEVEL.hierarchy_names = nil
 	LEVEL.hierarchy_entities = nil
 	LEVEL.hierarchy_kinds = nil
 	LEVEL.hierarchy_brush_ids = nil
+	LEVEL.hierarchy_keys = nil
+	LEVEL.hierarchy_instances = nil
+	LEVEL.hierarchy_has_children = nil
+	LEVEL.hierarchy_collapsed = nil
 	LEVEL.hierarchy_tree = 0
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_brush_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+	LEVEL.brush_detail_count = 0
 }

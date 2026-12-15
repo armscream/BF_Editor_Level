@@ -94,6 +94,7 @@ EXT_STATE :: struct {
 	renderer:  ^Core.Renderer_Service_ABI,
 	dialogs:   ^Core.File_Dialog_Service_ABI,
 	mapdb:     ^Core.Map_DB_Service_ABI,
+	schemas:   ^Core.Schema_Registry,
 	ep:        ^Core.Editor_Extension_Point,
 	ui_ctx:    rawptr,
 
@@ -135,6 +136,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		EXT.ep       = cast(^Core.Editor_Extension_Point)find_service(
 			reg, Core.EDITOR_EXTENSION_POINT_SERVICE_NAME,
 		)
+	}
+	if raw := Core.lib_context_query(
+		ctx,
+		Core.CORE_LIB_INTERFACE_SCHEMA_REGISTRY,
+		Core.SCHEMA_REGISTRY_API_VERSION,
+	); raw != nil {
+		EXT.schemas = cast(^Core.Schema_Registry)raw
 	}
 
 	if EXT.ep == nil {
