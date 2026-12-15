@@ -34,11 +34,30 @@ LEVEL_UNDO_BRUSH_REMOVE :: struct {
 }
 
 @(private)
+LEVEL_UNDO_BRUSH_GROUP :: struct {
+	before: []LEVEL_BRUSH_STATE,
+	after:  []LEVEL_BRUSH_STATE,
+}
+
+@(private)
+LEVEL_UNDO_BRUSH_ENTRY :: struct {
+	index: int,
+	brush: LEVEL_BRUSH,
+}
+
+@(private)
+LEVEL_UNDO_BRUSH_REMOVE_MANY :: struct {
+	entries: []LEVEL_UNDO_BRUSH_ENTRY,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
 	LEVEL_UNDO_BRUSH_ADD,
 	LEVEL_UNDO_BRUSH_REMOVE,
+	LEVEL_UNDO_BRUSH_GROUP,
+	LEVEL_UNDO_BRUSH_REMOVE_MANY,
 }
 
 @(private)
@@ -86,6 +105,12 @@ level_brush_insert_copy :: proc(
 }
 
 @(private)
+level_undo_free_brush_states :: proc(states: []LEVEL_BRUSH_STATE) {
+	for &state in states do level_brush_state_free(&state, EXT.allocator)
+	if states != nil do delete(states, EXT.allocator)
+}
+
+@(private)
 level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	if command == nil do return
 	switch &c in command^ {
@@ -99,6 +124,12 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		level_brush_free(&c.brush, EXT.allocator)
 	case LEVEL_UNDO_BRUSH_REMOVE:
 		level_brush_free(&c.brush, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_GROUP:
+		level_undo_free_brush_states(c.before)
+		level_undo_free_brush_states(c.after)
+	case LEVEL_UNDO_BRUSH_REMOVE_MANY:
+		for &entry in c.entries do level_brush_free(&entry.brush, EXT.allocator)
+		if c.entries != nil do delete(c.entries, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -174,6 +205,44 @@ level_undo_push_brush_remove :: proc(index: int) -> bool {
 }
 
 @(private)
+level_undo_push_brush_group :: proc(before, after: []LEVEL_BRUSH_STATE) -> bool {
+	if len(before) == 0 || len(before) != len(after) {
+		level_undo_free_brush_states(before)
+		level_undo_free_brush_states(after)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_BRUSH_GROUP{before = before, after = after}
+	return level_undo_push(command, "Transform brushes")
+}
+
+@(private)
+level_undo_push_brush_remove_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> bool {
+	if len(entries) == 0 {
+		if entries != nil do delete(entries, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_BRUSH_REMOVE_MANY{entries = entries}
+	return level_undo_push(command, "Delete brushes")
+}
+
+@(private)
+level_undo_apply_brush_states :: proc(states: []LEVEL_BRUSH_STATE) -> bool {
+	if len(states) == 0 do return false
+	applied := 0
+	for state in states {
+		index := level_brush_index_by_id(state.id)
+		if index < 0 do continue
+		level_brush_state_apply(&LEVEL_DOC_VALUE.surface.brushes[index], state, EXT.allocator)
+		applied += 1
+	}
+	if applied == 0 do return false
+	level_touch_authoring()
+	return true
+}
+
+@(private)
 level_undo_apply :: proc "c" (user: rawptr) -> bool {
 	context = runtime.default_context()
 	command := cast(^LEVEL_UNDO_COMMAND)user
@@ -198,6 +267,17 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_brush_insert_copy(&LEVEL_DOC_VALUE.surface, c.index, &c.brush, EXT.allocator)
 	case LEVEL_UNDO_BRUSH_REMOVE:
 		return level_brush_remove(&LEVEL_DOC_VALUE.surface, c.index, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_GROUP:
+		return level_undo_apply_brush_states(c.after)
+	case LEVEL_UNDO_BRUSH_REMOVE_MANY:
+		removed := 0
+		for entry in c.entries {
+			index := level_brush_index_by_id(entry.brush.id)
+			if index >= 0 && level_brush_remove(&LEVEL_DOC_VALUE.surface, index, EXT.allocator) {
+				removed += 1
+			}
+		}
+		return removed > 0
 	}
 	return false
 }
@@ -232,6 +312,15 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return true
 	case LEVEL_UNDO_BRUSH_REMOVE:
 		return level_brush_insert_copy(&LEVEL_DOC_VALUE.surface, c.index, &c.brush, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_GROUP:
+		return level_undo_apply_brush_states(c.before)
+	case LEVEL_UNDO_BRUSH_REMOVE_MANY:
+		surface := &LEVEL_DOC_VALUE.surface
+		for &entry in c.entries {
+			if !level_brush_insert_copy(surface, entry.index, &entry.brush, EXT.allocator) do return false
+		}
+		level_touch_authoring()
+		return true
 	}
 	return false
 }

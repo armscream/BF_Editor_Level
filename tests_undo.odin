@@ -4,6 +4,7 @@
 package BF_Editor_Level
 
 import "base:runtime"
+import "core:math"
 import "core:mem"
 import "core:sync"
 import "core:testing"
@@ -67,6 +68,11 @@ test_undo_teardown :: proc(old_ep: ^Core.Editor_Extension_Point, old_alloc: mem.
 	TEST_UNDO_STACK = nil
 	LEVEL.sculpt_undo_before = nil
 	LEVEL.splat_undo_before = nil
+	level_brush_gizmo_release()
+	delete(LEVEL.brush_gizmo_start_states)
+	delete(LEVEL.selected_brush_ids)
+	LEVEL.brush_gizmo_start_states = nil
+	LEVEL.selected_brush_ids = nil
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE = {}
 	LEVEL_AUTHORING_REVISION = 0
@@ -151,6 +157,181 @@ test_level_undo_brush_add :: proc(t: ^testing.T) {
 	if len(LEVEL_DOC_VALUE.surface.brushes) == 1 {
 		testing.expect_value(t, LEVEL_DOC_VALUE.surface.brushes[0].param, u32(7))
 	}
+}
+
+@(test)
+test_level_brush_transform_and_state :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	planes := [6]LEVEL_PLANE {
+		{normal = {1, 0, 0}, distance = 1},
+		{normal = {-1, 0, 0}, distance = 1},
+		{normal = {0, 1, 0}, distance = 1},
+		{normal = {0, -1, 0}, distance = 1},
+		{normal = {0, 0, 1}, distance = 1},
+		{normal = {0, 0, -1}, distance = 1},
+	}
+	surface := &LEVEL_DOC_VALUE.surface
+	index := level_brush_add_convex(
+		surface, {2, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), planes[:], "", context.allocator,
+	)
+	if index < 0 do return
+	brush := &surface.brushes[index]
+	brush.size = {2, 4, 6}
+	before := level_brush_state_capture(brush, context.allocator)
+	defer level_brush_state_free(&before, context.allocator)
+
+	level_brush_transform_apply(
+		brush, before, {0, 0, 0}, {1, 2, 3}, quaternion(w = 1, x = 0, y = 0, z = 0),
+		{2, 2, 2}, context.allocator,
+	)
+	for axis in 0 ..< 3 {
+		want_pos := [3]f32{5, 2, 3}
+		want_size := [3]f32{4, 8, 12}
+		testing.expectf(
+			t, abs(brush.position[axis] - want_pos[axis]) < 1e-4,
+			"pos[%d] %v != %v", axis, brush.position[axis], want_pos[axis],
+		)
+		testing.expectf(
+			t, abs(brush.size[axis] - want_size[axis]) < 1e-4,
+			"size[%d] %v != %v", axis, brush.size[axis], want_size[axis],
+		)
+	}
+	testing.expect_value(t, len(brush.planes), 6)
+	if len(brush.planes) == 6 {
+		testing.expect(t, abs(brush.planes[0].distance - 2) < 1e-4, "plane distance scaled")
+	}
+
+	after := level_brush_state_capture(brush, context.allocator)
+	defer level_brush_state_free(&after, context.allocator)
+	testing.expect(t, !level_brush_state_equal(before, after), "transform changes state")
+	level_brush_state_apply(brush, before, context.allocator)
+	restored := level_brush_state_capture(brush, context.allocator)
+	defer level_brush_state_free(&restored, context.allocator)
+	testing.expect(t, level_brush_state_equal(before, restored), "apply restores state")
+
+	// A 90 degree world-Y rotation moves the offset to -Z and rotates the brush.
+	half := f32(math.PI * 0.25)
+	rot := quaternion(w = math.cos(half), x = 0, y = math.sin(half), z = 0)
+	level_brush_transform_apply(brush, before, {0, 0, 0}, {0, 0, 0}, rot, {1, 1, 1}, context.allocator)
+	testing.expect(t, abs(brush.position.x) < 1e-4 && abs(brush.position.z + 2) < 1e-4, "rotated around pivot")
+}
+
+@(test)
+test_level_undo_brush_group :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	_ = level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	_ = level_brush_add_primitive(
+		surface, .Box, {4, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	before := make([]LEVEL_BRUSH_STATE, len(surface.brushes), context.allocator)
+	for &brush, i in surface.brushes {
+		before[i] = level_brush_state_capture(&brush, context.allocator)
+	}
+	for &brush in surface.brushes {
+		start := level_brush_state_capture(&brush, context.allocator)
+		level_brush_transform_apply(
+			&brush, start, {2, 0, 0}, {0, 1, 0}, quaternion(w = 1, x = 0, y = 0, z = 0),
+			{1, 1, 1}, context.allocator,
+		)
+		level_brush_state_free(&start, context.allocator)
+	}
+	after := make([]LEVEL_BRUSH_STATE, len(surface.brushes), context.allocator)
+	for &brush, i in surface.brushes {
+		after[i] = level_brush_state_capture(&brush, context.allocator)
+	}
+	testing.expect(t, level_undo_push_brush_group(before, after))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert group transform")
+	testing.expect_value(t, surface.brushes[0].position.y, f32(0))
+	testing.expect_value(t, surface.brushes[1].position.y, f32(0))
+	testing.expect(t, command.apply(command.user), "redo group transform")
+	testing.expect_value(t, surface.brushes[0].position.y, f32(1))
+	testing.expect_value(t, surface.brushes[1].position.y, f32(1))
+}
+
+@(test)
+test_level_undo_brush_remove_many :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	for i in 0 ..< 3 {
+		_ = level_brush_add_primitive(
+			surface, .Box, {f32(i) * 4, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+			context.allocator,
+		)
+	}
+	keep_id := surface.brushes[1].id
+	entries := make([]LEVEL_UNDO_BRUSH_ENTRY, 2, context.allocator)
+	entries[0] = LEVEL_UNDO_BRUSH_ENTRY{index = 0, brush = level_brush_clone(&surface.brushes[0], context.allocator)}
+	entries[1] = LEVEL_UNDO_BRUSH_ENTRY{index = 2, brush = level_brush_clone(&surface.brushes[2], context.allocator)}
+	testing.expect(t, level_undo_push_brush_remove_many(entries))
+	_ = level_brush_remove(surface, 2, context.allocator)
+	_ = level_brush_remove(surface, 0, context.allocator)
+	testing.expect_value(t, len(surface.brushes), 1)
+	testing.expect_value(t, surface.brushes[0].id, keep_id)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "restore deleted brushes")
+	testing.expect_value(t, len(surface.brushes), 3)
+	testing.expect_value(t, surface.brushes[1].id, keep_id)
+	testing.expect(t, command.apply(command.user), "re-delete brushes")
+	testing.expect_value(t, len(surface.brushes), 1)
+}
+
+@(test)
+test_level_brush_selection_helpers :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	_ = level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	_ = level_brush_add_primitive(
+		surface, .Box, {4, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	id0 := surface.brushes[0].id
+	id1 := surface.brushes[1].id
+
+	level_brush_selection_set(id0)
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 1)
+	testing.expect(t, level_brush_selection_add(id1))
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 2)
+	testing.expect_value(t, LEVEL.selected_brush_id, id1)
+	testing.expect(t, level_brush_selection_has(id0) && level_brush_selection_has(id1))
+
+	_ = level_brush_selection_toggle(id0)
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 1)
+	testing.expect(t, !level_brush_selection_has(id0))
+	testing.expect_value(t, LEVEL.selected_brush_id, id1)
+
+	level_brush_selection_clear()
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 0)
+	testing.expect_value(t, LEVEL.selected_brush_id, Core.LEVEL_OBJECT_ID_INVALID)
 }
 
 @(test)

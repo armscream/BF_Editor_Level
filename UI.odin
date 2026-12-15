@@ -420,9 +420,22 @@ LEVEL_UI :: struct {
 
 	// Authoring-object selection (brushes). Independent of the MapDB entity
 	// selection, which the editor owns.
-	selected_brush_id:   Core.Level_Object_ID,
-	brush_detail_status: u64,
-	brush_delete:        u64,
+	selected_brush_id:          Core.Level_Object_ID,
+	selected_brush_ids:         [dynamic]Core.Level_Object_ID,
+	brush_detail_status:        u64,
+	brush_detail_count:         int,
+	brush_delete:               u64,
+
+	// Shared group gizmo published for the selected brushes.
+	brush_gizmo_published:      bool,
+	brush_gizmo_dragging:       bool,
+	brush_gizmo_pivot:          [3]f32,
+	brush_gizmo_rotation:       quaternion128,
+	brush_gizmo_scale:          [3]f32,
+	brush_gizmo_start_pivot:    [3]f32,
+	brush_gizmo_start_rotation: quaternion128,
+	brush_gizmo_start_scale:    [3]f32,
+	brush_gizmo_start_states:   [dynamic]LEVEL_BRUSH_STATE,
 }
 
 @(private)
@@ -1600,9 +1613,9 @@ level_build_terrain :: proc(parent: u64) {
 	)
 
 	LEVEL.terrain_material = level_button_tip(
-		body, "level.terrain.material", "Edit Terrain Material...",
+		body, "level.terrain.material", "Pick Terrain Base Colour...",
 		&LEVEL_BUTTON_STYLE, level_terrain_material_pressed, nil,
-		"Picks a cooked .bmat and uses its first material's base colour as the terrain surface colour.",
+		"Picks a cooked .bmat and uses only its first material's base colour as the terrain surface colour; other .bmat fields are ignored.",
 	)
 	LEVEL.terrain_material_clear = level_button_tip(
 		body, "level.terrain.material.clear", "Use Prototype Material",
@@ -1612,7 +1625,7 @@ level_build_terrain :: proc(parent: u64) {
 	// The assigned material-graph asset. Read-only for now; the model field is
 	// what a drag-and-drop drop target will write when that lands.
 	level_label_tip(
-		body, "level.terrain.material.label", "Material", &LEVEL_LABEL_STYLE,
+		body, "level.terrain.material.label", "Material graph", &LEVEL_LABEL_STYLE,
 		"The material graph bound to this terrain. Empty means the prototype surface.",
 	)
 	LEVEL.terrain_material_box = level_text_box_tip(
@@ -1885,9 +1898,9 @@ level_build_sculpting :: proc(parent: u64) {
 
 	// Micro-decal authoring: a footprint is a normal-depth mark, not geometry.
 	LEVEL.decal_stamp = level_button_tip(
-		body, "level.sculpt.decal", "Stamp footprint", &LEVEL_BUTTON_STYLE,
+		body, "level.sculpt.decal", "Place Footprint Decal", &LEVEL_BUTTON_STYLE,
 		level_decal_stamp_pressed, nil,
-		"Stamps a footprint decal at the current brush cursor. Hover the terrain first; it changes shading, not height.",
+		"Places a footprint decal at the current brush cursor. Hover the terrain first; it changes shading, not height.",
 	)
 	LEVEL.decal_clear = level_button_tip(
 		body, "level.sculpt.decal.clear", "Clear decals", &LEVEL_BUTTON_STYLE,
@@ -1904,7 +1917,7 @@ level_build_sculpting :: proc(parent: u64) {
 		LEVEL.decal_clear,
 	}
 	level_label_tip(
-		body, "level.sculpt.note", "Left-drag over the terrain to sculpt; Stamp paints a decal.",
+		body, "level.sculpt.note", "Left-drag over the terrain to sculpt; Place Footprint Decal marks the terrain.",
 		&LEVEL_NOTE_STYLE, "Requires Sculpt mode and a generated terrain. Sculpt strokes are undoable and save a deformation sidecar.",
 	)
 }
@@ -1930,7 +1943,7 @@ level_build_geometry :: proc(parent: u64) {
 	LEVEL.geometry_tools[1] = level_button_tip(
 		body, "level.geometry.add", "Add Brush", &LEVEL_BUTTON_STYLE,
 		level_geometry_add_pressed, nil,
-		"Adds the chosen primitive at the end of the brush row. Select it in Scene Hierarchy to delete it.",
+		"Adds the chosen primitive at the end of the brush row. Select brushes in Scene Hierarchy to transform them with the shared gizmo or delete them.",
 	)
 
 	// Tool-local details for the brush selected in the Scene Hierarchy tab.
@@ -1974,6 +1987,7 @@ level_step :: proc(_: rawptr) {
 	// while the panel is hidden so a build always completes.
 	level_terrain_generation_step()
 	level_hierarchy_step()
+	level_sync_brush_gizmo()
 	level_modes_step()
 	level_graph_step()
 	level_material_graph_step()
@@ -2151,20 +2165,227 @@ level_sync_layer_status :: proc() {
 	}
 }
 
-// level_sync_brush_details mirrors the hull selected in the Scene Hierarchy tab
-// into the Level Tools panel. A missing brush (deleted or undone) hides the
-// details and forgets the id.
+@(private)
+level_brush_gizmo_release :: proc() {
+	ep := EXT.ep
+	if LEVEL.brush_gizmo_published && ep != nil && ep.clear_gizmo_object != nil {
+		ep.clear_gizmo_object(ep.instance)
+	}
+	LEVEL.brush_gizmo_published = false
+	LEVEL.brush_gizmo_dragging = false
+	for &state in LEVEL.brush_gizmo_start_states {
+		level_brush_state_free(&state, EXT.allocator)
+	}
+	clear(&LEVEL.brush_gizmo_start_states)
+}
+
+@(private)
+level_brush_gizmo_pose :: proc() -> (pivot: [3]f32, rotation: quaternion128, ok: bool) {
+	count := 0
+	sum: [3]f32
+	rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	for id in LEVEL.selected_brush_ids {
+		index := level_brush_index_by_id(id)
+		if index < 0 do continue
+		brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+		for axis in 0 ..< 3 do sum[axis] += brush.position[axis]
+		if count == 0 do rotation = brush.rotation
+		count += 1
+	}
+	if count == 0 do return {}, rotation, false
+	for axis in 0 ..< 3 do pivot[axis] = sum[axis] / f32(count)
+	if count != 1 do rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	return pivot, level_brush_quat_normalize(rotation), true
+}
+
+@(private)
+level_brush_gizmo_begin :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.brush_gizmo_dragging = true
+	for &state in LEVEL.brush_gizmo_start_states {
+		level_brush_state_free(&state, EXT.allocator)
+	}
+	clear(&LEVEL.brush_gizmo_start_states)
+	LEVEL.brush_gizmo_start_pivot = LEVEL.brush_gizmo_pivot
+	LEVEL.brush_gizmo_start_rotation = LEVEL.brush_gizmo_rotation
+	LEVEL.brush_gizmo_start_scale = LEVEL.brush_gizmo_scale
+	for axis in 0 ..< 3 {
+		if abs(LEVEL.brush_gizmo_start_scale[axis]) <= 1e-4 {
+			LEVEL.brush_gizmo_start_scale[axis] = 1
+		}
+	}
+	for id in LEVEL.selected_brush_ids {
+		index := level_brush_index_by_id(id)
+		if index < 0 do continue
+		append(
+			&LEVEL.brush_gizmo_start_states,
+			level_brush_state_capture(&LEVEL_DOC_VALUE.surface.brushes[index], EXT.allocator),
+		)
+	}
+}
+
+@(private)
+level_brush_gizmo_update :: proc "c" (user: rawptr, state: ^Core.UI_Gizmo3D_State) {
+	context = runtime.default_context()
+	_ = user
+	if state == nil || len(LEVEL.brush_gizmo_start_states) == 0 do return
+
+	start_pivot := LEVEL.brush_gizmo_start_pivot
+	delta: [3]f32
+	for axis in 0 ..< 3 do delta[axis] = state.position[axis] - start_pivot[axis]
+
+	rotation := level_brush_quat_normalize(
+		mth.quat_mul(state.rotation, mth.quat_conjugate(LEVEL.brush_gizmo_start_rotation)),
+	)
+	scale := [3]f32{1, 1, 1}
+	for axis in 0 ..< 3 {
+		base := LEVEL.brush_gizmo_start_scale[axis]
+		if abs(base) <= 1e-4 do base = 1
+		factor := state.scale[axis] / base
+		if !(factor > 0) || factor != factor do factor = 1
+		if abs(factor - 1) < 1e-6 do factor = 1
+		scale[axis] = factor
+	}
+
+	changed := false
+	for start in LEVEL.brush_gizmo_start_states {
+		index := level_brush_index_by_id(start.id)
+		if index < 0 do continue
+		level_brush_transform_apply(
+			&LEVEL_DOC_VALUE.surface.brushes[index], start,
+			start_pivot, delta, rotation, scale, EXT.allocator,
+		)
+		changed = true
+	}
+	if changed do level_touch_authoring()
+}
+
+@(private)
+level_brush_gizmo_end :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.brush_gizmo_dragging = false
+	if len(LEVEL.brush_gizmo_start_states) == 0 do return
+
+	existing := 0
+	for state in LEVEL.brush_gizmo_start_states {
+		if level_brush_index_by_id(state.id) >= 0 do existing += 1
+	}
+	if existing == 0 {
+		for &state in LEVEL.brush_gizmo_start_states do level_brush_state_free(&state, EXT.allocator)
+		clear(&LEVEL.brush_gizmo_start_states)
+		return
+	}
+
+	before := make([]LEVEL_BRUSH_STATE, existing, EXT.allocator)
+	after := make([]LEVEL_BRUSH_STATE, existing, EXT.allocator)
+	changed := false
+	filled := 0
+	for &state in LEVEL.brush_gizmo_start_states {
+		index := level_brush_index_by_id(state.id)
+		if index < 0 {
+			level_brush_state_free(&state, EXT.allocator)
+			continue
+		}
+		before[filled] = state
+		state.planes = nil
+		after[filled] = level_brush_state_capture(&LEVEL_DOC_VALUE.surface.brushes[index], EXT.allocator)
+		if !level_brush_state_equal(before[filled], after[filled]) do changed = true
+		filled += 1
+	}
+	clear(&LEVEL.brush_gizmo_start_states)
+
+	if !changed {
+		for i in 0 ..< filled {
+			level_brush_state_free(&before[i], EXT.allocator)
+			level_brush_state_free(&after[i], EXT.allocator)
+		}
+		delete(before, EXT.allocator)
+		delete(after, EXT.allocator)
+		return
+	}
+	_ = level_undo_push_brush_group(before, after)
+}
+
+@(private)
+level_sync_brush_gizmo :: proc() {
+	level_brush_selection_prune()
+	ep := EXT.ep
+	if ep == nil do return
+
+	// One gizmo at a time: an entity selection wins over brush selection.
+	if ep.selected_entity != nil {
+		entity: u32
+		if ep.selected_entity(ep.instance, &entity) {
+			level_brush_selection_clear()
+			if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging {
+				level_brush_gizmo_release()
+			}
+			return
+		}
+	}
+
+	if len(LEVEL.selected_brush_ids) == 0 {
+		if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging {
+			level_brush_gizmo_release()
+		}
+		return
+	}
+	if ep.set_gizmo_object == nil || LEVEL.brush_gizmo_dragging do return
+
+	pivot, rotation, ok := level_brush_gizmo_pose()
+	if !ok do return
+	state := Core.UI_Gizmo3D_State {
+		position = pivot,
+		rotation = rotation,
+		scale    = {1, 1, 1},
+	}
+	if !ep.set_gizmo_object(
+		ep.instance, &state, rawptr(&EXT),
+		level_brush_gizmo_begin, level_brush_gizmo_update, level_brush_gizmo_end,
+	) {
+		return
+	}
+	LEVEL.brush_gizmo_published = true
+	LEVEL.brush_gizmo_pivot = pivot
+	LEVEL.brush_gizmo_rotation = rotation
+	LEVEL.brush_gizmo_scale = {1, 1, 1}
+}
+
+// level_sync_brush_details mirrors the selected brushes in the Scene Hierarchy
+// tab into the Level Tools panel. A missing brush (deleted or undone) is pruned
+// and zero selections hide the details.
 @(private)
 level_sync_brush_details :: proc() {
 	if LEVEL.brush_detail_status == 0 do return
-	index := level_brush_index_by_id(LEVEL.selected_brush_id)
-	has := index >= 0
+	level_brush_selection_prune()
+	count := len(LEVEL.selected_brush_ids)
+	has := count > 0
 	level_set_visible(LEVEL.brush_detail_status, has)
 	if LEVEL.brush_delete != 0 do level_set_visible(LEVEL.brush_delete, has)
+	if LEVEL.brush_detail_count != count {
+		LEVEL.brush_detail_count = count
+		if LEVEL.brush_delete != 0 {
+			if count > 1 {
+				level_set_text(LEVEL.brush_delete, "Delete Brushes")
+				level_tip(LEVEL.brush_delete, "Deletes all brushes selected in the Scene Hierarchy tab.")
+			} else {
+				level_set_text(LEVEL.brush_delete, "Delete Brush")
+				level_tip(LEVEL.brush_delete, "Deletes the brush selected in the Scene Hierarchy tab.")
+			}
+		}
+	}
 	if !has {
 		LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
 		return
 	}
+	if count > 1 {
+		level_set_text(LEVEL.brush_detail_status, fmt.tprintf("Brushes: %d selected", count))
+		return
+	}
+	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if index < 0 do return
 	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
 	level_set_text(
 		LEVEL.brush_detail_status,
@@ -2181,18 +2402,38 @@ level_brush_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
 	_ = widget
-	index := level_brush_index_by_id(LEVEL.selected_brush_id)
-	if index < 0 do return
-	_ = level_undo_push_brush_remove(index)
-	_ = level_brush_remove(&LEVEL_DOC_VALUE.surface, index, EXT.allocator)
-	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return
+	surface := &LEVEL_DOC_VALUE.surface
+	selected_count := len(LEVEL.selected_brush_ids)
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_ENTRY, 0, selected_count, EXT.allocator)
+	for &brush, index in surface.brushes {
+		if level_brush_selection_has(brush.id) {
+			append(&entries, LEVEL_UNDO_BRUSH_ENTRY {
+				index = index,
+				brush = level_brush_clone(&brush, EXT.allocator),
+			})
+		}
+	}
+	if len(entries) == 0 {
+		delete(entries)
+		level_brush_selection_clear()
+		return
+	}
+	_ = level_undo_push_brush_remove_many(entries[:])
+	for index := len(surface.brushes) - 1; index >= 0; index -= 1 {
+		if level_brush_selection_has(surface.brushes[index].id) {
+			_ = level_brush_remove(surface, index, EXT.allocator)
+		}
+	}
+	level_brush_selection_clear()
 	LEVEL.hierarchy_selected = -1
 	level_tree_set_selected(LEVEL.hierarchy_tree, -1)
 	LEVEL.geometry_status_key = -1
 	level_log(
 		fmt.tprintf(
-			"geometry: deleted brush (%d brushes)\n",
-			len(LEVEL_DOC_VALUE.surface.brushes),
+			"geometry: deleted %d brushes (%d brushes)\n",
+			selected_count, len(surface.brushes),
 		),
 		true,
 	)
@@ -2943,7 +3184,7 @@ level_decal_stamp_pressed :: proc "c" (user: rawptr, widget: u64) {
 		depth    = 0.25,
 		strength = 1,
 	})
-	if ok do level_log("terrain: footprint decal stamped\n")
+	if ok do level_log("terrain: footprint decal placed\n")
 }
 
 @(private)

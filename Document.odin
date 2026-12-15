@@ -121,6 +121,8 @@ level_doc_reset_layers :: proc() {
 	// Deleted layers belong to the old document's undo history.
 	level_terrain_tombstone_clear()
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
+	level_brush_selection_clear()
+	level_brush_gizmo_release()
 	LEVEL_NEXT_OBJECT_ID = 0
 	LEVEL_DOC_VALUE.post = {}
 	LEVEL_DOC_VALUE.has_post = false
@@ -1253,6 +1255,157 @@ level_surface_init :: proc(surface: ^LEVEL_SURFACE, allocator: mem.Allocator) {
 level_brush_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
 	if brush.planes != nil do delete(brush.planes, allocator)
 	if len(brush.texture) > 0 do delete(brush.texture, allocator)
+}
+
+// LEVEL_BRUSH_STATE captures the mutable transform of a brush for group drags
+// and undo commands. `planes` is an owned copy for Convex brushes.
+@(private)
+LEVEL_BRUSH_STATE :: struct {
+	id:       Core.Level_Object_ID,
+	position: [3]f32,
+	rotation: quaternion128,
+	size:     [3]f32,
+	planes:   []LEVEL_PLANE,
+}
+
+@(private)
+level_brush_state_capture :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> LEVEL_BRUSH_STATE {
+	out := LEVEL_BRUSH_STATE {
+		id       = brush.id,
+		position = brush.position,
+		rotation = brush.rotation,
+		size     = brush.size,
+	}
+	if len(brush.planes) > 0 {
+		out.planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
+		copy(out.planes, brush.planes)
+	}
+	return out
+}
+
+@(private)
+level_brush_state_free :: proc(state: ^LEVEL_BRUSH_STATE, allocator := context.allocator) {
+	if state == nil do return
+	if state.planes != nil do delete(state.planes, allocator)
+	state.planes = nil
+}
+
+@(private)
+level_brush_state_apply :: proc(
+	brush: ^LEVEL_BRUSH,
+	state: LEVEL_BRUSH_STATE,
+	allocator := context.allocator,
+) {
+	brush.position = state.position
+	brush.rotation = state.rotation
+	brush.size = state.size
+	if len(brush.planes) > 0 do delete(brush.planes, allocator)
+	brush.planes = nil
+	if len(state.planes) > 0 {
+		brush.planes = make([]LEVEL_PLANE, len(state.planes), allocator)
+		copy(brush.planes, state.planes)
+	}
+}
+
+@(private)
+level_brush_quat_normalize :: proc(q: quaternion128) -> quaternion128 {
+	length := math.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+	if length <= 1e-8 do return quaternion(w = 1, x = 0, y = 0, z = 0)
+	inv := 1.0 / length
+	return quaternion(w = q.w * inv, x = q.x * inv, y = q.y * inv, z = q.z * inv)
+}
+
+// level_brush_transform_apply stages a shared pivot transform onto a brush.
+// `start` is the pointer-down snapshot, `rotation` is the additional world
+// rotation about the pivot and `scale` is a per-axis local factor.
+@(private)
+level_brush_transform_apply :: proc(
+	brush: ^LEVEL_BRUSH,
+	start: LEVEL_BRUSH_STATE,
+	pivot, delta: [3]f32,
+	rotation: quaternion128,
+	scale: [3]f32,
+	allocator := context.allocator,
+) {
+	factor := [3]f32 {
+		max(scale[0], 1e-4),
+		max(scale[1], 1e-4),
+		max(scale[2], 1e-4),
+	}
+	offset := [3]f32{
+		(start.position[0] - pivot[0]) * factor[0],
+		(start.position[1] - pivot[1]) * factor[1],
+		(start.position[2] - pivot[2]) * factor[2],
+	}
+	rotated := brush_quat_rotate(rotation, offset)
+	brush.position = {
+		pivot[0] + rotated[0] + delta[0],
+		pivot[1] + rotated[1] + delta[1],
+		pivot[2] + rotated[2] + delta[2],
+	}
+	brush.rotation = level_brush_quat_normalize(mth.quat_mul(rotation, start.rotation))
+	brush.size = {
+		start.size[0] * factor[0],
+		start.size[1] * factor[1],
+		start.size[2] * factor[2],
+	}
+
+	if len(start.planes) > 0 {
+		if len(brush.planes) != len(start.planes) {
+			if brush.planes != nil do delete(brush.planes, allocator)
+			brush.planes = make([]LEVEL_PLANE, len(start.planes), allocator)
+		}
+		scaled_planes := abs(factor[0] - 1) > 1e-6 ||
+			abs(factor[1] - 1) > 1e-6 || abs(factor[2] - 1) > 1e-6
+		for plane, i in start.planes {
+			if !scaled_planes {
+				brush.planes[i] = plane
+				continue
+			}
+			scaled := [3]f32 {
+				plane.normal[0] / factor[0],
+				plane.normal[1] / factor[1],
+				plane.normal[2] / factor[2],
+			}
+			length := mth.vec3_len(scaled)
+			if length > 1e-6 {
+				scaled = {scaled[0] / length, scaled[1] / length, scaled[2] / length}
+				brush.planes[i] = {normal = scaled, distance = plane.distance / length}
+			} else {
+				brush.planes[i] = plane
+			}
+		}
+	} else if brush.planes != nil {
+		delete(brush.planes, allocator)
+		brush.planes = nil
+	}
+}
+
+@(private)
+level_brush_state_equal :: proc(a, b: LEVEL_BRUSH_STATE) -> bool {
+	eps := f32(1e-5)
+	for i in 0 ..< 3 {
+		if abs(a.position[i] - b.position[i]) > eps do return false
+		if abs(a.size[i] - b.size[i]) > eps do return false
+	}
+	if abs(a.rotation.w - b.rotation.w) > eps ||
+	   abs(a.rotation.x - b.rotation.x) > eps ||
+	   abs(a.rotation.y - b.rotation.y) > eps ||
+	   abs(a.rotation.z - b.rotation.z) > eps {
+		return false
+	}
+	if len(a.planes) != len(b.planes) do return false
+	for plane, i in a.planes {
+		other := b.planes[i]
+		for k in 0 ..< 3 {
+			if abs(plane.normal[k] - other.normal[k]) > eps do return false
+		}
+		if abs(plane.distance - other.distance) > eps do return false
+	}
+	return true
 }
 
 @(private)
