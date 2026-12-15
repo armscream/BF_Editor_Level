@@ -831,6 +831,10 @@ level_hierarchy_label :: proc(entity_index: u32) -> string {
 level_hierarchy_marker :: proc(info: ^Core.Map_DB_Entity_Info, entity_index: u32) -> string {
 	if info.has_light || info.kind == .Light do return "[L] "
 	if info.kind == .Prefab do return "[P] "
+	if info.archetype_length > 0 &&
+	   string(info.archetype[:info.archetype_length]) == "entity-spawn" {
+		return "[S] "
+	}
 	if info.has_render_model || info.has_parent do return ""
 	if Core.engine_mapdb_children(entity_index, nil, 0) != 0 do return ""
 	#partial switch info.kind {
