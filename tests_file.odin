@@ -84,6 +84,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, brush_index >= 0)
 	brush_id := LEVEL_DOC_VALUE.surface.brushes[brush_index].id
+	LEVEL_DOC_VALUE.surface.brushes[brush_index].hidden = true
 	testing.expect(t, brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID)
 
 	dir, dir_err := os.temp_directory(context.allocator)
@@ -134,6 +135,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	if len(LEVEL_DOC_VALUE.surface.brushes) == 1 {
 		testing.expect_value(t, LEVEL_DOC_VALUE.surface.brushes[0].id, brush_id)
 		testing.expect_value(t, LEVEL_DOC_VALUE.surface.brushes[0].param, u32(7))
+		testing.expect(t, LEVEL_DOC_VALUE.surface.brushes[0].hidden, "hidden flag round-trips")
 	}
 	if LEVEL_DOC_VALUE.terrain.splat.texels != nil {
 		weights := level_splat_sample(&LEVEL_DOC_VALUE.terrain.splat, 0.5, 0.5)

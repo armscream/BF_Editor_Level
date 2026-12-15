@@ -61,6 +61,37 @@ brush_quat_rotate :: proc(q: quaternion128, v: [3]f32) -> [3]f32 {
 	}
 }
 
+// level_brush_convex_planes builds a default convex pyramid primitive around
+// the origin: square base at -y, apex at +y. The caller owns the slice.
+@(private)
+level_brush_convex_planes :: proc(
+	size: [3]f32, allocator := context.allocator,
+) -> []LEVEL_PLANE {
+	hx := max(size.x, 0.01) * 0.5
+	hy := max(size.y, 0.01) * 0.5
+	hz := max(size.z, 0.01) * 0.5
+	planes := make([]LEVEL_PLANE, 5, allocator)
+	planes[0] = {normal = {0, -1, 0}, distance = hy}
+
+	x_len := math.sqrt(4 * hy * hy + hx * hx)
+	if x_len > BRUSH_PLANE_EPSILON {
+		nx := 2 * hy / x_len
+		ny := hx / x_len
+		d := hx * hy / x_len
+		planes[1] = {normal = {nx, ny, 0}, distance = d}
+		planes[2] = {normal = {-nx, ny, 0}, distance = d}
+	}
+	z_len := math.sqrt(4 * hy * hy + hz * hz)
+	if z_len > BRUSH_PLANE_EPSILON {
+		nz := 2 * hy / z_len
+		ny := hz / z_len
+		d := hy * hz / z_len
+		planes[3] = {normal = {0, ny, nz}, distance = d}
+		planes[4] = {normal = {0, ny, -nz}, distance = d}
+	}
+	return planes
+}
+
 // level_brush_local_planes builds the brush's half-spaces in local space. A
 // brush's planes are local to `position`/`rotation`, matching the primitives,
 // which derive their planes from `size` around the origin.
@@ -330,6 +361,43 @@ level_brush_world_planes :: proc(
 		}
 	}
 	return planes, true
+}
+
+// level_brush_recenter_convex moves a convex brush's local origin to the
+// world-space centre of its derived vertices, keeping the solid in place. Clip
+// and subtract fragments otherwise sit at the origin with world-space planes,
+// which puts the gizmo pivot and numeric position in the wrong place.
+@(private)
+level_brush_recenter_convex :: proc(
+	brush: ^LEVEL_BRUSH, allocator := context.allocator,
+) -> bool {
+	if brush == nil || brush.kind != .Convex || len(brush.planes) == 0 do return false
+	topology, error := level_brush_topology(brush, allocator)
+	defer level_brush_topology_free(&topology)
+	if error != .None do return false
+	lo, hi := [3]f32{1e30, 1e30, 1e30}, [3]f32{-1e30, -1e30, -1e30}
+	for vertex in topology.vertices {
+		for axis in 0 ..< 3 {
+			lo[axis] = min(lo[axis], vertex[axis])
+			hi[axis] = max(hi[axis], vertex[axis])
+		}
+	}
+	center := [3]f32{
+		(lo[0] + hi[0]) * 0.5,
+		(lo[1] + hi[1]) * 0.5,
+		(lo[2] + hi[2]) * 0.5,
+	}
+	delta := [3]f32{
+		brush.position[0] - center[0],
+		brush.position[1] - center[1],
+		brush.position[2] - center[2],
+	}
+	for &plane in brush.planes {
+		normal := brush_quat_rotate(brush.rotation, plane.normal)
+		plane.distance += brush_dot3(normal, delta)
+	}
+	brush.position = center
+	return true
 }
 
 // level_brush_split_planes splits a convex world-space plane set by a world

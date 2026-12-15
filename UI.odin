@@ -200,6 +200,7 @@ LEVEL_BRUSH_FIELDS :: struct {
 	size_label:    u64,
 	size_row:      u64,
 	size:          [3]u64,
+	size_visible:  bool,
 	param_label:   u64,
 	param_box:     u64,
 	param_visible: bool,
@@ -231,6 +232,16 @@ LEVEL_UI :: struct {
 	geometry_steps:  u64,
 	brush_fields:    LEVEL_BRUSH_FIELDS,
 	brush_duplicate: u64,
+
+	brush_clip_axis_label:   u64,
+	brush_clip_axis:         u64,
+	brush_clip_offset_label: u64,
+	brush_clip_offset:       u64,
+	brush_clip_keep_label:   u64,
+	brush_clip_keep:         u64,
+	brush_clip:              u64,
+	brush_subtract:          u64,
+	brush_visibility:        u64,
 
 	terrain_chunks_box:     u64,
 	terrain_size_label:     u64,
@@ -1195,6 +1206,15 @@ level_set_brush_param_visible :: proc(visible: bool) {
 }
 
 @(private)
+level_set_brush_size_visible :: proc(visible: bool) {
+	f := &LEVEL.brush_fields
+	f.size_visible = visible
+	level_set_visible(f.size_label, visible)
+	level_set_visible(f.size_row, visible)
+	for widget in f.size do level_set_visible(widget, visible)
+}
+
+@(private)
 level_set_brush_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_fields
 	f.visible = visible
@@ -1204,14 +1224,29 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 	level_set_visible(f.rot_label, visible)
 	level_set_visible(f.rot_row, visible)
 	for widget in f.rot do level_set_visible(widget, visible)
-	level_set_visible(f.size_label, visible)
-	level_set_visible(f.size_row, visible)
-	for widget in f.size do level_set_visible(widget, visible)
+	level_set_brush_size_visible(visible)
 	level_set_visible(f.param_label, visible)
 	level_set_visible(f.param_box, visible)
 	f.param_visible = visible
 	level_set_visible(f.texture_label, visible)
 	level_set_visible(f.texture_box, visible)
+}
+
+@(private)
+level_set_brush_ops_visible :: proc(visible: bool) {
+	for widget in ([8]u64{
+		LEVEL.brush_clip_axis_label,
+		LEVEL.brush_clip_axis,
+		LEVEL.brush_clip_offset_label,
+		LEVEL.brush_clip_offset,
+		LEVEL.brush_clip_keep_label,
+		LEVEL.brush_clip_keep,
+		LEVEL.brush_clip,
+		LEVEL.brush_subtract,
+	}) {
+		level_set_visible(widget, visible)
+	}
+	level_set_visible(LEVEL.brush_visibility, visible)
 }
 
 @(private)
@@ -2126,7 +2161,7 @@ level_build_geometry :: proc(parent: u64) {
 	LEVEL.geometry_combo = level_combo(
 		body, "level.geometry.type", &LEVEL_CONTROL_STYLE, items[:], 0,
 	)
-	level_tip(LEVEL.geometry_combo, "Box, Cylinder or Stairs. Convex and CSG brush authoring is not exposed yet.")
+	level_tip(LEVEL.geometry_combo, "Box, Cylinder, Stairs or Convex. New brushes are placed in a row along +X with the default size.")
 	LEVEL.geometry_sides = level_labeled_field(
 		body, "level.geometry.sides", "Cylinder sides", "16",
 		"Side count for new Cylinder brushes (3-64).", 8,
@@ -2156,9 +2191,59 @@ level_build_geometry :: proc(parent: u64) {
 		level_brush_delete_pressed, nil,
 		"Deletes the brush selected in the Scene Hierarchy tab.",
 	)
+	LEVEL.brush_visibility = level_button_tip(
+		body, "level.brush.visibility", "Toggle Visibility", &LEVEL_BUTTON_STYLE,
+		level_brush_visibility_pressed, nil,
+		"Inverts preview visibility for every selected brush. Hidden brushes are skipped in the wireframe and solid preview.",
+	)
+
+	// Clip and subtract authoring operations (convex kernel; Stairs unsupported).
+	LEVEL.brush_clip_axis_label = level_label_tip(
+		body, "level.brush.clip_axis.label", "Clip axis", &LEVEL_LABEL_STYLE,
+		"World axis of the clip plane.",
+	)
+	axis_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("X", 0, axis_items[:])
+	level_combo_item("Y", 1, axis_items[:])
+	level_combo_item("Z", 2, axis_items[:])
+	LEVEL.brush_clip_axis = level_combo(
+		body, "level.brush.clip_axis", &LEVEL_CONTROL_STYLE, axis_items[:], 0,
+	)
+	level_tip(LEVEL.brush_clip_axis, "World axis of the clip plane.")
+	LEVEL.brush_clip_offset_label = level_label_tip(
+		body, "level.brush.clip_offset.label", "Clip offset (m)", &LEVEL_LABEL_STYLE,
+		"World-space offset along the clip axis. The positive side is dot(axis, p) >= offset.",
+	)
+	LEVEL.brush_clip_offset = level_text_box_tip(
+		body, "level.brush.clip_offset", "0", &LEVEL_FIELD_STYLE, 32,
+		"World-space offset along the clip axis. The positive side is dot(axis, p) >= offset.",
+	)
+	LEVEL.brush_clip_keep_label = level_label_tip(
+		body, "level.brush.clip_keep.label", "Keep", &LEVEL_LABEL_STYLE,
+		"Which side of the clip plane survives, or both to split into two convex brushes.",
+	)
+	keep_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("Negative side", 0, keep_items[:])
+	level_combo_item("Positive side", 1, keep_items[:])
+	level_combo_item("Both", 2, keep_items[:])
+	LEVEL.brush_clip_keep = level_combo(
+		body, "level.brush.clip_keep", &LEVEL_CONTROL_STYLE, keep_items[:], 0,
+	)
+	level_tip(LEVEL.brush_clip_keep, "Which side of the clip plane survives, or both to split into two convex brushes.")
+	LEVEL.brush_clip = level_button_tip(
+		body, "level.brush.clip", "Clip Brush", &LEVEL_BUTTON_STYLE,
+		level_brush_clip_pressed, nil,
+		"Splits every selected convex brush by the world plane. Stairs brushes are unsupported.",
+	)
+	LEVEL.brush_subtract = level_button_tip(
+		body, "level.brush.subtract", "Subtract", &LEVEL_BUTTON_STYLE,
+		level_brush_subtract_pressed, nil,
+		"Subtracts the other selected brushes from the first-selected brush, replacing it with convex fragments. Needs two or more selected convex brushes.",
+	)
 	level_set_visible(LEVEL.brush_detail_status, false)
 	level_set_visible(LEVEL.brush_duplicate, false)
 	level_set_visible(LEVEL.brush_delete, false)
+	level_set_brush_ops_visible(false)
 
 	fields := &LEVEL.brush_fields
 	fields.pos_label = level_label_tip(
@@ -2185,7 +2270,7 @@ level_build_geometry :: proc(parent: u64) {
 	}
 	fields.size_label = level_label_tip(
 		body, "level.brush.size.label", "Size (x, y, z)", &LEVEL_LABEL_STYLE,
-		"Extents in metres: box dimensions, cylinder diameter/height, or stair run/rise.",
+		"Extents in metres: box dimensions, cylinder diameter/height, or stair run/rise. Convex plane sets are edited through Clip and Subtract.",
 	)
 	fields.size_row = level_hbox(body, "level.brush.size.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
@@ -2212,6 +2297,7 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	level_set_brush_fields_visible(false)
 	level_set_brush_param_visible(false)
+	level_set_brush_size_visible(false)
 }
 
 level_step :: proc(_: rawptr) {
@@ -2622,6 +2708,9 @@ has := count > 0
 	level_set_visible(LEVEL.brush_detail_status, has)
 	if LEVEL.brush_duplicate != 0 do level_set_visible(LEVEL.brush_duplicate, has)
 	if LEVEL.brush_delete != 0 do level_set_visible(LEVEL.brush_delete, has)
+	if LEVEL.brush_visibility != 0 do level_set_visible(LEVEL.brush_visibility, has)
+	level_set_brush_ops_visible(has)
+	if LEVEL.brush_subtract != 0 do level_set_enabled(LEVEL.brush_subtract, count >= 2)
 	if LEVEL.brush_detail_count != count {
 		LEVEL.brush_detail_count = count
 		if LEVEL.brush_duplicate != 0 {
@@ -2654,14 +2743,17 @@ has := count > 0
 	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
 	if index < 0 do return
 	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+	hidden_suffix := ""
+	if brush.hidden do hidden_suffix = " [hidden]"
 	level_set_text(
-	LEVEL.brush_detail_status,
-	fmt.tprintf(
-		"Brush #%v: %s at (%.2f, %.2f, %.2f)",
-		u64(brush.id), level_brush_kind_name(brush.kind),
-		brush.position.x, brush.position.y, brush.position.z,
-	),
-)
+		LEVEL.brush_detail_status,
+		fmt.tprintf(
+			"Brush #%v: %s at (%.2f, %.2f, %.2f)%s",
+			u64(brush.id), level_brush_kind_name(brush.kind),
+			brush.position.x, brush.position.y, brush.position.z,
+			hidden_suffix,
+		),
+	)
 }
 
 // level_sync_brush_fields edits one selected brush's numeric transform, primitive
@@ -2688,6 +2780,9 @@ focused := level_focused()
 if f.edit_active && (f.edit_id != brush.id || !level_brush_field_focused(focused)) {
 	level_brush_edit_finish()
 }
+
+	size_visible := brush.kind != .Convex
+	if f.size_visible != size_visible do level_set_brush_size_visible(size_visible)
 
 	param_visible := brush.kind == .Cylinder || brush.kind == .Stairs
 	if param_visible {
@@ -2872,6 +2967,279 @@ level_brush_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	)
 }
 
+@(private)
+level_brush_clip_selected :: proc(
+	axis: int, offset: f32, keep: LEVEL_BRUSH_CLIP_KEEP,
+) -> (replaced, produced, failed: int) {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return 0, 0, 0
+	if axis < 0 || axis >= 3 do return 0, 0, 0
+	surface := &LEVEL_DOC_VALUE.surface
+
+	indices := make([dynamic]int, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(indices)
+	for &brush, index in surface.brushes {
+		if level_brush_selection_has(brush.id) do append(&indices, index)
+	}
+	if len(indices) == 0 do return 0, 0, 0
+
+	normal: [3]f32
+	normal[axis] = 1
+	plane := LEVEL_PLANE{normal = normal, distance = offset}
+
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 0, len(indices), EXT.allocator)
+	produced_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(indices) * 2, EXT.allocator)
+	defer delete(produced_ids)
+	failed_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(indices), EXT.allocator)
+	defer delete(failed_ids)
+
+	for ii := len(indices) - 1; ii >= 0; ii -= 1 {
+		index := indices[ii]
+		if index < 0 || index >= len(surface.brushes) do continue
+		brush := &surface.brushes[index]
+		brush_id := brush.id
+		split, split_ok := level_brush_clip(brush, plane, EXT.allocator)
+		if !split_ok {
+			append(&failed_ids, brush_id)
+			failed += 1
+			continue
+		}
+
+		kept := make([dynamic]LEVEL_BRUSH, 0, 2, EXT.allocator)
+		if (keep == .Back || keep == .Both) && split.back_valid {
+			append(&kept, split.back)
+			split.back_valid = false
+		}
+		if (keep == .Front || keep == .Both) && split.front_valid {
+			append(&kept, split.front)
+			split.front_valid = false
+		}
+		if split.front_valid do level_brush_free(&split.front, EXT.allocator)
+		if split.back_valid do level_brush_free(&split.back, EXT.allocator)
+		for &part in kept do level_brush_recenter_convex(&part, EXT.allocator)
+
+		before := level_brush_clone(brush, EXT.allocator)
+		after: []LEVEL_BRUSH
+		if len(kept) > 0 {
+			after = make([]LEVEL_BRUSH, len(kept), EXT.allocator)
+			for &part, i in kept do after[i] = level_brush_clone(&part, EXT.allocator)
+		}
+		if !level_brush_replace_span(surface, index, 1, kept[:], EXT.allocator) {
+			level_brush_free(&before, EXT.allocator)
+			for &part in after do level_brush_free(&part, EXT.allocator)
+			if after != nil do delete(after, EXT.allocator)
+			for &part in kept do level_brush_free(&part, EXT.allocator)
+			delete(kept)
+			continue
+		}
+		for &part in kept do append(&produced_ids, part.id)
+		for &part in kept do level_brush_free(&part, EXT.allocator)
+		delete(kept)
+		append(&entries, LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
+			before_index = index,
+			before       = before,
+			after        = after,
+		})
+		replaced += 1
+		produced += len(after)
+	}
+
+	if len(entries) == 0 {
+		delete(entries)
+		return 0, 0, failed
+	}
+
+	// Entries were collected from the highest index down; undo walks ascending
+	// before-indices and computes each replacement's post-edit index.
+	for i in 0 ..< len(entries) / 2 {
+		j := len(entries) - 1 - i
+		entries[i], entries[j] = entries[j], entries[i]
+	}
+	delta := 0
+	for &entry in entries {
+		entry.after_index = entry.before_index + delta
+		delta += len(entry.after) - 1
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_replace(entries[:], "Clip brushes")
+	level_brush_selection_clear()
+	for id in produced_ids do _ = level_brush_selection_add(id)
+	for id in failed_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	return replaced, produced, failed
+}
+
+// level_brush_subtract_selected subtracts every selected brush after the first
+// (the target) from the first-selected brush in order. Cutters stay untouched.
+// The target is replaced by convex fragments as one undo command.
+@(private)
+level_brush_subtract_selected :: proc() -> (produced: int, ok: bool) {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) < 2 do return 0, false
+	surface := &LEVEL_DOC_VALUE.surface
+	target_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if target_index < 0 do return 0, false
+
+	current := make([dynamic]LEVEL_BRUSH, 0, 4, EXT.allocator)
+	append(&current, level_brush_clone(&surface.brushes[target_index], EXT.allocator))
+
+	for cutter_id in LEVEL.selected_brush_ids[1:] {
+		cutter_index := level_brush_index_by_id(cutter_id)
+		if cutter_index < 0 do continue
+		cutter := &surface.brushes[cutter_index]
+		next := make([dynamic]LEVEL_BRUSH, 0, len(current) + 4, EXT.allocator)
+		failed := false
+		for &piece, pi in current {
+			fragments, sub_ok := level_brush_subtract(&piece, cutter, EXT.allocator)
+			if !sub_ok {
+				level_brush_free(&piece, EXT.allocator)
+				for j in pi + 1 ..< len(current) do level_brush_free(&current[j], EXT.allocator)
+				failed = true
+				break
+			}
+			for fragment in fragments do append(&next, fragment)
+			if fragments != nil do delete(fragments)
+			level_brush_free(&piece, EXT.allocator)
+		}
+		if failed {
+			for &piece in next do level_brush_free(&piece, EXT.allocator)
+			delete(next)
+			delete(current)
+			return 0, false
+		}
+		delete(current)
+		current = next
+	}
+
+	for &piece in current do level_brush_recenter_convex(&piece, EXT.allocator)
+	before := level_brush_clone(&surface.brushes[target_index], EXT.allocator)
+	after: []LEVEL_BRUSH
+	produced_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(current), EXT.allocator)
+	defer delete(produced_ids)
+	if len(current) > 0 {
+		after = make([]LEVEL_BRUSH, len(current), EXT.allocator)
+		for &piece, i in current {
+			after[i] = level_brush_clone(&piece, EXT.allocator)
+			append(&produced_ids, piece.id)
+		}
+	}
+	if !level_brush_replace_span(surface, target_index, 1, current[:], EXT.allocator) {
+		level_brush_free(&before, EXT.allocator)
+		for &piece in after do level_brush_free(&piece, EXT.allocator)
+		if after != nil do delete(after, EXT.allocator)
+		for &piece in current do level_brush_free(&piece, EXT.allocator)
+		delete(current)
+		return 0, false
+	}
+	for &piece in current do level_brush_free(&piece, EXT.allocator)
+	delete(current)
+
+	entries := make([]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 1, EXT.allocator)
+	entries[0] = LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
+		before_index = target_index,
+		after_index  = target_index,
+		before       = before,
+		after        = after,
+	}
+	level_touch_authoring()
+	_ = level_undo_push_brush_replace(entries[:], "Subtract brushes")
+	level_brush_selection_clear()
+	for id in produced_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	return len(produced_ids), true
+}
+
+@(private)
+level_brush_visibility_toggle_selected :: proc() -> int {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return 0
+	surface := &LEVEL_DOC_VALUE.surface
+	count := 0
+	for &brush in surface.brushes {
+		if level_brush_selection_has(brush.id) do count += 1
+	}
+	if count == 0 do return 0
+
+	before := make([]LEVEL_BRUSH_STATE, count, EXT.allocator)
+	after := make([]LEVEL_BRUSH_STATE, count, EXT.allocator)
+	filled := 0
+	for &brush in surface.brushes {
+		if !level_brush_selection_has(brush.id) do continue
+		before[filled] = level_brush_state_capture(&brush, EXT.allocator)
+		after[filled] = level_brush_state_capture(&brush, EXT.allocator)
+		after[filled].hidden = !after[filled].hidden
+		brush.hidden = !brush.hidden
+		filled += 1
+	}
+	level_touch_authoring()
+	_ = level_undo_push_brush_group(before, after, "Toggle brush visibility")
+	LEVEL.geometry_status_key = -1
+	return count
+}
+
+@(private)
+level_brush_clip_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	axis := int(level_get_selected(LEVEL.brush_clip_axis))
+	if axis < 0 || axis > 2 do axis = 0
+	offset := f32(0)
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(LEVEL.brush_clip_offset, buf[:]))
+	if len(text) > 0 {
+		if parsed, ok := strconv.parse_f32(text); ok do offset = parsed
+	}
+	keep := LEVEL_BRUSH_CLIP_KEEP.Back
+	switch level_get_selected(LEVEL.brush_clip_keep) {
+	case 1: keep = .Front
+	case 2: keep = .Both
+	}
+	replaced, produced, failed := level_brush_clip_selected(axis, offset, keep)
+	if replaced == 0 && failed == 0 {
+		level_log("geometry: select a brush to clip\n", true)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: clipped %d brush(es) into %d (%d failed)\n",
+			replaced, produced, failed,
+		),
+		true,
+	)
+}
+
+@(private)
+level_brush_subtract_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	produced, ok := level_brush_subtract_selected()
+	if !ok {
+		level_log(
+			"geometry: subtract needs two or more selected convex brushes; the first selected is the target\n",
+			true,
+		)
+		return
+	}
+	level_log(
+		fmt.tprintf("geometry: subtracted target into %d fragment(s)\n", produced),
+		true,
+	)
+}
+
+@(private)
+level_brush_visibility_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	count := level_brush_visibility_toggle_selected()
+	if count > 0 {
+		level_log(fmt.tprintf("geometry: toggled visibility for %d brush(es)\n", count), true)
+	}
+}
+
 // level_viewport_shown reports whether the Viewport tab is the active tab of
 // the viewport cell. A graph editor covering the cell must suppress the world
 // overlays, or its panels let the wireframes and terrain show through.
@@ -2950,6 +3318,7 @@ level_rebuild_brush_wire :: proc() {
 	LEVEL_BRUSH_MESH_COUNT = 0
 	brush_color := [4]f32{0.85, 0.58, 0.22, 1.0}
 	for &brush in LEVEL_DOC_VALUE.surface.brushes {
+		if brush.hidden do continue
 		topology, error := level_brush_topology(&brush, EXT.allocator)
 		if error != .None {
 			level_brush_topology_free(&topology)
@@ -4440,13 +4809,26 @@ level_geometry_add :: proc(type_index: int, param: u32 = 0) -> bool {
 	t := LEVEL_BRUSH_TYPES[type_index]
 	index := len(LEVEL_DOC_VALUE.surface.brushes)
 	position := [3]f32{f32(index) * (t.size.x + 1), 0, 0}
-	brush_param := t.param
-	if param > 0 do brush_param = param
-	added := level_brush_add_primitive(
-		&LEVEL_DOC_VALUE.surface, t.kind, position,
-		quaternion(w = 1, x = 0, y = 0, z = 0), t.size, brush_param, EXT.allocator,
-	)
-	if added >= 0 do _ = level_undo_push_brush_add(added)
+	rotation: quaternion128 = quaternion(w = 1, x = 0, y = 0, z = 0)
+	added := -1
+	if t.kind == .Convex {
+		planes := level_brush_convex_planes(t.size, EXT.allocator)
+		added = level_brush_add_convex(
+			&LEVEL_DOC_VALUE.surface, position, rotation, planes, "", EXT.allocator,
+		)
+		if planes != nil do delete(planes, EXT.allocator)
+	} else {
+		brush_param := t.param
+		if param > 0 do brush_param = param
+		added = level_brush_add_primitive(
+			&LEVEL_DOC_VALUE.surface, t.kind, position, rotation, t.size, brush_param,
+			EXT.allocator,
+		)
+	}
+	if added >= 0 {
+		LEVEL_DOC_VALUE.surface.brushes[added].size = t.size
+		_ = level_undo_push_brush_add(added)
+	}
 	LEVEL.geometry_status_key = -1
 	return true
 }

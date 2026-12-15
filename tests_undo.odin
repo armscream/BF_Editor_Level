@@ -447,6 +447,158 @@ test_level_geometry_add_param :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_level_brush_clip_selection_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	original_id := surface.brushes[0].id
+	level_brush_selection_set(original_id)
+
+	replaced, produced, failed := level_brush_clip_selected(0, 0, .Both)
+	testing.expect_value(t, replaced, 1)
+	testing.expect_value(t, produced, 2)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, len(surface.brushes), 2)
+	if len(surface.brushes) == 2 {
+		testing.expect(t, surface.brushes[0].id != original_id)
+		testing.expect(t, surface.brushes[1].id != original_id)
+		testing.expect(t, surface.brushes[0].id != surface.brushes[1].id)
+		centers := [2]f32{surface.brushes[0].position.x, surface.brushes[1].position.x}
+		lo := min(centers[0], centers[1])
+		hi := max(centers[0], centers[1])
+		testing.expect(t, abs(lo + 0.5) < 1e-3, "back half centred at -0.5")
+		testing.expect(t, abs(hi - 0.5) < 1e-3, "front half centred at +0.5")
+		for &part in surface.brushes {
+			topology, err := level_brush_topology(&part, context.allocator)
+			testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+			testing.expect(t, abs(brush_test_volume(&topology) - 4) < 1e-2, "half volume")
+			level_brush_topology_free(&topology)
+		}
+	}
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert clip")
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 do testing.expect_value(t, surface.brushes[0].id, original_id)
+	testing.expect(t, command.apply(command.user), "redo clip")
+	testing.expect_value(t, len(surface.brushes), 2)
+}
+
+@(test)
+test_level_brush_subtract_selection_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {4, 4, 4}, 0,
+		context.allocator,
+	)
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	target_id := surface.brushes[0].id
+	cutter_id := surface.brushes[1].id
+	level_brush_selection_set(target_id)
+	_ = level_brush_selection_add(cutter_id)
+
+	produced, ok := level_brush_subtract_selected()
+	testing.expect(t, ok, "subtract succeeds")
+	testing.expect_value(t, produced, 6)
+	testing.expect_value(t, len(surface.brushes), 7)
+	for brush in surface.brushes do testing.expect(t, brush.id != target_id, "target replaced")
+	total_volume := f32(0)
+	for &brush in surface.brushes {
+		topology, err := level_brush_topology(&brush, context.allocator)
+		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+		total_volume += brush_test_volume(&topology)
+		level_brush_topology_free(&topology)
+	}
+	testing.expectf(t, abs(total_volume - 64) < 1e-1, "total volume %v != 64", total_volume)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert subtract")
+	testing.expect_value(t, len(surface.brushes), 2)
+	if len(surface.brushes) == 2 {
+		testing.expect_value(t, surface.brushes[0].id, target_id)
+		testing.expect_value(t, surface.brushes[1].id, cutter_id)
+	}
+	testing.expect(t, command.apply(command.user), "redo subtract")
+	testing.expect_value(t, len(surface.brushes), 7)
+}
+
+@(test)
+test_level_geometry_add_convex_primitive :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	convex_index := -1
+	for entry, i in LEVEL_BRUSH_TYPES {
+		if entry.kind == .Convex do convex_index = i
+	}
+	testing.expect(t, convex_index >= 0, "Convex is in the brush type menu")
+	if convex_index < 0 do return
+	testing.expect(t, level_geometry_add(convex_index))
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.surface.brushes), 1)
+	if len(LEVEL_DOC_VALUE.surface.brushes) != 1 do return
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Convex)
+	testing.expect_value(t, len(brush.planes), 5)
+	topology, err := level_brush_topology(brush, context.allocator)
+	defer level_brush_topology_free(&topology)
+	testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect_value(t, len(topology.faces), 5)
+	testing.expect(t, abs(brush_test_volume(&topology) - 8.0 / 3.0) < 1e-2, "pyramid volume")
+}
+
+@(test)
+test_level_brush_visibility_toggle :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	for i in 0 ..< 2 {
+		level_brush_add_primitive(
+			surface, .Box, {f32(i) * 4, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0),
+			{2, 2, 2}, 0, context.allocator,
+		)
+		_ = level_brush_selection_add(surface.brushes[i].id)
+	}
+	testing.expect_value(t, level_brush_visibility_toggle_selected(), 2)
+	for brush in surface.brushes do testing.expect(t, brush.hidden)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert visibility")
+	for brush in surface.brushes do testing.expect(t, !brush.hidden)
+	testing.expect(t, command.apply(command.user), "redo visibility")
+	for brush in surface.brushes do testing.expect(t, brush.hidden)
+}
+
+@(test)
 test_level_undo_drop_all :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)

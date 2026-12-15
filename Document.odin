@@ -1225,6 +1225,14 @@ LEVEL_BRUSH_KIND :: enum u8 {
 	Convex,
 }
 
+// LEVEL_BRUSH_CLIP_KEEP selects which half of a clip survives.
+@(private)
+LEVEL_BRUSH_CLIP_KEEP :: enum u8 {
+	Back,  // dot(normal, p) <= distance
+	Front, // dot(normal, p) >= distance
+	Both,
+}
+
 // LEVEL_BRUSH is a convex level-prototyping volume. `size` is the box extent,
 // cylinder radius/height, or stair run/rise; `param` is the cylinder sides or
 // stair step count. Convex brushes own `planes` and an optional material key.
@@ -1236,6 +1244,7 @@ LEVEL_BRUSH :: struct {
 	rotation: quaternion128,
 	size:     [3]f32,
 	param:    u32,
+	hidden:   bool,          // editor-only preview visibility
 	texture:  string,        // owned; empty means the default material
 	planes:   []LEVEL_PLANE, // owned; Convex only
 }
@@ -1267,6 +1276,7 @@ LEVEL_BRUSH_STATE :: struct {
 	rotation: quaternion128,
 	size:     [3]f32,
 	param:    u32,
+	hidden:   bool,
 	texture:  string, // owned
 	planes:   []LEVEL_PLANE,
 }
@@ -1282,6 +1292,7 @@ level_brush_state_capture :: proc(
 		rotation = brush.rotation,
 		size     = brush.size,
 		param    = brush.param,
+		hidden   = brush.hidden,
 	}
 	if len(brush.texture) > 0 do out.texture = strings.clone(brush.texture, allocator)
 	if len(brush.planes) > 0 {
@@ -1310,6 +1321,7 @@ level_brush_state_apply :: proc(
 	brush.rotation = state.rotation
 	brush.size = state.size
 	brush.param = state.param
+	brush.hidden = state.hidden
 	next_texture := ""
 	if len(state.texture) > 0 do next_texture = strings.clone(state.texture, allocator)
 	if len(brush.texture) > 0 do delete(brush.texture, allocator)
@@ -1418,6 +1430,7 @@ level_brush_state_equal :: proc(a, b: LEVEL_BRUSH_STATE) -> bool {
 		if abs(plane.distance - other.distance) > eps do return false
 	}
 	if a.param != b.param do return false
+	if a.hidden != b.hidden do return false
 	if a.texture != b.texture do return false
 	return true
 }
@@ -1509,11 +1522,12 @@ LEVEL_BRUSH_TYPE :: struct {
 }
 
 @(private)
-LEVEL_BRUSH_TYPE_COUNT :: 3
+LEVEL_BRUSH_TYPE_COUNT :: 4
 
 @(private)
 LEVEL_BRUSH_TYPES := [LEVEL_BRUSH_TYPE_COUNT]LEVEL_BRUSH_TYPE {
 	{label = "Box", kind = .Box, size = {2, 2, 2}},
 	{label = "Cylinder", kind = .Cylinder, size = {1, 2, 1}, param = 16},
 	{label = "Stairs", kind = .Stairs, size = {2, 1, 2}, param = 8},
+	{label = "Convex", kind = .Convex, size = {2, 2, 2}},
 }

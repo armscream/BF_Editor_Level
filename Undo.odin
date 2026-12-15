@@ -56,6 +56,22 @@ LEVEL_UNDO_BRUSH_ADD_MANY :: struct {
 	entries: []LEVEL_UNDO_BRUSH_ENTRY,
 }
 
+// LEVEL_UNDO_BRUSH_REPLACE_ENTRY stores one brush replaced by zero or more
+// brushes (clip sides, subtract fragments). Indices are recorded for the
+// before and after states because a replacement can change the brush count.
+@(private)
+LEVEL_UNDO_BRUSH_REPLACE_ENTRY :: struct {
+	before_index: int,
+	after_index:  int,
+	before:       LEVEL_BRUSH,   // owned
+	after:        []LEVEL_BRUSH, // owned
+}
+
+@(private)
+LEVEL_UNDO_BRUSH_REPLACE :: struct {
+	entries: []LEVEL_UNDO_BRUSH_REPLACE_ENTRY,
+}
+
 @(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
@@ -65,6 +81,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_BRUSH_GROUP,
 	LEVEL_UNDO_BRUSH_REMOVE_MANY,
 	LEVEL_UNDO_BRUSH_ADD_MANY,
+	LEVEL_UNDO_BRUSH_REPLACE,
 }
 
 @(private)
@@ -139,6 +156,13 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		if c.entries != nil do delete(c.entries, EXT.allocator)
 	case LEVEL_UNDO_BRUSH_ADD_MANY:
 		for &entry in c.entries do level_brush_free(&entry.brush, EXT.allocator)
+		if c.entries != nil do delete(c.entries, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_REPLACE:
+		for &entry in c.entries {
+			level_brush_free(&entry.before, EXT.allocator)
+			for &brush in entry.after do level_brush_free(&brush, EXT.allocator)
+			if entry.after != nil do delete(entry.after, EXT.allocator)
+		}
 		if c.entries != nil do delete(c.entries, EXT.allocator)
 	}
 	free(command, EXT.allocator)
@@ -251,6 +275,41 @@ level_undo_push_brush_add_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> boo
 }
 
 @(private)
+level_undo_push_brush_replace :: proc(
+	entries: []LEVEL_UNDO_BRUSH_REPLACE_ENTRY, label: string,
+) -> bool {
+	if len(entries) == 0 {
+		if entries != nil do delete(entries, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_BRUSH_REPLACE{entries = entries}
+	return level_undo_push(command, label)
+}
+
+// level_brush_replace_span replaces `remove_count` brushes at `index` with
+// clones of `inserts`. The caller keeps ownership of `inserts`.
+@(private)
+level_brush_replace_span :: proc(
+	surface: ^LEVEL_SURFACE,
+	index, remove_count: int,
+	inserts: []LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> bool {
+	if index < 0 || remove_count < 0 || index + remove_count > len(surface.brushes) {
+		return false
+	}
+	next := make([dynamic]LEVEL_BRUSH, 0, len(surface.brushes) - remove_count + len(inserts), allocator)
+	for i in 0 ..< index do append(&next, surface.brushes[i])
+	for &brush in inserts do append(&next, level_brush_clone(&brush, allocator))
+	for i in index + remove_count ..< len(surface.brushes) do append(&next, surface.brushes[i])
+	for i in index ..< index + remove_count do level_brush_free(&surface.brushes[i], allocator)
+	delete(surface.brushes)
+	surface.brushes = next
+	return true
+}
+
+@(private)
 level_undo_apply_brush_states :: proc(states: []LEVEL_BRUSH_STATE) -> bool {
 	if len(states) == 0 do return false
 	applied := 0
@@ -312,6 +371,22 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		}
 		if added > 0 do level_touch_authoring()
 		return added > 0
+	case LEVEL_UNDO_BRUSH_REPLACE:
+		surface := &LEVEL_DOC_VALUE.surface
+		for entry in c.entries {
+			if entry.before_index < 0 || entry.before_index >= len(surface.brushes) do return false
+			if surface.brushes[entry.before_index].id != entry.before.id do return false
+		}
+		for index := len(c.entries) - 1; index >= 0; index -= 1 {
+			entry := c.entries[index]
+			if !level_brush_replace_span(
+				surface, entry.before_index, 1, entry.after, EXT.allocator,
+			) {
+				return false
+			}
+		}
+		level_touch_authoring()
+		return true
 	}
 	return false
 }
@@ -364,6 +439,27 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 			}
 		}
 		return removed > 0
+	case LEVEL_UNDO_BRUSH_REPLACE:
+		surface := &LEVEL_DOC_VALUE.surface
+		for entry in c.entries {
+			if entry.after_index < 0 do return false
+			if entry.after_index + len(entry.after) > len(surface.brushes) do return false
+			if len(entry.after) > 0 &&
+			   surface.brushes[entry.after_index].id != entry.after[0].id {
+				return false
+			}
+		}
+		for index := len(c.entries) - 1; index >= 0; index -= 1 {
+			entry := c.entries[index]
+			single := [1]LEVEL_BRUSH{entry.before}
+			if !level_brush_replace_span(
+				surface, entry.after_index, len(entry.after), single[:], EXT.allocator,
+			) {
+				return false
+			}
+		}
+		level_touch_authoring()
+		return true
 	}
 	return false
 }

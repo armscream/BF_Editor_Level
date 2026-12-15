@@ -35,6 +35,8 @@ LEVEL_FILE_SECTION_POST :: u32(7)
 // region's title data would otherwise be lost. Absent for materialized levels,
 // where TERRAIN already carries everything; old readers skip the section.
 LEVEL_FILE_SECTION_TERRAIN_META :: u32(8)
+// Per-brush editor-only flags in brush order (currently hidden/visible preview).
+LEVEL_FILE_SECTION_BRUSH_FLAGS :: u32(9)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -735,6 +737,14 @@ level_file_save :: proc(path: string) -> bool {
 	level_writer_u32(&brushes_writer, u32(len(LEVEL_DOC_VALUE.surface.brushes)))
 	for &brush in LEVEL_DOC_VALUE.surface.brushes do level_writer_brush(&brushes_writer, &brush)
 	level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSHES, &brushes_writer)
+	if len(LEVEL_DOC_VALUE.surface.brushes) > 0 {
+		flags_writer: LEVEL_WRITER
+		level_writer_u32(&flags_writer, u32(len(LEVEL_DOC_VALUE.surface.brushes)))
+		for &brush in LEVEL_DOC_VALUE.surface.brushes {
+			level_writer_u8(&flags_writer, brush.hidden ? 1 : 0)
+		}
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSH_FLAGS, &flags_writer)
+	}
 
 	extra_writer: LEVEL_WRITER
 	level_file_write_terrain_extra(&extra_writer, &LEVEL_DOC_VALUE.terrain)
@@ -821,6 +831,16 @@ level_file_load :: proc(path: string) -> bool {
 		value, ok := level_file_read_brushes(&reader, EXT.allocator)
 		if !ok do return false
 		surface = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_BRUSH_FLAGS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		count, count_ok := level_reader_u32(&reader)
+		if !count_ok || int(count) != len(surface.brushes) do return false
+		for &brush in surface.brushes {
+			hidden, hidden_ok := level_reader_u8(&reader)
+			if !hidden_ok do return false
+			brush.hidden = hidden != 0
+		}
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
