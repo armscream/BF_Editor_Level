@@ -29,6 +29,60 @@ test_brush_command :: proc(
 }
 
 @(test)
+test_sculpt_settings_forward_noise_rim_and_depth :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 24, 1.0, 8.0, {0, 0, 0}), "reserve")
+
+	settings := TERRAIN_SCULPT_SETTINGS_DEFAULT
+	settings.noise_amplitude = 0.5
+	settings.seed = 77
+	settings.max_depth = 1
+	changed := level_terrain_sculpt_settings(
+		&terrain, {12, 0, 12}, 8, 2, 0.5, .Raise, settings,
+	)
+	testing.expect(t, changed > 0, "settings dab writes")
+	deep := false
+	noisy := false
+	for d in terrain.deltas {
+		if abs(d) > 1.0001 do deep = true
+		if d != 0 && abs(d - 2) > 1e-4 do noisy = true
+	}
+	testing.expect(t, !deep, "max_depth caps the displacement")
+	testing.expect(t, noisy, "noise varies the displacement")
+
+	// Squash rim controls reach the kernel through the settings wrapper.
+	squashed: LEVEL_TERRAIN
+	defer level_terrain_clear(&squashed, context.allocator)
+	testing.expect(t, level_terrain_reserve(&squashed, 24, 1.0, 8.0, {0, 0, 0}), "reserve squash")
+	rim_settings := TERRAIN_SCULPT_SETTINGS_DEFAULT
+	rim_settings.rim_offset = 0.75
+	rim_settings.rim_width = 0.15
+	rim_settings.rim_gain = 1
+	testing.expect(t, level_terrain_sculpt_settings(
+		&squashed, {12, 0, 12}, 8, 1, 0, .Squash, rim_settings,
+	) > 0, "squash writes")
+	if h, ok := level_terrain_height_at(&squashed, 18, 12); ok {
+		testing.expect(t, h > 0.01, "squash rim raises near the configured offset")
+	}
+}
+
+@(test)
+test_clear_deformation_restores_base :: proc(t: ^testing.T) {
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 16, 1.0, 8.0, {0, 0, 0}), "reserve")
+	testing.expect(t, level_terrain_sculpt(&terrain, {8, 0, 8}, 4, 2, 1, .Raise) > 0)
+	testing.expect(t, level_terrain_clear_deformation(&terrain))
+	for i in 0 ..< len(terrain.heights) {
+		if terrain.heights[i] != terrain.base[i] || terrain.deltas[i] != 0 {
+			testing.fail_now(t, "deformation reset should restore the base exactly")
+		}
+	}
+	testing.expect(t, !level_terrain_clear_deformation(&terrain), "a clean grid is a no-op")
+}
+
+@(test)
 test_brush_kernel_raise_lower :: proc(t: ^testing.T) {
 	terrain: LEVEL_TERRAIN
 	defer level_terrain_clear(&terrain, context.allocator)

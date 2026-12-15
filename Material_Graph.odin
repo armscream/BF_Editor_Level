@@ -1489,6 +1489,59 @@ level_material_restore :: proc() {
 	}
 }
 
+// level_material_bind_graph_path loads an existing .bgraph into the material
+// graph panel (when built), binds it to the active terrain and applies it. With
+// no panel yet, the path is still bound so the restore step compiles it later.
+@(private)
+level_material_bind_graph_path :: proc(path: string) -> bool {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 {
+		level_log("terrain: generate a terrain before binding a material graph\n", reveal = true)
+		return false
+	}
+	if !os.exists(path) {
+		level_log(fmt.tprintf("terrain material: %s is missing\n", filepath.base(path)), reveal = true)
+		return false
+	}
+	if LEVEL_MATERIAL.gui != nil && LEVEL_MATERIAL.graph.index != 0 {
+		data, read_err := os.read_entire_file(path, EXT.allocator)
+		if read_err != nil {
+			level_log(fmt.tprintf("terrain material: could not read %s\n", filepath.base(path)), reveal = true)
+			return false
+		}
+		defer delete(data, EXT.allocator)
+		if !NG.node_graph_load(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, string(data)) {
+			level_log(fmt.tprintf("terrain material: %s is not a material graph\n", filepath.base(path)), reveal = true)
+			return false
+		}
+		level_graph_clear_baked_colours(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph)
+		if model := NG.node_graph_model(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph); model != nil {
+			level_material_migrate_config(model)
+		}
+		level_string_own(&LEVEL_MATERIAL.path, path, EXT.allocator)
+		LEVEL_MATERIAL.fitted = false
+		LEVEL_MATERIAL.splat_ports_hash = 0
+		level_material_graph_load_settings(LEVEL_MATERIAL.gui)
+		level_terrain_set_material_graph(terrain, path, EXT.allocator)
+		switch level_material_commit_to_terrain() {
+		case .Ok:
+			LEVEL_MATERIAL.apply_pending = false
+		case .Retry:
+			LEVEL_MATERIAL.apply_pending = true
+			LEVEL_MATERIAL.apply_retry_frames = 0
+		case .Failed:
+			LEVEL_MATERIAL.apply_pending = false
+			level_material_fallback_prototype()
+		}
+		level_log(fmt.tprintf("terrain material: bound %s\n", filepath.base(path)), reveal = true)
+		return true
+	}
+	level_terrain_set_material_graph(terrain, path, EXT.allocator)
+	LEVEL_MATERIAL.restore_attempted = false
+	level_log(fmt.tprintf("terrain material: bound %s\n", filepath.base(path)), reveal = true)
+	return true
+}
+
 @(private)
 level_material_fallback_prototype :: proc() {
 	LEVEL_MATERIAL.applied = false

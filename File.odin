@@ -49,6 +49,9 @@ LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS :: u32(12)
 // Prefab instance authoring records: source path, placement transform and the
 // stable-ID ↔ MapDB entity mapping for the unpacked entities.
 LEVEL_FILE_SECTION_PREFABS :: u32(13)
+// Authored terrain region display names, aligned with the active region followed
+// by the additional regions in REGIONS order. Absent when all names are empty.
+LEVEL_FILE_SECTION_REGION_META :: u32(14)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -626,6 +629,44 @@ level_file_write_terrain_extra :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN
 	if count > 0 {
 		for height in terrain.base do level_writer_f32(w, height)
 	}
+}
+
+// level_file_write_region_meta persists the authored region names. The active
+// region is written first, then the additional regions in their saved order.
+@(private)
+level_file_write_region_meta :: proc(
+	w: ^LEVEL_WRITER,
+	terrain: ^LEVEL_TERRAIN,
+	regions: []LEVEL_TERRAIN,
+) {
+	level_writer_string(w, terrain.name)
+	level_writer_u32(w, u32(len(regions)))
+	for &region in regions do level_writer_string(w, region.name)
+}
+
+@(private)
+level_file_read_region_meta :: proc(
+	r: ^LEVEL_READER,
+	terrain: ^LEVEL_TERRAIN,
+	regions: []LEVEL_TERRAIN,
+	allocator := context.allocator,
+) -> bool {
+	active_name, active_ok := level_reader_string(r, allocator)
+	if !active_ok do return false
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(regions) {
+		if len(active_name) > 0 do delete(active_name, allocator)
+		return false
+	}
+	if len(terrain.name) > 0 do delete(terrain.name, allocator)
+	terrain.name = active_name
+	for &region in regions {
+		name, name_ok := level_reader_string(r, allocator)
+		if !name_ok do return false
+		if len(region.name) > 0 do delete(region.name, allocator)
+		region.name = name
+	}
+	return true
 }
 
 // level_file_write_terrain_meta persists the fields the legacy TERRAIN section
@@ -1251,6 +1292,23 @@ level_file_save :: proc(path: string) -> bool {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_PREFABS, &prefabs_writer)
 	}
 
+	any_region_name := len(LEVEL_DOC_VALUE.terrain.name) > 0
+	if !any_region_name {
+		for &region in LEVEL_DOC_VALUE.other_terrains {
+			if len(region.name) > 0 {
+				any_region_name = true
+				break
+			}
+		}
+	}
+	if any_region_name {
+		region_meta_writer: LEVEL_WRITER
+		level_file_write_region_meta(
+			&region_meta_writer, &LEVEL_DOC_VALUE.terrain, LEVEL_DOC_VALUE.other_terrains[:],
+		)
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_REGION_META, &region_meta_writer)
+	}
+
 	extra_writer: LEVEL_WRITER
 	level_file_write_terrain_extra(&extra_writer, &LEVEL_DOC_VALUE.terrain)
 	level_writer_u32(&extra_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
@@ -1398,6 +1456,10 @@ level_file_load :: proc(path: string) -> bool {
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_TERRAIN_META); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		if !level_file_read_terrain_meta(&reader, &terrain, EXT.allocator) do return false
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGION_META); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_region_meta(&reader, &terrain, regions[:], EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_POST); bytes != nil {
 		value, ok := Core.level_post_settings_decode(bytes)

@@ -55,6 +55,7 @@ LEVEL_TILED_PENDING :: struct {
 	source:  string,       // owned
 	material: string,      // owned carry
 	material_graph: string, // owned carry
+	region_name: string, // owned carry
 	base_color: [4]f32,
 	region_id: u64,
 	method: LEVEL_TERRAIN_METHOD,
@@ -238,6 +239,7 @@ level_terrain_generate_tiled :: proc(
 	if len(source) > 0 do p.source = strings.clone(source, EXT.allocator)
 	if len(cur.material) > 0 do p.material = strings.clone(cur.material, EXT.allocator)
 	if len(cur.material_graph) > 0 do p.material_graph = strings.clone(cur.material_graph, EXT.allocator)
+	if len(cur.name) > 0 do p.region_name = strings.clone(cur.name, EXT.allocator)
 	p.tmp_path = tmp
 	p.pct_last = -1
 
@@ -380,6 +382,7 @@ level_terrain_install_tiled :: proc(p: ^LEVEL_TILED_PENDING) {
 	if len(p.material_graph) > 0 {
 		level_terrain_set_material_graph(terrain, p.material_graph, EXT.allocator)
 	}
+	if len(p.region_name) > 0 do level_string_own(&terrain.name, p.region_name, EXT.allocator)
 	level_terrain_finish(terrain, p.source)
 	LEVEL_DOC_VALUE.version += 1
 	level_log(
@@ -405,6 +408,7 @@ level_tiled_pending_free :: proc(transferred: bool) {
 	if len(p.source) > 0 do delete(p.source, EXT.allocator)
 	if len(p.material) > 0 do delete(p.material, EXT.allocator)
 	if len(p.material_graph) > 0 do delete(p.material_graph, EXT.allocator)
+	if len(p.region_name) > 0 do delete(p.region_name, EXT.allocator)
 	if len(p.tmp_path) > 0 {
 		if !transferred do os.remove(p.tmp_path)
 		delete(p.tmp_path, EXT.allocator)

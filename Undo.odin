@@ -278,7 +278,7 @@ level_undo_push :: proc(command: ^LEVEL_UNDO_COMMAND, label: string) -> bool {
 }
 
 @(private)
-level_undo_push_terrain :: proc(before, after: []f32) -> bool {
+level_undo_push_terrain :: proc(before, after: []f32, label := "Sculpt terrain") -> bool {
 	if len(before) == 0 || len(before) != len(after) {
 		if before != nil do delete(before, EXT.allocator)
 		if after != nil do delete(after, EXT.allocator)
@@ -286,7 +286,7 @@ level_undo_push_terrain :: proc(before, after: []f32) -> bool {
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_TERRAIN{before = before, after = after}
-	return level_undo_push(command, "Sculpt terrain")
+	return level_undo_push(command, label)
 }
 
 @(private)

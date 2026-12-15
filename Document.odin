@@ -3,6 +3,7 @@
 // owns both layers through EXT.allocator and drops them when the identity changes.
 package BF_Editor_Level
 
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
@@ -271,6 +272,9 @@ LEVEL_TERRAIN :: struct {
 	// region_id is a stable identity across active-region swaps (the active
 	// region is always slot 0, so indices reorder). 0 for a legacy single region.
 	region_id:    u64,
+	// name is the authored display name for this region, owned. Empty falls back
+	// to "Region <id>".
+	name:         string,
 	// splat holds the greyscale layer-id map. It travels in the `.blevel`
 	// authoring sidecar and is what the material graph's Splat Map node reads.
 	splat:        LEVEL_SPLAT,
@@ -678,6 +682,7 @@ level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocat
 	}
 	if len(terrain.material) > 0 do delete(terrain.material, allocator)
 	if len(terrain.material_graph) > 0 do delete(terrain.material_graph, allocator)
+	if len(terrain.name) > 0 do delete(terrain.name, allocator)
 	level_splat_clear(&terrain.splat, allocator)
 	terrain^ = {}
 }
@@ -689,6 +694,206 @@ level_terrain_clear :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.alloca
 	level_terrain_entity_release(terrain)
 	level_terrain_free(terrain, allocator)
 	level_touch_authoring()
+}
+
+// level_terrain_region_display_name returns a region's authored name, falling back
+// to its stable id. The result may be a temporary string.
+@(private)
+level_terrain_region_display_name :: proc(terrain: ^LEVEL_TERRAIN) -> string {
+	if terrain == nil do return "Region"
+	if len(terrain.name) > 0 do return terrain.name
+	return fmt.tprintf("Region %d", terrain.region_id)
+}
+
+// level_terrain_region_rename sets the authored name of region `index`.
+@(private)
+level_terrain_region_rename :: proc(
+	index: int,
+	name: string,
+	allocator := context.allocator,
+) -> bool {
+	region := level_terrain_region_at(index)
+	if region == nil do return false
+	level_string_own(&region.name, name, allocator)
+	level_touch_authoring()
+	return true
+}
+
+// level_terrain_clone copies a materialized region's heightfield, splat and look
+// settings into a new grid at `origin`. The clone gets no backing entity until
+// level_terrain_entity_ensure runs.
+@(private)
+level_terrain_clone :: proc(
+	src: ^LEVEL_TERRAIN,
+	origin: [3]f32,
+	allocator := context.allocator,
+) -> (dst: LEVEL_TERRAIN, ok: bool) {
+	if src == nil || src.source_tiled || src.cells == 0 do return {}, false
+	if src.heights == nil || src.base == nil || src.deltas == nil do return {}, false
+	if len(src.heights) != len(src.base) || len(src.base) != len(src.deltas) do return {}, false
+
+	dst = src^
+	dst.heights = make([]f32, len(src.heights), allocator)
+	dst.base = make([]f32, len(src.base), allocator)
+	dst.deltas = make([]f32, len(src.deltas), allocator)
+	copy(dst.heights, src.heights)
+	copy(dst.base, src.base)
+	copy(dst.deltas, src.deltas)
+	dst.splat = level_splat_copy(&src.splat, allocator)
+	dst.source = len(src.source) > 0 ? strings.clone(src.source, allocator) : ""
+	dst.material = len(src.material) > 0 ? strings.clone(src.material, allocator) : ""
+	dst.material_graph = len(src.material_graph) > 0 ? strings.clone(src.material_graph, allocator) : ""
+	dst.name = len(src.name) > 0 ? strings.clone(src.name, allocator) : ""
+	dst.tiles_tmp = ""
+	dst.origin = origin
+	dst.entity = 0
+	dst.has_entity = false
+	dst.deleted = false
+	dst.entity_offset = {}
+	dst.entity_position = {}
+	dst.collider_handle = Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID
+	dst.collider_revision = 0
+	dst.collider_cells = 0
+	dst.collider_cell_size = 0
+	dst.collider_origin = {}
+	dst.revision += 1
+	level_terrain_entity_ensure(&dst)
+	return dst, true
+}
+
+// level_terrain_region_duplicate copies region `index` beside it along +X with a
+// fresh stable id and makes the copy active. Returns the new region id or 0.
+@(private)
+level_terrain_region_duplicate :: proc(index: int, allocator := context.allocator) -> u64 {
+	src := level_terrain_region_at(index)
+	if src == nil || src.source_tiled || src.cells == 0 do return 0
+	if level_terrain_region_count() >= int(LEVEL_FILE_MAX_REGIONS) do return 0
+
+	span := f32(src.cells) * src.cell_size
+	origin := [3]f32 {
+		src.origin.x + span + src.cell_size,
+		src.origin.y,
+		src.origin.z,
+	}
+	dst, ok := level_terrain_clone(src, origin, allocator)
+	if !ok do return 0
+	dst.region_id = u64(level_id_next())
+	if len(dst.name) > 0 {
+		copy_name := fmt.aprintf("%s Copy", src.name, allocator = allocator)
+		level_string_own(&dst.name, copy_name, allocator)
+		delete(copy_name, allocator)
+	}
+
+	if LEVEL_DOC_VALUE.other_terrains == nil {
+		LEVEL_DOC_VALUE.other_terrains = make([dynamic]LEVEL_TERRAIN, 0, 4, allocator)
+	}
+	append(&LEVEL_DOC_VALUE.other_terrains, dst)
+	_ = level_terrain_region_set_active(len(LEVEL_DOC_VALUE.other_terrains))
+	LEVEL_DOC_VALUE.version += 1
+	level_touch_authoring()
+	return dst.region_id
+}
+
+// level_terrain_region_resize rebuilds region `index` at a new resolution, cell
+// size and height scale, keeping its world centre. Base and delta layers are
+// bilinearly resampled and the splat map is resampled to the new footprint.
+@(private)
+level_terrain_region_resize :: proc(
+	index: int,
+	cells: u32,
+	cell_size, height_scale: f32,
+	allocator := context.allocator,
+) -> bool {
+	terrain := level_terrain_region_at(index)
+	if terrain == nil || terrain.source_tiled do return false
+	if terrain.cells == 0 || terrain.heights == nil || terrain.base == nil || terrain.deltas == nil {
+		return false
+	}
+	if cells == 0 || cells > TERRAIN_EDITOR_MATERIALIZE_MAX_CELLS do return false
+	if !(cell_size > 0) || !(height_scale > 0) do return false
+
+	old_cells := int(terrain.cells)
+	old_cell := terrain.cell_size
+	old_stride := old_cells + 1
+	old_span := f32(terrain.cells) * terrain.cell_size
+	old_center := [2]f32 {
+		terrain.origin.x + old_span * 0.5,
+		terrain.origin.z + old_span * 0.5,
+	}
+	new_span := f32(cells) * cell_size
+	new_origin := [3]f32 {
+		old_center.x - new_span * 0.5,
+		terrain.origin.y,
+		old_center.y - new_span * 0.5,
+	}
+	new_stride := int(cells) + 1
+	samples := new_stride * new_stride
+	new_base := make([]f32, samples, allocator)
+	new_deltas := make([]f32, samples, allocator)
+	new_heights := make([]f32, samples, allocator)
+
+	for nz in 0 ..< new_stride {
+		wz := new_origin.z + f32(nz) * cell_size
+		oz := (wz - terrain.origin.z) / old_cell
+		z0 := int(clamp(math.floor(oz), 0, f32(old_cells)))
+		z1 := min(z0 + 1, old_cells)
+		tz := clamp(oz - f32(z0), 0, 1)
+		for nx in 0 ..< new_stride {
+			wx := new_origin.x + f32(nx) * cell_size
+			ox := (wx - terrain.origin.x) / old_cell
+			x0 := int(clamp(math.floor(ox), 0, f32(old_cells)))
+			x1 := min(x0 + 1, old_cells)
+			tx := clamp(ox - f32(x0), 0, 1)
+			b00 := terrain.base[z0 * old_stride + x0]
+			b10 := terrain.base[z0 * old_stride + x1]
+			b01 := terrain.base[z1 * old_stride + x0]
+			b11 := terrain.base[z1 * old_stride + x1]
+			d00 := terrain.deltas[z0 * old_stride + x0]
+			d10 := terrain.deltas[z0 * old_stride + x1]
+			d01 := terrain.deltas[z1 * old_stride + x0]
+			d11 := terrain.deltas[z1 * old_stride + x1]
+			base_value := mth.lerp(mth.lerp(b00, b10, tx), mth.lerp(b01, b11, tx), tz)
+			delta_value := mth.lerp(mth.lerp(d00, d10, tx), mth.lerp(d01, d11, tx), tz)
+			index_new := nz * new_stride + nx
+			new_base[index_new] = base_value
+			new_deltas[index_new] = delta_value
+			new_heights[index_new] = base_value + delta_value
+		}
+	}
+
+	delete(terrain.heights, allocator)
+	delete(terrain.base, allocator)
+	delete(terrain.deltas, allocator)
+	terrain.heights = new_heights
+	terrain.base = new_base
+	terrain.deltas = new_deltas
+	terrain.cells = cells
+	terrain.cell_size = cell_size
+	terrain.height_scale = height_scale
+	terrain.origin = new_origin
+	terrain.revision += 1
+	terrain.collider_revision = 0
+	if terrain.splat.texels != nil {
+		res := level_splat_target_res(cells, cell_size)
+		_ = level_splat_resample(&terrain.splat, res, res, allocator)
+	}
+	LEVEL_DOC_VALUE.version += 1
+	level_touch_authoring()
+	return true
+}
+
+// level_terrain_delete_active removes the active region, promoting another when
+// present. Deleting the last region clears its data and backing node.
+@(private)
+level_terrain_delete_active :: proc(allocator := context.allocator) -> bool {
+	if level_terrain_region_count() > 1 do return level_terrain_region_remove(0, allocator)
+	if LEVEL_DOC_VALUE.terrain.cells == 0 && LEVEL_DOC_VALUE.terrain.heights == nil {
+		return false
+	}
+	level_terrain_clear(&LEVEL_DOC_VALUE.terrain, allocator)
+	LEVEL_DOC_VALUE.version += 1
+	level_touch_authoring()
+	return true
 }
 
 // level_terrain_region_count is the number of authored regions. The active

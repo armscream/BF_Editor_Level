@@ -32,6 +32,7 @@ LEVEL_DIALOG_HDR       :: u64(0x4C45_5645_4C01)
 LEVEL_DIALOG_HEIGHTMAP :: u64(0x4C45_5645_4C02)
 LEVEL_DIALOG_MATERIAL  :: u64(0x4C45_5645_4C04)
 LEVEL_DIALOG_PREFAB    :: u64(0x4C45_5645_4C0A)
+LEVEL_DIALOG_TERRAIN_GRAPH :: u64(0x4C45_5645_4C0B)
 
 @(private)
 LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
@@ -275,8 +276,8 @@ LEVEL_UI :: struct {
 
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
-	terrain_live:    [13]u64,
-	sculpt_tools:    [6]u64,
+	terrain_live:    [18]u64,
+	sculpt_tools:    [17]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
 	geometry_tools:  [2]u64,
@@ -285,6 +286,8 @@ LEVEL_UI :: struct {
 	geometry_steps:  u64,
 	brush_fields:    LEVEL_BRUSH_FIELDS,
 	brush_duplicate: u64,
+	brush_wire_check: u64,
+	brush_fill_check: u64,
 
 	brush_clip_axis_label:   u64,
 	brush_clip_axis:         u64,
@@ -369,6 +372,22 @@ LEVEL_UI :: struct {
 	terrain_region_add:     u64,
 	terrain_region_remove:  u64,
 	terrain_region_next:    u64,
+	terrain_new:            u64,
+	terrain_clear_deform:   u64,
+	terrain_delete:         u64,
+	terrain_grid:           u64,
+	terrain_collider_check: u64,
+	terrain_collider_status: u64,
+	terrain_collider_enabled: bool,
+	terrain_region_combo:   u64,
+	terrain_region_last:    i32,
+	terrain_region_sig:     u64,
+	terrain_region_name_box: u64,
+	terrain_region_name_id: u64,
+	terrain_region_duplicate: u64,
+	terrain_region_resize:  u64,
+	terrain_material_graph_pick: u64,
+	terrain_material_graph_clear: u64,
 
 	// chunk_wires toggles the chunk grid; the layer preview is always on.
 	chunk_wires: u64,
@@ -378,6 +397,20 @@ LEVEL_UI :: struct {
 	sculpt_radius:      LEVEL_SLIDER,
 	sculpt_strength:    LEVEL_SLIDER,
 	sculpt_falloff:     LEVEL_SLIDER,
+	sculpt_noise_amp:   LEVEL_SLIDER,
+	sculpt_noise_freq:  LEVEL_SLIDER,
+	sculpt_noise_octaves: u64,
+	sculpt_seed:        u64,
+	sculpt_rim_offset:  LEVEL_SLIDER,
+	sculpt_rim_width:   LEVEL_SLIDER,
+	sculpt_rim_gain:    LEVEL_SLIDER,
+	sculpt_max_depth:   LEVEL_SLIDER,
+	sculpt_rule_layer:  u64,
+	sculpt_rule_layer_last: i32,
+	sculpt_rule_softness: LEVEL_SLIDER,
+	sculpt_rule_depth:  LEVEL_SLIDER,
+	sculpt_rule_key:    u64,
+	sculpt_rule_syncing: bool,
 	sculpt_status:      u64,
 	sculpt_status_text: string,
 	sculpt_point:       [3]f32,
@@ -401,6 +434,10 @@ LEVEL_UI :: struct {
 	splat_falloff:      LEVEL_SLIDER,
 	splat_fill:         u64,
 	splat_reset:        u64,
+	splat_invert:       u64,
+	splat_res_box:      u64,
+	splat_res_apply:    u64,
+	splat_res_last:     u32,
 	splat_status:       u64,
 	splat_status_key:   u64,
 	splat_status_layer: i32,
@@ -414,7 +451,7 @@ LEVEL_UI :: struct {
 	splat_sent_origin:   [2]f32,
 	splat_sent_span:     f32,
 	splat_sent_valid:    bool,
-	splat_tools:        [11]u64,
+	splat_tools:        [14]u64,
 	splat_point:        [3]f32,
 	splat_hit:          bool,
 	splat_stroking:     bool,
@@ -657,6 +694,12 @@ HEIGHTMAP_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 @(private)
 MATERIAL_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("Bifrost materials"), pattern = cstring("bmat")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+MATERIAL_GRAPH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("Bifrost material graphs"), pattern = cstring("bgraph")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
@@ -1605,6 +1648,7 @@ level_build_panel :: proc "c" (
 	level_hierarchy_free()
 	level_free_brush_wire()
 	LEVEL = {}
+	LEVEL.terrain_collider_enabled = true
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_generator_signature = ~u64(0)
 	LEVEL.hierarchy_prefab_signature = ~u64(0)
@@ -2141,6 +2185,17 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.material.asset", "", &LEVEL_CONTROL_STYLE, 64,
 		"Read-only binding. Open the material graph and use Apply to Terrain to change it.",
 	)
+	material_graph_row := level_hbox(body, "level.terrain.material_graph.row", &LEVEL_ROW_STYLE)
+	LEVEL.terrain_material_graph_pick = level_button_tip(
+		material_graph_row, "level.terrain.material_graph.bind", "Bind Material Graph...",
+		&LEVEL_ROW_BUTTON_STYLE, level_terrain_graph_browse_pressed, nil,
+		"Picks an existing terrain material .bgraph, binds it to the active region and applies it.",
+	)
+	LEVEL.terrain_material_graph_clear = level_button_tip(
+		material_graph_row, "level.terrain.material_graph.unbind", "Unbind",
+		&LEVEL_ROW_BUTTON_STYLE, level_terrain_graph_unbind_pressed, nil,
+		"Unbinds the material graph and restores the prototype terrain surface.",
+	)
 
 	// A method without a builder stays selectable but generation refuses it.
 	level_label_tip(
@@ -2205,10 +2260,37 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.region", "", &LEVEL_NOTE_STYLE,
 	)
 	level_tip(LEVEL.terrain_region_label, "The region the authoring tools edit. Each region is an independent heightfield.")
+	level_label_tip(
+		body, "level.terrain.region.select.label", "Active region", &LEVEL_LABEL_STYLE,
+		"Selects the region edited by the terrain, splat and sculpt tools.",
+	)
+	region_count := level_terrain_region_count()
+	region_items := make([]CoreUI.UI_Widget_String, region_count, context.temp_allocator)
+	for i in 0 ..< region_count {
+		region := level_terrain_region_at(i)
+		label := level_terrain_region_display_name(region)
+		level_combo_item(label, i, region_items)
+	}
+	LEVEL.terrain_region_combo = level_combo(
+		body, "level.terrain.region.select", &LEVEL_CONTROL_STYLE, region_items, 0,
+	)
+	level_tip(LEVEL.terrain_region_combo, "Switches the active authoring region. Region 0 is the active slot; names are saved in .blevel.")
+	LEVEL.terrain_region_last = 0
+	LEVEL.terrain_region_sig = ~u64(0)
+	LEVEL.terrain_region_name_id = ~u64(0)
+	LEVEL.terrain_region_name_box = level_labeled_field(
+		body, "level.terrain.region.name", "Region name", "",
+		"Authored display name for the active region. Empty shows Region <id>.", 48,
+	)
 	LEVEL.terrain_region_add = level_button_tip(
 		body, "level.terrain.region.add", "Add Region",
 		&LEVEL_BUTTON_STYLE, level_region_add_pressed, nil,
 		"Creates a flat region beside the active one, copying its size, cell size, height scale, method and LOD.",
+	)
+	LEVEL.terrain_region_duplicate = level_button_tip(
+		body, "level.terrain.region.duplicate", "Duplicate Region",
+		&LEVEL_BUTTON_STYLE, level_region_duplicate_pressed, nil,
+		"Copies the active region beside it with its heightfield, deformation, splat and look settings.",
 	)
 	LEVEL.terrain_region_remove = level_button_tip(
 		body, "level.terrain.region.remove", "Remove Active Region",
@@ -2219,6 +2301,11 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.region.next", "Next Region",
 		&LEVEL_BUTTON_STYLE, level_region_next_pressed, nil,
 		"Cycles the active region in ascending stable region id.",
+	)
+	LEVEL.terrain_region_resize = level_button_tip(
+		body, "level.terrain.region.resize", "Resize Active Region",
+		&LEVEL_BUTTON_STYLE, level_region_resize_pressed, nil,
+		"Resamples the active materialized region to the chunks, cell size and height scale above, keeping its world centre. Not undoable; source generation is not re-run.",
 	)
 	level_label_tip(
 		body, "level.terrain.cell.label", "Cell size (m)", &LEVEL_LABEL_STYLE,
@@ -2258,6 +2345,34 @@ level_build_terrain :: proc(parent: u64) {
 		&LEVEL_BUTTON_STYLE, level_terrain_regenerate_pressed, nil,
 		"Re-runs generation with the values above and the existing source (heightmap or terrain graph). Keeps the terrain position and material bindings.",
 	)
+	LEVEL.terrain_new = level_button_tip(
+		body, "level.terrain.new", "New Blank Terrain",
+		&LEVEL_BUTTON_STYLE, level_terrain_new_pressed, nil,
+		"Reserves a flat terrain with the chunks, cell size, height scale, filter and mesh method above. Stops any background build and replaces the active region's grid.",
+	)
+	LEVEL.terrain_clear_deform = level_button_tip(
+		body, "level.terrain.clear_deform", "Clear Deformation",
+		&LEVEL_BUTTON_STYLE, level_terrain_clear_deform_pressed, nil,
+		"Resets every sculpt delta back to the undeformed heightmap base. Undoable as one sculpt command.",
+	)
+	LEVEL.terrain_delete = level_button_tip(
+		body, "level.terrain.delete", "Delete Terrain",
+		&LEVEL_BUTTON_STYLE, level_terrain_delete_pressed, nil,
+		"Removes the active region and its backing Terrain node; deleting the last region clears the terrain. Not undoable.",
+	)
+	LEVEL.terrain_grid = level_check_tip(
+		body, "level.terrain.grid", "Show terrain grid", &LEVEL_CHECK_STYLE, false,
+		"Draws the editor terrain grid over the heightfield. Independent of the chunk grid and the Wireframe view.",
+	)
+	collider_row := level_hbox(body, "level.terrain.collider.row", &LEVEL_ROW_STYLE)
+	LEVEL.terrain_collider_check = level_check_tip(
+		collider_row, "level.terrain.collider", "Physics collider", &LEVEL_CHECK_STYLE, true,
+		"Publishes the authored heightfield as a static physics collider. Off destroys the heightfield collider.",
+	)
+	LEVEL.terrain_collider_status = level_label(
+		body, "level.terrain.collider.status", "", &LEVEL_NOTE_STYLE,
+	)
+	level_tip(LEVEL.terrain_collider_status, "Current physics heightfield collider state for the active region.")
 	LEVEL.terrain_shelved[0] = level_button(
 		body, "level.terrain.runtime", "Generate at Runtime",
 		&LEVEL_BUTTON_STYLE, level_shelved_pressed,
@@ -2282,6 +2397,11 @@ level_build_terrain :: proc(parent: u64) {
 		LEVEL.terrain_auto_lod,
 		LEVEL.terrain_lod_box,
 		LEVEL.terrain_detail.slider,
+		LEVEL.terrain_new,
+		LEVEL.terrain_clear_deform,
+		LEVEL.terrain_delete,
+		LEVEL.terrain_material_graph_pick,
+		LEVEL.terrain_material_graph_clear,
 	}
 	for id in LEVEL.terrain_shelved do level_set_enabled(id, false)
 }
@@ -2359,6 +2479,23 @@ level_build_splat :: proc(parent: u64) {
 		level_splat_reset_pressed, nil,
 		"Makes layer 1 cover the whole terrain.",
 	)
+	reset_row := level_hbox(body, "level.splat.invert.row", &LEVEL_ROW_STYLE)
+	LEVEL.splat_invert = level_button_tip(
+		reset_row, "level.splat.invert", "Invert Layer", &LEVEL_ROW_BUTTON_STYLE,
+		level_splat_invert_pressed, nil,
+		"Swaps the selected layer with the reserved base layer; other material layers are untouched.",
+	)
+	LEVEL.splat_res_box = level_labeled_field(
+		body, "level.splat.res", "Resolution", "",
+		"Splat map resolution per side (16..4096 texels). Applied by Resize Splat; resampling is not undoable.",
+		8,
+	)
+	LEVEL.splat_res_apply = level_button_tip(
+		body, "level.splat.res.apply", "Resize Splat", &LEVEL_BUTTON_STYLE,
+		level_splat_res_apply_pressed, nil,
+		"Resamples the splat map to the square resolution above, preserving layer ids and names. Not undoable.",
+	)
+	LEVEL.splat_res_last = 0
 
 	LEVEL.splat_tools = {
 		LEVEL.splat_layer,
@@ -2372,6 +2509,9 @@ level_build_splat :: proc(parent: u64) {
 		LEVEL.splat_fill,
 		LEVEL.splat_reset_layer,
 		LEVEL.splat_reset,
+		LEVEL.splat_invert,
+		LEVEL.splat_res_box,
+		LEVEL.splat_res_apply,
 	}
 	level_label_tip(
 		body, "level.splat.note", "Left-drag over the terrain to paint the active layer. Use the viewport view picker's Splat Map view to see layer ids over the lit terrain.",
@@ -2405,6 +2545,57 @@ level_build_sculpting :: proc(parent: u64) {
 	)
 	level_tip(LEVEL.sculpt_falloff.slider, "0 is a soft edge, 1 is a hard core.")
 
+	level_label_tip(
+		body, "level.sculpt.noise.label", "Seeded noise", &LEVEL_LABEL_STYLE,
+		"Modulates displacement per sample. Amplitude 0 disables noise.",
+	)
+	LEVEL.sculpt_noise_amp = level_slider_row(body, "sculpt.noise.amp", "Noise amplitude", {0, 1, 0, 0.05})
+	LEVEL.sculpt_noise_freq = level_slider_row(body, "sculpt.noise.freq", "Noise frequency", {0.02, 2, 0.25, 0.02})
+	level_tip(LEVEL.sculpt_noise_amp.slider, "Seeded noise amplitude as a fraction of the brush strength (0..1).")
+	level_tip(LEVEL.sculpt_noise_freq.slider, "Noise frequency in world units. Higher values make finer variation.")
+	LEVEL.sculpt_noise_octaves = level_labeled_field(
+		body, "sculpt.noise.octaves", "Noise octaves", "1",
+		"Noise octave count (1..6). More octaves add detail at half-amplitude steps.", 4,
+	)
+	LEVEL.sculpt_seed = level_labeled_field(
+		body, "sculpt.seed", "Noise seed", "0",
+		"Seed for the deterministic sculpt noise. Same seed and footprint replays the same dab.", 12,
+	)
+
+	level_label_tip(
+		body, "level.sculpt.rim.label", "Squash rim", &LEVEL_LABEL_STYLE,
+		"Controls the raised ring around a Squash dab.",
+	)
+	LEVEL.sculpt_rim_offset = level_slider_row(body, "sculpt.rim.offset", "Rim offset", {0, 1, 0.7, 0.05})
+	LEVEL.sculpt_rim_width = level_slider_row(body, "sculpt.rim.width", "Rim width", {0.05, 0.5, 0.2, 0.05})
+	LEVEL.sculpt_rim_gain = level_slider_row(body, "sculpt.rim.gain", "Rim gain", {0, 2, 1, 0.05})
+	level_tip(LEVEL.sculpt_rim_offset.slider, "Normalised radius of the Squash rim (0..1).")
+	level_tip(LEVEL.sculpt_rim_width.slider, "Width of the Squash rim in normalised radius units.")
+	level_tip(LEVEL.sculpt_rim_gain.slider, "Strength multiplier of the Squash rim. 0 removes the rim.")
+	LEVEL.sculpt_max_depth = level_slider_row(body, "sculpt.max_depth", "Depth cap (m)", {0, 64, 0, 0.5})
+	level_tip(
+		LEVEL.sculpt_max_depth.slider,
+		"Maximum absolute deformation in metres for displacement tools. 0 is unbounded; per-layer rules override it.",
+	)
+
+	level_label_tip(
+		body, "level.sculpt.rule.label", "Surface rule", &LEVEL_LABEL_STYLE,
+		"Per-splat-layer deformation gate: softness scales the brush, max depth caps displacement. Rules are saved with the level.",
+	)
+	rule_items: [LEVEL_SPLAT_CHANNELS]CoreUI.UI_Widget_String
+	for i in 0 ..< LEVEL_SPLAT_CHANNELS {
+		level_combo_item(fmt.tprintf("Surface %d", i), i, rule_items[:])
+	}
+	LEVEL.sculpt_rule_layer = level_combo(
+		body, "level.sculpt.rule.layer", &LEVEL_CONTROL_STYLE, rule_items[:], 0,
+	)
+	level_tip(LEVEL.sculpt_rule_layer, "Splat layer id whose surface rule is edited below (0..3).")
+	LEVEL.sculpt_rule_layer_last = -1
+	LEVEL.sculpt_rule_softness = level_slider_row(body, "sculpt.rule.softness", "Rule softness", {0, 1, 1, 0.05})
+	LEVEL.sculpt_rule_depth = level_slider_row(body, "sculpt.rule.depth", "Rule depth cap (m)", {0, 64, 0, 0.5})
+	level_tip(LEVEL.sculpt_rule_softness.slider, "0 makes the surface rigid; 1 applies full brush strength.")
+	level_tip(LEVEL.sculpt_rule_depth.slider, "Per-layer maximum deformation in metres. 0 is unbounded.")
+
 	// Micro-decal authoring: a footprint is a normal-depth mark, not geometry.
 	LEVEL.decal_stamp = level_button_tip(
 		body, "level.sculpt.decal", "Place Footprint Decal", &LEVEL_BUTTON_STYLE,
@@ -2422,6 +2613,17 @@ level_build_sculpting :: proc(parent: u64) {
 		LEVEL.sculpt_radius.slider,
 		LEVEL.sculpt_strength.slider,
 		LEVEL.sculpt_falloff.slider,
+		LEVEL.sculpt_noise_amp.slider,
+		LEVEL.sculpt_noise_freq.slider,
+		LEVEL.sculpt_noise_octaves,
+		LEVEL.sculpt_seed,
+		LEVEL.sculpt_rim_offset.slider,
+		LEVEL.sculpt_rim_width.slider,
+		LEVEL.sculpt_rim_gain.slider,
+		LEVEL.sculpt_max_depth.slider,
+		LEVEL.sculpt_rule_layer,
+		LEVEL.sculpt_rule_softness.slider,
+		LEVEL.sculpt_rule_depth.slider,
 		LEVEL.decal_stamp,
 		LEVEL.decal_clear,
 	}
@@ -2481,6 +2683,14 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.brush.visibility", "Toggle Visibility", &LEVEL_BUTTON_STYLE,
 		level_brush_visibility_pressed, nil,
 		"Inverts preview visibility for every selected brush. Hidden brushes are skipped in the wireframe and solid preview.",
+	)
+	LEVEL.brush_wire_check = level_check_tip(
+		body, "level.brush.wire", "Show brush wireframe", &LEVEL_CHECK_STYLE, true,
+		"Draws the wireframe edges of visible brushes on the viewport overlay.",
+	)
+	LEVEL.brush_fill_check = level_check_tip(
+		body, "level.brush.fill", "Show solid brushes", &LEVEL_CHECK_STYLE, true,
+		"Draws the solid preview of visible brushes on preview mesh layer 1.",
 	)
 
 	// Clip and subtract authoring operations (convex kernel; Stairs unsupported).
@@ -5075,16 +5285,19 @@ level_sync_overlay :: proc() {
 	has_field := terrain.cells > 0 && terrain.heights != nil
 	has_surface := has_field || (terrain.cells > 0 && terrain.source_tiled)
 	has_brushes := len(surface.brushes) > 0
+	show_brush_wire := LEVEL.brush_wire_check == 0 || level_get_checked(LEVEL.brush_wire_check)
+	show_brush_fill := LEVEL.brush_fill_check == 0 || level_get_checked(LEVEL.brush_fill_check)
+	show_terrain_grid := LEVEL.terrain_grid != 0 && level_get_checked(LEVEL.terrain_grid)
 	// The brush wireframe and sculpt/paint rings are always part of the layer
-	// preview; the terrain grid is a debug wireframe and only joins in the
-	// renderer's Wireframe view.
+	// preview; the terrain grid is an explicit editor toggle layered over the
+	// renderer's Wireframe fallback.
 	layer_pass := has_surface || has_brushes || LEVEL.sculpt_hit
 
 	// The solid terrain surface stays visible whenever terrain exists, whatever
 	// the debug line overlays are doing.
 	level_sync_terrain_mesh(renderer, has_surface)
 	level_sync_splat_render(renderer)
-	level_sync_brush_mesh(renderer, has_brushes)
+	level_sync_brush_mesh(renderer, has_brushes && show_brush_fill)
 
 	if !show_chunks && !layer_pass {
 		level_clear_overlay_lines(renderer)
@@ -5097,16 +5310,15 @@ level_sync_overlay :: proc() {
 
 	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_field)
 
-	// In the Wireframe view the runtime terrain wireframe already draws the
-	// mesh's actual (frustum + Hi-Z culled) chunk set. Only fall back to the
-	// editor's full-footprint grid when the runtime mesh is not the one drawing
-	// the heightfield, or the grid would paint over occlusion-culled chunks and
-	// hide the cull shape the view is meant to show.
-	if layer_pass && has_field && debug_view == .Wireframe && !LEVEL.mesh_active {
+	// The explicit grid checkbox wins in any view; the Wireframe fallback only
+	// draws when the editor toggle is off and the runtime mesh is not drawing
+	// the heightfield (otherwise it would paint over occlusion-culled chunks).
+	if layer_pass && has_field &&
+	   (show_terrain_grid || (debug_view == .Wireframe && !LEVEL.mesh_active)) {
 		level_overlay_terrain_grid(&count, terrain)
 	}
 
-	if layer_pass && has_brushes {
+	if layer_pass && has_brushes && show_brush_wire {
 		if LEVEL.brush_wire_revision != LEVEL_AUTHORING_REVISION do level_rebuild_brush_wire()
 		for edge in LEVEL.brush_wire_edges {
 			level_overlay_line(
@@ -5277,10 +5489,45 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 // deferred while a sculpt stroke is active because Box3D height-field data is
 // immutable and rebuilding every dab would hitch.
 @(private)
+level_terrain_collider_drop_region :: proc(terrain: ^LEVEL_TERRAIN) {
+	if terrain.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
+		_ = Core.engine_physics_heightfield_destroy(terrain.collider_handle)
+		terrain.collider_handle = Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID
+	}
+	terrain.collider_revision = 0
+}
+
+@(private)
 level_sync_terrain_collider :: proc() {
+	if LEVEL.terrain_collider_check != 0 && !level_get_checked(LEVEL.terrain_collider_check) {
+		LEVEL.terrain_collider_enabled = false
+		level_terrain_collider_drop_region(&LEVEL_DOC_VALUE.terrain)
+		for &region in LEVEL_DOC_VALUE.other_terrains {
+			level_terrain_collider_drop_region(&region)
+		}
+		if LEVEL.terrain_collider_status != 0 {
+			level_set_text(LEVEL.terrain_collider_status, "Collider: disabled")
+		}
+		return
+	}
+	LEVEL.terrain_collider_enabled = true
 	level_sync_terrain_collider_region(&LEVEL_DOC_VALUE.terrain)
 	for &region in LEVEL_DOC_VALUE.other_terrains {
 		level_sync_terrain_collider_region(&region)
+	}
+	if LEVEL.terrain_collider_status != 0 {
+		active := &LEVEL_DOC_VALUE.terrain
+		text := "Collider: none"
+		if active.cells > 0 && active.heights != nil {
+			if active.collider_handle != Core.PHYSICS_HEIGHTFIELD_HANDLE_INVALID {
+				text = fmt.tprintf(
+					"Collider: active (%d cells, %.3g m)", active.cells, active.cell_size,
+				)
+			} else {
+				text = "Collider: not built (physics service unavailable)"
+			}
+		}
+		level_set_text(LEVEL.terrain_collider_status, text)
 	}
 }
 
@@ -5609,7 +5856,26 @@ level_sculpt_step :: proc() {
 		amount = clamp(strength * dt * 6, 0, 1)
 	}
 
-	level_terrain_sculpt(terrain, hit, radius, amount, falloff, tool)
+	settings := TERRAIN_SCULPT_SETTINGS_DEFAULT
+	settings.noise_amplitude = level_get_slider(LEVEL.sculpt_noise_amp.slider)
+	settings.noise_frequency = level_get_slider(LEVEL.sculpt_noise_freq.slider)
+	octaves_buf: [16]u8
+	if parsed, ok := strconv.parse_int(
+		level_get_text(LEVEL.sculpt_noise_octaves, octaves_buf[:]),
+	); ok && parsed > 0 {
+		settings.noise_octaves = u32(clamp(parsed, 1, 6))
+	}
+	seed_buf: [24]u8
+	if parsed, ok := strconv.parse_int(level_get_text(LEVEL.sculpt_seed, seed_buf[:]));
+	   ok && parsed >= 0 {
+		settings.seed = u32(parsed & 0xFFFFFFFF)
+	}
+	settings.rim_offset = level_get_slider(LEVEL.sculpt_rim_offset.slider)
+	settings.rim_width = level_get_slider(LEVEL.sculpt_rim_width.slider)
+	settings.rim_gain = level_get_slider(LEVEL.sculpt_rim_gain.slider)
+	settings.max_depth = level_get_slider(LEVEL.sculpt_max_depth.slider)
+
+	level_terrain_sculpt_settings(terrain, hit, radius, amount, falloff, tool, settings)
 }
 
 // level_decal_stamp_pressed paints one normal-depth footprint at the current
@@ -5716,6 +5982,17 @@ level_sync_splat_status :: proc() {
 	level_slider_readout(LEVEL.splat_strength, "%.2f")
 	level_slider_readout(LEVEL.splat_falloff, "%.2f")
 	terrain := &LEVEL_DOC_VALUE.terrain
+	if LEVEL.splat_res_box != 0 {
+		if terrain.splat.width == 0 {
+			if LEVEL.splat_res_last != 0 {
+				LEVEL.splat_res_last = 0
+				level_set_text(LEVEL.splat_res_box, "")
+			}
+		} else if terrain.splat.width != LEVEL.splat_res_last {
+			LEVEL.splat_res_last = terrain.splat.width
+			level_set_text(LEVEL.splat_res_box, fmt.tprintf("%d", terrain.splat.width))
+		}
+	}
 	count := i32(max(terrain.splat.layer_count, 1))
 	layer := level_splat_selected_layer()
 	if count != LEVEL.splat_layers_last {
@@ -5831,6 +6108,53 @@ level_splat_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 }
 
+@(private)
+level_splat_invert_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	layer := level_splat_selected_layer()
+	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) {
+		level_log("splat: select a material layer to invert\n")
+		return
+	}
+	if !level_splat_invert_layer(&terrain.splat, u8(layer)) do return
+	LEVEL.splat_status_key = ~u64(0)
+	level_log(fmt.tprintf("splat: inverted layer value %d\n", layer))
+}
+
+@(private)
+level_splat_res_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 do return
+	buf: [16]u8
+	text := level_get_text(LEVEL.splat_res_box, buf[:])
+	parsed, ok := strconv.parse_int(text)
+	if !ok || parsed < int(LEVEL_SPLAT_MIN_RES) || parsed > int(LEVEL_SPLAT_MAX_RES) {
+		level_log(
+			fmt.tprintf(
+				"splat: resolution must be %d..%d texels per side\n",
+				LEVEL_SPLAT_MIN_RES, LEVEL_SPLAT_MAX_RES,
+			),
+			reveal = true,
+		)
+		return
+	}
+	res := u32(parsed)
+	if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil do level_undo_end_splat_stroke()
+	LEVEL.splat_stroking = false
+	if !level_splat_set_resolution(&terrain.splat, res, res, EXT.allocator) {
+		level_log("splat: could not resize the splat map\n", reveal = true)
+		return
+	}
+	LEVEL.splat_status_key = ~u64(0)
+	LEVEL.splat_layers_last = -1
+	LEVEL.splat_res_last = 0
+	LEVEL.splat_name_layer = -2
+	level_log(fmt.tprintf("splat: resolution set to %d x %d\n", res, res), reveal = true)
+}
+
 // level_terrain_center is the world-space pivot the shared gizmo manipulates.
 @(private)
 level_terrain_center :: proc(terrain: ^LEVEL_TERRAIN) -> [3]f32 {
@@ -5943,8 +6267,31 @@ level_pointer_ray :: proc(
 }
 
 
-// level_sync_sculpt mirrors the slider values into their readouts and the brush's
-// world position into the status line.
+// level_sync_sculpt_surface_rule keeps the surface-rule sliders aligned with the
+// selected splat layer's rule. Slider edits write the rule back to the region.
+@(private)
+level_sync_sculpt_surface_rule :: proc() {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if LEVEL.sculpt_rule_layer == 0 || LEVEL.sculpt_rule_softness.slider == 0 do return
+	layer := level_get_selected(LEVEL.sculpt_rule_layer)
+	if layer < 0 || int(layer) >= LEVEL_SPLAT_CHANNELS do layer = 0
+	identity := (level_doc_version() * 0x9E3779B97F4A7C15) ~ terrain.region_id ~ (u64(layer) << 56)
+	if identity != LEVEL.sculpt_rule_key {
+		LEVEL.sculpt_rule_key = identity
+		LEVEL.sculpt_rule_layer_last = layer
+		rule := terrain.surface_rules[layer]
+		level_set_slider(LEVEL.sculpt_rule_softness.slider, rule.softness)
+		level_set_slider(LEVEL.sculpt_rule_depth.slider, rule.max_depth)
+		return
+	}
+	softness := clamp(level_get_slider(LEVEL.sculpt_rule_softness.slider), 0, 1)
+	depth := max(level_get_slider(LEVEL.sculpt_rule_depth.slider), 0)
+	rule := terrain.surface_rules[layer]
+	if abs(softness - rule.softness) > 1e-4 || abs(depth - rule.max_depth) > 1e-4 {
+		_ = level_terrain_set_surface_rule(terrain, int(layer), {softness = softness, max_depth = depth})
+	}
+}
+
 @(private)
 level_sync_sculpt :: proc() {
 	if LEVEL.sculpt_status != 0 {
@@ -5963,6 +6310,15 @@ level_sync_sculpt :: proc() {
 	level_slider_readout(LEVEL.sculpt_radius, "%.1f m")
 	level_slider_readout(LEVEL.sculpt_strength, "%.2f")
 	level_slider_readout(LEVEL.sculpt_falloff, "%.2f")
+	level_slider_readout(LEVEL.sculpt_noise_amp, "%.2f")
+	level_slider_readout(LEVEL.sculpt_noise_freq, "%.2f")
+	level_slider_readout(LEVEL.sculpt_rim_offset, "%.2f")
+	level_slider_readout(LEVEL.sculpt_rim_width, "%.2f")
+	level_slider_readout(LEVEL.sculpt_rim_gain, "%.2f")
+	level_slider_readout(LEVEL.sculpt_max_depth, "%.1f m")
+	level_slider_readout(LEVEL.sculpt_rule_softness, "%.2f")
+	level_slider_readout(LEVEL.sculpt_rule_depth, "%.1f m")
+	level_sync_sculpt_surface_rule()
 }
 
 @(private)
@@ -6513,6 +6869,154 @@ level_region_next_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = level_terrain_region_next()
 }
 
+@(private)
+level_region_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if id := level_terrain_region_duplicate(0, EXT.allocator); id != 0 {
+		level_log(fmt.tprintf("terrain: duplicated active region as region %d\n", id), reveal = true)
+	} else {
+		level_log("terrain: could not duplicate the active region\n", reveal = true)
+	}
+}
+
+@(private)
+level_region_resize_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	cells, cell_size, height_scale, _, fields_ok := level_terrain_read_fields()
+	if !fields_ok do return
+	if !level_terrain_region_resize(0, cells, cell_size, height_scale, EXT.allocator) {
+		level_log(
+			"terrain: resize failed (the active region must be materialized and at most 4096 cells)\n",
+			reveal = true,
+		)
+		return
+	}
+	LEVEL.terrain_status_key = ~u64(0)
+	LEVEL.terrain_fields_key = ~u64(0)
+	LEVEL.terrain_region_sig = ~u64(0)
+	level_log(
+		fmt.tprintf(
+			"terrain: active region resized to %d cells, %.3g m cells, %.3g m tall\n",
+			cells, cell_size, height_scale,
+		),
+		reveal = true,
+	)
+}
+
+@(private)
+level_terrain_new_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if level_terrain_generation_active() do level_terrain_generation_cancel()
+	cells, cell_size, height_scale, curve, fields_ok := level_terrain_read_fields()
+	if !fields_ok do return
+	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
+	if !build_ok do return
+
+	// The active region's stable id and name survive a blank rebuild so selection,
+	// undo and persisted names still point at the same region.
+	region_id := LEVEL_DOC_VALUE.terrain.region_id
+	name := strings.clone(LEVEL_DOC_VALUE.terrain.name, EXT.allocator)
+	defer delete(name, EXT.allocator)
+
+	terrain, started := level_terrain_start(cells, cell_size, height_scale)
+	if !started do return
+	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
+	level_terrain_set_height_curve(terrain, curve)
+	terrain.region_id = region_id
+	if len(name) > 0 do level_string_own(&terrain.name, name, EXT.allocator)
+	level_terrain_finish(terrain, "")
+	LEVEL.terrain_fields_key = ~u64(0)
+	LEVEL.terrain_region_sig = ~u64(0)
+	LEVEL.terrain_region_name_id = ~u64(0)
+	level_log(
+		fmt.tprintf("terrain: created blank %d x %d grid\n", cells, cells), reveal = true,
+	)
+}
+
+@(private)
+level_terrain_clear_deform_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.heights == nil do return
+
+	record := len(terrain.heights) <= LEVEL_UNDO_TERRAIN_MAX_SAMPLES
+	before: []f32
+	if record do before = level_undo_copy_f32(terrain.heights, EXT.allocator)
+	if !level_terrain_clear_deformation(terrain) {
+		if before != nil do delete(before, EXT.allocator)
+		level_log("terrain: no deformation to clear\n")
+		return
+	}
+	if record {
+		after := level_undo_copy_f32(terrain.heights, EXT.allocator)
+		_ = level_undo_push_terrain(before, after, "Clear terrain deformation")
+	} else if before != nil {
+		delete(before, EXT.allocator)
+	}
+	level_log("terrain: cleared deformation layer\n", reveal = true)
+}
+
+@(private)
+level_terrain_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if level_terrain_generation_active() do level_terrain_generation_cancel()
+	if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
+	LEVEL.sculpt_stroking = false
+	if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil do level_undo_end_splat_stroke()
+	LEVEL.splat_stroking = false
+	if !level_terrain_delete_active(EXT.allocator) {
+		level_log("terrain: nothing to delete\n")
+		return
+	}
+	LEVEL.terrain_status_key = ~u64(0)
+	LEVEL.splat_status_key = ~u64(0)
+	LEVEL.splat_layers_last = -1
+	LEVEL.terrain_fields_key = ~u64(0)
+	LEVEL.terrain_region_sig = ~u64(0)
+	LEVEL.terrain_region_name_id = ~u64(0)
+	LEVEL.mesh_active = false
+	level_log("terrain: deleted active region\n", reveal = true)
+}
+
+@(private)
+level_terrain_graph_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	if EXT.dialogs == nil {
+		level_log("level: the file dialog service is unavailable\n", reveal = true)
+		return
+	}
+	if LEVEL_DOC_VALUE.terrain.cells == 0 {
+		level_log("terrain: generate a terrain before binding a material graph\n", reveal = true)
+		return
+	}
+	level_dialog_request(
+		LEVEL_DIALOG_TERRAIN_GRAPH, MATERIAL_GRAPH_FILTERS[:],
+		level_dialog_location("assets/graphs/terrain"), "terrain graph: ",
+	)
+}
+
+@(private)
+level_terrain_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	if path_len == 0 do return
+	_ = level_material_bind_graph_path(string(path[:path_len]))
+}
+
+@(private)
+level_terrain_graph_unbind_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 do return
+	level_terrain_set_material_graph(terrain, "", EXT.allocator)
+	LEVEL_MATERIAL.applied = false
+	LEVEL_MATERIAL.restore_attempted = false
+	if EXT.renderer != nil && EXT.renderer.terrain_use_prototype != nil {
+		EXT.renderer.terrain_use_prototype()
+	}
+	LEVEL.terrain_status_key = ~u64(0)
+	level_log("terrain: material graph unbound\n", reveal = true)
+}
+
 // level_geometry_add places the brush type at `type_index` next to the existing
 // brushes. `param` overrides the type's default cylinder sides or stair step
 // count when positive. Returns false for a bad index.
@@ -6811,17 +7315,80 @@ level_sync_terrain_material_box :: proc() {
 	}
 }
 
-// level_sync_terrain_regions updates the region readout and enables the region
-// controls only when more than one region exists.
+// level_sync_terrain_regions updates the region readout, selector and name field,
+// and enables region controls only when the active region can be managed.
 @(private)
 level_sync_terrain_regions :: proc() {
 	count := level_terrain_region_count()
 	if LEVEL.terrain_region_label != 0 {
+		active := &LEVEL_DOC_VALUE.terrain
 		level_set_text(
 			LEVEL.terrain_region_label,
-			fmt.tprintf("Region %d / %d total", LEVEL_DOC_VALUE.terrain.region_id, count),
+			fmt.tprintf(
+				"Region %d / %d total - %s",
+				active.region_id, count, level_terrain_region_display_name(active),
+			),
 		)
 	}
+
+	if LEVEL.terrain_region_combo != 0 {
+		sig: u64 = 14695981039346656037
+		level_hash_mix(&sig, u64(count))
+		level_hash_mix(&sig, level_doc_version())
+		for i in 0 ..< count {
+			region := level_terrain_region_at(i)
+			if region == nil do continue
+			level_hash_mix(&sig, region.region_id)
+			for c in region.name do level_hash_mix(&sig, u64(c))
+			level_hash_mix(&sig, 0xFF)
+		}
+		if sig != LEVEL.terrain_region_sig {
+			names := make([dynamic]string, 0, count, context.temp_allocator)
+			for i in 0 ..< count {
+				append(&names, level_terrain_region_display_name(level_terrain_region_at(i)))
+			}
+			level_set_combo_items(LEVEL.terrain_region_combo, names[:])
+			LEVEL.terrain_region_sig = sig
+			LEVEL.terrain_region_last = 0
+			level_set_selected(LEVEL.terrain_region_combo, 0)
+		} else {
+			selected := level_get_selected(LEVEL.terrain_region_combo)
+			if selected != LEVEL.terrain_region_last {
+				if selected > 0 && int(selected) < count {
+					_ = level_terrain_region_set_active(int(selected))
+					LEVEL.terrain_region_last = 0
+					LEVEL.terrain_region_sig = ~u64(0)
+					LEVEL.terrain_fields_key = ~u64(0)
+					LEVEL.terrain_status_key = ~u64(0)
+					LEVEL.splat_status_key = ~u64(0)
+					LEVEL.splat_layers_last = -1
+				} else if selected < 0 || int(selected) >= count {
+					level_set_selected(LEVEL.terrain_region_combo, LEVEL.terrain_region_last)
+				}
+			}
+		}
+	}
+
+	if LEVEL.terrain_region_name_box != 0 {
+		active := &LEVEL_DOC_VALUE.terrain
+		key := active.region_id ~ (level_doc_version() * 0x9E3779B97F4A7C15)
+		if key != LEVEL.terrain_region_name_id {
+			LEVEL.terrain_region_name_id = key
+			level_set_text(LEVEL.terrain_region_name_box, active.name)
+		} else {
+			buf: [64]u8
+			text := level_get_text(LEVEL.terrain_region_name_box, buf[:])
+			if text != active.name {
+				_ = level_terrain_region_rename(0, text, EXT.allocator)
+				LEVEL.terrain_region_sig = ~u64(0)
+			}
+		}
+	}
+
+	active := &LEVEL_DOC_VALUE.terrain
+	can_manage := active.cells > 0 && !active.source_tiled
+	level_set_enabled(LEVEL.terrain_region_duplicate, can_manage)
+	level_set_enabled(LEVEL.terrain_region_resize, can_manage)
 	level_set_enabled(LEVEL.terrain_region_remove, count > 1)
 	level_set_enabled(LEVEL.terrain_region_next, count > 1)
 }
@@ -7045,6 +7612,8 @@ level_terrain_regenerate :: proc() -> bool {
 	defer if len(material) > 0 do delete(material, EXT.allocator)
 	material_graph := strings.clone(terrain.material_graph, EXT.allocator)
 	defer if len(material_graph) > 0 do delete(material_graph, EXT.allocator)
+	region_name := strings.clone(terrain.name, EXT.allocator)
+	defer delete(region_name, EXT.allocator)
 	base_color := terrain.base_color
 	region_id := terrain.region_id
 	old_center := level_terrain_center(terrain)
@@ -7074,6 +7643,7 @@ level_terrain_regenerate :: proc() -> bool {
 		level_terrain_set_material_graph(fresh, material_graph, EXT.allocator)
 	}
 	fresh.region_id = region_id
+	if len(region_name) > 0 do level_string_own(&fresh.name, region_name, EXT.allocator)
 
 	// Keep the same world centre and floor height even when the new size differs.
 	// A tiled region is built at a centred origin its .bmap tiles carry, so

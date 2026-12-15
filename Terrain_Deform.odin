@@ -83,6 +83,27 @@ Terrain_Brush_Result :: struct {
 	max_z:   i32,
 }
 
+// Terrain_Sculpt_Settings carries the optional sculpt controls the panel exposes
+// beyond radius/strength/falloff: seeded noise, squash rim shaping and depth cap.
+Terrain_Sculpt_Settings :: struct {
+	noise_amplitude: f32,
+	noise_frequency: f32,
+	noise_octaves:   u32,
+	seed:            u32,
+	rim_offset:      f32,
+	rim_width:       f32,
+	rim_gain:        f32,
+	max_depth:       f32,
+}
+
+TERRAIN_SCULPT_SETTINGS_DEFAULT := Terrain_Sculpt_Settings {
+	noise_frequency = 0.25,
+	noise_octaves   = 1,
+	rim_offset      = 0.7,
+	rim_width       = 0.2,
+	rim_gain        = 1,
+}
+
 // level_terrain_sculpt applies one circular dab centred at a world XZ point. It is
 // the editor's entry point and is a thin wrapper over terrain_brush_apply so the
 // editor and runtime never fork the deformation math.
@@ -95,16 +116,61 @@ level_terrain_sculpt :: proc(
 	falloff: f32,
 	tool: LEVEL_SCULPT_TOOL,
 ) -> int {
+	return level_terrain_sculpt_settings(
+		terrain, center, radius, strength, falloff, tool, Terrain_Sculpt_Settings{},
+	)
+}
+
+@(private)
+level_terrain_sculpt_settings :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	center: [3]f32,
+	radius: f32,
+	strength: f32,
+	falloff: f32,
+	tool: LEVEL_SCULPT_TOOL,
+	settings: Terrain_Sculpt_Settings,
+) -> int {
 	command := Terrain_Brush_Command {
-		tool     = tool,
-		center_x = terrain_brush_quantize(center.x),
-		center_z = terrain_brush_quantize(center.z),
-		radius   = radius,
-		strength = strength,
-		falloff  = falloff,
-		sequence = terrain.brush_sequence + 1,
+		tool            = tool,
+		center_x        = terrain_brush_quantize(center.x),
+		center_z        = terrain_brush_quantize(center.z),
+		radius          = radius,
+		strength        = strength,
+		falloff         = falloff,
+		sequence        = terrain.brush_sequence + 1,
+		seed            = settings.seed,
+		noise_amplitude = settings.noise_amplitude,
+		noise_frequency = settings.noise_frequency,
+		noise_octaves   = settings.noise_octaves,
+		rim_offset      = settings.rim_offset,
+		rim_width       = settings.rim_width,
+		rim_gain        = settings.rim_gain,
+		max_depth       = settings.max_depth,
 	}
 	return terrain_brush_apply(terrain, command).changed
+}
+
+// level_terrain_clear_deformation resets the delta layer so heights match the
+// undeformed base. Returns true when any sample changed.
+@(private)
+level_terrain_clear_deformation :: proc(terrain: ^LEVEL_TERRAIN) -> bool {
+	if terrain == nil do return false
+	if terrain.heights == nil || terrain.base == nil || terrain.deltas == nil do return false
+	if len(terrain.heights) != len(terrain.base) || len(terrain.base) != len(terrain.deltas) {
+		return false
+	}
+	changed := false
+	for i in 0 ..< len(terrain.deltas) {
+		if terrain.deltas[i] != 0 do changed = true
+		terrain.deltas[i] = 0
+		terrain.heights[i] = terrain.base[i]
+	}
+	if changed {
+		terrain.revision += 1
+		level_touch_authoring()
+	}
+	return changed
 }
 
 terrain_brush_quantize :: proc(value: f32) -> i32 {

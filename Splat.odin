@@ -104,6 +104,19 @@ level_splat_reserve :: proc(
 	return level_splat_fill(splat, LEVEL_SPLAT_BASE_LAYER)
 }
 
+// level_splat_copy deep-copies a splat map, including texels and layer names.
+@(private)
+level_splat_copy :: proc(splat: ^LEVEL_SPLAT, allocator := context.allocator) -> LEVEL_SPLAT {
+	if splat == nil do return {}
+	dst := splat^
+	dst.texels = nil
+	if len(splat.texels) > 0 {
+		dst.texels = make([]u8, len(splat.texels), allocator)
+		copy(dst.texels, splat.texels)
+	}
+	return dst
+}
+
 @(private)
 level_splat_clear :: proc(splat: ^LEVEL_SPLAT, allocator := context.allocator) {
 	if splat.texels != nil do delete(splat.texels, allocator)
@@ -263,6 +276,42 @@ level_splat_fill :: proc(splat: ^LEVEL_SPLAT, layer: u8) -> bool {
 	level_splat_ensure_layer(splat, layer)
 	level_splat_touch(splat)
 	return true
+}
+
+// level_splat_set_resolution changes the map resolution, reserving a fresh base
+// layer when no map exists and resampling otherwise.
+@(private)
+level_splat_set_resolution :: proc(
+	splat: ^LEVEL_SPLAT,
+	width, height: u32,
+	allocator := context.allocator,
+) -> bool {
+	if width == 0 || height == 0 do return false
+	if width > LEVEL_SPLAT_MAX_RES || height > LEVEL_SPLAT_MAX_RES do return false
+	if splat.texels == nil {
+		return level_splat_reserve(splat, width, height, allocator)
+	}
+	return level_splat_resample(splat, width, height, allocator)
+}
+
+// level_splat_invert_layer swaps the selected layer with the reserved base
+// layer, leaving other material layers untouched.
+@(private)
+level_splat_invert_layer :: proc(splat: ^LEVEL_SPLAT, layer: u8) -> bool {
+	if splat == nil || splat.texels == nil do return false
+	if layer == LEVEL_SPLAT_BASE_LAYER || u32(layer) >= splat.layer_count do return false
+	changed := false
+	for &texel in splat.texels {
+		if texel == layer {
+			texel = LEVEL_SPLAT_BASE_LAYER
+			changed = true
+		} else if texel == LEVEL_SPLAT_BASE_LAYER {
+			texel = layer
+			changed = true
+		}
+	}
+	if changed do level_splat_touch(splat)
+	return changed
 }
 
 // level_splat_layer_at returns the layer id at (u, v) using nearest filtering.

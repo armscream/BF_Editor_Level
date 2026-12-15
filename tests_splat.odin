@@ -8,6 +8,46 @@ package BF_Editor_Level
 import "core:testing"
 
 @(test)
+test_splat_invert_layer_swaps_with_base :: proc(t: ^testing.T) {
+	splat: LEVEL_SPLAT
+	defer level_splat_clear(&splat, context.allocator)
+	testing.expect(t, level_splat_reserve(&splat, 4, 4, context.allocator))
+	testing.expect(t, level_splat_fill(&splat, 1))
+	_, added := level_splat_add_layer(&splat)
+	testing.expect(t, added, "second layer")
+	// Carve a patch of layer 2 into the layer 1 fill.
+	splat.texels[0] = 2
+	testing.expect(t, level_splat_invert_layer(&splat, 2))
+	// The local base texel becomes layer 2 and the layer 2 patch becomes base;
+	// layer 1 is untouched.
+	testing.expect_value(t, splat.texels[0], u8(0))
+	// Invert a second time with another base texel to swap base back to layer 2
+	// while the first patch remains base.
+	splat.texels[1] = 0
+	testing.expect(t, level_splat_invert_layer(&splat, 2))
+	testing.expect_value(t, splat.texels[0], u8(2))
+	// Layer 1 texels are never rewritten.
+	testing.expect_value(t, splat.texels[2], u8(1))
+	testing.expect(t, !level_splat_invert_layer(&splat, 0), "base cannot be inverted")
+}
+
+@(test)
+test_splat_set_resolution_resamples_and_reserves :: proc(t: ^testing.T) {
+	splat: LEVEL_SPLAT
+	defer level_splat_clear(&splat, context.allocator)
+	testing.expect(t, level_splat_set_resolution(&splat, 8, 8, context.allocator), "reserve")
+	testing.expect_value(t, splat.width, u32(8))
+	testing.expect(t, level_splat_fill(&splat, 2))
+	splat.texels[0] = 0
+	testing.expect(t, level_splat_set_resolution(&splat, 16, 16, context.allocator), "resample")
+	testing.expect_value(t, splat.width, u32(16))
+	testing.expect_value(t, splat.layer_count, u32(3))
+	testing.expect_value(t, splat.texels[0], u8(0))
+	testing.expect_value(t, level_splat_layer_at(&splat, 0.75, 0.75), u8(2))
+	testing.expect(t, !level_splat_set_resolution(&splat, 0, 8), "zero width rejected")
+}
+
+@(test)
 test_splat_reserve_defaults_to_base_layer :: proc(t: ^testing.T) {
 	splat: LEVEL_SPLAT
 	defer level_splat_clear(&splat, context.allocator)

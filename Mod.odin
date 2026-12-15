@@ -115,6 +115,7 @@ EXT_STATE :: struct {
 	material_dialog_registered:     bool,
 	material_graph_dialog_registered: bool,
 	material_texture_dialog_registered: bool,
+	terrain_graph_dialog_registered: bool,
 	level_io_registered:            bool,
 }
 
@@ -259,6 +260,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.material_texture_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_TEXTURE, level_material_texture_dialog,
 	)
+	EXT.terrain_graph_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_TERRAIN_GRAPH, level_terrain_graph_dialog,
+	)
 	if !level_io_register() {
 		log.warn("[BF_Editor_Level] .blevel sidecar hook unavailable")
 	}
@@ -291,6 +295,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_TEXTURE, &EXT.material_texture_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_TERRAIN_GRAPH, &EXT.terrain_graph_dialog_registered)
 	level_free_all()
 }
 
