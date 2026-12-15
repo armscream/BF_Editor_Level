@@ -4,6 +4,7 @@
 package BF_Editor_Level
 
 import "core:math"
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -68,7 +69,8 @@ test_pcg_catalog_registers_nodes_and_types :: proc(t: ^testing.T) {
 
 	for name in ([]string{
 		"Terrain Grid", "Spline Points", "Height Filter", "Slope Filter", "Splat Filter",
-		"Random Transform", LEVEL_PCG_OUTPUT_TYPE,
+		"Random Transform", "Scatter", "Spacing Filter", "Probability Filter",
+		"Asset Selection", LEVEL_PCG_OUTPUT_TYPE,
 	}) {
 		testing.expectf(t, NG.Graph_Find_Type(&graph, name) >= 0, "%s must be registered", name)
 	}
@@ -441,4 +443,430 @@ test_pcg_generator_evaluate_sync_installs_preview :: proc(t: ^testing.T) {
 		testing.expect(t, preview.source_hash != 0, "source hash recorded")
 	}
 	level_pcg_clear_overlay(nil)
+}
+
+@(test)
+test_pcg_scatter_and_spacing_are_deterministic :: proc(t: ^testing.T) {
+	graph := pcg_test_model()
+	defer NG.Graph_Free_Storage(&graph)
+	snapshot := pcg_test_terrain_snapshot(false)
+	defer level_pcg_terrain_snapshot_free(&snapshot, context.allocator)
+
+	scatter := NG.Graph_Add_Typed_Node(&graph, "Scatter", {0, 0})
+	spacing := NG.Graph_Add_Typed_Node(&graph, "Spacing Filter", {220, 0})
+	output := NG.Graph_Add_Typed_Node(&graph, LEVEL_PCG_OUTPUT_TYPE, {440, 0})
+	NG.Graph_Set_Config_Value(&graph, scatter, "Count", NG.Graph_Value(i32(16)))
+	NG.Graph_Set_Config_Value(&graph, scatter, "Min Spacing", NG.Graph_Value(f32(1)))
+	NG.Graph_Set_Config_Value(&graph, spacing, "Min Distance", NG.Graph_Value(f32(1)))
+	testing.expect(t, pcg_test_wire(t, &graph, scatter, "Points", spacing, "Points").index != 0)
+	testing.expect(t, pcg_test_wire(t, &graph, spacing, "Points", output, "Points").index != 0)
+	input := LEVEL_PCG_EVAL_INPUT {
+		generator_id = 31,
+		seed         = 7,
+		bounds       = mth.AABB{min = {0, 0, 0}, max = {4, 0, 4}},
+		have_bounds  = true,
+		terrain      = &snapshot,
+	}
+	first := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&first, context.allocator)
+	second := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&second, context.allocator)
+	testing.expect(t, first.ok, "scatter graph evaluates")
+	testing.expect(t, len(first.points) > 0 && len(first.points) <= 16)
+	testing.expect_value(t, len(first.points), len(second.points))
+	for point, i in first.points {
+		testing.expect(t, abs(point.position.y - 3) < 1e-3, "scatter samples terrain height")
+		testing.expect_value(t, point.id, second.points[i].id)
+		testing.expect_value(t, point.position, second.points[i].position)
+	}
+	for i in 0 ..< len(first.points) {
+		for j in i + 1 ..< len(first.points) {
+			delta := first.points[i].position - first.points[j].position
+			testing.expect(t, delta.x * delta.x + delta.y * delta.y + delta.z * delta.z >= 1 - 1e-4)
+		}
+	}
+}
+
+@(test)
+test_pcg_probability_filter_is_deterministic :: proc(t: ^testing.T) {
+	graph := pcg_test_model()
+	defer NG.Graph_Free_Storage(&graph)
+	grid := NG.Graph_Add_Typed_Node(&graph, "Terrain Grid", {0, 0})
+	filter := NG.Graph_Add_Typed_Node(&graph, "Probability Filter", {220, 0})
+	output := NG.Graph_Add_Typed_Node(&graph, LEVEL_PCG_OUTPUT_TYPE, {440, 0})
+	NG.Graph_Set_Config_Value(&graph, grid, "Spacing", NG.Graph_Value(f32(1)))
+	NG.Graph_Set_Config_Value(&graph, filter, "Keep Probability", NG.Graph_Value(f32(0.5)))
+	testing.expect(t, pcg_test_wire(t, &graph, grid, "Points", filter, "Points").index != 0)
+	testing.expect(t, pcg_test_wire(t, &graph, filter, "Points", output, "Points").index != 0)
+	input := LEVEL_PCG_EVAL_INPUT {
+		generator_id = 11,
+		seed = 5,
+		bounds = mth.AABB{min = {0, 0, 0}, max = {3, 0, 3}},
+		have_bounds = true,
+	}
+	first := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&first, context.allocator)
+	second := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&second, context.allocator)
+	testing.expect(t, first.ok)
+	testing.expect(t, len(first.points) > 0 && len(first.points) < 16)
+	testing.expect_value(t, len(first.points), len(second.points))
+	for point, i in first.points do testing.expect_value(t, point.id, second.points[i].id)
+
+	NG.Graph_Set_Config_Value(&graph, filter, "Keep Probability", NG.Graph_Value(f32(0)))
+	none := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&none, context.allocator)
+	testing.expect(t, none.ok && len(none.points) == 0, "zero probability drops every point")
+}
+
+@(test)
+test_pcg_asset_selection_uses_generator_assets :: proc(t: ^testing.T) {
+	graph := pcg_test_model()
+	defer NG.Graph_Free_Storage(&graph)
+	grid := NG.Graph_Add_Typed_Node(&graph, "Terrain Grid", {0, 0})
+	chooser := NG.Graph_Add_Typed_Node(&graph, "Asset Selection", {220, 0})
+	output := NG.Graph_Add_Typed_Node(&graph, LEVEL_PCG_OUTPUT_TYPE, {440, 0})
+	NG.Graph_Set_Config_Value(&graph, grid, "Spacing", NG.Graph_Value(f32(1)))
+	testing.expect(t, pcg_test_wire(t, &graph, grid, "Points", chooser, "Points").index != 0)
+	testing.expect(t, pcg_test_wire(t, &graph, chooser, "Points", output, "Points").index != 0)
+	assets := [?]LEVEL_PCG_ASSET {
+		{asset_id = Core.Asset_ID(1), source = "models/a.bmodel", weight = 1},
+		{asset_id = Core.Asset_ID(2), source = "models/b.bmodel", weight = 1},
+	}
+	input := LEVEL_PCG_EVAL_INPUT {
+		generator_id = 21,
+		seed = 3,
+		bounds = mth.AABB{min = {0, 0, 0}, max = {3, 0, 3}},
+		have_bounds = true,
+		assets = assets[:],
+	}
+	first := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&first, context.allocator)
+	second := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&second, context.allocator)
+	testing.expect(t, first.ok, "asset selection evaluates")
+	seen_zero := false
+	seen_one := false
+	for point, i in first.points {
+		testing.expect(t, point.asset_slot < 2)
+		if point.asset_slot == 0 do seen_zero = true
+		if point.asset_slot == 1 do seen_one = true
+		testing.expect_value(t, point.asset_slot, second.points[i].asset_slot)
+		testing.expect_value(t, point.id, second.points[i].id)
+	}
+	testing.expect(t, seen_zero && seen_one, "weighted selection uses both assets")
+	no_assets := input
+	no_assets.assets = nil
+	missing := level_pcg_evaluate_graph(&graph, no_assets, context.allocator)
+	defer level_pcg_eval_result_free(&missing, context.allocator)
+	testing.expect(t, !missing.ok && len(missing.diagnostics) > 0)
+}
+
+@(test)
+test_pcg_generator_assets_and_committed_round_trip :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	testing.expect(t, index >= 0)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	testing.expect(t, level_pcg_generator_add_asset(generator, 7, "models/tree.bmodel", 2, context.allocator) == 0)
+	testing.expect(t, level_pcg_generator_add_asset(generator, 9, "models/rock.bmodel", 1, context.allocator) == 1)
+	append(&generator.committed, LEVEL_PCG_COMMITTED_ENTITY{
+		stable_id = CoreEditor.Level_Object_ID(0x1234_5678_9ABC_DEF0),
+		entity_index = 42,
+	})
+	generator_id := generator.id
+
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	path, join_err := filepath.join({dir, "bf_editor_level_pcg_extras.blevel"}, context.allocator)
+	if join_err != nil do testing.fail_now(t, "could not build a temp path")
+	defer {
+		delete(path, context.allocator)
+		_ = os.remove(path)
+	}
+	testing.expect(t, level_file_save(path), "save generator extras")
+	level_doc_reset_layers()
+	LEVEL_DOC_VALUE.open = true
+	testing.expect(t, level_file_load(path), "load generator extras")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.generators), 1)
+	if len(LEVEL_DOC_VALUE.generators) == 1 {
+		loaded := &LEVEL_DOC_VALUE.generators[0]
+		testing.expect_value(t, loaded.id, generator_id)
+		testing.expect_value(t, len(loaded.assets), 2)
+		if len(loaded.assets) == 2 {
+			testing.expect_value(t, loaded.assets[0].asset_id, Core.Asset_ID(7))
+			testing.expect_value(t, loaded.assets[0].source, "models/tree.bmodel")
+			testing.expect_value(t, loaded.assets[0].weight, f32(2))
+			testing.expect_value(t, loaded.assets[1].source, "models/rock.bmodel")
+		}
+		testing.expect_value(t, len(loaded.committed), 1)
+		if len(loaded.committed) == 1 {
+			testing.expect_value(t, loaded.committed[0].stable_id, CoreEditor.Level_Object_ID(0x1234_5678_9ABC_DEF0))
+			testing.expect_value(t, loaded.committed[0].entity_index, u32(42))
+		}
+	}
+}
+
+PCG_TEST_ENTITY :: struct {
+	name:         string,
+	source:       string,
+	asset_source: string,
+	transform:    Core.Map_DB_Transform,
+	alive:        bool,
+}
+
+PCG_TEST_COMMIT :: struct {
+	entities: [dynamic]PCG_TEST_ENTITY,
+}
+
+@(private)
+pcg_test_commit_spawn :: proc(
+	user: rawptr,
+	desc: Core.Map_DB_Entity_Desc,
+) -> (Core.Map_DB_Service_Result, u32) {
+	state := cast(^PCG_TEST_COMMIT)user
+	index := len(state.entities)
+	append(&state.entities, PCG_TEST_ENTITY {
+		name         = strings.clone(desc.name, context.allocator),
+		source       = strings.clone(desc.render_model.source, context.allocator),
+		asset_source = strings.clone(desc.asset_source, context.allocator),
+		transform    = desc.transform,
+		alive        = true,
+	})
+	return {}, u32(index)
+}
+
+@(private)
+pcg_test_commit_get :: proc(
+	user: rawptr,
+	entity_index: u32,
+	out: ^Core.Map_DB_Entity_Info,
+) -> Core.Map_DB_Service_Result {
+	state := cast(^PCG_TEST_COMMIT)user
+	if int(entity_index) >= len(state.entities) || !state.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Not_Found}
+	}
+	entity := &state.entities[entity_index]
+	out^ = Core.Map_DB_Entity_Info {
+		entity_index        = entity_index,
+		name                = raw_data(entity.name),
+		name_length         = u32(len(entity.name)),
+		asset_source        = raw_data(entity.asset_source),
+		asset_source_length = u32(len(entity.asset_source)),
+		has_render_model    = true,
+		has_transform       = true,
+		transform           = entity.transform,
+	}
+	return {}
+}
+
+@(private)
+pcg_test_commit_remove :: proc(
+	user: rawptr,
+	entity_index: u32,
+) -> Core.Map_DB_Service_Result {
+	state := cast(^PCG_TEST_COMMIT)user
+	if int(entity_index) >= len(state.entities) || !state.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Not_Found}
+	}
+	state.entities[entity_index].alive = false
+	return {}
+}
+
+@(private)
+pcg_test_commit_free :: proc(state: ^PCG_TEST_COMMIT) {
+	for &entity in state.entities {
+		delete(entity.name, context.allocator)
+		delete(entity.source, context.allocator)
+		delete(entity.asset_source, context.allocator)
+	}
+	delete(state.entities)
+	state.entities = nil
+}
+
+@(private)
+pcg_test_write_graph :: proc(t: ^testing.T, suffix: string, spacing: f32) -> string {
+	graph := pcg_test_model()
+	defer NG.Graph_Free_Storage(&graph)
+	grid := NG.Graph_Add_Typed_Node(&graph, "Terrain Grid", {0, 0})
+	output := NG.Graph_Add_Typed_Node(&graph, LEVEL_PCG_OUTPUT_TYPE, {220, 0})
+	NG.Graph_Set_Config_Value(&graph, grid, "Spacing", NG.Graph_Value(spacing))
+	testing.expect(t, pcg_test_wire(t, &graph, grid, "Points", output, "Points").index != 0)
+	text := NG.Graph_Save(&graph, true)
+	defer delete(text)
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	joined, join_err := filepath.join({dir, fmt.tprintf("bf_editor_level_pcg_commit_%s.bgraph", suffix)}, context.allocator)
+	if join_err != nil do testing.fail_now(t, "could not build a temp path")
+	testing.expect(t, os.write_entire_file(joined, transmute([]byte)text) == nil, "write graph")
+	return joined
+}
+
+@(test)
+test_pcg_commit_reconciles_entities_by_stable_id :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_pcg_state_free_all()
+
+	path := pcg_test_write_graph(t, "reconcile", 2)
+	defer {
+		delete(path, context.allocator)
+		_ = os.remove(path)
+	}
+
+	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	testing.expect(t, index >= 0)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	generator_id := generator.id
+	level_string_own(&generator.graph_path, path, context.allocator)
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {4, 0, 4}}
+	generator.have_bounds = true
+	generator.output_policy = .Commit_Entities
+	testing.expect(t, level_pcg_generator_add_asset(generator, 7, "models/tree.bmodel", 1, context.allocator) == 0)
+
+	state: PCG_TEST_COMMIT
+	defer pcg_test_commit_free(&state)
+	hooks := LEVEL_PCG_COMMIT_HOOKS {
+		user   = rawptr(&state),
+		spawn  = pcg_test_commit_spawn,
+		get    = pcg_test_commit_get,
+		remove = pcg_test_commit_remove,
+	}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "first commit succeeds")
+	testing.expect_value(t, len(generator.committed), 9)
+	testing.expect_value(t, len(state.entities), 9)
+	if len(state.entities) > 0 {
+		testing.expect_value(t, state.entities[0].asset_source, "models/tree.bmodel")
+		testing.expect_value(t, state.entities[0].source, "models/tree.bmodel")
+		testing.expect(t, strings.has_prefix(state.entities[0].name, "PCG #"))
+	}
+
+	// A manual transform edit on an existing committed entity survives regeneration.
+	if len(generator.committed) > 0 && len(state.entities) > 0 {
+		kept_index := generator.committed[0].entity_index
+		state.entities[kept_index].transform.position = {123, 45, 67}
+		testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "second commit succeeds")
+		testing.expect_value(t, len(generator.committed), 9)
+		testing.expect_value(t, len(state.entities), 9)
+		testing.expect_value(t, state.entities[kept_index].transform.position, [3]f32{123, 45, 67})
+		testing.expect_value(t, generator.committed[0].entity_index, kept_index)
+	}
+
+	// Shrinking the bounds removes stale entities while keeping the shared point mapping.
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {1, 0, 1}}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "reconcile commit succeeds")
+	testing.expect_value(t, len(generator.committed), 1)
+	testing.expect_value(t, len(state.entities), 9)
+	alive := 0
+	for entity in state.entities do if entity.alive do alive += 1
+	testing.expect_value(t, alive, 1)
+
+	// A recycled entity index belonging to a foreign entity is dropped without removal.
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {4, 0, 4}}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "refill commit succeeds")
+	foreign_index := 0
+	delete(state.entities[foreign_index].name, context.allocator)
+	state.entities[foreign_index].name = strings.clone("Someone Else", context.allocator)
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "recycled mapping commit succeeds")
+	testing.expect(t, state.entities[foreign_index].alive, "foreign entity is not removed")
+	testing.expect(t, len(generator.committed) == 9, "the point still maps to a fresh entity")
+}
+
+@(test)
+test_pcg_commit_respects_policy_assets_and_budget :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_pcg_state_free_all()
+
+	path := pcg_test_write_graph(t, "budget", 1)
+	defer {
+		delete(path, context.allocator)
+		_ = os.remove(path)
+	}
+
+	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	testing.expect(t, index >= 0)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	generator_id := generator.id
+	level_string_own(&generator.graph_path, path, context.allocator)
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {40, 0, 40}}
+	generator.have_bounds = true
+
+	state: PCG_TEST_COMMIT
+	defer pcg_test_commit_free(&state)
+	hooks := LEVEL_PCG_COMMIT_HOOKS {
+		user   = rawptr(&state),
+		spawn  = pcg_test_commit_spawn,
+		get    = pcg_test_commit_get,
+		remove = pcg_test_commit_remove,
+	}
+	testing.expect(t, !level_pcg_commit_generator(generator_id, &hooks), "preview-only policy refuses commit")
+	testing.expect_value(t, len(state.entities), 0)
+
+	generator.output_policy = .Commit_Entities
+	testing.expect(t, !level_pcg_commit_generator(generator_id, &hooks), "missing asset refuses commit")
+	testing.expect_value(t, len(state.entities), 0)
+
+	testing.expect(t, level_pcg_generator_add_asset(generator, 1, "models/tree.bmodel", 1, context.allocator) == 0)
+	testing.expect(t, !level_pcg_commit_generator(generator_id, &hooks), "over-budget commit is refused")
+	testing.expect_value(t, len(state.entities), 0)
+	testing.expect_value(t, generator.last_status, LEVEL_PCG_STATUS.Error)
+}
+
+@(test)
+test_pcg_generator_asset_edit_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	testing.expect(t, level_pcg_add_default_generator_entry() >= 0)
+	generator_id := LEVEL_DOC_VALUE.generators[0].id
+	generator := &LEVEL_DOC_VALUE.generators[0]
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	generator.output_policy = .Commit_Entities
+	testing.expect(t, level_pcg_generator_add_asset(generator, 5, "models/tree.bmodel", 2, EXT.allocator) == 0)
+	level_pcg_push_edit(before, generator, "Edit PCG generator")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+	edit := TEST_UNDO_STACK[1]
+	testing.expect(t, edit.revert(edit.user), "revert asset edit")
+	index := level_pcg_generator_index_by_id(generator_id)
+	testing.expect(t, index >= 0)
+	if index >= 0 {
+		testing.expect_value(t, LEVEL_DOC_VALUE.generators[index].output_policy, LEVEL_PCG_OUTPUT_POLICY.Preview_Only)
+		testing.expect_value(t, len(LEVEL_DOC_VALUE.generators[index].assets), 0)
+	}
+	testing.expect(t, edit.apply(edit.user), "redo asset edit")
+	index = level_pcg_generator_index_by_id(generator_id)
+	if index >= 0 {
+		testing.expect_value(t, LEVEL_DOC_VALUE.generators[index].output_policy, LEVEL_PCG_OUTPUT_POLICY.Commit_Entities)
+		testing.expect_value(t, len(LEVEL_DOC_VALUE.generators[index].assets), 1)
+		testing.expect_value(t, LEVEL_DOC_VALUE.generators[index].assets[0].source, "models/tree.bmodel")
+	}
 }

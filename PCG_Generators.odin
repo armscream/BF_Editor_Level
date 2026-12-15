@@ -39,6 +39,7 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	terrain:      LEVEL_PCG_TERRAIN_SNAPSHOT,
 	have_spline:  bool,
 	spline:       LEVEL_SPLINE,
+	assets:       []LEVEL_PCG_ASSET,
 	source_hash:  u64,
 }
 
@@ -197,6 +198,8 @@ level_pcg_generator_signature :: proc() -> u64 {
 	for generator in LEVEL_DOC_VALUE.generators {
 		sig = sig * 0x100_0000_01B3 ~ u64(generator.id)
 		sig = sig * 0x100_0000_01B3 ~ u64(generator.last_status)
+		sig = sig * 0x100_0000_01B3 ~ u64(len(generator.assets))
+		sig = sig * 0x100_0000_01B3 ~ u64(len(generator.committed))
 	}
 	return sig
 }
@@ -307,6 +310,10 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 	if request.graph_text != nil do delete(request.graph_text, allocator)
 	level_pcg_terrain_snapshot_free(&request.terrain, allocator)
 	if request.have_spline do level_pcg_spline_snapshot_free(&request.spline, allocator)
+	for &asset in request.assets {
+		if len(asset.source) > 0 do delete(asset.source, allocator)
+	}
+	if request.assets != nil do delete(request.assets, allocator)
 	request^ = {}
 }
 
@@ -439,6 +446,7 @@ level_pcg_job_compute_result :: proc(
 		bounds       = request.bounds,
 		have_bounds  = request.have_bounds,
 		terrain      = &request.terrain,
+		assets       = request.assets,
 	}
 	if request.have_spline do input.spline = &request.spline
 	result^ = level_pcg_evaluate_graph(&graph, input, allocator)
@@ -525,6 +533,14 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		generator.seed, generator.bounds, generator.have_bounds, data,
 	)
 	request.terrain = level_pcg_terrain_snapshot_init(&LEVEL_DOC_VALUE.terrain, allocator)
+	if len(generator.assets) > 0 {
+		request.assets = make([]LEVEL_PCG_ASSET, len(generator.assets), allocator)
+		for asset, i in generator.assets {
+			copy_asset := asset
+			if len(asset.source) > 0 do copy_asset.source = strings.clone(asset.source, allocator)
+			request.assets[i] = copy_asset
+		}
+	}
 	if spline_id := level_pcg_generator_input_spline_id(generator); spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
 		if spline_index := level_spline_index_by_id(spline_id); spline_index >= 0 {
 			src := &LEVEL_DOC_VALUE.splines[spline_index]

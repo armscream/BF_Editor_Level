@@ -18,6 +18,8 @@ import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 LEVEL_PCG_GRAPH_TOOL_KEY :: "level_pcg_graph"
 LEVEL_DIALOG_PCG_GRAPH :: u64(0x4C45_5645_4C07)
+LEVEL_DIALOG_PCG_GRAPH_PATH :: u64(0x4C45_5645_4C08)
+LEVEL_DIALOG_PCG_ASSET :: u64(0x4C45_5645_4C09)
 LEVEL_PCG_GRAPH_KIND :: "PCG"
 LEVEL_PCG_OUTPUT_TYPE :: "PCG Output"
 LEVEL_PCG_GRAPH_FILE :: "pcg.bgraph"
@@ -28,10 +30,29 @@ LEVEL_PCG_COLOUR_POINTS :: CGUI.Colour{0.42, 0.82, 0.55, 1}
 
 LEVEL_PCG_MAX_POINTS :: 16384
 LEVEL_PCG_POINT_SET_CAPACITY :: 64
+LEVEL_PCG_COMMIT_CAP :: 512
 
 LEVEL_PCG_POINT_FLAG :: enum u8 {
 	Pinned,
 	Overridden,
+}
+
+LEVEL_PCG_ASSET :: struct {
+	asset_id: Core.Asset_ID,
+	source:   string, // owned; relative to the asset root or absolute
+	weight:   f32,
+}
+
+LEVEL_PCG_COMMITTED_ENTITY :: struct {
+	stable_id:    CoreEditor.Level_Object_ID,
+	entity_index: u32, // live MapDB reference; validated against the entity on reconcile
+}
+
+LEVEL_PCG_COMMIT_HOOKS :: struct {
+	user:   rawptr,
+	spawn:  proc(user: rawptr, desc: Core.Map_DB_Entity_Desc) -> (Core.Map_DB_Service_Result, u32),
+	remove: proc(user: rawptr, entity_index: u32) -> Core.Map_DB_Service_Result,
+	get:    proc(user: rawptr, entity_index: u32, out: ^Core.Map_DB_Entity_Info) -> Core.Map_DB_Service_Result,
 }
 
 LEVEL_PCG_POINT :: struct {
@@ -43,6 +64,7 @@ LEVEL_PCG_POINT :: struct {
 	density:    f32,
 	seed:       u64,
 	source:     CoreEditor.Level_Object_ID,
+	asset_slot: u32,
 	attributes: u32,
 	flags:      bit_set[LEVEL_PCG_POINT_FLAG; u8],
 }
@@ -79,6 +101,8 @@ LEVEL_PCG_GENERATOR :: struct {
 	graph_path:       string, // owned; relative to the project or absolute
 	graph_version:    u32,
 	input_refs:       [dynamic]LEVEL_PCG_INPUT_REF,
+	assets:           [dynamic]LEVEL_PCG_ASSET, // model references selected per point
+	committed:        [dynamic]LEVEL_PCG_COMMITTED_ENTITY,
 	seed:             u64,
 	bounds:           mth.AABB,
 	have_bounds:      bool,
@@ -119,6 +143,7 @@ LEVEL_PCG_EVAL_INPUT :: struct {
 	have_bounds:  bool,
 	terrain:      ^LEVEL_PCG_TERRAIN_SNAPSHOT,
 	spline:       ^LEVEL_SPLINE,
+	assets:       []LEVEL_PCG_ASSET,
 }
 
 LEVEL_PCG_EVAL_RESULT :: struct {
@@ -192,6 +217,11 @@ level_pcg_generator_free :: proc(generator: ^LEVEL_PCG_GENERATOR, allocator := c
 	if len(generator.graph_path) > 0 do delete(generator.graph_path, allocator)
 	if len(generator.status_message) > 0 do delete(generator.status_message, allocator)
 	if generator.input_refs != nil do delete(generator.input_refs)
+	for &asset in generator.assets {
+		if len(asset.source) > 0 do delete(asset.source, allocator)
+	}
+	if generator.assets != nil do delete(generator.assets)
+	if generator.committed != nil do delete(generator.committed)
 	generator^ = {}
 }
 
@@ -205,12 +235,26 @@ level_pcg_generator_clone :: proc(
 	out.graph_path = ""
 	out.status_message = ""
 	out.input_refs = nil
+	out.assets = nil
+	out.committed = nil
 	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
 	if len(src.graph_path) > 0 do out.graph_path = strings.clone(src.graph_path, allocator)
 	if len(src.status_message) > 0 do out.status_message = strings.clone(src.status_message, allocator)
 	if len(src.input_refs) > 0 {
 		out.input_refs = make([dynamic]LEVEL_PCG_INPUT_REF, 0, len(src.input_refs), allocator)
 		for ref in src.input_refs do append(&out.input_refs, ref)
+	}
+	if len(src.assets) > 0 {
+		out.assets = make([dynamic]LEVEL_PCG_ASSET, 0, len(src.assets), allocator)
+		for asset in src.assets {
+			copy_asset := asset
+			if len(asset.source) > 0 do copy_asset.source = strings.clone(asset.source, allocator)
+			append(&out.assets, copy_asset)
+		}
+	}
+	if len(src.committed) > 0 {
+		out.committed = make([dynamic]LEVEL_PCG_COMMITTED_ENTITY, 0, len(src.committed), allocator)
+		for entry in src.committed do append(&out.committed, entry)
 	}
 	return out
 }
@@ -501,6 +545,14 @@ level_pcg_eval_node :: proc(
 		out = level_pcg_eval_splat_filter(env, node, depth)
 	case "Random Transform":
 		out = level_pcg_eval_random_transform(env, node, depth)
+	case "Scatter":
+		out = level_pcg_eval_scatter(env, node, depth)
+	case "Spacing Filter":
+		out = level_pcg_eval_spacing_filter(env, node, depth)
+	case "Probability Filter":
+		out = level_pcg_eval_probability_filter(env, node, depth)
+	case "Asset Selection":
+		out = level_pcg_eval_asset_selection(env, node, depth)
 	case LEVEL_PCG_OUTPUT_TYPE:
 		out = level_pcg_eval_input_set(env, node, "Points", depth)
 	case:
@@ -771,6 +823,238 @@ level_pcg_eval_random_transform :: proc(
 }
 
 @(private)
+LEVEL_PCG_CELL :: struct {
+	x, y, z: i32,
+}
+
+@(private)
+level_pcg_cell_of :: proc(position: [3]f32, cell_size: f32) -> LEVEL_PCG_CELL {
+	return LEVEL_PCG_CELL {
+		x = i32(math.floor(position.x / cell_size)),
+		y = i32(math.floor(position.y / cell_size)),
+		z = i32(math.floor(position.z / cell_size)),
+	}
+}
+
+// level_pcg_spacing_accepts reports whether `position` is at least `spacing`
+// away from every accepted point in the spatial hash.
+@(private)
+level_pcg_spacing_accepts :: proc(
+	positions: [][3]f32,
+	head: map[LEVEL_PCG_CELL]int,
+	next: []int,
+	position: [3]f32,
+	spacing: f32,
+) -> bool {
+	cell := level_pcg_cell_of(position, spacing)
+	limit := spacing * spacing
+	for dz in i32(-1) ..= i32(1) {
+		for dy in i32(-1) ..= i32(1) {
+			for dx in i32(-1) ..= i32(1) {
+				probe := LEVEL_PCG_CELL{cell.x + dx, cell.y + dy, cell.z + dz}
+				node, found := head[probe]
+				if !found do continue
+				for node > 0 {
+					index := node - 1
+					if index >= 0 && index < len(positions) {
+						delta := positions[index] - position
+						if delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < limit do return false
+					}
+					node = next[index]
+				}
+			}
+		}
+	}
+	return true
+}
+
+@(private)
+level_pcg_spacing_insert :: proc(
+	head: ^map[LEVEL_PCG_CELL]int,
+	next: ^[dynamic]int,
+	position: [3]f32,
+	spacing: f32,
+	index: int,
+) {
+	cell := level_pcg_cell_of(position, spacing)
+	previous, _ := head[cell]
+	append(next, previous)
+	head[cell] = index + 1
+}
+
+@(private)
+level_pcg_eval_scatter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	_ = depth
+	bounds := env.input.bounds
+	have_bounds := env.input.have_bounds && level_pcg_bounds_valid(bounds)
+	if !have_bounds && env.input.terrain != nil {
+		bounds, have_bounds = level_pcg_snapshot_terrain_bounds(env.input.terrain)
+	}
+	if !have_bounds {
+		level_pcg_eval_diag(env, node, "Scatter needs generator bounds or a terrain region")
+		return -1
+	}
+	count := clamp(level_pcg_config_int(env.graph, node, "Count", 64), 1, LEVEL_PCG_MAX_POINTS)
+	spacing := max(level_pcg_config_f32(env.graph, node, "Min Spacing", 0), 0)
+	config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
+	extent_x := bounds.max.x - bounds.min.x
+	extent_z := bounds.max.z - bounds.min.z
+	if !(extent_x > 0) || !(extent_z > 0) {
+		level_pcg_eval_diag(env, node, "Scatter bounds have no area")
+		return -1
+	}
+	base_seed := env.input.seed ~ config_seed
+	rng := level_pcg_hash_combine(base_seed, u64(node.id.index))
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	positions := make([dynamic][3]f32, 0, count, env.allocator)
+	defer delete(positions)
+	head: map[LEVEL_PCG_CELL]int
+	next := make([dynamic]int, 0, count, env.allocator)
+	defer {
+		delete(next)
+		if head != nil do delete(head)
+	}
+	max_attempts := count * 32
+	for _ in 0 ..< max_attempts {
+		if len(points) >= count do break
+		x := bounds.min.x + level_pcg_rng_unit(&rng) * extent_x
+		z := bounds.min.z + level_pcg_rng_unit(&rng) * extent_z
+		height := bounds.min.y
+		normal := [3]f32{0, 1, 0}
+		if env.input.terrain != nil && env.input.terrain.valid && env.input.terrain.has_heights {
+			h, ok := level_pcg_snapshot_height_at(env.input.terrain, x, z)
+			if !ok do continue
+			height = h
+			normal = level_pcg_snapshot_normal_at(env.input.terrain, x, z)
+		}
+		position := [3]f32{x, height, z}
+		if spacing > 0 && !level_pcg_spacing_accepts(positions[:], head, next[:], position, spacing) {
+			continue
+		}
+		sample_index := u64(len(points))
+		point_seed := level_pcg_hash_combine(base_seed, level_pcg_hash_combine(u64(node.id.index), sample_index))
+		append(&positions, position)
+		if spacing > 0 do level_pcg_spacing_insert(&head, &next, position, spacing, len(positions) - 1)
+		append(points, LEVEL_PCG_POINT {
+			id       = level_pcg_make_point_id(env.input.generator_id, node.id.index, env.input.generator_id, sample_index),
+			position = position,
+			rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+			scale    = {1, 1, 1},
+			normal   = normal,
+			density  = 1,
+			seed     = point_seed,
+			source   = env.input.generator_id,
+		})
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_spacing_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	spacing := max(level_pcg_config_f32(env.graph, node, "Min Distance", 1), 0)
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	if spacing <= 0 {
+		for point in env.sets[source].points do append(points, point)
+		return out
+	}
+	positions := make([dynamic][3]f32, 0, len(env.sets[source].points), env.allocator)
+	defer delete(positions)
+	head: map[LEVEL_PCG_CELL]int
+	next := make([dynamic]int, 0, len(env.sets[source].points), env.allocator)
+	defer {
+		delete(next)
+		if head != nil do delete(head)
+	}
+	for point in env.sets[source].points {
+		if !level_pcg_spacing_accepts(positions[:], head, next[:], point.position, spacing) do continue
+		append(&positions, point.position)
+		level_pcg_spacing_insert(&head, &next, point.position, spacing, len(positions) - 1)
+		append(points, point)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_probability_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	chance := clamp(level_pcg_config_f32(env.graph, node, "Keep Probability", 1), 0, 1)
+	Filter :: struct { chance: f32, node_index: u64 }
+	filter := Filter{chance, u64(node.id.index)}
+	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
+		f := cast(^Filter)user
+		if f.chance >= 1 do return true
+		if f.chance <= 0 do return false
+		rng := level_pcg_hash_combine(point.seed, f.node_index)
+		return level_pcg_rng_unit(&rng) < f.chance
+	}
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter)
+}
+
+@(private)
+level_pcg_eval_asset_selection :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	if len(env.input.assets) == 0 {
+		level_pcg_eval_diag(env, node, "Asset Selection needs at least one generator asset")
+		return -1
+	}
+	total_weight := f32(0)
+	for asset in env.input.assets {
+		if asset.weight > 0 do total_weight += asset.weight
+	}
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	for point in env.sets[source].points {
+		copy := point
+		chosen := u32(0)
+		if total_weight > 0 {
+			rng := level_pcg_hash_combine(point.seed, level_pcg_hash_combine(env.input.seed, u64(node.id.index)))
+			roll := level_pcg_rng_unit(&rng) * total_weight
+			accumulated := f32(0)
+			for asset, i in env.input.assets {
+				weight := max(asset.weight, 0)
+				if weight <= 0 do continue
+				accumulated += weight
+				if roll < accumulated {
+					chosen = u32(i)
+					break
+				}
+				chosen = u32(i)
+			}
+		} else {
+			rng := level_pcg_hash_combine(point.seed, level_pcg_hash_combine(env.input.seed, u64(node.id.index)))
+			chosen = u32(int(level_pcg_rng_unit(&rng) * f32(len(env.input.assets)))) % u32(len(env.input.assets))
+		}
+		copy.asset_slot = chosen
+		append(&env.sets[out].points, copy)
+	}
+	return out
+}
+
+@(private)
 level_pcg_eval_output_node :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
 	for &node in graph.nodes {
 		if node.alive && node.type_name == LEVEL_PCG_OUTPUT_TYPE do return &node
@@ -932,6 +1216,38 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 			{key = "Scale Min", value = NG.Graph_Value(f32(1))},
 			{key = "Scale Max", value = NG.Graph_Value(f32(1))},
 		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Scatter", "Sampling",
+		"Deterministic dart-throwing scatter over bounds or terrain with a minimum spacing",
+		nil,
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Count", value = NG.Graph_Value(i32(64))},
+			{key = "Min Spacing", value = NG.Graph_Value(f32(1))},
+			{key = "Seed", value = NG.Graph_Value(i32(0))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Spacing Filter", "Filter",
+		"Keeps points at least Min Distance apart, in deterministic input order",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Min Distance", value = NG.Graph_Value(f32(1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Probability Filter", "Filter",
+		"Keeps each point with a deterministic per-point probability",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Keep Probability", value = NG.Graph_Value(f32(1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Asset Selection", "Distribution",
+		"Assigns each point one of the generator's model assets by weight",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		nil,
 	))
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",

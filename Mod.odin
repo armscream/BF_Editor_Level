@@ -109,6 +109,8 @@ EXT_STATE :: struct {
 	heightmap_dialog_registered:    bool,
 	graph_dialog_registered:        bool,
 	pcg_graph_dialog_registered:    bool,
+	pcg_graph_path_dialog_registered: bool,
+	pcg_asset_dialog_registered:    bool,
 	material_dialog_registered:     bool,
 	material_graph_dialog_registered: bool,
 	material_texture_dialog_registered: bool,
@@ -240,6 +242,12 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.pcg_graph_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_PCG_GRAPH, level_pcg_graph_dialog,
 	)
+	EXT.pcg_graph_path_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_PCG_GRAPH_PATH, level_pcg_graph_path_dialog,
+	)
+	EXT.pcg_asset_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_PCG_ASSET, level_pcg_asset_dialog,
+	)
 	EXT.material_dialog_registered = level_add_dialog(LEVEL_DIALOG_MATERIAL, level_material_dialog)
 	EXT.material_graph_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_GRAPH, level_material_graph_dialog,
@@ -273,6 +281,8 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_GRAPH, &EXT.pcg_graph_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_PCG_GRAPH_PATH, &EXT.pcg_graph_path_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_PCG_ASSET, &EXT.pcg_asset_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_TEXTURE, &EXT.material_texture_dialog_registered)

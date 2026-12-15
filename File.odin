@@ -43,6 +43,9 @@ LEVEL_FILE_SECTION_SPLINES :: u32(10)
 // PCG generator authoring records (graph reference, inputs, seed, bounds,
 // output policy and last evaluation status).
 LEVEL_FILE_SECTION_PCG_GENERATORS :: u32(11)
+// Additive PCG generator extras: model asset references and the stable-ID ↔
+// committed MapDB entity mapping, aligned with the PCG_GENERATORS order.
+LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS :: u32(12)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -52,6 +55,8 @@ LEVEL_FILE_MAX_SPLINES :: u32(1 << 12)
 LEVEL_FILE_MAX_SPLINE_POINTS :: u32(1 << 16)
 LEVEL_FILE_MAX_PCG_GENERATORS :: u32(1 << 12)
 LEVEL_FILE_MAX_PCG_INPUTS :: u32(64)
+LEVEL_FILE_MAX_PCG_ASSETS :: u32(64)
+LEVEL_FILE_MAX_PCG_COMMITTED :: u32(4096)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -314,6 +319,72 @@ level_writer_pcg_generator :: proc(w: ^LEVEL_WRITER, generator: ^LEVEL_PCG_GENER
 level_file_write_pcg_generators :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
 	level_writer_u32(w, u32(len(generators)))
 	for &generator in generators do level_writer_pcg_generator(w, &generator)
+}
+
+@(private)
+level_file_write_pcg_generator_extras :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators {
+		level_writer_u32(w, u32(len(generator.assets)))
+		for &asset in generator.assets {
+			level_writer_u32(w, u32(asset.asset_id))
+			level_writer_string(w, asset.source)
+			level_writer_f32(w, asset.weight)
+		}
+		level_writer_u32(w, u32(len(generator.committed)))
+		for &entry in generator.committed {
+			level_writer_u64(w, u64(entry.stable_id))
+			level_writer_u64(w, u64(entry.stable_id >> 64))
+			level_writer_u32(w, entry.entity_index)
+		}
+	}
+}
+
+@(private)
+level_file_read_pcg_generator_extras :: proc(
+	r: ^LEVEL_READER,
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(generators^) do return false
+	for &generator in generators^ {
+		asset_count, asset_ok := level_reader_u32(r)
+		if !asset_ok || asset_count > LEVEL_FILE_MAX_PCG_ASSETS do return false
+		if asset_count > 0 {
+			generator.assets = make([dynamic]LEVEL_PCG_ASSET, 0, int(asset_count), allocator)
+			for _ in 0 ..< int(asset_count) {
+				asset_id, id_ok := level_reader_u32(r)
+				source, source_ok := level_reader_string(r, allocator)
+				weight, weight_ok := level_reader_f32(r)
+				if !id_ok || !source_ok || !weight_ok {
+					if len(source) > 0 do delete(source, allocator)
+					return false
+				}
+				append(&generator.assets, LEVEL_PCG_ASSET{
+					asset_id = Core.Asset_ID(asset_id),
+					source   = source,
+					weight   = weight > 0 ? weight : f32(1),
+				})
+			}
+		}
+		committed_count, committed_ok := level_reader_u32(r)
+		if !committed_ok || committed_count > LEVEL_FILE_MAX_PCG_COMMITTED do return false
+		if committed_count > 0 {
+			generator.committed = make([dynamic]LEVEL_PCG_COMMITTED_ENTITY, 0, int(committed_count), allocator)
+			for _ in 0 ..< int(committed_count) {
+				low, low_ok := level_reader_u64(r)
+				high, high_ok := level_reader_u64(r)
+				entity_index, entity_ok := level_reader_u32(r)
+				if !low_ok || !high_ok || !entity_ok do return false
+				append(&generator.committed, LEVEL_PCG_COMMITTED_ENTITY{
+					stable_id    = CoreEditor.Level_Object_ID((u128(high) << 64) | u128(low)),
+					entity_index = entity_index,
+				})
+			}
+		}
+	}
+	return true
 }
 
 @(private)
@@ -1036,6 +1107,18 @@ level_file_save :: proc(path: string) -> bool {
 		pcg_writer: LEVEL_WRITER
 		level_file_write_pcg_generators(&pcg_writer, LEVEL_DOC_VALUE.generators[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_GENERATORS, &pcg_writer)
+		write_extras := false
+		for &generator in LEVEL_DOC_VALUE.generators {
+			if len(generator.assets) > 0 || len(generator.committed) > 0 {
+				write_extras = true
+				break
+			}
+		}
+		if write_extras {
+			extras_writer: LEVEL_WRITER
+			level_file_write_pcg_generator_extras(&extras_writer, LEVEL_DOC_VALUE.generators[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS, &extras_writer)
+		}
 	}
 
 	extra_writer: LEVEL_WRITER
@@ -1149,6 +1232,10 @@ level_file_load :: proc(path: string) -> bool {
 		value, ok := level_file_read_pcg_generators(&reader, EXT.allocator)
 		if !ok do return false
 		generators = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_pcg_generator_extras(&reader, &generators, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

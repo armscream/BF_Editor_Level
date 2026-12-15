@@ -289,6 +289,16 @@ LEVEL_UI :: struct {
 	pcg_spline_status:     u64,
 	pcg_bind_spline:       u64,
 	pcg_clear_spline:      u64,
+	pcg_graph_status:      u64,
+	pcg_pick_graph:        u64,
+	pcg_asset_status:      u64,
+	pcg_add_asset:         u64,
+	pcg_clear_assets:      u64,
+	pcg_policy:            u64,
+	pcg_policy_last:       i32,
+	pcg_policy_generator:  CoreEditor.Level_Object_ID,
+	pcg_commit:            u64,
+	pcg_committed_status:  u64,
 
 	// Spline authoring section.
 	spline_status:         u64,
@@ -2598,9 +2608,9 @@ level_build_pcg :: proc(parent: u64) {
 	LEVEL.pcg_status = level_label(body, "level.pcg.status", "PCG: none", &LEVEL_NOTE_STYLE)
 	level_label_tip(
 		body, "level.pcg.note",
-		"Generators evaluate a PCG graph into preview points on overlay layer 2. Commit and asset baking are later phases.",
+		"Generators evaluate a PCG graph into preview points and can commit bounded MapDB entities with a stable-ID mapping.",
 		&LEVEL_NOTE_STYLE,
-		"PCG records persist in .blevel. Preview geometry stays separate from committed MapDB output.",
+		"PCG records, model assets and committed entity mappings persist in .blevel. Preview geometry stays separate from committed output.",
 	)
 	LEVEL.pcg_add = level_button_tip(
 		body, "level.pcg.add", "Add Generator", &LEVEL_BUTTON_STYLE,
@@ -2626,6 +2636,48 @@ level_build_pcg :: proc(parent: u64) {
 		body, "level.pcg.preview", "Show preview", &LEVEL_CHECK_STYLE,
 		LEVEL_PCG_STATE_VALUE.show_preview,
 		"Draws evaluated generator points and bounds on overlay line layer 2 and marker meshes on mesh layer 2.",
+	)
+	LEVEL.pcg_graph_status = level_label(
+		body, "level.pcg.graph_status", "Graph: select a generator", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.pcg_pick_graph = level_button_tip(
+		body, "level.pcg.pick_graph", "Pick Graph...", &LEVEL_BUTTON_STYLE,
+		level_pcg_pick_graph_pressed, nil,
+		"Selects the PCG graph file used by the selected generator.",
+	)
+	LEVEL.pcg_asset_status = level_label(
+		body, "level.pcg.asset_status", "Assets: select a generator", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.pcg_add_asset = level_button_tip(
+		body, "level.pcg.add_asset", "Add Model Asset...", &LEVEL_BUTTON_STYLE,
+		level_pcg_add_asset_pressed, nil,
+		"Adds a cooked .bmodel asset the generator can select per point or commit as entities.",
+	)
+	LEVEL.pcg_clear_assets = level_button_tip(
+		body, "level.pcg.clear_assets", "Clear Assets", &LEVEL_BUTTON_STYLE,
+		level_pcg_clear_assets_pressed, nil,
+		"Removes all model asset references from the selected generator.",
+	)
+	policy_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("Preview only", 0, policy_items[:])
+	level_combo_item("Commit entities", 1, policy_items[:])
+	level_combo_item("Bake assets (planned)", 2, policy_items[:])
+	LEVEL.pcg_policy = level_combo(
+		body, "level.pcg.policy", &LEVEL_CONTROL_STYLE, policy_items[:], 0,
+	)
+	level_tip(
+		LEVEL.pcg_policy,
+		"Output policy: Preview only never touches the map; Commit entities creates bounded MapDB entities reconciled by stable point ID; Bake assets is planned.",
+	)
+	LEVEL.pcg_policy_last = -1
+	LEVEL.pcg_policy_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.pcg_commit = level_button_tip(
+		body, "level.pcg.commit", "Commit Generator", &LEVEL_BUTTON_STYLE,
+		level_pcg_commit_pressed, nil,
+		"Evaluates and commits the selected generator to MapDB entities, preserving existing entities and removing stale ones.",
+	)
+	LEVEL.pcg_committed_status = level_label(
+		body, "level.pcg.committed_status", "Committed: none", &LEVEL_NOTE_STYLE,
 	)
 	LEVEL.pcg_spline_status = level_label(
 		body, "level.pcg.spline_status", "Spline input: select a generator", &LEVEL_NOTE_STYLE,
@@ -2703,8 +2755,20 @@ level_pcg_push_edit :: proc(before: LEVEL_PCG_GENERATOR, generator: ^LEVEL_PCG_G
 			}
 		}
 	}
-	if same_refs && before.id == after.id && before.seed == after.seed &&
-	   before.name == after.name && before.graph_path == after.graph_path {
+	same_assets := len(before.assets) == len(after.assets)
+	if same_assets {
+		for asset, i in before.assets {
+			other := after.assets[i]
+			if asset.asset_id != other.asset_id || asset.weight != other.weight ||
+			   !strings.equal_fold(asset.source, other.source) {
+				same_assets = false
+				break
+			}
+		}
+	}
+	if same_refs && same_assets && before.id == after.id && before.seed == after.seed &&
+	   before.name == after.name && before.graph_path == after.graph_path &&
+	   before.output_policy == after.output_policy {
 		before_local := before
 		after_local := after
 		level_pcg_generator_free(&before_local, EXT.allocator)
@@ -2712,6 +2776,159 @@ level_pcg_push_edit :: proc(before: LEVEL_PCG_GENERATOR, generator: ^LEVEL_PCG_G
 		return
 	}
 	_ = level_undo_push_pcg_edit(before, after, label)
+}
+
+@(private)
+LEVEL_PCG_GRAPH_PATH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("PCG graphs"), pattern = cstring("bgraph")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+LEVEL_PCG_ASSET_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("Cooked models"), pattern = cstring("bmodel")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+level_pcg_project_relative :: proc(path: string) -> string {
+	root, ok := level_project_root(EXT.allocator)
+	if ok {
+		defer delete(root, EXT.allocator)
+		if rel, err := filepath.rel(root, path, EXT.allocator);
+		   err == nil && !strings.has_prefix(rel, "..") {
+			return rel
+		}
+	}
+	return strings.clone(path, EXT.allocator)
+}
+
+@(private)
+level_pcg_asset_source :: proc(path: string) -> string {
+	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
+		if rel, err := filepath.rel(ps.asset_root_absolute, path, EXT.allocator);
+		   err == nil && !strings.has_prefix(rel, "..") {
+			return rel
+		}
+	}
+	return strings.clone(path, EXT.allocator)
+}
+
+@(private)
+level_pcg_pick_graph_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	if level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 {
+		level_log("pcg: select a generator first\n", reveal = true)
+		return
+	}
+	location: cstring
+	if index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id); index >= 0 {
+		path := LEVEL_DOC_VALUE.generators[index].graph_path
+		if len(path) > 0 {
+			dir := level_pcg_resolve_graph_path(path, context.temp_allocator)
+			if len(dir) > 0 {
+				trimmed := filepath.dir(dir)
+				if os.is_directory(trimmed) {
+					location = strings.clone_to_cstring(trimmed, context.temp_allocator)
+				}
+			}
+		}
+	}
+	if location == nil do location = level_dialog_location("assets/graphs/pcg")
+	level_dialog_request(LEVEL_DIALOG_PCG_GRAPH_PATH, LEVEL_PCG_GRAPH_PATH_FILTERS[:], location, "pcg graph: ")
+}
+
+@(private)
+level_pcg_graph_path_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	relative := level_pcg_project_relative(string(path[:path_len]))
+	level_string_own(&generator.graph_path, relative, EXT.allocator)
+	delete(relative, EXT.allocator)
+	level_pcg_push_edit(before, generator, "Set PCG graph path")
+	level_log(fmt.tprintf("pcg: graph path set to %s\n", generator.graph_path), reveal = true)
+}
+
+@(private)
+level_pcg_add_asset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	if level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 {
+		level_log("pcg: select a generator first\n", reveal = true)
+		return
+	}
+	level_dialog_request(LEVEL_DIALOG_PCG_ASSET, LEVEL_PCG_ASSET_FILTERS[:], level_dialog_location("assets"), "pcg asset: ")
+}
+
+@(private)
+level_pcg_asset_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	source := level_pcg_asset_source(string(path[:path_len]))
+	asset_index := level_pcg_generator_add_asset(generator, Core.ASSET_INVALID, source, 1, EXT.allocator)
+	delete(source, EXT.allocator)
+	if asset_index < 0 {
+		level_pcg_generator_free(&before, EXT.allocator)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Add PCG model asset")
+	level_log(fmt.tprintf("pcg: bound model asset %s\n", generator.assets[asset_index].source), reveal = true)
+}
+
+@(private)
+level_pcg_clear_assets_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	if len(generator.assets) == 0 do return
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	for &asset in generator.assets {
+		if len(asset.source) > 0 do delete(asset.source, EXT.allocator)
+	}
+	clear(&generator.assets)
+	level_touch_authoring()
+	level_pcg_push_edit(before, generator, "Clear PCG model assets")
+}
+
+@(private)
+level_pcg_commit_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 {
+		level_log("pcg: select a generator first\n", reveal = true)
+		return
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	id := generator.id
+	if level_pcg_commit_generator(id) {
+		level_log(fmt.tprintf("pcg: %s\n", generator.status_message), reveal = true)
+	} else {
+		level_log(fmt.tprintf("pcg: commit failed: %s\n", generator.status_message), reveal = true)
+	}
 }
 
 @(private)
@@ -2777,6 +2994,9 @@ level_sync_pcg_status :: proc() {
 		has_spline_input = level_pcg_generator_input_spline_id(generator) != CoreEditor.LEVEL_OBJECT_ID_INVALID
 	}
 	level_set_enabled(LEVEL.pcg_clear_spline, has_selected && has_spline_input)
+	level_set_enabled(LEVEL.pcg_pick_graph, has_selected)
+	level_set_enabled(LEVEL.pcg_add_asset, has_selected)
+	level_set_enabled(LEVEL.pcg_policy, has_selected)
 	if !has_selected {
 		count := len(LEVEL_DOC_VALUE.generators)
 		if count == 0 {
@@ -2785,9 +3005,59 @@ level_sync_pcg_status :: proc() {
 			level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG: %d generator(s) (select a row in Scene Hierarchy)", count))
 		}
 		level_set_text(LEVEL.pcg_spline_status, "Spline input: select a generator")
+		level_set_text(LEVEL.pcg_graph_status, "Graph: select a generator")
+		level_set_text(LEVEL.pcg_asset_status, "Assets: select a generator")
+		level_set_text(LEVEL.pcg_committed_status, "Committed: none")
+		level_set_enabled(LEVEL.pcg_clear_assets, false)
+		level_set_enabled(LEVEL.pcg_commit, false)
 		return
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
+	level_set_enabled(LEVEL.pcg_clear_assets, len(generator.assets) > 0)
+	policy := i32(generator.output_policy)
+	if LEVEL.pcg_policy_generator != generator.id {
+		LEVEL.pcg_policy_generator = generator.id
+		LEVEL.pcg_policy_last = policy
+		level_set_selected(LEVEL.pcg_policy, policy)
+	} else {
+		selected := level_get_selected(LEVEL.pcg_policy)
+		if selected != LEVEL.pcg_policy_last && selected >= 0 &&
+		   selected <= i32(LEVEL_PCG_OUTPUT_POLICY.Bake_Assets) {
+			LEVEL.pcg_policy_last = selected
+			if LEVEL_PCG_OUTPUT_POLICY(selected) != generator.output_policy {
+				before := level_pcg_generator_clone(generator, EXT.allocator)
+				generator.output_policy = LEVEL_PCG_OUTPUT_POLICY(selected)
+				level_pcg_push_edit(before, generator, "Set PCG output policy")
+				policy = selected
+			}
+		} else if selected != policy {
+			LEVEL.pcg_policy_last = policy
+			level_set_selected(LEVEL.pcg_policy, policy)
+		}
+	}
+	level_set_enabled(
+		LEVEL.pcg_commit,
+		generator.output_policy == .Commit_Entities && len(generator.assets) > 0,
+	)
+	graph_path := len(generator.graph_path) > 0 ? generator.graph_path : "none"
+	level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s", graph_path))
+	if len(generator.assets) == 0 {
+		level_set_text(LEVEL.pcg_asset_status, "Assets: none")
+	} else {
+		last_source := generator.assets[len(generator.assets) - 1].source
+		level_set_text(
+			LEVEL.pcg_asset_status,
+			fmt.tprintf("Assets: %d (%s)", len(generator.assets), filepath.base(last_source)),
+		)
+	}
+	if len(generator.committed) == 0 {
+		level_set_text(LEVEL.pcg_committed_status, "Committed: none")
+	} else {
+		level_set_text(
+			LEVEL.pcg_committed_status,
+			fmt.tprintf("Committed: %d entities", len(generator.committed)),
+		)
+	}
 	points := 0
 	if preview_index := level_pcg_preview_find(generator.id); preview_index >= 0 {
 		points = len(LEVEL_PCG_STATE_VALUE.previews[preview_index].points)
