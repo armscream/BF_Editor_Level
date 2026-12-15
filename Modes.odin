@@ -7,6 +7,7 @@ import "core:fmt"
 import "base:runtime"
 import "../../Core"
 
+import CoreUI "../../Core/UI"
 LEVEL_MODE :: enum u8 {
 	Select,
 	Terrain,
@@ -130,7 +131,7 @@ level_modes_build :: proc(parent: u64) {
 		parent, "level.mode.label", "Mode", &LEVEL_LABEL_STYLE,
 		"Selects the authoring tool. Terrain, Sculpt, Splat and Geometry gate their section's controls while active.",
 	)
-	items: [LEVEL_MODE_COUNT]Core.UI_Widget_String
+	items: [LEVEL_MODE_COUNT]CoreUI.UI_Widget_String
 	for i in 0 ..< LEVEL_MODE_COUNT {
 		level_combo_item(LEVEL_MODES.modes[i].label, i, items[:])
 	}

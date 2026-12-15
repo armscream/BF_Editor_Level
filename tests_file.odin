@@ -10,6 +10,7 @@ import "core:sync"
 import "core:testing"
 import Core "../../Core"
 
+import CoreEditor "../../Core/Editor"
 @(test)
 test_blevel_path_derivation :: proc(t: ^testing.T) {
 	path, ok := level_blevel_path("levels/demo.bmap", context.allocator)
@@ -83,7 +84,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	)
 	testing.expect(t, brush_index >= 0)
 	brush_id := LEVEL_DOC_VALUE.surface.brushes[brush_index].id
-	testing.expect(t, brush_id != Core.LEVEL_OBJECT_ID_INVALID)
+	testing.expect(t, brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID)
 
 	dir, dir_err := os.temp_directory(context.allocator)
 	if dir_err != nil do testing.fail_now(t, "no temp directory")

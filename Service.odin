@@ -6,6 +6,7 @@ package BF_Editor_Level
 import "core:math"
 import Core "../../Core"
 
+import CoreEditor "../../Core/Editor"
 @(private)
 LEVEL_SERVICE_STATE :: struct {
 	active: bool,
@@ -15,7 +16,7 @@ LEVEL_SERVICE_STATE :: struct {
 LEVEL_SERVICE_STATE_VALUE: LEVEL_SERVICE_STATE
 
 @(private)
-LEVEL_SERVICE: Core.Level_Service_ABI
+LEVEL_SERVICE: CoreEditor.Level_Service_ABI
 
 @(private)
 level_service_register :: proc(
@@ -25,16 +26,16 @@ level_service_register :: proc(
 	if ctx == nil || api == nil do return false
 
 	LEVEL_SERVICE_STATE_VALUE.active = true
-	LEVEL_SERVICE = Core.Level_Service_ABI {
+	LEVEL_SERVICE = CoreEditor.Level_Service_ABI {
 		instance    = rawptr(&LEVEL_SERVICE_STATE_VALUE),
-		api_version = Core.LEVEL_AUTHORING_SERVICE_VERSION,
+		api_version = CoreEditor.LEVEL_AUTHORING_SERVICE_VERSION,
 		revision    = level_service_revision,
 		terrain_height_at = level_service_terrain_height_at,
 		terrain_normal_at = level_service_terrain_normal_at,
 		terrain_splat_at  = level_service_terrain_splat_at,
 	}
 	if !api.add_service(ctx, Core.Service_Registration {
-		name     = Core.LEVEL_AUTHORING_SERVICE_NAME,
+		name     = CoreEditor.LEVEL_AUTHORING_SERVICE_NAME,
 		instance = rawptr(&LEVEL_SERVICE_STATE_VALUE),
 		destroy  = level_service_destroy,
 	}) {

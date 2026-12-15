@@ -6,6 +6,9 @@ import "core:log"
 import "core:mem"
 import "../../Core"
 
+import CoreEditor "../../Core/Editor"
+import CoreSchema "../../Core/Schema"
+import CoreUI "../../Core/UI"
 // === MODULE_IDENTITY (parsed by rbs) ===
 IDENTITY :: Core.Lib_Descriptor {
 	api_version    = Core.LIB_API_VERSION,
@@ -89,13 +92,13 @@ EXT_STATE :: struct {
 	allocator: mem.Allocator,
 	settings:  ^Core.Project_Settings,
 	services:  ^Core.Service_Registry,
-	widgets:   ^Core.UI_Widget_Service,
-	ui:        ^Core.UI_Service,
+	widgets:   ^CoreUI.UI_Widget_Service,
+	ui:        ^CoreUI.UI_Service,
 	renderer:  ^Core.Renderer_Service_ABI,
-	dialogs:   ^Core.File_Dialog_Service_ABI,
+	dialogs:   ^CoreEditor.File_Dialog_Service_ABI,
 	mapdb:     ^Core.Map_DB_Service_ABI,
-	schemas:   ^Core.Schema_Registry,
-	ep:        ^Core.Editor_Extension_Point,
+	schemas:   ^CoreSchema.Schema_Registry,
+	ep:        ^CoreEditor.Editor_Extension_Point,
 	ui_ctx:    rawptr,
 
 	panel:  u64,
@@ -128,13 +131,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	// host-owned registry. Mirrors BF_Editor.module_register.
 	if reg != nil do Core.engine_sdk_bind_registry(reg)
 	if reg != nil {
-		EXT.widgets  = cast(^Core.UI_Widget_Service)find_service(reg, Core.UI_WIDGET_SERVICE_NAME)
-		EXT.ui       = cast(^Core.UI_Service)find_service(reg, Core.UI_SERVICE_NAME)
+		EXT.widgets  = cast(^CoreUI.UI_Widget_Service)find_service(reg, CoreUI.UI_WIDGET_SERVICE_NAME)
+		EXT.ui       = cast(^CoreUI.UI_Service)find_service(reg, CoreUI.UI_SERVICE_NAME)
 		EXT.renderer = cast(^Core.Renderer_Service_ABI)find_service(reg, Core.RENDERER_SERVICE_NAME)
-		EXT.dialogs  = cast(^Core.File_Dialog_Service_ABI)find_service(reg, Core.FILE_DIALOG_SERVICE_NAME)
+		EXT.dialogs  = cast(^CoreEditor.File_Dialog_Service_ABI)find_service(reg, CoreEditor.FILE_DIALOG_SERVICE_NAME)
 		EXT.mapdb    = cast(^Core.Map_DB_Service_ABI)find_service(reg, Core.MAPDB_SERVICE_NAME)
-		EXT.ep       = cast(^Core.Editor_Extension_Point)find_service(
-			reg, Core.EDITOR_EXTENSION_POINT_SERVICE_NAME,
+		EXT.ep       = cast(^CoreEditor.Editor_Extension_Point)find_service(
+			reg, CoreEditor.EDITOR_EXTENSION_POINT_SERVICE_NAME,
 		)
 	}
 	if raw := Core.lib_context_query(
@@ -142,7 +145,7 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		Core.CORE_LIB_INTERFACE_SCHEMA_REGISTRY,
 		Core.SCHEMA_REGISTRY_API_VERSION,
 	); raw != nil {
-		EXT.schemas = cast(^Core.Schema_Registry)raw
+		EXT.schemas = cast(^CoreSchema.Schema_Registry)raw
 	}
 
 	if EXT.ep == nil {
@@ -267,8 +270,8 @@ module_unload :: proc(ctx: ^Core.Lib_Context) {
 }
 
 @(private)
-editor_string :: proc(text: string) -> Core.Editor_String {
-	return Core.Editor_String{data = raw_data(text), len = u32(len(text))}
+editor_string :: proc(text: string) -> CoreEditor.Editor_String {
+	return CoreEditor.Editor_String{data = raw_data(text), len = u32(len(text))}
 }
 
 @(private = "file")
@@ -294,12 +297,12 @@ find_service :: proc(reg: ^Core.Service_Registry, name: string) -> rawptr {
 @(private)
 level_add_tool :: proc(
 	key, title, menu: string,
-	dock: Core.Editor_Dock,
+	dock: CoreEditor.Editor_Dock,
 	default_on: bool,
 	min_width: f32,
-	build: Core.Editor_Tool_Build,
+	build: CoreEditor.Editor_Tool_Build,
 ) -> u64 {
-	desc := Core.Editor_Tool_Desc {
+	desc := CoreEditor.Editor_Tool_Desc {
 		key        = editor_string(key),
 		title      = editor_string(title),
 		menu_label = editor_string(menu),
@@ -313,7 +316,7 @@ level_add_tool :: proc(
 }
 
 @(private)
-level_add_dialog :: proc(completion: u64, callback: Core.Editor_Dialog_Callback) -> bool {
+level_add_dialog :: proc(completion: u64, callback: CoreEditor.Editor_Dialog_Callback) -> bool {
 	return EXT.ep.add_dialog_handler(EXT.ep, completion, callback, rawptr(&EXT))
 }
 

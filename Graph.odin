@@ -12,6 +12,8 @@ import "core:math"
 import "core:os"
 import "core:path/filepath"
 import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import CoreUI "../../Core/UI"
 import CGUI "../../Modules/BF_UI/facade"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
@@ -47,7 +49,7 @@ LEVEL_GRAPH_UI :: struct {
 LEVEL_GRAPH := LEVEL_GRAPH_UI{}
 
 @(private)
-LEVEL_GRAPH_FILTERS := [?]Core.File_Dialog_Filter {
+LEVEL_GRAPH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("Terrain graphs"), pattern = cstring("bgraph")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
@@ -198,7 +200,7 @@ level_graph_build :: proc "c" (
 	user: rawptr,
 	panel: u64,
 	ui_ctx: rawptr,
-	widgets: ^Core.UI_Widget_Service,
+	widgets: ^CoreUI.UI_Widget_Service,
 ) {
 	context = runtime.default_context()
 	EXT.ui_ctx = ui_ctx

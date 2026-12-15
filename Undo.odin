@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:strings"
 import Core "../../Core"
 
+import CoreEditor "../../Core/Editor"
 LEVEL_UNDO_TERRAIN_MAX_SAMPLES :: 1 << 18
 LEVEL_UNDO_SPLAT_MAX_BYTES :: 1 << 20
 
@@ -51,6 +52,11 @@ LEVEL_UNDO_BRUSH_REMOVE_MANY :: struct {
 }
 
 @(private)
+LEVEL_UNDO_BRUSH_ADD_MANY :: struct {
+	entries: []LEVEL_UNDO_BRUSH_ENTRY,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
@@ -58,6 +64,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_BRUSH_REMOVE,
 	LEVEL_UNDO_BRUSH_GROUP,
 	LEVEL_UNDO_BRUSH_REMOVE_MANY,
+	LEVEL_UNDO_BRUSH_ADD_MANY,
 }
 
 @(private)
@@ -130,6 +137,9 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_BRUSH_REMOVE_MANY:
 		for &entry in c.entries do level_brush_free(&entry.brush, EXT.allocator)
 		if c.entries != nil do delete(c.entries, EXT.allocator)
+	case LEVEL_UNDO_BRUSH_ADD_MANY:
+		for &entry in c.entries do level_brush_free(&entry.brush, EXT.allocator)
+		if c.entries != nil do delete(c.entries, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -141,10 +151,10 @@ level_undo_push :: proc(command: ^LEVEL_UNDO_COMMAND, label: string) -> bool {
 		level_undo_command_free(command)
 		return false
 	}
-	desc := Core.Editor_External_Command {
+	desc := CoreEditor.Editor_External_Command {
 		owner  = rawptr(&EXT),
 		user   = rawptr(command),
-		label  = Core.Editor_String{data = raw_data(label), len = u32(len(label))},
+		label  = CoreEditor.Editor_String{data = raw_data(label), len = u32(len(label))},
 		apply  = level_undo_apply,
 		revert = level_undo_revert,
 		drop   = level_undo_drop,
@@ -205,7 +215,9 @@ level_undo_push_brush_remove :: proc(index: int) -> bool {
 }
 
 @(private)
-level_undo_push_brush_group :: proc(before, after: []LEVEL_BRUSH_STATE) -> bool {
+level_undo_push_brush_group :: proc(
+	before, after: []LEVEL_BRUSH_STATE, label := "Transform brushes",
+) -> bool {
 	if len(before) == 0 || len(before) != len(after) {
 		level_undo_free_brush_states(before)
 		level_undo_free_brush_states(after)
@@ -213,7 +225,7 @@ level_undo_push_brush_group :: proc(before, after: []LEVEL_BRUSH_STATE) -> bool 
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_BRUSH_GROUP{before = before, after = after}
-	return level_undo_push(command, "Transform brushes")
+	return level_undo_push(command, label)
 }
 
 @(private)
@@ -225,6 +237,17 @@ level_undo_push_brush_remove_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> 
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_BRUSH_REMOVE_MANY{entries = entries}
 	return level_undo_push(command, "Delete brushes")
+}
+
+@(private)
+level_undo_push_brush_add_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> bool {
+	if len(entries) == 0 {
+		if entries != nil do delete(entries, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_BRUSH_ADD_MANY{entries = entries}
+	return level_undo_push(command, "Duplicate brushes")
 }
 
 @(private)
@@ -278,6 +301,17 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 			}
 		}
 		return removed > 0
+	case LEVEL_UNDO_BRUSH_ADD_MANY:
+		added := 0
+		for &entry in c.entries {
+			if level_brush_insert_copy(
+				&LEVEL_DOC_VALUE.surface, entry.index, &entry.brush, EXT.allocator,
+			) {
+				added += 1
+			}
+		}
+		if added > 0 do level_touch_authoring()
+		return added > 0
 	}
 	return false
 }
@@ -321,6 +355,15 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		}
 		level_touch_authoring()
 		return true
+	case LEVEL_UNDO_BRUSH_ADD_MANY:
+		removed := 0
+		for entry in c.entries {
+			index := level_brush_index_by_id(entry.brush.id)
+			if index >= 0 && level_brush_remove(&LEVEL_DOC_VALUE.surface, index, EXT.allocator) {
+				removed += 1
+			}
+		}
+		return removed > 0
 	}
 	return false
 }

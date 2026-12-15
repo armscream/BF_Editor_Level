@@ -8,6 +8,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import Core "../../Core"
+import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 
 @(private)
@@ -47,9 +48,9 @@ level_touch_authoring :: proc() {
 }
 
 @(private)
-level_id_next :: proc() -> Core.Level_Object_ID {
+level_id_next :: proc() -> CoreEditor.Level_Object_ID {
 	LEVEL_NEXT_OBJECT_ID += 1
-	return Core.Level_Object_ID(LEVEL_NEXT_OBJECT_ID)
+	return CoreEditor.Level_Object_ID(LEVEL_NEXT_OBJECT_ID)
 }
 
 // level_string_own replaces an owned string, cloning a non-empty value.
@@ -1229,7 +1230,7 @@ LEVEL_BRUSH_KIND :: enum u8 {
 // stair step count. Convex brushes own `planes` and an optional material key.
 @(private)
 LEVEL_BRUSH :: struct {
-	id:       Core.Level_Object_ID,
+	id:       CoreEditor.Level_Object_ID,
 	kind:     LEVEL_BRUSH_KIND,
 	position: [3]f32,
 	rotation: quaternion128,
@@ -1261,10 +1262,12 @@ level_brush_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
 // and undo commands. `planes` is an owned copy for Convex brushes.
 @(private)
 LEVEL_BRUSH_STATE :: struct {
-	id:       Core.Level_Object_ID,
+	id:       CoreEditor.Level_Object_ID,
 	position: [3]f32,
 	rotation: quaternion128,
 	size:     [3]f32,
+	param:    u32,
+	texture:  string, // owned
 	planes:   []LEVEL_PLANE,
 }
 
@@ -1278,7 +1281,9 @@ level_brush_state_capture :: proc(
 		position = brush.position,
 		rotation = brush.rotation,
 		size     = brush.size,
+		param    = brush.param,
 	}
+	if len(brush.texture) > 0 do out.texture = strings.clone(brush.texture, allocator)
 	if len(brush.planes) > 0 {
 		out.planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
 		copy(out.planes, brush.planes)
@@ -1291,6 +1296,8 @@ level_brush_state_free :: proc(state: ^LEVEL_BRUSH_STATE, allocator := context.a
 	if state == nil do return
 	if state.planes != nil do delete(state.planes, allocator)
 	state.planes = nil
+	if len(state.texture) > 0 do delete(state.texture, allocator)
+	state.texture = ""
 }
 
 @(private)
@@ -1302,6 +1309,11 @@ level_brush_state_apply :: proc(
 	brush.position = state.position
 	brush.rotation = state.rotation
 	brush.size = state.size
+	brush.param = state.param
+	next_texture := ""
+	if len(state.texture) > 0 do next_texture = strings.clone(state.texture, allocator)
+	if len(brush.texture) > 0 do delete(brush.texture, allocator)
+	brush.texture = next_texture
 	if len(brush.planes) > 0 do delete(brush.planes, allocator)
 	brush.planes = nil
 	if len(state.planes) > 0 {
@@ -1405,6 +1417,8 @@ level_brush_state_equal :: proc(a, b: LEVEL_BRUSH_STATE) -> bool {
 		}
 		if abs(plane.distance - other.distance) > eps do return false
 	}
+	if a.param != b.param do return false
+	if a.texture != b.texture do return false
 	return true
 }
 

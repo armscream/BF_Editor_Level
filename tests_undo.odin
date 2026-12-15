@@ -11,11 +11,12 @@ import "core:testing"
 
 import Core "../../Core"
 
+import CoreEditor "../../Core/Editor"
 @(private)
-TEST_UNDO_STACK: [dynamic]Core.Editor_External_Command
+TEST_UNDO_STACK: [dynamic]CoreEditor.Editor_External_Command
 
 @(private)
-test_undo_push :: proc "c" (instance: rawptr, command: ^Core.Editor_External_Command) -> bool {
+test_undo_push :: proc "c" (instance: rawptr, command: ^CoreEditor.Editor_External_Command) -> bool {
 	context = runtime.default_context()
 	context.allocator = EXT.allocator
 	_ = instance
@@ -28,7 +29,7 @@ test_undo_drop :: proc "c" (instance: rawptr, owner: rawptr) {
 	context = runtime.default_context()
 	context.allocator = EXT.allocator
 	_ = instance
-	kept: [dynamic]Core.Editor_External_Command
+	kept: [dynamic]CoreEditor.Editor_External_Command
 	for command in TEST_UNDO_STACK {
 		if command.owner == owner {
 			if command.drop != nil do command.drop(command.user)
@@ -41,14 +42,14 @@ test_undo_drop :: proc "c" (instance: rawptr, owner: rawptr) {
 }
 
 @(private)
-TEST_UNDO_EP := Core.Editor_Extension_Point {
+TEST_UNDO_EP := CoreEditor.Editor_Extension_Point {
 	api_version            = 11,
 	push_external_command  = test_undo_push,
 	drop_external_commands = test_undo_drop,
 }
 
 @(private)
-test_undo_setup :: proc() -> (old_ep: ^Core.Editor_Extension_Point, old_alloc: mem.Allocator) {
+test_undo_setup :: proc() -> (old_ep: ^CoreEditor.Editor_Extension_Point, old_alloc: mem.Allocator) {
 	old_ep = EXT.ep
 	old_alloc = EXT.allocator
 	EXT.allocator = context.allocator
@@ -59,7 +60,7 @@ test_undo_setup :: proc() -> (old_ep: ^Core.Editor_Extension_Point, old_alloc: m
 }
 
 @(private)
-test_undo_teardown :: proc(old_ep: ^Core.Editor_Extension_Point, old_alloc: mem.Allocator) {
+test_undo_teardown :: proc(old_ep: ^CoreEditor.Editor_Extension_Point, old_alloc: mem.Allocator) {
 	level_undo_drop_all()
 	for command in TEST_UNDO_STACK {
 		if command.drop != nil do command.drop(command.user)
@@ -331,7 +332,118 @@ test_level_brush_selection_helpers :: proc(t: ^testing.T) {
 
 	level_brush_selection_clear()
 	testing.expect_value(t, len(LEVEL.selected_brush_ids), 0)
-	testing.expect_value(t, LEVEL.selected_brush_id, Core.LEVEL_OBJECT_ID_INVALID)
+	testing.expect_value(t, LEVEL.selected_brush_id, CoreEditor.LEVEL_OBJECT_ID_INVALID)
+}
+
+@(test)
+test_level_undo_brush_property_edit :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	index := level_brush_add_primitive(
+		surface, .Cylinder, {1, 2, 3}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 4, 2}, 12,
+		context.allocator,
+	)
+	if index < 0 do return
+	brush := &surface.brushes[index]
+	level_string_own(&brush.texture, "brick", context.allocator)
+	before := level_brush_state_capture(brush, context.allocator)
+
+	brush.position = {5, 6, 7}
+	brush.rotation = quaternion(w = 0.5, x = 0, y = 0.5, z = 0)
+	brush.size = {3, 4, 5}
+	brush.param = 24
+	level_string_own(&brush.texture, "metal", context.allocator)
+	after := level_brush_state_capture(brush, context.allocator)
+	testing.expect(t, !level_brush_state_equal(before, after), "property edit changes state")
+
+	before_slice := make([]LEVEL_BRUSH_STATE, 1, context.allocator)
+	after_slice := make([]LEVEL_BRUSH_STATE, 1, context.allocator)
+	before_slice[0] = before
+	after_slice[0] = after
+	testing.expect(t, level_undo_push_brush_group(before_slice, after_slice, "Edit brush"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert property edit")
+	restored := &LEVEL_DOC_VALUE.surface.brushes[index]
+	for axis in 0 ..< 3 {
+		want_pos := [3]f32{1, 2, 3}
+		want_size := [3]f32{2, 4, 2}
+		testing.expectf(t, abs(restored.position[axis] - want_pos[axis]) < 1e-4, "pos[%d]", axis)
+		testing.expectf(t, abs(restored.size[axis] - want_size[axis]) < 1e-4, "size[%d]", axis)
+	}
+	testing.expect_value(t, restored.param, u32(12))
+	testing.expect_value(t, restored.texture, "brick")
+	testing.expect(t, abs(restored.rotation.w - 1) < 1e-4 && abs(restored.rotation.y) < 1e-4)
+
+	testing.expect(t, command.apply(command.user), "redo property edit")
+	redone := &LEVEL_DOC_VALUE.surface.brushes[index]
+	testing.expect_value(t, redone.position, [3]f32{5, 6, 7})
+	testing.expect_value(t, redone.size, [3]f32{3, 4, 5})
+	testing.expect_value(t, redone.param, u32(24))
+	testing.expect_value(t, redone.texture, "metal")
+}
+
+@(test)
+test_level_undo_brush_duplicate :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	for i in 0 ..< 2 {
+		_ = level_brush_add_primitive(
+			surface, .Box, {f32(i) * 4, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0),
+			{2, 2, 2}, 0, context.allocator,
+		)
+		level_brush_selection_add(surface.brushes[i].id)
+	}
+	old_ids := [2]CoreEditor.Level_Object_ID{surface.brushes[0].id, surface.brushes[1].id}
+	copies := level_brush_duplicate_selected()
+	testing.expect_value(t, copies, 2)
+	testing.expect_value(t, len(surface.brushes), 4)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(surface.brushes) == 4 {
+		testing.expect(t, surface.brushes[0].id == old_ids[0] && surface.brushes[1].id == old_ids[1])
+		testing.expect(t, surface.brushes[2].id != surface.brushes[3].id)
+		testing.expect(t, surface.brushes[2].id != old_ids[0] && surface.brushes[2].id != old_ids[1])
+		testing.expect(t, abs(surface.brushes[2].position.x - 3) < 1e-4)
+		testing.expect(t, abs(surface.brushes[3].position.x - 7) < 1e-4)
+		testing.expect(t, level_brush_selection_has(surface.brushes[2].id))
+		testing.expect(t, level_brush_selection_has(surface.brushes[3].id))
+	}
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert duplicate")
+	testing.expect_value(t, len(surface.brushes), 2)
+	testing.expect(t, command.apply(command.user), "redo duplicate")
+	testing.expect_value(t, len(surface.brushes), 4)
+}
+
+@(test)
+test_level_geometry_add_param :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	testing.expect(t, level_geometry_add(1, 8), "add a cylinder with a custom side count")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.surface.brushes), 1)
+	if len(LEVEL_DOC_VALUE.surface.brushes) == 1 {
+		brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+		testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Cylinder)
+		testing.expect_value(t, brush.param, u32(8))
+	}
 }
 
 @(test)

@@ -11,12 +11,13 @@ import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
 
+import CoreEditor "../../Core/Editor"
 @(private)
 level_io_register :: proc() -> bool {
 	ep := EXT.ep
 	if ep == nil || ep.api_version < 11 do return false
 	if ep.add_level_io_handler == nil do return false
-	handler := Core.Editor_Level_IO_Handler {
+	handler := CoreEditor.Editor_Level_IO_Handler {
 		user = rawptr(&EXT),
 		save = level_io_save,
 		load = level_io_load,

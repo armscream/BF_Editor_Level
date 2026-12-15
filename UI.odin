@@ -16,11 +16,14 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import CoreUI "../../Core/UI"
+import ProjectIO "../../Core/Project_IO"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
 
 LEVEL_PAD           :: f32(8)
-LEVEL_HEADER        :: Core.UI_WIDGET_HEADER_HEIGHT
+LEVEL_HEADER        :: CoreUI.UI_WIDGET_HEADER_HEIGHT
 LEVEL_CONTENT_MIN_W :: f32(160)
 // LEVEL_PANEL_MIN_W is the layout floor the panel declares to the editor: the
 // content column plus the pad and scroll bar.
@@ -30,14 +33,14 @@ LEVEL_DIALOG_HEIGHTMAP :: u64(0x4C45_5645_4C02)
 LEVEL_DIALOG_MATERIAL  :: u64(0x4C45_5645_4C04)
 
 @(private)
-LEVEL_SCROLL_STYLE := Core.UI_Widget_Style {
+LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
 	anchors     = {0, 0, 1, 1},
 	blank       = true,
 }
 
 @(private)
-LEVEL_COLUMN_STYLE := Core.UI_Widget_Style {
+LEVEL_COLUMN_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
@@ -46,27 +49,27 @@ LEVEL_COLUMN_STYLE := Core.UI_Widget_Style {
 }
 
 @(private)
-LEVEL_LABEL_STYLE := Core.UI_Widget_Style {
+LEVEL_LABEL_STYLE := CoreUI.UI_Widget_Style {
 	no_margin    = true,
 	min_size     = {0, 13},
-	size_flags_h = Core.UI_SIZE_FILL,
+	size_flags_h = CoreUI.UI_SIZE_FILL,
 	text         = {size = 11, valign = 1, clip = true, overrun = 1},
 }
 
 @(private)
-LEVEL_NOTE_STYLE := Core.UI_Widget_Style {
+LEVEL_NOTE_STYLE := CoreUI.UI_Widget_Style {
 	no_margin    = true,
 	min_size     = {0, 11},
-	size_flags_h = Core.UI_SIZE_FILL,
+	size_flags_h = CoreUI.UI_SIZE_FILL,
 	text         = {size = 10, valign = 1, clip = true, overrun = 1},
 }
 
 // Controls and buttons drop the theme's vertical padding so a row is the text
 // height plus one pixel each side, not a full themed button.
 @(private)
-LEVEL_CONTROL_STYLE := Core.UI_Widget_Style {
+LEVEL_CONTROL_STYLE := CoreUI.UI_Widget_Style {
 	min_size     = {0, 16},
-	size_flags_h = Core.UI_SIZE_FILL,
+	size_flags_h = CoreUI.UI_SIZE_FILL,
 	has_margin   = true,
 	margin       = {4, 1, 4, 1},
 	text         = {size = 11},
@@ -76,28 +79,44 @@ LEVEL_CONTROL_STYLE := Core.UI_Widget_Style {
 LEVEL_BUTTON_STYLE := LEVEL_CONTROL_STYLE
 
 @(private)
-LEVEL_ROW_STYLE := Core.UI_Widget_Style {
+LEVEL_ROW_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
 	separation     = 4,
 	min_size       = {0, 16},
-	size_flags_h   = Core.UI_SIZE_FILL,
+	size_flags_h   = CoreUI.UI_SIZE_FILL,
 }
 
 @(private)
-LEVEL_ROW_BUTTON_STYLE := Core.UI_Widget_Style {
+LEVEL_ROW_BUTTON_STYLE := CoreUI.UI_Widget_Style {
 	min_size     = {0, 16},
-	size_flags_h = Core.UI_SIZE_FILL | Core.UI_SIZE_EXPAND,
+	size_flags_h = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
 	has_margin   = true,
 	margin       = {4, 1, 4, 1},
 	text         = {size = 11, clip = true, overrun = 1},
 }
 
 @(private)
-LEVEL_CHECK_STYLE := Core.UI_Widget_Style {
+LEVEL_FIELD_STYLE := CoreUI.UI_Widget_Style {
 	min_size     = {0, 16},
-	size_flags_h = Core.UI_SIZE_FILL,
+	size_flags_h = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
+	has_margin   = true,
+	margin       = {4, 1, 4, 1},
+	text         = {size = 11},
+}
+
+@(private)
+LEVEL_ROW_LABEL_STYLE := CoreUI.UI_Widget_Style {
+	no_margin = true,
+	min_size  = {96, 16},
+	text      = {size = 11, valign = 1, clip = true, overrun = 1},
+}
+
+@(private)
+LEVEL_CHECK_STYLE := CoreUI.UI_Widget_Style {
+	min_size     = {0, 16},
+	size_flags_h = CoreUI.UI_SIZE_FILL,
 	has_margin   = true,
 	margin       = {0, 0, 0, 0},
 	text         = {size = 11},
@@ -108,7 +127,7 @@ LEVEL_CHECK_STYLE := Core.UI_Widget_Style {
 // measure pass. (Hiding alone now also drops it from the flow, but detaching
 // saves the measure work for content that cannot be seen.)
 @(private)
-LEVEL_SECTION_STYLE := Core.UI_Widget_Style {
+LEVEL_SECTION_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
@@ -116,7 +135,7 @@ LEVEL_SECTION_STYLE := Core.UI_Widget_Style {
 }
 
 @(private)
-LEVEL_BODY_STYLE := Core.UI_Widget_Style {
+LEVEL_BODY_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
@@ -124,9 +143,9 @@ LEVEL_BODY_STYLE := Core.UI_Widget_Style {
 }
 
 @(private)
-LEVEL_SECTION_HEADER_STYLE := Core.UI_Widget_Style {
+LEVEL_SECTION_HEADER_STYLE := CoreUI.UI_Widget_Style {
 	min_size     = {0, 12},
-	size_flags_h = Core.UI_SIZE_FILL,
+	size_flags_h = CoreUI.UI_SIZE_FILL,
 	has_margin   = true,
 	margin       = {4, 0, 4, 0},
 	text         = {size = 10, valign = 1, clip = true, overrun = 1},
@@ -167,6 +186,30 @@ LEVEL_SLIDER :: struct {
 	readout: u64,
 }
 
+// LEVEL_BRUSH_FIELDS is the numeric/material editor for one selected brush.
+// The widgets stay hidden for zero or multiple selection.
+@(private)
+LEVEL_BRUSH_FIELDS :: struct {
+	visible:       bool,
+	pos_label:     u64,
+	pos_row:       u64,
+	pos:           [3]u64,
+	rot_label:     u64,
+	rot_row:       u64,
+	rot:           [4]u64,
+	size_label:    u64,
+	size_row:      u64,
+	size:          [3]u64,
+	param_label:   u64,
+	param_box:     u64,
+	param_visible: bool,
+	texture_label: u64,
+	texture_box:   u64,
+	edit_active:   bool,
+	edit_id:       CoreEditor.Level_Object_ID,
+	edit_before:   LEVEL_BRUSH_STATE,
+}
+
 @(private)
 LEVEL_UI :: struct {
 	scroll: u64,
@@ -184,6 +227,10 @@ LEVEL_UI :: struct {
 	decal_clear:     u64,
 	geometry_tools:  [2]u64,
 	geometry_combo:  u64,
+	geometry_sides:  u64,
+	geometry_steps:  u64,
+	brush_fields:    LEVEL_BRUSH_FIELDS,
+	brush_duplicate: u64,
 
 	terrain_chunks_box:     u64,
 	terrain_size_label:     u64,
@@ -409,7 +456,7 @@ LEVEL_UI :: struct {
 	hierarchy_names:    [dynamic]string,
 	hierarchy_entities: [dynamic]u32,
 	hierarchy_kinds:    [dynamic]LEVEL_HIERARCHY_KIND,
-	hierarchy_brush_ids: [dynamic]Core.Level_Object_ID,
+	hierarchy_brush_ids: [dynamic]CoreEditor.Level_Object_ID,
 	hierarchy_keys:    [dynamic]string,
 	hierarchy_instances: [dynamic]string,
 	hierarchy_has_children: [dynamic]bool,
@@ -420,8 +467,8 @@ LEVEL_UI :: struct {
 
 	// Authoring-object selection (brushes). Independent of the MapDB entity
 	// selection, which the editor owns.
-	selected_brush_id:          Core.Level_Object_ID,
-	selected_brush_ids:         [dynamic]Core.Level_Object_ID,
+	selected_brush_id:          CoreEditor.Level_Object_ID,
+	selected_brush_ids:         [dynamic]CoreEditor.Level_Object_ID,
 	brush_detail_status:        u64,
 	brush_detail_count:         int,
 	brush_delete:               u64,
@@ -465,19 +512,19 @@ LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Sm
 
 
 @(private)
-HDR_FILTERS := [?]Core.File_Dialog_Filter {
+HDR_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("HDR images"), pattern = cstring("hdr;exr")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
 @(private)
-HEIGHTMAP_FILTERS := [?]Core.File_Dialog_Filter {
+HEIGHTMAP_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("PNG heightmaps"), pattern = cstring("png")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
 @(private)
-MATERIAL_FILTERS := [?]Core.File_Dialog_Filter {
+MATERIAL_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("Bifrost materials"), pattern = cstring("bmat")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
@@ -550,47 +597,47 @@ LEVEL_CHUNK_APPLY_TEXT   :: "Apply..."
 LEVEL_CHUNK_CONFIRM_TEXT :: "Confirm apply"
 
 @(private)
-level_widgets :: proc() -> ^Core.UI_Widget_Service {
+level_widgets :: proc() -> ^CoreUI.UI_Widget_Service {
 	return EXT.widgets
 }
 
 @(private)
-level_vbox :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u64 {
+level_vbox :: proc(parent: u64, name: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_vbox == nil do return 0
 	return w.make_vbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
 }
 
 @(private)
-level_hbox :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u64 {
+level_hbox :: proc(parent: u64, name: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_hbox == nil do return 0
 	return w.make_hbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
 }
 
 @(private)
-level_scroll :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI_Widget_Style) -> u64 {
+level_scroll :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_scroll == nil do return 0
 	return w.make_scroll(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
 }
 
 @(private)
-level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI_Widget_Style) -> u64 {
+level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_panel == nil do return 0
 	return w.make_panel(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
 }
 
 @(private)
-level_tab_container :: proc(parent: u64, name: string, style: ^Core.UI_Widget_Style) -> u64 {
+level_tab_container :: proc(parent: u64, name: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_tab_container == nil do return 0
 	return w.make_tab_container(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
 }
 
 @(private)
-level_tree :: proc(parent: u64, name: string, offsets: [4]f32, style: ^Core.UI_Widget_Style) -> u64 {
+level_tree :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_tree == nil do return 0
 	return w.make_tree(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
@@ -639,7 +686,7 @@ level_tree_set_expanded :: proc(tree: u64, index: i32, expanded: bool) {
 }
 
 @(private)
-level_label :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Style) -> u64 {
+level_label :: proc(parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_label == nil do return 0
 	return w.make_label(
@@ -651,7 +698,7 @@ level_label :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Styl
 
 @(private)
 level_label_tip :: proc(
-	parent: u64, name, text: string, style: ^Core.UI_Widget_Style, tip: string,
+	parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style, tip: string,
 ) -> u64 {
 	widget := level_label(parent, name, text, style)
 	level_tip(widget, tip)
@@ -660,8 +707,8 @@ level_label_tip :: proc(
 
 @(private)
 level_button_tip :: proc(
-	parent: u64, name, text: string, style: ^Core.UI_Widget_Style,
-	callback: Core.UI_Widget_Pressed, user: rawptr, tip: string,
+	parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style,
+	callback: CoreUI.UI_Widget_Pressed, user: rawptr, tip: string,
 ) -> u64 {
 	widget := level_button(parent, name, text, style, callback, user)
 	level_tip(widget, tip)
@@ -670,7 +717,7 @@ level_button_tip :: proc(
 
 @(private)
 level_check_tip :: proc(
-	parent: u64, name, text: string, style: ^Core.UI_Widget_Style, on: bool, tip: string,
+	parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style, on: bool, tip: string,
 ) -> u64 {
 	widget := level_check(parent, name, text, style, on)
 	level_tip(widget, tip)
@@ -679,7 +726,7 @@ level_check_tip :: proc(
 
 @(private)
 level_text_box_tip :: proc(
-	parent: u64, name, text: string, style: ^Core.UI_Widget_Style,
+	parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style,
 	max_length: i32, tip: string,
 ) -> u64 {
 	widget := level_text_box(parent, name, text, style, max_length)
@@ -690,7 +737,7 @@ level_text_box_tip :: proc(
 @(private)
 level_button :: proc(
 	parent: u64, name, text: string,
-	style: ^Core.UI_Widget_Style, callback: Core.UI_Widget_Pressed,
+	style: ^CoreUI.UI_Widget_Style, callback: CoreUI.UI_Widget_Pressed,
 	user: rawptr = nil,
 ) -> u64 {
 	w := level_widgets()
@@ -704,7 +751,7 @@ level_button :: proc(
 }
 
 @(private)
-level_check :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Style, on: bool) -> u64 {
+level_check :: proc(parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style, on: bool) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_check_box == nil do return 0
 	return w.make_check_box(
@@ -718,7 +765,7 @@ level_check :: proc(parent: u64, name, text: string, style: ^Core.UI_Widget_Styl
 @(private)
 level_text_box :: proc(
 	parent: u64, name, text: string,
-	style: ^Core.UI_Widget_Style, max_length: i32,
+	style: ^CoreUI.UI_Widget_Style, max_length: i32,
 ) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_text_box == nil do return 0
@@ -733,8 +780,8 @@ level_text_box :: proc(
 @(private)
 level_combo :: proc(
 	parent: u64, name: string,
-	style: ^Core.UI_Widget_Style,
-	items: []Core.UI_Widget_String, selected: i32,
+	style: ^CoreUI.UI_Widget_Style,
+	items: []CoreUI.UI_Widget_String, selected: i32,
 ) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_combo_box == nil do return 0
@@ -749,7 +796,7 @@ level_combo :: proc(
 @(private)
 level_slider :: proc(
 	parent: u64, name: string,
-	style: ^Core.UI_Widget_Style, opts: ^Core.UI_Slider_Opts,
+	style: ^CoreUI.UI_Widget_Style, opts: ^CoreUI.UI_Slider_Opts,
 ) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_slider == nil do return 0
@@ -796,6 +843,13 @@ level_set_selected :: proc(widget: u64, index: i32) {
 	w := level_widgets()
 	if w == nil || w.set_selected == nil || widget == 0 do return
 	w.set_selected(w.instance, EXT.ui_ctx, widget, index)
+}
+
+@(private)
+level_focused :: proc() -> u64 {
+	w := level_widgets()
+	if w == nil || w.focused_widget == nil do return 0
+	return w.focused_widget(w.instance, EXT.ui_ctx)
 }
 
 @(private)
@@ -902,12 +956,12 @@ level_set_visible :: proc(widget: u64, visible: bool) {
 }
 
 @(private)
-level_combo_item :: proc(text: string, index: int, items: []Core.UI_Widget_String) {
-	items[index] = Core.UI_Widget_String{ptr = raw_data(text), len = u32(len(text))}
+level_combo_item :: proc(text: string, index: int, items: []CoreUI.UI_Widget_String) {
+	items[index] = CoreUI.UI_Widget_String{ptr = raw_data(text), len = u32(len(text))}
 }
 
 @(private)
-level_combo_items :: proc(names: []string, items: []Core.UI_Widget_String) {
+level_combo_items :: proc(names: []string, items: []CoreUI.UI_Widget_String) {
 	for name, i in names do level_combo_item(name, i, items)
 }
 
@@ -915,9 +969,9 @@ level_combo_items :: proc(names: []string, items: []Core.UI_Widget_String) {
 level_set_combo_items :: proc(widget: u64, texts: []string) {
 	w := level_widgets()
 	if w == nil || w.set_combo_items == nil || widget == 0 do return
-	items := make([dynamic]Core.UI_Widget_String, 0, len(texts), context.temp_allocator)
+	items := make([dynamic]CoreUI.UI_Widget_String, 0, len(texts), context.temp_allocator)
 	for text in texts {
-		append(&items, Core.UI_Widget_String{ptr = raw_data(text), len = u32(len(text))})
+		append(&items, CoreUI.UI_Widget_String{ptr = raw_data(text), len = u32(len(text))})
 	}
 	_ = w.set_combo_items(w.instance, EXT.ui_ctx, widget, raw_data(items), u32(len(items)))
 }
@@ -1071,7 +1125,7 @@ level_section_pressed :: proc "c" (user: rawptr, widget: u64) {
 // level_slider_row builds a label, the slider and a value readout as one unit.
 @(private)
 level_slider_row :: proc(
-	parent: u64, key, label_text: string, opts: Core.UI_Slider_Opts,
+	parent: u64, key, label_text: string, opts: CoreUI.UI_Slider_Opts,
 ) -> LEVEL_SLIDER {
 	level_label(parent, fmt.tprintf("level.%s.label", key), label_text, &LEVEL_LABEL_STYLE)
 	opts_local := opts
@@ -1086,11 +1140,145 @@ level_slider_readout :: proc(row: LEVEL_SLIDER, format: string) {
 }
 
 @(private)
+level_labeled_field :: proc(
+	parent: u64, key, label_text, initial, tip: string, max_length: i32,
+) -> u64 {
+	row := level_hbox(parent, fmt.tprintf("level.%s.row", key), &LEVEL_ROW_STYLE)
+	label := level_label(row, fmt.tprintf("level.%s.label", key), label_text, &LEVEL_ROW_LABEL_STYLE)
+	level_tip(label, tip)
+	return level_text_box_tip(
+		row, fmt.tprintf("level.%s.box", key), initial, &LEVEL_FIELD_STYLE, max_length, tip,
+	)
+}
+
+@(private)
+LEVEL_FIELD_FORMATS := [?]string{"%.0f", "%.1f", "%.2f", "%.3f", "%.4f"}
+
+@(private)
+level_field_show :: proc(
+	widget, focused: u64, value: f32, decimals := 2,
+) {
+	if widget == 0 || widget == focused do return
+	text_buf: [32]u8
+	current_buf: [32]u8
+	format := LEVEL_FIELD_FORMATS[clamp(decimals, 0, len(LEVEL_FIELD_FORMATS) - 1)]
+	text := fmt.bprintf(text_buf[:], format, value)
+	if level_get_text(widget, current_buf[:]) != text do level_set_text(widget, text)
+}
+
+// level_field_parse applies a focus-box edit and rewrites unfocused boxes from
+// the document, matching the Inspector's transform fields.
+@(private)
+level_field_parse :: proc(
+	widget, focused: u64, value: ^f32, decimals := 2,
+) -> bool {
+	if widget != 0 && widget == focused {
+		buf: [32]u8
+		text := level_get_text(widget, buf[:])
+		if len(text) > 0 {
+			if parsed, ok := strconv.parse_f32(text); ok && abs(parsed - value^) > 1e-4 {
+				value^ = parsed
+				return true
+			}
+		}
+	}
+	level_field_show(widget, focused, value^, decimals)
+	return false
+}
+
+@(private)
+level_set_brush_param_visible :: proc(visible: bool) {
+	f := &LEVEL.brush_fields
+	f.param_visible = visible
+	level_set_visible(f.param_label, visible)
+	level_set_visible(f.param_box, visible)
+}
+
+@(private)
+level_set_brush_fields_visible :: proc(visible: bool) {
+	f := &LEVEL.brush_fields
+	f.visible = visible
+	level_set_visible(f.pos_label, visible)
+	level_set_visible(f.pos_row, visible)
+	for widget in f.pos do level_set_visible(widget, visible)
+	level_set_visible(f.rot_label, visible)
+	level_set_visible(f.rot_row, visible)
+	for widget in f.rot do level_set_visible(widget, visible)
+	level_set_visible(f.size_label, visible)
+	level_set_visible(f.size_row, visible)
+	for widget in f.size do level_set_visible(widget, visible)
+	level_set_visible(f.param_label, visible)
+	level_set_visible(f.param_box, visible)
+	f.param_visible = visible
+	level_set_visible(f.texture_label, visible)
+	level_set_visible(f.texture_box, visible)
+}
+
+@(private)
+level_brush_field_focused :: proc(focused: u64) -> bool {
+	if focused == 0 do return false
+	f := &LEVEL.brush_fields
+	if focused == f.param_box || focused == f.texture_box do return true
+	for widget in f.pos do if focused == widget do return true
+	for widget in f.rot do if focused == widget do return true
+	for widget in f.size do if focused == widget do return true
+	return false
+}
+
+@(private)
+level_brush_edit_begin :: proc(brush: ^LEVEL_BRUSH) {
+	f := &LEVEL.brush_fields
+	if f.edit_active && f.edit_id == brush.id do return
+	if f.edit_active do level_brush_edit_finish()
+	f.edit_active = true
+	f.edit_id = brush.id
+	f.edit_before = level_brush_state_capture(brush, EXT.allocator)
+}
+
+@(private)
+level_brush_edit_finish :: proc() {
+	f := &LEVEL.brush_fields
+	if !f.edit_active do return
+	before := f.edit_before
+	f.edit_before = {}
+	f.edit_active = false
+	f.edit_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+
+	index := level_brush_index_by_id(before.id)
+	if index < 0 {
+		level_brush_state_free(&before, EXT.allocator)
+		return
+	}
+	after := level_brush_state_capture(&LEVEL_DOC_VALUE.surface.brushes[index], EXT.allocator)
+	if level_brush_state_equal(before, after) {
+		level_brush_state_free(&before, EXT.allocator)
+		level_brush_state_free(&after, EXT.allocator)
+		return
+	}
+	before_slice := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
+	after_slice := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
+	before_slice[0] = before
+	after_slice[0] = after
+	_ = level_undo_push_brush_group(before_slice, after_slice, "Edit brush")
+}
+
+@(private)
+level_brush_edit_release :: proc() {
+	f := &LEVEL.brush_fields
+	if f.edit_active {
+		level_brush_state_free(&f.edit_before, EXT.allocator)
+		f.edit_before = {}
+		f.edit_active = false
+		f.edit_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	}
+}
+
+@(private)
 level_build_panel :: proc "c" (
 	user: rawptr,
 	panel: u64,
 	ui_ctx: rawptr,
-	widgets: ^Core.UI_Widget_Service,
+	widgets: ^CoreUI.UI_Widget_Service,
 ) {
 	context = runtime.default_context()
 	EXT.ui_ctx = ui_ctx
@@ -1221,10 +1409,10 @@ level_build_hdr :: proc(parent: u64) {
 		"Preset in the project environment folder. Picking one fills the source path; Apply still rebakes.",
 	)
 	if len(LEVEL.hdr_names) > 0 {
-		items := make([dynamic]Core.UI_Widget_String, 0, len(LEVEL.hdr_names))
+		items := make([dynamic]CoreUI.UI_Widget_String, 0, len(LEVEL.hdr_names))
 		defer delete(items)
 		for name in LEVEL.hdr_names {
-			append(&items, Core.UI_Widget_String{ptr = raw_data(name), len = u32(len(name))})
+			append(&items, CoreUI.UI_Widget_String{ptr = raw_data(name), len = u32(len(name))})
 		}
 		LEVEL.hdr_combo = level_combo(body, "level.hdr.preset", &LEVEL_CONTROL_STYLE, items[:], -1)
 		level_tip(LEVEL.hdr_combo, "Fills the source path from a discovered HDR/EXR preset. Press Apply to rebake.")
@@ -1270,7 +1458,7 @@ level_build_post :: proc(parent: u64) {
 	body := level_section(parent, .Post, false)
 
 	level_label(body, "level.post.exposure.label", "Exposure mode", &LEVEL_LABEL_STYLE)
-	items: [3]Core.UI_Widget_String
+	items: [3]CoreUI.UI_Widget_String
 	level_combo_items(EXPOSURE_NAMES[:], items[:])
 	LEVEL.exposure_combo = level_combo(
 		body, "level.post.exposure", &LEVEL_CONTROL_STYLE, items[:],
@@ -1279,11 +1467,11 @@ level_build_post :: proc(parent: u64) {
 
 	LEVEL.exposure_ev = level_slider_row(
 		body, "post.exposure_ev", "Exposure EV (Manual)",
-		Core.UI_Slider_Opts{min = -8, max = 20, value = LEVEL.live_post.exposure_ev, step = 0.05},
+		CoreUI.UI_Slider_Opts{min = -8, max = 20, value = LEVEL.live_post.exposure_ev, step = 0.05},
 	)
 
 	level_label(body, "level.post.tonemap.label", "Tonemap", &LEVEL_LABEL_STYLE)
-	tonemap_items: [3]Core.UI_Widget_String
+	tonemap_items: [3]CoreUI.UI_Widget_String
 	level_combo_items(TONEMAP_NAMES[:], tonemap_items[:])
 	LEVEL.tonemap_combo = level_combo(
 		body, "level.post.tonemap", &LEVEL_CONTROL_STYLE, tonemap_items[:],
@@ -1295,11 +1483,11 @@ level_build_post :: proc(parent: u64) {
 	)
 	LEVEL.bloom_strength = level_slider_row(
 		body, "post.bloom_strength", "Bloom strength",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_post.bloom_strength, step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_post.bloom_strength, step = 0.01},
 	)
 
 	level_label(body, "level.post.ao.label", "Ambient occlusion", &LEVEL_LABEL_STYLE)
-	ao_items: [3]Core.UI_Widget_String
+	ao_items: [3]CoreUI.UI_Widget_String
 	level_combo_items(AO_NAMES[:], ao_items[:])
 	LEVEL.ao_combo = level_combo(
 		body, "level.post.ao", &LEVEL_CONTROL_STYLE, ao_items[:],
@@ -1308,109 +1496,109 @@ level_build_post :: proc(parent: u64) {
 
 	LEVEL.ao_radius = level_slider_row(
 		body, "post.ao_radius", "AO radius (m)",
-		Core.UI_Slider_Opts{min = 0.01, max = 8, value = LEVEL.live_post.ao_radius, step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0.01, max = 8, value = LEVEL.live_post.ao_radius, step = 0.01},
 	)
 	LEVEL.ao_intensity = level_slider_row(
 		body, "post.ao_intensity", "AO intensity",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_post.ao_intensity, step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_post.ao_intensity, step = 0.01},
 	)
 	LEVEL.ao_power = level_slider_row(
 		body, "post.ao_power", "AO power",
-		Core.UI_Slider_Opts{min = 0.25, max = 4, value = LEVEL.live_post.ao_power, step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0.25, max = 4, value = LEVEL.live_post.ao_power, step = 0.01},
 	)
 
 	level_label(body, "level.post.fog.label", "Height fog", &LEVEL_LABEL_STYLE)
 	LEVEL.fog_density = level_slider_row(
 		body, "post.fog_density", "Fog density",
-		Core.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.fog_density, 0, 1), step = 0.001},
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.fog_density, 0, 1), step = 0.001},
 	)
 	LEVEL.fog_falloff = level_slider_row(
 		body, "post.fog_falloff", "Fog falloff",
-		Core.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.fog_falloff, 0, 1), step = 0.005},
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.fog_falloff, 0, 1), step = 0.005},
 	)
 	LEVEL.fog_base_height = level_slider_row(
 		body, "post.fog_base_height", "Fog base height (m)",
-		Core.UI_Slider_Opts{min = -4096, max = 4096, value = clamp(LEVEL.live_post.fog_base_height, -4096, 4096), step = 0.5},
+		CoreUI.UI_Slider_Opts{min = -4096, max = 4096, value = clamp(LEVEL.live_post.fog_base_height, -4096, 4096), step = 0.5},
 	)
 	LEVEL.fog_start = level_slider_row(
 		body, "post.fog_start", "Fog start (m)",
-		Core.UI_Slider_Opts{min = 0, max = 65536, value = clamp(LEVEL.live_post.fog_start, 0, 65536), step = 16},
+		CoreUI.UI_Slider_Opts{min = 0, max = 65536, value = clamp(LEVEL.live_post.fog_start, 0, 65536), step = 16},
 	)
 	LEVEL.fog_max_distance = level_slider_row(
 		body, "post.fog_max_distance", "Fog max distance (m)",
-		Core.UI_Slider_Opts{min = 1, max = 65536, value = clamp(LEVEL.live_post.fog_max_distance, 1, 65536), step = 16},
+		CoreUI.UI_Slider_Opts{min = 1, max = 65536, value = clamp(LEVEL.live_post.fog_max_distance, 1, 65536), step = 16},
 	)
 	LEVEL.fog_color_r = level_slider_row(
 		body, "post.fog_color_r", "Fog colour R",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[0], 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[0], 0, 4), step = 0.01},
 	)
 	LEVEL.fog_color_g = level_slider_row(
 		body, "post.fog_color_g", "Fog colour G",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[1], 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[1], 0, 4), step = 0.01},
 	)
 	LEVEL.fog_color_b = level_slider_row(
 		body, "post.fog_color_b", "Fog colour B",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[2], 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.fog_color[2], 0, 4), step = 0.01},
 	)
 	LEVEL.fog_sun_scatter = level_slider_row(
 		body, "post.fog_sun_scatter", "Fog sun scatter",
-		Core.UI_Slider_Opts{min = 0, max = 10, value = clamp(LEVEL.live_post.fog_sun_scatter, 0, 10), step = 0.05},
+		CoreUI.UI_Slider_Opts{min = 0, max = 10, value = clamp(LEVEL.live_post.fog_sun_scatter, 0, 10), step = 0.05},
 	)
 	LEVEL.fog_anisotropy = level_slider_row(
 		body, "post.fog_anisotropy", "Fog anisotropy",
-		Core.UI_Slider_Opts{min = -0.95, max = 0.95, value = clamp(LEVEL.live_post.fog_anisotropy, -0.95, 0.95), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = -0.95, max = 0.95, value = clamp(LEVEL.live_post.fog_anisotropy, -0.95, 0.95), step = 0.01},
 	)
 
 	level_label(body, "level.post.grade.label", "Colour grading", &LEVEL_LABEL_STYLE)
 	LEVEL.color_saturation = level_slider_row(
 		body, "post.color_saturation", "Saturation",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_saturation, 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_saturation, 0, 4), step = 0.01},
 	)
 	LEVEL.color_contrast = level_slider_row(
 		body, "post.color_contrast", "Contrast",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_contrast, 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_contrast, 0, 4), step = 0.01},
 	)
 	LEVEL.color_brightness = level_slider_row(
 		body, "post.color_brightness", "Brightness",
-		Core.UI_Slider_Opts{min = -1, max = 1, value = clamp(LEVEL.live_post.color_brightness, -1, 1), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = -1, max = 1, value = clamp(LEVEL.live_post.color_brightness, -1, 1), step = 0.01},
 	)
 	LEVEL.color_gamma = level_slider_row(
 		body, "post.color_gamma", "Gamma",
-		Core.UI_Slider_Opts{min = 0.1, max = 4, value = clamp(LEVEL.live_post.color_gamma, 0.1, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0.1, max = 4, value = clamp(LEVEL.live_post.color_gamma, 0.1, 4), step = 0.01},
 	)
 	LEVEL.color_tint_r = level_slider_row(
 		body, "post.color_tint_r", "Tint R",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[0], 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[0], 0, 4), step = 0.01},
 	)
 	LEVEL.color_tint_g = level_slider_row(
 		body, "post.color_tint_g", "Tint G",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[1], 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[1], 0, 4), step = 0.01},
 	)
 	LEVEL.color_tint_b = level_slider_row(
 		body, "post.color_tint_b", "Tint B",
-		Core.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[2], 0, 4), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = clamp(LEVEL.live_post.color_tint[2], 0, 4), step = 0.01},
 	)
 	LEVEL.vignette_intensity = level_slider_row(
 		body, "post.vignette_intensity", "Vignette intensity",
-		Core.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.vignette_intensity, 0, 1), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_post.vignette_intensity, 0, 1), step = 0.01},
 	)
 	LEVEL.vignette_radius = level_slider_row(
 		body, "post.vignette_radius", "Vignette radius",
-		Core.UI_Slider_Opts{min = 0, max = 0.99, value = clamp(LEVEL.live_post.vignette_radius, 0, 0.99), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0, max = 0.99, value = clamp(LEVEL.live_post.vignette_radius, 0, 0.99), step = 0.01},
 	)
 
 	level_label(body, "level.post.graphics.label", "Graphics options (project-wide)", &LEVEL_LABEL_STYLE)
 	LEVEL.gtao_slices = level_slider_row(
 		body, "post.gtao_slices", "GTAO slices",
-		Core.UI_Slider_Opts{min = 1, max = 8, value = f32(LEVEL.live_gfx.gtao_slices), step = 1},
+		CoreUI.UI_Slider_Opts{min = 1, max = 8, value = f32(LEVEL.live_gfx.gtao_slices), step = 1},
 	)
 	LEVEL.gtao_steps = level_slider_row(
 		body, "post.gtao_steps", "GTAO steps",
-		Core.UI_Slider_Opts{min = 1, max = 12, value = f32(LEVEL.live_gfx.gtao_steps), step = 1},
+		CoreUI.UI_Slider_Opts{min = 1, max = 12, value = f32(LEVEL.live_gfx.gtao_steps), step = 1},
 	)
 
 	level_label(body, "level.post.aa.label", "Anti-aliasing", &LEVEL_LABEL_STYLE)
-	aa_items: [7]Core.UI_Widget_String
+	aa_items: [7]CoreUI.UI_Widget_String
 	level_combo_items(AA_NAMES[:], aa_items[:])
 	LEVEL.aa_combo = level_combo(
 		body, "level.post.aa", &LEVEL_CONTROL_STYLE, aa_items[:],
@@ -1433,7 +1621,7 @@ level_build_post :: proc(parent: u64) {
 	)
 	LEVEL.cmaa2_edge_threshold = level_slider_row(
 		cmaa2, "post.cmaa2.edge_threshold", "CMAA2 edge threshold",
-		Core.UI_Slider_Opts{
+		CoreUI.UI_Slider_Opts{
 			min = 0.02,
 			max = 0.15,
 			value = clamp(LEVEL.live_gfx.cmaa2_edge_threshold, 0.02, 0.15),
@@ -1442,7 +1630,7 @@ level_build_post :: proc(parent: u64) {
 	)
 	LEVEL.cmaa2_threshold = level_slider_row(
 		cmaa2, "post.cmaa2.depth_threshold", "Depth edge threshold",
-		Core.UI_Slider_Opts{
+		CoreUI.UI_Slider_Opts{
 			min = 0.002,
 			max = 0.2,
 			value = clamp(LEVEL.live_gfx.cmaa2_geometry_threshold, 0.002, 0.2),
@@ -1459,7 +1647,7 @@ level_build_post :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.post.shadow_quality.label", "Shadow quality", &LEVEL_LABEL_STYLE)
-	shadow_items: [4]Core.UI_Widget_String
+	shadow_items: [4]CoreUI.UI_Widget_String
 	level_combo_items(SHADOW_QUALITY_NAMES[:], shadow_items[:])
 	LEVEL.shadow_quality = level_combo(
 		body, "level.post.shadow_quality", &LEVEL_CONTROL_STYLE, shadow_items[:],
@@ -1467,15 +1655,15 @@ level_build_post :: proc(parent: u64) {
 	)
 	LEVEL.shadow_angle = level_slider_row(
 		body, "post.shadow_angle", "Sun angular size (deg)",
-		Core.UI_Slider_Opts{min = 0.05, max = 5, value = clamp(LEVEL.live_gfx.shadow_light_angular_deg, 0.05, 5), step = 0.01},
+		CoreUI.UI_Slider_Opts{min = 0.05, max = 5, value = clamp(LEVEL.live_gfx.shadow_light_angular_deg, 0.05, 5), step = 0.01},
 	)
 	LEVEL.shadow_softness = level_slider_row(
 		body, "post.shadow_softness", "Shadow softness",
-		Core.UI_Slider_Opts{min = 0.1, max = 16, value = clamp(LEVEL.live_gfx.shadow_softness, 0.1, 16), step = 0.05},
+		CoreUI.UI_Slider_Opts{min = 0.1, max = 16, value = clamp(LEVEL.live_gfx.shadow_softness, 0.1, 16), step = 0.05},
 	)
 
 	level_label(body, "level.post.terrain_quality.label", "Terrain quality", &LEVEL_LABEL_STYLE)
-	terrain_items: [6]Core.UI_Widget_String
+	terrain_items: [6]CoreUI.UI_Widget_String
 	level_combo_items(TERRAIN_QUALITY_NAMES[:], terrain_items[:])
 	LEVEL.terrain_quality = level_combo(
 		body, "level.post.terrain_quality", &LEVEL_CONTROL_STYLE, terrain_items[:],
@@ -1483,7 +1671,7 @@ level_build_post :: proc(parent: u64) {
 	)
 	LEVEL.terrain_view = level_slider_row(
 		body, "post.terrain_view", "Terrain view distance (m)",
-		Core.UI_Slider_Opts{min = 0, max = 40960, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 40960), step = 16},
+		CoreUI.UI_Slider_Opts{min = 0, max = 40960, value = clamp(LEVEL.live_gfx.terrain_view_distance, 0, 40960), step = 16},
 	)
 	LEVEL.terrain_lod_bias_label = level_label(
 		body, "level.post.terrain_lod_bias", "", &LEVEL_NOTE_STYLE,
@@ -1638,7 +1826,7 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.method.label", "Mesh method", &LEVEL_LABEL_STYLE,
 		"How the heightfield becomes a mesh. A method without a builder disables generation.",
 	)
-	method_items: [LEVEL_TERRAIN_METHOD_COUNT]Core.UI_Widget_String
+	method_items: [LEVEL_TERRAIN_METHOD_COUNT]CoreUI.UI_Widget_String
 	for i in 0 ..< LEVEL_TERRAIN_METHOD_COUNT {
 		level_combo_item(LEVEL_TERRAIN_METHODS[i].label, i, method_items[:])
 	}
@@ -1667,7 +1855,7 @@ level_build_terrain :: proc(parent: u64) {
 	)
 	LEVEL.terrain_detail = level_slider_row(
 		body, "terrain.detail", "Mesh detail",
-		Core.UI_Slider_Opts{min = 0.05, max = 2.0, value = 0.5, step = 0.05},
+		CoreUI.UI_Slider_Opts{min = 0.05, max = 2.0, value = 0.5, step = 0.05},
 	)
 	level_tip(
 		LEVEL.terrain_detail.slider,
@@ -1731,7 +1919,7 @@ level_build_terrain :: proc(parent: u64) {
 		body, "level.terrain.curve.label", "Heightmap filter", &LEVEL_LABEL_STYLE,
 		"How heightmap texels are filtered: Linear, Smooth (smoothstep), or Cubic (Catmull-Rom).",
 	)
-	curve_items: [3]Core.UI_Widget_String
+	curve_items: [3]CoreUI.UI_Widget_String
 	level_combo_item("Linear", 0, curve_items[:])
 	level_combo_item("Smooth", 1, curve_items[:])
 	level_combo_item("Cubic (bicubic)", 2, curve_items[:])
@@ -1793,7 +1981,7 @@ level_build_splat :: proc(parent: u64) {
 		"The material layer being painted. Value 0 is the reserved base (no splat).",
 	)
 	count := level_splat_material_count(&LEVEL_DOC_VALUE.terrain)
-	items := make([]Core.UI_Widget_String, count, context.temp_allocator)
+	items := make([]CoreUI.UI_Widget_String, count, context.temp_allocator)
 	for i in 0 ..< count {
 		level_combo_item(level_splat_layer_label(&LEVEL_DOC_VALUE.terrain.splat, i + 1), i, items)
 	}
@@ -1879,7 +2067,7 @@ level_build_sculpting :: proc(parent: u64) {
 		body, "level.sculpt.tool.label", "Brush", &LEVEL_LABEL_STYLE,
 		"Raise/Lower move height, Smooth/Flatten blend toward a target, Stamp is a rounded bump, Squash pushes down with a rim.",
 	)
-	items: [LEVEL_SCULPT_TOOL_COUNT]Core.UI_Widget_String
+	items: [LEVEL_SCULPT_TOOL_COUNT]CoreUI.UI_Widget_String
 	level_combo_items(LEVEL_SCULPT_TOOL_NAMES[:], items[:])
 	LEVEL.sculpt_tool = level_combo(
 		body, "level.sculpt.tool", &LEVEL_CONTROL_STYLE, items[:], 0,
@@ -1928,10 +2116,10 @@ level_build_geometry :: proc(parent: u64) {
 	LEVEL.geometry_status = level_label(body, "level.geometry.status", "", &LEVEL_NOTE_STYLE)
 	level_label_tip(
 		body, "level.geometry.type.label", "Type", &LEVEL_LABEL_STYLE,
-		"Primitive brush type. New brushes are placed in a row along +X with fixed size and parameters.",
+		"Primitive brush type. New brushes are placed in a row along +X with the default size.",
 	)
 
-	items: [LEVEL_BRUSH_TYPE_COUNT]Core.UI_Widget_String
+	items: [LEVEL_BRUSH_TYPE_COUNT]CoreUI.UI_Widget_String
 	for i in 0 ..< LEVEL_BRUSH_TYPE_COUNT {
 		level_combo_item(LEVEL_BRUSH_TYPES[i].label, i, items[:])
 	}
@@ -1939,16 +2127,29 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.geometry.type", &LEVEL_CONTROL_STYLE, items[:], 0,
 	)
 	level_tip(LEVEL.geometry_combo, "Box, Cylinder or Stairs. Convex and CSG brush authoring is not exposed yet.")
+	LEVEL.geometry_sides = level_labeled_field(
+		body, "level.geometry.sides", "Cylinder sides", "16",
+		"Side count for new Cylinder brushes (3-64).", 8,
+	)
+	LEVEL.geometry_steps = level_labeled_field(
+		body, "level.geometry.steps", "Stair steps", "8",
+		"Step count for new Stairs brushes (1-64).", 8,
+	)
 	LEVEL.geometry_tools[0] = LEVEL.geometry_combo
 	LEVEL.geometry_tools[1] = level_button_tip(
 		body, "level.geometry.add", "Add Brush", &LEVEL_BUTTON_STYLE,
 		level_geometry_add_pressed, nil,
-		"Adds the chosen primitive at the end of the brush row. Select brushes in Scene Hierarchy to transform them with the shared gizmo or delete them.",
+		"Adds the chosen primitive at the end of the brush row. Select brushes in Scene Hierarchy to edit them or transform them with the shared gizmo.",
 	)
 
 	// Tool-local details for the brush selected in the Scene Hierarchy tab.
 	LEVEL.brush_detail_status = level_label(
 		body, "level.brush.details", "", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.brush_duplicate = level_button_tip(
+		body, "level.brush.duplicate", "Duplicate Brush", &LEVEL_BUTTON_STYLE,
+		level_brush_duplicate_pressed, nil,
+		"Duplicates the selected brushes beside the originals with new stable IDs.",
 	)
 	LEVEL.brush_delete = level_button_tip(
 		body, "level.brush.delete", "Delete Brush", &LEVEL_BUTTON_STYLE,
@@ -1956,7 +2157,61 @@ level_build_geometry :: proc(parent: u64) {
 		"Deletes the brush selected in the Scene Hierarchy tab.",
 	)
 	level_set_visible(LEVEL.brush_detail_status, false)
+	level_set_visible(LEVEL.brush_duplicate, false)
 	level_set_visible(LEVEL.brush_delete, false)
+
+	fields := &LEVEL.brush_fields
+	fields.pos_label = level_label_tip(
+		body, "level.brush.pos.label", "Position (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Brush position in metres in world space.",
+	)
+	fields.pos_row = level_hbox(body, "level.brush.pos.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		fields.pos[i] = level_text_box_tip(
+			fields.pos_row, fmt.tprintf("level.brush.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Position axis in metres.",
+		)
+	}
+	fields.rot_label = level_label_tip(
+		body, "level.brush.rot.label", "Rotation (x, y, z, w)", &LEVEL_LABEL_STYLE,
+		"Brush rotation quaternion. The values are normalised when written.",
+	)
+	fields.rot_row = level_hbox(body, "level.brush.rot.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 4 {
+		fields.rot[i] = level_text_box_tip(
+			fields.rot_row, fmt.tprintf("level.brush.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Quaternion component (x, y, z, w), not Euler degrees.",
+		)
+	}
+	fields.size_label = level_label_tip(
+		body, "level.brush.size.label", "Size (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Extents in metres: box dimensions, cylinder diameter/height, or stair run/rise.",
+	)
+	fields.size_row = level_hbox(body, "level.brush.size.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		fields.size[i] = level_text_box_tip(
+			fields.size_row, fmt.tprintf("level.brush.size.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Size extent in metres.",
+		)
+	}
+	fields.param_label = level_label_tip(
+		body, "level.brush.param.label", "Sides / steps", &LEVEL_LABEL_STYLE,
+		"Cylinder side count or stair step count.",
+	)
+	fields.param_box = level_text_box_tip(
+		body, "level.brush.param", "", &LEVEL_FIELD_STYLE, 24,
+		"Cylinder side count (3-64) or stair step count (1-64).",
+	)
+	fields.texture_label = level_label_tip(
+		body, "level.brush.texture.label", "Texture / material", &LEVEL_LABEL_STYLE,
+		"Material path or key for this brush. Empty uses the default material.",
+	)
+	fields.texture_box = level_text_box_tip(
+		body, "level.brush.texture", "", &LEVEL_FIELD_STYLE, 256,
+		"Material path or key for this brush. Empty uses the default material.",
+	)
+	level_set_brush_fields_visible(false)
+	level_set_brush_param_visible(false)
 }
 
 level_step :: proc(_: rawptr) {
@@ -2026,6 +2281,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_terrain_material_box()
 	level_sync_layer_status()
 	level_sync_brush_details()
+	level_sync_brush_fields()
 	level_sync_sculpt()
 	level_sync_splat_status()
 	level_sync_terrain_method()
@@ -2226,7 +2482,7 @@ level_brush_gizmo_begin :: proc "c" (user: rawptr) {
 }
 
 @(private)
-level_brush_gizmo_update :: proc "c" (user: rawptr, state: ^Core.UI_Gizmo3D_State) {
+level_brush_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_State) {
 	context = runtime.default_context()
 	_ = user
 	if state == nil || len(LEVEL.brush_gizmo_start_states) == 0 do return
@@ -2290,6 +2546,7 @@ level_brush_gizmo_end :: proc "c" (user: rawptr) {
 		}
 		before[filled] = state
 		state.planes = nil
+		state.texture = ""
 		after[filled] = level_brush_state_capture(&LEVEL_DOC_VALUE.surface.brushes[index], EXT.allocator)
 		if !level_brush_state_equal(before[filled], after[filled]) do changed = true
 		filled += 1
@@ -2336,7 +2593,7 @@ level_sync_brush_gizmo :: proc() {
 
 	pivot, rotation, ok := level_brush_gizmo_pose()
 	if !ok do return
-	state := Core.UI_Gizmo3D_State {
+	state := CoreUI.UI_Gizmo3D_State {
 		position = pivot,
 		rotation = rotation,
 		scale    = {1, 1, 1},
@@ -2361,11 +2618,21 @@ level_sync_brush_details :: proc() {
 	if LEVEL.brush_detail_status == 0 do return
 	level_brush_selection_prune()
 	count := len(LEVEL.selected_brush_ids)
-	has := count > 0
+has := count > 0
 	level_set_visible(LEVEL.brush_detail_status, has)
+	if LEVEL.brush_duplicate != 0 do level_set_visible(LEVEL.brush_duplicate, has)
 	if LEVEL.brush_delete != 0 do level_set_visible(LEVEL.brush_delete, has)
 	if LEVEL.brush_detail_count != count {
 		LEVEL.brush_detail_count = count
+		if LEVEL.brush_duplicate != 0 {
+			if count > 1 {
+				level_set_text(LEVEL.brush_duplicate, "Duplicate Brushes")
+				level_tip(LEVEL.brush_duplicate, "Duplicates all selected brushes with new stable IDs.")
+			} else {
+				level_set_text(LEVEL.brush_duplicate, "Duplicate Brush")
+				level_tip(LEVEL.brush_duplicate, "Duplicates the selected brush with a new stable ID.")
+			}
+		}
 		if LEVEL.brush_delete != 0 {
 			if count > 1 {
 				level_set_text(LEVEL.brush_delete, "Delete Brushes")
@@ -2377,7 +2644,7 @@ level_sync_brush_details :: proc() {
 		}
 	}
 	if !has {
-		LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+		LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 		return
 	}
 	if count > 1 {
@@ -2388,12 +2655,178 @@ level_sync_brush_details :: proc() {
 	if index < 0 do return
 	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
 	level_set_text(
-		LEVEL.brush_detail_status,
+	LEVEL.brush_detail_status,
+	fmt.tprintf(
+		"Brush #%v: %s at (%.2f, %.2f, %.2f)",
+		u64(brush.id), level_brush_kind_name(brush.kind),
+		brush.position.x, brush.position.y, brush.position.z,
+	),
+)
+}
+
+// level_sync_brush_fields edits one selected brush's numeric transform, primitive
+// parameter and material directly in the Geometry section. Edits coalesce into
+// one undo command per focus session.
+@(private)
+level_sync_brush_fields :: proc() {
+f := &LEVEL.brush_fields
+if f.pos_row == 0 do return
+level_brush_selection_prune()
+single := len(LEVEL.selected_brush_ids) == 1
+index := -1
+if single do index = level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+if index < 0 do single = false
+if f.visible != single {
+	level_set_brush_fields_visible(single)
+}
+if !single {
+	level_brush_edit_finish()
+	return
+}
+brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+focused := level_focused()
+if f.edit_active && (f.edit_id != brush.id || !level_brush_field_focused(focused)) {
+	level_brush_edit_finish()
+}
+
+	param_visible := brush.kind == .Cylinder || brush.kind == .Stairs
+	if param_visible {
+		if !f.param_visible do level_set_brush_param_visible(true)
+		if brush.kind == .Cylinder {
+			level_set_text(f.param_label, "Cylinder sides")
+		} else {
+			level_set_text(f.param_label, "Stair steps")
+		}
+	} else if f.param_visible {
+		level_set_brush_param_visible(false)
+	}
+
+pos := brush.position
+rot := [4]f32{brush.rotation.x, brush.rotation.y, brush.rotation.z, brush.rotation.w}
+size := brush.size
+changed := false
+for i in 0 ..< 3 {
+	if level_field_parse(f.pos[i], focused, &pos[i], 3) do changed = true
+}
+for i in 0 ..< 4 {
+	if level_field_parse(f.rot[i], focused, &rot[i], 4) do changed = true
+}
+for i in 0 ..< 3 {
+	if level_field_parse(f.size[i], focused, &size[i], 3) do changed = true
+}
+
+param := brush.param
+if param_visible {
+	if focused == f.param_box {
+		buf: [32]u8
+		text := level_get_text(f.param_box, buf[:])
+		if parsed, ok := strconv.parse_int(text); ok {
+			lo, hi := 3, 64
+			if brush.kind == .Stairs {
+				lo, hi = 1, 64
+			}
+			clamped := clamp(parsed, lo, hi)
+			if u32(clamped) != brush.param {
+				param = u32(clamped)
+				changed = true
+			}
+		}
+	} else {
+		level_field_show(f.param_box, focused, f32(brush.param), 0)
+	}
+}
+
+	texture_changed := false
+	if focused == f.texture_box {
+		buf: [256]u8
+		text := level_get_text(f.texture_box, buf[:])
+		if text != brush.texture {
+			level_brush_edit_begin(brush)
+			level_string_own(&brush.texture, text, EXT.allocator)
+			texture_changed = true
+		}
+	} else {
+	buf: [256]u8
+	if level_get_text(f.texture_box, buf[:]) != brush.texture {
+		level_set_text(f.texture_box, brush.texture)
+	}
+}
+
+if !changed && !texture_changed do return
+level_brush_edit_begin(brush)
+if changed {
+	for i in 0 ..< 3 {
+		brush.position[i] = pos[i]
+		brush.size[i] = max(size[i], 0.01)
+	}
+	normalized := level_brush_quat_normalize(
+		quaternion(x = rot[0], y = rot[1], z = rot[2], w = rot[3]),
+	)
+	brush.rotation = normalized
+	brush.param = param
+}
+level_touch_authoring()
+}
+
+// level_brush_duplicate_selected copies every selected brush beside the source
+// with a fresh stable id and selects the copies. The copies are undoable as one
+// add-many command.
+@(private)
+level_brush_duplicate_selected :: proc() -> int {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return 0
+	surface := &LEVEL_DOC_VALUE.surface
+	original := len(surface.brushes)
+	if original == 0 do return 0
+
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_ENTRY, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	added_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(added_ids)
+
+	for i in 0 ..< original {
+		brush := &surface.brushes[i]
+		if !level_brush_selection_has(brush.id) do continue
+		dupe := level_brush_clone(brush, EXT.allocator)
+		dupe.id = level_id_next()
+		offset := dupe.size.x + 1
+		if offset <= 0.5 do offset = 3
+		dupe.position.x += offset
+		append(&entries, LEVEL_UNDO_BRUSH_ENTRY {
+			index = len(surface.brushes),
+			brush = level_brush_clone(&dupe, EXT.allocator),
+		})
+		append(&surface.brushes, dupe)
+		append(&added_ids, dupe.id)
+	}
+	if len(entries) == 0 {
+		delete(entries)
+		return 0
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_add_many(entries[:])
+	level_brush_selection_clear()
+	for id in added_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	return len(added_ids)
+}
+
+@(private)
+level_brush_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	count := level_brush_duplicate_selected()
+	if count == 0 {
+		level_log("geometry: select a brush to duplicate\n", true)
+		return
+	}
+	level_log(
 		fmt.tprintf(
-			"Brush #%v: %s at (%.2f, %.2f, %.2f)",
-			u64(brush.id), level_brush_kind_name(brush.kind),
-			brush.position.x, brush.position.y, brush.position.z,
+			"geometry: duplicated %d brush(es) (%d brushes)\n",
+			count, len(LEVEL_DOC_VALUE.surface.brushes),
 		),
+		true,
 	)
 }
 
@@ -2491,6 +2924,7 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 
 @(private)
 level_free_brush_wire :: proc() {
+	level_brush_edit_release()
 	delete(LEVEL.brush_wire_vertices)
 	delete(LEVEL.brush_wire_edges)
 	LEVEL.brush_wire_vertices = nil
@@ -3067,7 +3501,7 @@ level_overlay_brush_ring_at :: proc(
 @(private)
 level_pick_terrain :: proc(
 	terrain: ^LEVEL_TERRAIN,
-) -> (hit: [3]f32, ptr: Core.UI_Pointer_State, ok: bool) {
+) -> (hit: [3]f32, ptr: CoreUI.UI_Pointer_State, ok: bool) {
 	ptr = level_pointer()
 	if !ptr.known || ptr.width <= 1 || ptr.height <= 1 do return
 	rect, has_rect := level_viewport_rect()
@@ -3442,7 +3876,7 @@ level_terrain_pick_entity :: proc "c" (
 }
 
 @(private)
-level_pointer :: proc() -> Core.UI_Pointer_State {
+level_pointer :: proc() -> CoreUI.UI_Pointer_State {
 	w := EXT.widgets
 	if w == nil || w.pointer_state == nil do return {}
 	return w.pointer_state(w.instance, EXT.ui_ctx)
@@ -3471,7 +3905,7 @@ level_viewport_ndc :: #force_inline proc(x, y: f32, cell: [4]f32) -> [2]f32 {
 // relative to that cell, exactly like the core editor's viewport ray.
 @(private)
 level_pointer_ray :: proc(
-	ptr: Core.UI_Pointer_State,
+	ptr: CoreUI.UI_Pointer_State,
 	cell: [4]f32,
 ) -> (origin, direction: [3]f32, ok: bool) {
 	renderer := EXT.renderer
@@ -3998,16 +4432,19 @@ level_region_next_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 // level_geometry_add places the brush type at `type_index` next to the existing
-// brushes. Returns false for a bad index.
+// brushes. `param` overrides the type's default cylinder sides or stair step
+// count when positive. Returns false for a bad index.
 @(private)
-level_geometry_add :: proc(type_index: int) -> bool {
+level_geometry_add :: proc(type_index: int, param: u32 = 0) -> bool {
 	if type_index < 0 || type_index >= LEVEL_BRUSH_TYPE_COUNT do return false
 	t := LEVEL_BRUSH_TYPES[type_index]
 	index := len(LEVEL_DOC_VALUE.surface.brushes)
 	position := [3]f32{f32(index) * (t.size.x + 1), 0, 0}
+	brush_param := t.param
+	if param > 0 do brush_param = param
 	added := level_brush_add_primitive(
 		&LEVEL_DOC_VALUE.surface, t.kind, position,
-		quaternion(w = 1, x = 0, y = 0, z = 0), t.size, t.param, EXT.allocator,
+		quaternion(w = 1, x = 0, y = 0, z = 0), t.size, brush_param, EXT.allocator,
 	)
 	if added >= 0 do _ = level_undo_push_brush_add(added)
 	LEVEL.geometry_status_key = -1
@@ -4015,17 +4452,41 @@ level_geometry_add :: proc(type_index: int) -> bool {
 }
 
 @(private)
+level_geometry_param_from_text :: proc(widget: u64, fallback, lo, hi: u32) -> u32 {
+	if widget == 0 do return fallback
+	buf: [16]u8
+	text := level_get_text(widget, buf[:])
+	if parsed, ok := strconv.parse_int(text); ok {
+		return u32(clamp(parsed, int(lo), int(hi)))
+	}
+	return fallback
+}
+
+@(private)
 level_geometry_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
+	_ = user
+	_ = widget
 	index := int(level_get_selected(LEVEL.geometry_combo))
-	if !level_geometry_add(index) {
+	if index < 0 || index >= LEVEL_BRUSH_TYPE_COUNT {
 		level_log("geometry: pick a brush type\n", true)
+		return
+	}
+	t := LEVEL_BRUSH_TYPES[index]
+	param := t.param
+	if t.kind == .Cylinder {
+		param = level_geometry_param_from_text(LEVEL.geometry_sides, t.param, 3, 64)
+	} else if t.kind == .Stairs {
+		param = level_geometry_param_from_text(LEVEL.geometry_steps, t.param, 1, 64)
+	}
+	if !level_geometry_add(index, param) {
+		level_log("geometry: could not add brush\n", true)
 		return
 	}
 	level_log(
 		fmt.tprintf(
 			"geometry: added %s (%d brushes)\n",
-			LEVEL_BRUSH_TYPES[index].label,
+			t.label,
 			len(LEVEL_DOC_VALUE.surface.brushes),
 		),
 		true,
@@ -4050,7 +4511,7 @@ level_dialog_location :: proc(subdir: string) -> cstring {
 @(private)
 level_dialog_request :: proc(
 	completion: u64,
-	filters: []Core.File_Dialog_Filter,
+	filters: []CoreEditor.File_Dialog_Filter,
 	location: cstring,
 	prefix: string = "level: ",
 ) {
@@ -4059,7 +4520,7 @@ level_dialog_request :: proc(
 		level_log(fmt.tprintf("%sthe file dialog service is unavailable\n", prefix), reveal = true)
 		return
 	}
-	req := Core.File_Dialog_Request {
+	req := CoreEditor.File_Dialog_Request {
 		kind             = .Open,
 		completion       = completion,
 		filters          = &filters[0],
@@ -5065,7 +5526,7 @@ level_project_read_file :: proc(path: string, out: ^Core.Project_Settings) -> bo
 	old := context.allocator
 	context.allocator = context.temp_allocator
 	defer context.allocator = old
-	return Core.load_project_settings_into(out, path)
+	return ProjectIO.load_project_settings_into(out, path)
 }
 
 // level_project_write_file loads the file first: writing a whole-file snapshot
@@ -5077,7 +5538,7 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 	defer context.allocator = old
 
 	next: Core.Project_Settings
-	if !Core.load_project_settings_into(&next, path) {
+	if !ProjectIO.load_project_settings_into(&next, path) {
 		level_log("level: could not read config/project.toml\n", reveal = true)
 		return false
 	}
@@ -5103,7 +5564,7 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.renderer_settings.terrain_lod_subdivide    = patch.terrain_lod_subdivide
 	}
 
-	if !Core.save_project_settings_into(&next, path) {
+	if !ProjectIO.save_project_settings_into(&next, path) {
 		level_log(fmt.tprintf("level: could not write %s\n", path), reveal = true)
 		return false
 	}
@@ -5118,5 +5579,5 @@ level_log :: proc(text: string, reveal := false) {
 	if ep == nil do return
 	if reveal && ep.reveal_terminal != nil do ep.reveal_terminal(ep.instance)
 	if ep.log == nil do return
-	ep.log(ep.instance, Core.Editor_String{data = raw_data(text), len = u32(len(text))})
+	ep.log(ep.instance, CoreEditor.Editor_String{data = raw_data(text), len = u32(len(text))})
 }

@@ -9,8 +9,11 @@ import "core:fmt"
 import "core:strings"
 import Core "../../Core"
 
+import CoreEditor "../../Core/Editor"
+import CoreSchema "../../Core/Schema"
+import CoreUI "../../Core/UI"
 @(private)
-LEVEL_TREE_STYLE := Core.UI_Widget_Style {
+LEVEL_TREE_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
 	anchors     = {0, 0, 1, 1},
 }
@@ -19,7 +22,7 @@ LEVEL_TREE_STYLE := Core.UI_Widget_Style {
 // panels created after the tree, so they draw and hit-test above it; a press
 // outside their rect closes them.
 @(private)
-LEVEL_HIER_BUTTON_STYLE := Core.UI_Widget_Style {
+LEVEL_HIER_BUTTON_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
 	anchors     = {0, 0, 0, 0},
 	has_margin  = true,
@@ -28,7 +31,7 @@ LEVEL_HIER_BUTTON_STYLE := Core.UI_Widget_Style {
 }
 
 @(private)
-LEVEL_HIER_MENU_STYLE := Core.UI_Widget_Style {
+LEVEL_HIER_MENU_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors    = true,
 	anchors        = {0, 0, 0, 0},
 	has_box        = true,
@@ -40,7 +43,7 @@ LEVEL_HIER_MENU_STYLE := Core.UI_Widget_Style {
 }
 
 @(private)
-LEVEL_HIER_MENU_ITEM_STYLE := Core.UI_Widget_Style {
+LEVEL_HIER_MENU_ITEM_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
 	anchors     = {0, 0, 0, 0},
 	has_margin  = true,
@@ -66,13 +69,13 @@ LEVEL_HIER_MENU_PAD :: f32(2)
 LEVEL_HIER_TREE_TOP :: LEVEL_PAD + LEVEL_HIER_ADD_H + 6
 
 @(private)
-LEVEL_TAB_STYLE := Core.UI_Widget_Style {
+LEVEL_TAB_STYLE := CoreUI.UI_Widget_Style {
 	no_margin = true,
 	square    = true,
 }
 
 @(private)
-LEVEL_TAB_PAGE_STYLE := Core.UI_Widget_Style {
+LEVEL_TAB_PAGE_STYLE := CoreUI.UI_Widget_Style {
 	blank     = true,
 	no_margin = true,
 }
@@ -90,8 +93,8 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	LEVEL.hierarchy_names = make([dynamic]string, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_entities = make([dynamic]u32, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_kinds = make([dynamic]LEVEL_HIERARCHY_KIND, 0, 64, EXT.allocator)
-	LEVEL.hierarchy_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 16, EXT.allocator)
-	LEVEL.selected_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 8, EXT.allocator)
+	LEVEL.hierarchy_brush_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 16, EXT.allocator)
+	LEVEL.selected_brush_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
 	LEVEL.brush_gizmo_start_states = make([dynamic]LEVEL_BRUSH_STATE, 0, 8, EXT.allocator)
 	LEVEL.brush_gizmo_rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
 	LEVEL.brush_gizmo_scale = {1, 1, 1}
@@ -219,14 +222,14 @@ level_hierarchy_step :: proc() {
 							if ep.focus_inspector_component != nil {
 								_ = ep.focus_inspector_component(
 									ep.instance, owner,
-									Core.Editor_String{data = raw_data(key), len = u32(len(key))},
-									Core.Editor_String{data = raw_data(instance), len = u32(len(instance))},
+									CoreEditor.Editor_String{data = raw_data(key), len = u32(len(key))},
+									CoreEditor.Editor_String{data = raw_data(instance), len = u32(len(instance))},
 								)
 							}
 						} else if ep.focus_inspector_system != nil {
 							_ = ep.focus_inspector_system(
 								ep.instance, owner,
-								Core.Editor_String{data = raw_data(key), len = u32(len(key))},
+								CoreEditor.Editor_String{data = raw_data(key), len = u32(len(key))},
 							)
 						}
 					}
@@ -236,9 +239,9 @@ level_hierarchy_step :: proc() {
 				// selection (and its gizmo) instead of mirroring a stale one.
 				id := LEVEL.hierarchy_brush_ids[index]
 				mods := level_pointer().mods
-				if (mods & Core.UI_MOD_CTRL) != 0 {
+				if (mods & CoreUI.UI_MOD_CTRL) != 0 {
 					_ = level_brush_selection_toggle(id)
-				} else if (mods & Core.UI_MOD_SHIFT) != 0 {
+				} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
 					_ = level_brush_selection_add(id)
 				} else {
 					level_brush_selection_set(id)
@@ -385,7 +388,7 @@ level_hierarchy_add_entity_pressed :: proc "c" (user: rawptr, widget: u64) {
 	name := "Entity"
 	_ = ep.add_entity(
 		ep.instance,
-		Core.Editor_String{data = raw_data(name), len = u32(len(name))},
+		CoreEditor.Editor_String{data = raw_data(name), len = u32(len(name))},
 		nil,
 	)
 }
@@ -401,7 +404,7 @@ level_hierarchy_add_mesh_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if ep.place_selected_model(ep.instance, nil) do return
 	if ep.log != nil {
 		msg := "Add > Mesh: select a cooked .bmodel in the Asset Browser first.\n"
-		ep.log(ep.instance, Core.Editor_String{data = raw_data(msg), len = u32(len(msg))})
+		ep.log(ep.instance, CoreEditor.Editor_String{data = raw_data(msg), len = u32(len(msg))})
 	}
 }
 
@@ -432,7 +435,7 @@ level_hierarchy_record :: proc(
 	name: string,
 	entity: u32,
 	kind: LEVEL_HIERARCHY_KIND,
-	brush_id: Core.Level_Object_ID,
+	brush_id: CoreEditor.Level_Object_ID,
 	key, instance: string,
 	has_children: bool,
 ) {
@@ -466,7 +469,7 @@ level_hierarchy_save_expansion :: proc() {
 level_hierarchy_find_row :: proc(
 	kind: LEVEL_HIERARCHY_KIND,
 	entity: u32,
-	brush_id: Core.Level_Object_ID,
+	brush_id: CoreEditor.Level_Object_ID,
 	key, instance: string,
 ) -> int {
 	for i in 0 ..< len(LEVEL.hierarchy_kinds) {
@@ -486,7 +489,7 @@ level_hierarchy_rebuild :: proc() {
 	saved_valid := false
 	saved_kind: LEVEL_HIERARCHY_KIND
 	saved_entity: u32
-	saved_brush_id: Core.Level_Object_ID
+	saved_brush_id: CoreEditor.Level_Object_ID
 	saved_key_buf: [96]u8
 	saved_key_len := 0
 	saved_inst_buf: [96]u8
@@ -520,7 +523,7 @@ level_hierarchy_rebuild :: proc() {
 		if group >= 0 {
 			level_hierarchy_record(
 				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				Core.LEVEL_OBJECT_ID_INVALID, "", "", true,
+				CoreEditor.LEVEL_OBJECT_ID_INVALID, "", "", true,
 			)
 			for brush in surface.brushes {
 				label := fmt.aprintf(
@@ -579,7 +582,7 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 	}
 	level_hierarchy_record(
 		label, entity_index, LEVEL_HIERARCHY_KIND.Entity,
-		Core.LEVEL_OBJECT_ID_INVALID, "", "", false,
+		CoreEditor.LEVEL_OBJECT_ID_INVALID, "", "", false,
 	)
 	has_children := false
 
@@ -597,7 +600,7 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 		}
 		level_hierarchy_record(
 			row_label, entity_index, LEVEL_HIERARCHY_KIND.Component,
-			Core.LEVEL_OBJECT_ID_INVALID, type_key, instance, false,
+			CoreEditor.LEVEL_OBJECT_ID_INVALID, type_key, instance, false,
 		)
 		has_children = true
 	}
@@ -615,7 +618,7 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 		}
 		level_hierarchy_record(
 			row_label, entity_index, LEVEL_HIERARCHY_KIND.System,
-			Core.LEVEL_OBJECT_ID_INVALID, system_key, "", false,
+			CoreEditor.LEVEL_OBJECT_ID_INVALID, system_key, "", false,
 		)
 		has_children = true
 	}
@@ -648,12 +651,12 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 }
 
 level_component_row_label :: proc(
-	schemas: ^Core.Schema_Registry,
+	schemas: ^CoreSchema.Schema_Registry,
 	type_key, instance: string,
 ) -> string {
 	name := type_key
 	if schemas != nil && schemas.initialized {
-		if schema := Core.component_schema_find(&schemas.components, type_key); schema != nil && len(schema.display_name) > 0 {
+		if schema := CoreSchema.component_schema_find(&schemas.components, type_key); schema != nil && len(schema.display_name) > 0 {
 			name = schema.display_name
 		}
 	}
@@ -664,13 +667,13 @@ level_component_row_label :: proc(
 }
 
 level_system_row_label :: proc(
-	schemas: ^Core.Schema_Registry,
+	schemas: ^CoreSchema.Schema_Registry,
 	system_key: string,
 	enabled: bool,
 ) -> string {
 	name := system_key
 	if schemas != nil && schemas.initialized {
-		if schema := Core.system_schema_find(&schemas.systems, system_key); schema != nil && len(schema.display_name) > 0 {
+		if schema := CoreSchema.system_schema_find(&schemas.systems, system_key); schema != nil && len(schema.display_name) > 0 {
 			name = schema.display_name
 		}
 	}
@@ -783,8 +786,8 @@ level_brush_kind_name :: proc(kind: LEVEL_BRUSH_KIND) -> string {
 
 // level_brush_index_by_id finds a brush by its stable object id.
 @(private)
-level_brush_index_by_id :: proc(id: Core.Level_Object_ID) -> int {
-	if id == Core.LEVEL_OBJECT_ID_INVALID do return -1
+level_brush_index_by_id :: proc(id: CoreEditor.Level_Object_ID) -> int {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
 	for brush, i in LEVEL_DOC_VALUE.surface.brushes {
 		if brush.id == id do return i
 	}
@@ -794,18 +797,18 @@ level_brush_index_by_id :: proc(id: Core.Level_Object_ID) -> int {
 @(private)
 level_brush_selection_ensure :: proc() {
 	if LEVEL.selected_brush_ids == nil {
-		LEVEL.selected_brush_ids = make([dynamic]Core.Level_Object_ID, 0, 8, EXT.allocator)
+		LEVEL.selected_brush_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
 	}
 }
 
 @(private)
 level_brush_selection_clear :: proc() {
 	clear(&LEVEL.selected_brush_ids)
-	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+	LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 }
 
 @(private)
-level_brush_selection_find :: proc(id: Core.Level_Object_ID) -> int {
+level_brush_selection_find :: proc(id: CoreEditor.Level_Object_ID) -> int {
 	for existing, i in LEVEL.selected_brush_ids {
 		if existing == id do return i
 	}
@@ -813,19 +816,19 @@ level_brush_selection_find :: proc(id: Core.Level_Object_ID) -> int {
 }
 
 @(private)
-level_brush_selection_has :: proc(id: Core.Level_Object_ID) -> bool {
-	return id != Core.LEVEL_OBJECT_ID_INVALID && level_brush_selection_find(id) >= 0
+level_brush_selection_has :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return id != CoreEditor.LEVEL_OBJECT_ID_INVALID && level_brush_selection_find(id) >= 0
 }
 
 @(private)
-level_brush_selection_set :: proc(id: Core.Level_Object_ID) {
+level_brush_selection_set :: proc(id: CoreEditor.Level_Object_ID) {
 	level_brush_selection_clear()
 	_ = level_brush_selection_add(id)
 }
 
 @(private)
-level_brush_selection_add :: proc(id: Core.Level_Object_ID) -> bool {
-	if id == Core.LEVEL_OBJECT_ID_INVALID do return false
+level_brush_selection_add :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
 	if level_brush_index_by_id(id) < 0 do return false
 	level_brush_selection_ensure()
 	if !level_brush_selection_has(id) do append(&LEVEL.selected_brush_ids, id)
@@ -834,15 +837,15 @@ level_brush_selection_add :: proc(id: Core.Level_Object_ID) -> bool {
 }
 
 @(private)
-level_brush_selection_toggle :: proc(id: Core.Level_Object_ID) -> bool {
-	if id == Core.LEVEL_OBJECT_ID_INVALID do return false
+level_brush_selection_toggle :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
 	if index := level_brush_selection_find(id); index >= 0 {
 		ordered_remove(&LEVEL.selected_brush_ids, index)
 		if LEVEL.selected_brush_id == id {
 			if len(LEVEL.selected_brush_ids) > 0 {
 				LEVEL.selected_brush_id = LEVEL.selected_brush_ids[len(LEVEL.selected_brush_ids) - 1]
 			} else {
-				LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+				LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 			}
 		}
 		return LEVEL.selected_brush_id == id
@@ -857,11 +860,11 @@ level_brush_selection_prune :: proc() {
 			ordered_remove(&LEVEL.selected_brush_ids, i)
 		}
 	}
-	if LEVEL.selected_brush_id != Core.LEVEL_OBJECT_ID_INVALID &&
+	if LEVEL.selected_brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
 	   level_brush_index_by_id(LEVEL.selected_brush_id) < 0 {
-		LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+		LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	}
-	if LEVEL.selected_brush_id == Core.LEVEL_OBJECT_ID_INVALID &&
+	if LEVEL.selected_brush_id == CoreEditor.LEVEL_OBJECT_ID_INVALID &&
 	   len(LEVEL.selected_brush_ids) > 0 {
 		LEVEL.selected_brush_id = LEVEL.selected_brush_ids[len(LEVEL.selected_brush_ids) - 1]
 	}
@@ -898,6 +901,6 @@ level_hierarchy_free :: proc() {
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_brush_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1
-	LEVEL.selected_brush_id = Core.LEVEL_OBJECT_ID_INVALID
+	LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.brush_detail_count = 0
 }

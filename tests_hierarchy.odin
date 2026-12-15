@@ -6,15 +6,16 @@ package BF_Editor_Level
 import "core:testing"
 import Core "../../Core"
 
+import CoreSchema "../../Core/Schema"
 @(test)
 test_hierarchy_component_row_labels :: proc(t: ^testing.T) {
 	old_allocator := EXT.allocator
 	EXT.allocator = context.allocator
 	defer EXT.allocator = old_allocator
 
-	schemas: Core.Schema_Registry
-	testing.expect(t, Core.schema_registry_init(&schemas, context.allocator), "registry init")
-	defer Core.schema_registry_destroy(&schemas)
+	schemas: CoreSchema.Schema_Registry
+	testing.expect(t, CoreSchema.schema_registry_init(&schemas, context.allocator), "registry init")
+	defer CoreSchema.schema_registry_destroy(&schemas)
 
 	label := level_component_row_label(&schemas, "camera", "ThirdPerson")
 	defer delete(label, EXT.allocator)
@@ -35,9 +36,9 @@ test_hierarchy_system_row_labels :: proc(t: ^testing.T) {
 	EXT.allocator = context.allocator
 	defer EXT.allocator = old_allocator
 
-	schemas: Core.Schema_Registry
-	testing.expect(t, Core.schema_registry_init(&schemas, context.allocator), "registry init")
-	defer Core.schema_registry_destroy(&schemas)
+	schemas: CoreSchema.Schema_Registry
+	testing.expect(t, CoreSchema.schema_registry_init(&schemas, context.allocator), "registry init")
+	defer CoreSchema.schema_registry_destroy(&schemas)
 
 	label := level_system_row_label(&schemas, "ai_wander", true)
 	defer delete(label, EXT.allocator)

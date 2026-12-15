@@ -15,6 +15,8 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import CoreUI "../../Core/UI"
 import CGUI "../../Modules/BF_UI/facade"
 import GUI "../../Modules/BF_UI/CalcUI/src/GUI"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
@@ -150,13 +152,13 @@ LEVEL_MATERIAL_PREVIEW_CACHE :: struct {
 }
 
 @(private)
-LEVEL_MATERIAL_FILTERS := [?]Core.File_Dialog_Filter {
+LEVEL_MATERIAL_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("Terrain material graphs"), pattern = cstring("bgraph")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
 @(private)
-LEVEL_MATERIAL_TEXTURE_FILTERS := [?]Core.File_Dialog_Filter {
+LEVEL_MATERIAL_TEXTURE_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("Cooked textures"), pattern = cstring("btex")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
@@ -182,7 +184,7 @@ level_material_graph_build :: proc "c" (
 	user: rawptr,
 	panel: u64,
 	ui_ctx: rawptr,
-	widgets: ^Core.UI_Widget_Service,
+	widgets: ^CoreUI.UI_Widget_Service,
 ) {
 	context = runtime.default_context()
 	EXT.ui_ctx = ui_ctx

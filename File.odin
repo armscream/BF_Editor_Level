@@ -8,6 +8,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
+import CoreEditor "../../Core/Editor"
 import formats "../../Shared/Asset_Formats"
 
 LEVEL_FILE_MAGIC :: [4]u8{'B', 'L', 'E', 'V'}
@@ -667,7 +668,7 @@ level_file_read_brushes :: proc(
 		}
 
 		append(&surface.brushes, LEVEL_BRUSH {
-			id = Core.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+			id = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
 			kind = LEVEL_BRUSH_KIND(kind),
 			position = position,
 			rotation = quaternion(x = rx, y = ry, z = rz, w = rw),
