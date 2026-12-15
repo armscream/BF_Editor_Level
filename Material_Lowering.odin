@@ -545,22 +545,11 @@ level_material_ir_output_uncached :: proc(
 		return shader_graph.split(b, rgba, component)
 
 	case "Splat Map":
-		layer: u8
-		if port != nil && strings.has_prefix(port.name, "Layer ") {
-			value, parsed := strconv.parse_int(strings.trim_space(port.name[len("Layer "):]))
-			if parsed && value >= 0 && value < LEVEL_SPLAT_MAX_LAYERS do layer = u8(value)
-		}
-		uv: ^shader_graph.Expr
-		if level_material_port_connected(ctx, node, "UV") {
-			uv = level_material_ir_input(ctx, node, "UV")
-		} else {
-			// An unconnected UV means the terrain's world XZ, not the port's (0,0)
-			// default. The shader maps world XZ into the splat footprint.
-			uv = shader_graph.input(b, .UV)
-		}
-		scale := level_material_ir_input(ctx, node, "Scale")
-		uv = shader_graph.binary(b, .Mul, uv, scale)
-		return shader_graph.splat_layer(b, uv, layer)
+		layer := level_material_splat_layer_for_pin(port)
+		// The splat map is terrain-aligned placement data: sample it in world XZ, not
+		// through a material's scaled UV or the POM-marched UV.
+		world_xz := shader_graph.swizzle(b, shader_graph.input(b, .World_Pos), "xz")
+		return shader_graph.splat_layer(b, world_xz, layer)
 
 	case "Add":
 		return shader_graph.binary(
@@ -749,6 +738,24 @@ level_material_ir_output_uncached :: proc(
 		ctx.failed = true
 		return shader_graph.f32_expr(b, 0)
 	}
+}
+
+// level_material_splat_layer_for_pin resolves a Splat Map output pin to its
+// material layer id. Live pins use the layer's display name; legacy saved
+// graphs with "Layer N" labels still resolve by number.
+@(private)
+level_material_splat_layer_for_pin :: proc(port: ^NG.Graph_Port) -> u8 {
+	if port == nil do return 1
+	splat := &LEVEL_DOC_VALUE.terrain.splat
+	labels := level_splat_pin_labels(splat, level_material_splat_layer_count())
+	for label, i in labels {
+		if label == port.name do return u8(i + 1)
+	}
+	if strings.has_prefix(port.name, "Layer ") {
+		value, parsed := strconv.parse_int(strings.trim_space(port.name[len("Layer "):]))
+		if parsed && value > 0 && value < LEVEL_SPLAT_MAX_LAYERS do return u8(value)
+	}
+	return 1
 }
 
 @(private)

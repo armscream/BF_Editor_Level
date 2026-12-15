@@ -1310,22 +1310,35 @@ test_material_catalog_every_node_lowers :: proc(t: ^testing.T) {
 	testing.expectf(t, pins_checked > types_checked, "the catalog check should cover component pins too, got %d pins", pins_checked)
 }
 
-// The Splat Map node's unconnected UV defaults to the terrain world UV, not the
-// port's (0,0) default, and Scale multiplies it.
+// Each Splat Map layer pin must sample its own layer from terrain world XZ,
+// independent of any material UV scaling.
 @(test)
-test_splat_map_unconnected_uv_uses_terrain_uv :: proc(t: ^testing.T) {
+test_splat_map_layers_yield_their_own_mask_at_world_xz :: proc(t: ^testing.T) {
 	model := test_component_model()
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
+	old_splat := LEVEL_DOC_VALUE.terrain.splat
+	defer {
+		level_splat_clear(&LEVEL_DOC_VALUE.terrain.splat, context.allocator)
+		LEVEL_DOC_VALUE.terrain.splat = old_splat
+	}
+	LEVEL_DOC_VALUE.terrain.splat = {}
+	testing.expect(t, level_splat_reserve(&LEVEL_DOC_VALUE.terrain.splat, 4, 4, context.allocator))
+	_, _ = level_splat_add_layer(&LEVEL_DOC_VALUE.terrain.splat)
+	_, _ = level_splat_add_layer(&LEVEL_DOC_VALUE.terrain.splat)
+	level_splat_set_layer_name(&LEVEL_DOC_VALUE.terrain.splat, 1, "Grass")
+	level_splat_set_layer_name(&LEVEL_DOC_VALUE.terrain.splat, 2, "Rock")
+
 	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
+	level_material_splat_set_ports(&model, splat)
 	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
-	layer_pin := test_output_port(&model, splat, "Layer 1")
+	rock_pin := test_output_port(&model, splat, "Rock")
 	roughness := test_component_port(&model, out, "Roughness")
-	testing.expect(t, layer_pin != nil && roughness != nil)
-	if layer_pin == nil || roughness == nil do return
-	NG.Graph_Connect(&model, splat, layer_pin.id, out, roughness.id, {})
+	testing.expect(t, rock_pin != nil && roughness != nil)
+	if rock_pin == nil || roughness == nil do return
+	NG.Graph_Connect(&model, splat, rock_pin.id, out, roughness.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1336,10 +1349,13 @@ test_splat_map_unconnected_uv_uses_terrain_uv :: proc(t: ^testing.T) {
 	if mat == nil do return
 	value := mat.surface.roughness
 	testing.expect(t, value != nil && value.op == shader_graph.Op.Splat_Layer)
-	if value != nil && value.op == .Splat_Layer && value.a != nil {
-		testing.expect_value(t, value.a.op, shader_graph.Op.Mul)
-		if value.a.op == .Mul && value.a.a != nil {
-			testing.expect_value(t, value.a.a.op, shader_graph.Op.UV)
+	if value == nil || value.op != .Splat_Layer do return
+	testing.expect_value(t, value.component, u8(2))
+	if value.a != nil {
+		testing.expect_value(t, value.a.op, shader_graph.Op.Swizzle)
+		testing.expect_value(t, value.a.text, "xz")
+		if value.a.a != nil {
+			testing.expect_value(t, value.a.a.op, shader_graph.Op.World_Pos)
 		}
 	}
 }

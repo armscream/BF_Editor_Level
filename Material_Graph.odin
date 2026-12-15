@@ -122,9 +122,10 @@ LEVEL_MATERIAL_UI :: struct {
 	// frame. Both reset when the active region's binding changes.
 	restore_version:   u64,
 	restore_attempted: bool,
-	// splat_layers_last tracks the layer count the Splat Map node ports were built
-	// for, so adding a layer refreshes every Splat Map node's output pins.
-	splat_layers_last: i32,
+	// splat_ports_hash tracks the layer count and names the Splat Map node ports
+	// were built for, so adding, deleting or renaming a layer refreshes every
+	// Splat Map node's output pins.
+	splat_ports_hash: u64,
 }
 
 @(private)
@@ -195,7 +196,7 @@ level_material_graph_build :: proc "c" (
 	}
 	LEVEL_MATERIAL.gui = gui
 	LEVEL_MATERIAL.panel = panel
-	LEVEL_MATERIAL.splat_layers_last = -1
+	LEVEL_MATERIAL.splat_ports_hash = 0
 
 	root, toolbar := level_graph_make_shell(gui, panel, "level.mat.root", "level.mat.toolbar")
 	level_graph_toolbar_button(gui, toolbar, "New", level_material_new_pressed)
@@ -500,13 +501,32 @@ level_material_splat_layer_count :: proc() -> int {
 level_material_splat_set_ports :: proc(model: ^NG.Node_Graph, node_id: NG.Graph_Node_ID) {
 	if model == nil do return
 	count := level_material_splat_layer_count()
-	descs := make([dynamic]NG.Graph_Port_Desc, 0, 2 + count, context.temp_allocator)
-	append(&descs, lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})))
-	append(&descs, lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))))
+	labels := level_splat_pin_labels(&LEVEL_DOC_VALUE.terrain.splat, count)
+	descs := make([dynamic]NG.Graph_Port_Desc, 0, count, context.temp_allocator)
 	for i in 0 ..< count {
-		append(&descs, lg_output(fmt.tprintf("Layer %d", i + 1), LEVEL_MATERIAL_FLOAT))
+		append(&descs, lg_output(labels[i], LEVEL_MATERIAL_FLOAT))
 	}
 	NG.Graph_Set_Ports(model, node_id, descs[:])
+}
+
+@(private)
+level_material_splat_ports_hash :: proc() -> u64 {
+	splat := &LEVEL_DOC_VALUE.terrain.splat
+	count := level_material_splat_layer_count()
+	h := u64(1469598103934665603)
+	h ~= u64(count)
+	h *= 1099511628211
+	for i in 0 ..< count {
+		entry := &splat.names[i + 1]
+		n := min(int(entry.len), LEVEL_SPLAT_NAME_CAP)
+		h ~= u64(n)
+		h *= 1099511628211
+		for k in 0 ..< n {
+			h ~= u64(entry.buf[k])
+			h *= 1099511628211
+		}
+	}
+	return h
 }
 
 @(private)
@@ -522,9 +542,9 @@ level_material_splat_configure :: proc(
 @(private)
 level_material_splat_sync_ports :: proc(gui: ^CGUI.GUI) {
 	if gui == nil || LEVEL_MATERIAL.graph.index == 0 do return
-	count := i32(level_material_splat_layer_count())
-	if count == LEVEL_MATERIAL.splat_layers_last do return
-	LEVEL_MATERIAL.splat_layers_last = count
+	hash := level_material_splat_ports_hash()
+	if hash == LEVEL_MATERIAL.splat_ports_hash do return
+	LEVEL_MATERIAL.splat_ports_hash = hash
 	model := NG.node_graph_model(gui, LEVEL_MATERIAL.graph)
 	if model == nil do return
 	for &node in model.nodes {
@@ -614,14 +634,12 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 			lg_output("A", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[3]),
 		},
 	))
-	// Splat Map is the editor-only layer source. It exposes one output pin per
-	// splat layer; configure replaces the default single pin with the live layer
-	// count whenever a layer is added or a graph is loaded.
-	splat := lg_type("Splat Map", "Terrain", "Editor-only splat layer masks; one output per layer",
-		[]NG.Graph_Port_Desc{
-			lg_input("UV", LEVEL_MATERIAL_VEC2, NG.Graph_Value(CGUI.Vec2{})),
-			lg_input("Scale", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
-		},
+	// Splat Map samples the terrain footprint by world XZ. It exposes one output
+	// pin per material layer; configure rebuilds the pins whenever the layer
+	// count or names change, and the lowering resolves each pin back to its
+	// layer id.
+	splat := lg_type("Splat Map", "Terrain", "World-aligned splat layer masks; one output per layer",
+		nil,
 		[]NG.Graph_Port_Desc{
 			lg_output("Layer 1", LEVEL_MATERIAL_FLOAT),
 		},
@@ -1157,7 +1175,7 @@ level_material_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	NG.node_graph_set_kind(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL_GRAPH_KIND)
 	level_material_graph_populate_default(LEVEL_MATERIAL.gui)
 	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
-	LEVEL_MATERIAL.splat_layers_last = -1
+	LEVEL_MATERIAL.splat_ports_hash = 0
 	level_material_graph_set_status("New terrain material graph.")
 }
 
@@ -1329,7 +1347,7 @@ level_material_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u3
 	LEVEL_MATERIAL.fitted = false
 	LEVEL_MATERIAL.apply_pending = false
 	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
-	LEVEL_MATERIAL.splat_layers_last = -1
+	LEVEL_MATERIAL.splat_ports_hash = 0
 	level_material_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))
 	level_log(fmt.tprintf("terrain material: loaded %s\n", file), reveal = true)
 }
@@ -1394,6 +1412,9 @@ level_material_graph_step :: proc() {
 	level_material_restore()
 	level_material_retry_pending()
 	gui := LEVEL_MATERIAL.gui
+	// Keep splat layer pins current even while the graph panel is hidden, so a
+	// layer added in the terrain tool is ready the next time the graph opens.
+	level_material_splat_sync_ports(gui)
 	if !level_graph_panel_step(
 		gui, LEVEL_MATERIAL.panel, LEVEL_MATERIAL.inspector, LEVEL_MATERIAL.graph,
 		&LEVEL_MATERIAL.fitted,
@@ -1401,7 +1422,6 @@ level_material_graph_step :: proc() {
 		return
 	}
 	level_material_graph_step_settings(gui)
-	level_material_splat_sync_ports(gui)
 }
 
 // level_material_restore re-binds the terrain's saved material graph after a
@@ -1444,7 +1464,7 @@ level_material_restore :: proc() {
 			}
 			level_string_own(&LEVEL_MATERIAL.path, active, EXT.allocator)
 			LEVEL_MATERIAL.fitted = false
-			LEVEL_MATERIAL.splat_layers_last = -1
+			LEVEL_MATERIAL.splat_ports_hash = 0
 			level_material_graph_load_settings(LEVEL_MATERIAL.gui)
 		} else {
 			level_log(

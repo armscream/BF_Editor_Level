@@ -188,9 +188,7 @@ test_material_catalog_has_splat_and_terrain_inputs :: proc(t: ^testing.T) {
 		defer delete(inputs)
 		outputs := level_material_port_names(model.types[splat].outputs[:])
 		defer delete(outputs)
-		for want in ([]string{"UV", "Scale"}) {
-			testing.expectf(t, inputs[want], "splat input %s", want)
-		}
+		testing.expect_value(t, len(inputs), 0)
 		testing.expect(t, outputs["Layer 1"], "the splat sampler exposes a material layer pin")
 	}
 

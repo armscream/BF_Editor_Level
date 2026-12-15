@@ -166,6 +166,34 @@ level_splat_layer_pin_name :: proc(splat: ^LEVEL_SPLAT, layer: u32) -> string {
 	return fmt.tprintf("Layer %d", layer)
 }
 
+// level_splat_pin_labels returns one unique graph output label per material
+// layer (1..count). Duplicate layer names get a numeric suffix so each layer
+// keeps its own pin.
+@(private)
+level_splat_pin_labels :: proc(splat: ^LEVEL_SPLAT, count: int) -> []string {
+	if count <= 0 do return nil
+	labels := make([]string, count, context.temp_allocator)
+	for i in 0 ..< count {
+		base := level_splat_layer_pin_name(splat, u32(i + 1))
+		label := base
+		suffix := 2
+		for {
+			collision := false
+			for j in 0 ..< i {
+				if labels[j] == label {
+					collision = true
+					break
+				}
+			}
+			if !collision do break
+			label = fmt.tprintf("%s (%d)", base, suffix)
+			suffix += 1
+		}
+		labels[i] = label
+	}
+	return labels
+}
+
 @(private)
 level_splat_ensure_layer :: proc(splat: ^LEVEL_SPLAT, layer: u8) {
 	if layer == LEVEL_SPLAT_BASE_LAYER do return

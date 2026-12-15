@@ -147,6 +147,15 @@ test_splat_names_can_be_renamed :: proc(t: ^testing.T) {
 	testing.expect_value(t, level_splat_layer_name(&splat, 1), "Rock")
 	testing.expect_value(t, level_splat_layer_pin_name(&splat, 1), "Rock")
 
+	_, _ = level_splat_add_layer(&splat)
+	level_splat_set_layer_name(&splat, 2, "Rock")
+	labels := level_splat_pin_labels(&splat, 2)
+	testing.expect_value(t, len(labels), 2)
+	if len(labels) == 2 {
+		testing.expect_value(t, labels[0], "Rock")
+		testing.expect_value(t, labels[1], "Rock (2)")
+	}
+
 	testing.expect(t, level_splat_set_layer_name(&splat, 1, ""))
 	testing.expect_value(t, level_splat_layer_pin_name(&splat, 1), "Layer 1")
 }
