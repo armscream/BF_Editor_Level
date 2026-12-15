@@ -22,6 +22,7 @@ LEVEL_DOC :: struct {
 	terrain:        LEVEL_TERRAIN,
 	other_terrains: [dynamic]LEVEL_TERRAIN,
 	surface:        LEVEL_SURFACE,
+	splines:        [dynamic]LEVEL_SPLINE,
 	// post is the level's per-level post-processing/effects override, mirroring
 	// the .bmap POST section. has_post is false when the level uses project
 	// defaults.
@@ -124,6 +125,10 @@ level_doc_reset_layers :: proc() {
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	level_brush_selection_clear()
 	level_brush_gizmo_release()
+	level_spline_selection_clear()
+	level_spline_gizmo_release()
+	level_spline_edit_release()
+	level_spline_clear(&LEVEL_DOC_VALUE.splines, EXT.allocator)
 	LEVEL_NEXT_OBJECT_ID = 0
 	LEVEL_DOC_VALUE.post = {}
 	LEVEL_DOC_VALUE.has_post = false

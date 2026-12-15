@@ -73,6 +73,24 @@ LEVEL_UNDO_BRUSH_REPLACE :: struct {
 }
 
 @(private)
+LEVEL_UNDO_SPLINE_ADD :: struct {
+	index:  int,
+	spline: LEVEL_SPLINE,
+}
+
+@(private)
+LEVEL_UNDO_SPLINE_REMOVE :: struct {
+	index:  int,
+	spline: LEVEL_SPLINE,
+}
+
+@(private)
+LEVEL_UNDO_SPLINE_EDIT :: struct {
+	before: LEVEL_SPLINE,
+	after:  LEVEL_SPLINE,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
@@ -82,6 +100,9 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_BRUSH_REMOVE_MANY,
 	LEVEL_UNDO_BRUSH_ADD_MANY,
 	LEVEL_UNDO_BRUSH_REPLACE,
+	LEVEL_UNDO_SPLINE_ADD,
+	LEVEL_UNDO_SPLINE_REMOVE,
+	LEVEL_UNDO_SPLINE_EDIT,
 }
 
 @(private)
@@ -164,6 +185,13 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 			if entry.after != nil do delete(entry.after, EXT.allocator)
 		}
 		if c.entries != nil do delete(c.entries, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_ADD:
+		level_spline_free(&c.spline, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_REMOVE:
+		level_spline_free(&c.spline, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_EDIT:
+		level_spline_free(&c.before, EXT.allocator)
+		level_spline_free(&c.after, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -287,6 +315,92 @@ level_undo_push_brush_replace :: proc(
 	return level_undo_push(command, label)
 }
 
+@(private)
+level_undo_push_spline_add :: proc(index: int) -> bool {
+	splines := &LEVEL_DOC_VALUE.splines
+	if index < 0 || index >= len(splines^) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SPLINE_ADD {
+		index = index,
+		spline = level_spline_clone(&splines^[index], EXT.allocator),
+	}
+	return level_undo_push(command, "Add spline")
+}
+
+@(private)
+level_undo_push_spline_remove :: proc(index: int) -> bool {
+	splines := &LEVEL_DOC_VALUE.splines
+	if index < 0 || index >= len(splines^) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SPLINE_REMOVE {
+		index = index,
+		spline = level_spline_clone(&splines^[index], EXT.allocator),
+	}
+	return level_undo_push(command, "Delete spline")
+}
+
+@(private)
+level_undo_push_spline_edit :: proc(before, after: LEVEL_SPLINE, label := "Edit spline") -> bool {
+	if before.id == CoreEditor.LEVEL_OBJECT_ID_INVALID || before.id != after.id {
+		before_local := before
+		after_local := after
+		level_spline_free(&before_local, EXT.allocator)
+		level_spline_free(&after_local, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SPLINE_EDIT{before = before, after = after}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_spline_insert_copy :: proc(
+	splines: ^[dynamic]LEVEL_SPLINE,
+	index: int,
+	src: ^LEVEL_SPLINE,
+	allocator := context.allocator,
+) -> bool {
+	if splines == nil || src == nil do return false
+	if splines^ == nil do splines^ = make([dynamic]LEVEL_SPLINE, 0, 4, allocator)
+	if index < 0 do return false
+	insert_index := index
+	if insert_index > len(splines^) do insert_index = len(splines^)
+	append(splines, LEVEL_SPLINE{})
+	for i := len(splines^) - 1; i > insert_index; i -= 1 {
+		splines^[i] = splines^[i - 1]
+	}
+	splines^[insert_index] = level_spline_clone(src, allocator)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_spline_remove_at :: proc(
+	splines: ^[dynamic]LEVEL_SPLINE,
+	index: int,
+	allocator := context.allocator,
+) -> bool {
+	if splines == nil || index < 0 || index >= len(splines^) do return false
+	level_spline_free(&splines^[index], allocator)
+	ordered_remove(splines, index)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_spline_replace_with_clone :: proc(
+	id: CoreEditor.Level_Object_ID,
+	source: ^LEVEL_SPLINE,
+) -> bool {
+	index := level_spline_index_by_id(id)
+	if index < 0 do return false
+	splines := &LEVEL_DOC_VALUE.splines
+	level_spline_free(&splines^[index], EXT.allocator)
+	splines^[index] = level_spline_clone(source, EXT.allocator)
+	level_touch_authoring()
+	return true
+}
+
 // level_brush_replace_span replaces `remove_count` brushes at `index` with
 // clones of `inserts`. The caller keeps ownership of `inserts`.
 @(private)
@@ -387,6 +501,13 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		}
 		level_touch_authoring()
 		return true
+	case LEVEL_UNDO_SPLINE_ADD:
+		return level_spline_insert_copy(&LEVEL_DOC_VALUE.splines, c.index, &c.spline, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_REMOVE:
+		index := level_spline_index_by_id(c.spline.id)
+		return level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_EDIT:
+		return level_spline_replace_with_clone(c.before.id, &c.after)
 	}
 	return false
 }
@@ -460,6 +581,13 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		}
 		level_touch_authoring()
 		return true
+	case LEVEL_UNDO_SPLINE_ADD:
+		index := level_spline_index_by_id(c.spline.id)
+		return level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_REMOVE:
+		return level_spline_insert_copy(&LEVEL_DOC_VALUE.splines, c.index, &c.spline, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_EDIT:
+		return level_spline_replace_with_clone(c.before.id, &c.before)
 	}
 	return false
 }

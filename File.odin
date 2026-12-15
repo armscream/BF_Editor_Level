@@ -37,11 +37,15 @@ LEVEL_FILE_SECTION_POST :: u32(7)
 LEVEL_FILE_SECTION_TERRAIN_META :: u32(8)
 // Per-brush editor-only flags in brush order (currently hidden/visible preview).
 LEVEL_FILE_SECTION_BRUSH_FLAGS :: u32(9)
+// Cubic Bezier spline authoring records (transform, flags, points/tangents).
+LEVEL_FILE_SECTION_SPLINES :: u32(10)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
 LEVEL_FILE_MAX_TERRAIN_SAMPLES :: u32(1 << 22)
 LEVEL_FILE_MAX_BRUSHES :: u32(1 << 16)
+LEVEL_FILE_MAX_SPLINES :: u32(1 << 12)
+LEVEL_FILE_MAX_SPLINE_POINTS :: u32(1 << 16)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -133,6 +137,144 @@ level_writer_brush :: proc(w: ^LEVEL_WRITER, brush: ^LEVEL_BRUSH) {
 		for v in plane.normal do level_writer_f32(w, v)
 		level_writer_f32(w, plane.distance)
 	}
+}
+
+@(private)
+level_writer_spline :: proc(w: ^LEVEL_WRITER, spline: ^LEVEL_SPLINE) {
+	level_writer_u64(w, u64(spline.id))
+	level_writer_u64(w, u64(spline.id >> 64))
+	level_writer_u8(w, spline.closed ? 1 : 0)
+	level_writer_u8(w, u8(spline.space))
+	for v in spline.position do level_writer_f32(w, v)
+	level_writer_f32(w, spline.rotation.x)
+	level_writer_f32(w, spline.rotation.y)
+	level_writer_f32(w, spline.rotation.z)
+	level_writer_f32(w, spline.rotation.w)
+	level_writer_u64(w, u64(spline.parent))
+	level_writer_u64(w, u64(spline.parent >> 64))
+	level_writer_string(w, spline.label)
+	level_writer_string(w, spline.tags)
+	level_writer_u32(w, u32(len(spline.points)))
+	for point in spline.points {
+		for v in point.position do level_writer_f32(w, v)
+		for v in point.in_tangent do level_writer_f32(w, v)
+		for v in point.out_tangent do level_writer_f32(w, v)
+		level_writer_u8(w, u8(point.tangent_mode))
+		level_writer_f32(w, point.width)
+		level_writer_f32(w, point.roll)
+	}
+}
+
+@(private)
+level_file_write_splines :: proc(w: ^LEVEL_WRITER, splines: []LEVEL_SPLINE) {
+	level_writer_u32(w, u32(len(splines)))
+	for &spline in splines do level_writer_spline(w, &spline)
+}
+
+@(private)
+level_file_read_splines :: proc(
+	r: ^LEVEL_READER,
+	allocator := context.allocator,
+) -> (splines: [dynamic]LEVEL_SPLINE, ok: bool) {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || count > LEVEL_FILE_MAX_SPLINES do return nil, false
+	if count == 0 do return nil, true
+	splines = make([dynamic]LEVEL_SPLINE, 0, int(count), allocator)
+	success := false
+	defer {
+		if !success do level_spline_clear(&splines, allocator)
+	}
+
+	for _ in 0 ..< int(count) {
+		id_low, low_ok := level_reader_u64(r)
+		id_high, high_ok := level_reader_u64(r)
+		closed, closed_ok := level_reader_u8(r)
+		space, space_ok := level_reader_u8(r)
+		if !low_ok || !high_ok || !closed_ok || !space_ok || int(space) > int(LEVEL_SPLINE_SPACE.Local) {
+			return nil, false
+		}
+
+		position: [3]f32
+		for &v in position {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do return nil, false
+			v = value
+		}
+		rx, rx_ok := level_reader_f32(r)
+		ry, ry_ok := level_reader_f32(r)
+		rz, rz_ok := level_reader_f32(r)
+		rw, rw_ok := level_reader_f32(r)
+		if !rx_ok || !ry_ok || !rz_ok || !rw_ok do return nil, false
+		parent_low, parent_low_ok := level_reader_u64(r)
+		parent_high, parent_high_ok := level_reader_u64(r)
+		if !parent_low_ok || !parent_high_ok do return nil, false
+		label, label_ok := level_reader_string(r, allocator)
+		if !label_ok do return nil, false
+		tags, tags_ok := level_reader_string(r, allocator)
+		if !tags_ok {
+			if len(label) > 0 do delete(label, allocator)
+			return nil, false
+		}
+		point_count, points_ok := level_reader_u32(r)
+		if !points_ok || point_count > LEVEL_FILE_MAX_SPLINE_POINTS {
+			if len(label) > 0 do delete(label, allocator)
+			if len(tags) > 0 do delete(tags, allocator)
+			return nil, false
+		}
+
+		points := make([dynamic]LEVEL_SPLINE_POINT, 0, int(point_count), allocator)
+		points_valid := true
+		for _ in 0 ..< int(point_count) {
+			point: LEVEL_SPLINE_POINT
+			for &v in point.position {
+				value, value_ok := level_reader_f32(r)
+				if !value_ok do points_valid = false
+				v = value
+			}
+			for &v in point.in_tangent {
+				value, value_ok := level_reader_f32(r)
+				if !value_ok do points_valid = false
+				v = value
+			}
+			for &v in point.out_tangent {
+				value, value_ok := level_reader_f32(r)
+				if !value_ok do points_valid = false
+				v = value
+			}
+			mode, mode_ok := level_reader_u8(r)
+			width, width_ok := level_reader_f32(r)
+			roll, roll_ok := level_reader_f32(r)
+			if !points_valid || !mode_ok || !width_ok || !roll_ok ||
+			   int(mode) > int(LEVEL_SPLINE_TANGENT_MODE.Mirrored) {
+				points_valid = false
+				break
+			}
+			point.tangent_mode = LEVEL_SPLINE_TANGENT_MODE(mode)
+			point.width = width
+			point.roll = roll
+			append(&points, point)
+		}
+		if !points_valid {
+			delete(points)
+			if len(label) > 0 do delete(label, allocator)
+			if len(tags) > 0 do delete(tags, allocator)
+			return nil, false
+		}
+
+		append(&splines, LEVEL_SPLINE {
+			id = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+			label = label,
+			closed = closed != 0,
+			space = LEVEL_SPLINE_SPACE(space),
+			position = position,
+			rotation = quaternion(x = rx, y = ry, z = rz, w = rw),
+			parent = CoreEditor.Level_Object_ID((u128(parent_high) << 64) | u128(parent_low)),
+			tags = tags,
+			points = points,
+		})
+	}
+	success = true
+	return splines, true
 }
 
 @(private)
@@ -746,6 +888,12 @@ level_file_save :: proc(path: string) -> bool {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSH_FLAGS, &flags_writer)
 	}
 
+	if len(LEVEL_DOC_VALUE.splines) > 0 {
+		splines_writer: LEVEL_WRITER
+		level_file_write_splines(&splines_writer, LEVEL_DOC_VALUE.splines[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLINES, &splines_writer)
+	}
+
 	extra_writer: LEVEL_WRITER
 	level_file_write_terrain_extra(&extra_writer, &LEVEL_DOC_VALUE.terrain)
 	level_writer_u32(&extra_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
@@ -800,6 +948,7 @@ level_file_load :: proc(path: string) -> bool {
 
 	terrain: LEVEL_TERRAIN
 	surface: LEVEL_SURFACE
+	splines: [dynamic]LEVEL_SPLINE
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
 	has_post: bool
@@ -808,6 +957,7 @@ level_file_load :: proc(path: string) -> bool {
 		if !success {
 			level_terrain_free(&terrain, EXT.allocator)
 			level_surface_clear(&surface, EXT.allocator)
+			level_spline_clear(&splines, EXT.allocator)
 			for &region in regions do level_terrain_free(&region, EXT.allocator)
 			delete(regions)
 		}
@@ -841,6 +991,12 @@ level_file_load :: proc(path: string) -> bool {
 			if !hidden_ok do return false
 			brush.hidden = hidden != 0
 		}
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SPLINES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_splines(&reader, EXT.allocator)
+		if !ok do return false
+		splines = value
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
@@ -876,6 +1032,7 @@ level_file_load :: proc(path: string) -> bool {
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
+	LEVEL_DOC_VALUE.splines = splines
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_DOC_VALUE.post = post
 	LEVEL_DOC_VALUE.has_post = has_post

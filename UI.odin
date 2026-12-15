@@ -159,8 +159,9 @@ LEVEL_SECTION :: enum u8 {
 	Splat,
 	Sculpting,
 	Geometry,
+	Splines,
 }
-LEVEL_SECTION_COUNT :: 7
+LEVEL_SECTION_COUNT :: 8
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -170,6 +171,8 @@ LEVEL_HIERARCHY_KIND :: enum u8 {
 	Group,
 	Component,
 	System,
+	Spline,
+	SplinePoint,
 }
 
 LEVEL_SECTION_STATE :: struct {
@@ -211,6 +214,34 @@ LEVEL_BRUSH_FIELDS :: struct {
 	edit_before:   LEVEL_BRUSH_STATE,
 }
 
+// LEVEL_SPLINE_FIELDS is the numeric editor for the selected spline point.
+@(private)
+LEVEL_SPLINE_FIELDS :: struct {
+	visible:          bool,
+	pos_label:        u64,
+	pos_row:          u64,
+	pos:              [3]u64,
+	in_label:         u64,
+	in_row:           u64,
+	in_tangent:       [3]u64,
+	out_label:        u64,
+	out_row:          u64,
+	out_tangent:      [3]u64,
+	width_label:      u64,
+	width_box:        u64,
+	roll_label:       u64,
+	roll_box:         u64,
+	mode_label:       u64,
+	mode_combo:       u64,
+	mode_last:        i32,
+	sync_spline_id:   CoreEditor.Level_Object_ID,
+	sync_point_index: int,
+	edit_active:      bool,
+	edit_spline_id:   CoreEditor.Level_Object_ID,
+	edit_point_index: int,
+	edit_before:      LEVEL_SPLINE,
+}
+
 @(private)
 LEVEL_UI :: struct {
 	scroll: u64,
@@ -242,6 +273,19 @@ LEVEL_UI :: struct {
 	brush_clip:              u64,
 	brush_subtract:          u64,
 	brush_visibility:        u64,
+
+	// Spline authoring section.
+	spline_status:         u64,
+	spline_add:            u64,
+	spline_delete:         u64,
+	spline_duplicate:      u64,
+	spline_add_point:      u64,
+	spline_delete_point:   u64,
+	spline_close:          u64,
+	spline_reverse:        u64,
+	spline_snap:           u64,
+	spline_fields:         LEVEL_SPLINE_FIELDS,
+	spline_overlay_active: bool,
 
 	terrain_chunks_box:     u64,
 	terrain_size_label:     u64,
@@ -467,13 +511,15 @@ LEVEL_UI :: struct {
 	hierarchy_names:    [dynamic]string,
 	hierarchy_entities: [dynamic]u32,
 	hierarchy_kinds:    [dynamic]LEVEL_HIERARCHY_KIND,
-	hierarchy_brush_ids: [dynamic]CoreEditor.Level_Object_ID,
+	hierarchy_object_ids: [dynamic]CoreEditor.Level_Object_ID,
+	hierarchy_point_indices: [dynamic]int,
 	hierarchy_keys:    [dynamic]string,
 	hierarchy_instances: [dynamic]string,
 	hierarchy_has_children: [dynamic]bool,
 	hierarchy_collapsed: map[u32]bool,
 	hierarchy_revision: u64,
 	hierarchy_brush_signature: u64,
+	hierarchy_spline_signature: u64,
 	hierarchy_selected: i32,
 
 	// Authoring-object selection (brushes). Independent of the MapDB entity
@@ -483,6 +529,11 @@ LEVEL_UI :: struct {
 	brush_detail_status:        u64,
 	brush_detail_count:         int,
 	brush_delete:               u64,
+
+	// Authoring-object selection for splines: the spline and an optional point
+	// index (-1 selects the whole spline).
+	selected_spline_id:    CoreEditor.Level_Object_ID,
+	selected_spline_point: int,
 
 	// Shared group gizmo published for the selected brushes.
 	brush_gizmo_published:      bool,
@@ -494,6 +545,19 @@ LEVEL_UI :: struct {
 	brush_gizmo_start_rotation: quaternion128,
 	brush_gizmo_start_scale:    [3]f32,
 	brush_gizmo_start_states:   [dynamic]LEVEL_BRUSH_STATE,
+
+	// Shared group gizmo published for the selected spline (point or whole).
+	spline_gizmo_published:      bool,
+	spline_gizmo_dragging:       bool,
+	spline_gizmo_pivot:          [3]f32,
+	spline_gizmo_rotation:       quaternion128,
+	spline_gizmo_scale:          [3]f32,
+	spline_gizmo_start_pivot:    [3]f32,
+	spline_gizmo_start_rotation: quaternion128,
+	spline_gizmo_start_scale:    [3]f32,
+	spline_gizmo_before:         LEVEL_SPLINE,
+	spline_gizmo_before_valid:   bool,
+	spline_gizmo_point_index:    int,
 }
 
 @(private)
@@ -603,6 +667,12 @@ LEVEL_BRUSH_MESH_CAP :: 32768
 LEVEL_BRUSH_MESH_VERTS: [LEVEL_BRUSH_MESH_CAP]Core.Overlay_Line_Vertex
 @(private)
 LEVEL_BRUSH_MESH_COUNT: int
+
+// Spline previews use overlay line layer 1, independent of the level's layer 0.
+LEVEL_SPLINE_OVERLAY_CAP :: 16384
+LEVEL_SPLINE_OVERLAY_SEGMENTS :: 16
+@(private)
+LEVEL_SPLINE_OVERLAY_VERTS: [LEVEL_SPLINE_OVERLAY_CAP]Core.Overlay_Line_Vertex
 
 LEVEL_CHUNK_APPLY_TEXT   :: "Apply..."
 LEVEL_CHUNK_CONFIRM_TEXT :: "Confirm apply"
@@ -1052,6 +1122,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Splat:       return "Splat Map"
 	case .Sculpting:   return "Sculpting"
 	case .Geometry:    return "Geometry"
+	case .Splines:     return "Splines"
 	}
 	return ""
 }
@@ -1073,6 +1144,8 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Sculpt the heightfield with deterministic brushes. Left-drag over the terrain in Sculpt mode."
 	case .Geometry:
 		return "Convex brush authoring. Add a primitive, then select it in Scene Hierarchy to delete it."
+	case .Splines:
+		return "Cubic Bezier splines. Create a spline, edit points and tangents, and select points in Scene Hierarchy for the shared gizmo."
 	}
 	return ""
 }
@@ -1309,6 +1382,83 @@ level_brush_edit_release :: proc() {
 }
 
 @(private)
+level_set_spline_fields_visible :: proc(visible: bool) {
+	f := &LEVEL.spline_fields
+	f.visible = visible
+	for widget in ([15]u64{
+		f.pos_label, f.pos_row, f.pos[0], f.pos[1], f.pos[2],
+		f.in_label, f.in_row, f.in_tangent[0], f.in_tangent[1], f.in_tangent[2],
+		f.out_label, f.out_row, f.out_tangent[0], f.out_tangent[1], f.out_tangent[2],
+	}) {
+		level_set_visible(widget, visible)
+	}
+	level_set_visible(f.width_label, visible)
+	level_set_visible(f.width_box, visible)
+	level_set_visible(f.roll_label, visible)
+	level_set_visible(f.roll_box, visible)
+	level_set_visible(f.mode_label, visible)
+	level_set_visible(f.mode_combo, visible)
+}
+
+@(private)
+level_spline_field_focused :: proc(focused: u64) -> bool {
+	if focused == 0 do return false
+	f := &LEVEL.spline_fields
+	if focused == f.width_box || focused == f.roll_box || focused == f.mode_combo do return true
+	for widget in f.pos do if focused == widget do return true
+	for widget in f.in_tangent do if focused == widget do return true
+	for widget in f.out_tangent do if focused == widget do return true
+	return false
+}
+
+@(private)
+level_spline_edit_begin :: proc(spline: ^LEVEL_SPLINE, point_index: int) {
+	f := &LEVEL.spline_fields
+	if f.edit_active && f.edit_spline_id == spline.id && f.edit_point_index == point_index do return
+	if f.edit_active do level_spline_edit_finish()
+	f.edit_active = true
+	f.edit_spline_id = spline.id
+	f.edit_point_index = point_index
+	f.edit_before = level_spline_clone(spline, EXT.allocator)
+}
+
+@(private)
+level_spline_edit_finish :: proc() {
+	f := &LEVEL.spline_fields
+	if !f.edit_active do return
+	before := f.edit_before
+	f.edit_before = {}
+	f.edit_active = false
+	f.edit_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	f.edit_point_index = -1
+
+	index := level_spline_index_by_id(before.id)
+	if index < 0 {
+		level_spline_free(&before, EXT.allocator)
+		return
+	}
+	after := level_spline_clone(&LEVEL_DOC_VALUE.splines[index], EXT.allocator)
+	if level_spline_state_equal(before, after) {
+		level_spline_free(&before, EXT.allocator)
+		level_spline_free(&after, EXT.allocator)
+		return
+	}
+	_ = level_undo_push_spline_edit(before, after, "Edit spline")
+}
+
+@(private)
+level_spline_edit_release :: proc() {
+	f := &LEVEL.spline_fields
+	if f.edit_active {
+		level_spline_free(&f.edit_before, EXT.allocator)
+		f.edit_before = {}
+		f.edit_active = false
+		f.edit_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		f.edit_point_index = -1
+	}
+}
+
+@(private)
 level_build_panel :: proc "c" (
 	user: rawptr,
 	panel: u64,
@@ -1369,6 +1519,7 @@ level_build_panel :: proc "c" (
 	level_build_splat(LEVEL.column)
 	level_build_sculpting(LEVEL.column)
 	level_build_geometry(LEVEL.column)
+	level_build_splines(LEVEL.column)
 	level_modes_gate()
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.geometry_status_key = -1
@@ -2300,6 +2451,124 @@ level_build_geometry :: proc(parent: u64) {
 	level_set_brush_size_visible(false)
 }
 
+@(private)
+level_build_splines :: proc(parent: u64) {
+	body := level_section(parent, .Splines, false)
+	LEVEL.spline_status = level_label(body, "level.spline.status", "Splines: none", &LEVEL_NOTE_STYLE)
+	level_label_tip(
+		body, "level.spline.note", "Create a spline and edit its points and tangents in the Splines section or Scene Hierarchy.",
+		&LEVEL_NOTE_STYLE, "Splines persist in .blevel and are sampled in world space for PCG and terrain tools.",
+	)
+
+	LEVEL.spline_add = level_button_tip(
+		body, "level.spline.add", "Add Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_add_pressed, nil,
+		"Adds a new open cubic Bezier spline with three control points near the world origin.",
+	)
+	LEVEL.spline_add_point = level_button_tip(
+		body, "level.spline.add_point", "Add Point", &LEVEL_BUTTON_STYLE,
+		level_spline_add_point_pressed, nil,
+		"Appends a control point to the selected spline and selects it for the shared gizmo.",
+	)
+	LEVEL.spline_delete_point = level_button_tip(
+		body, "level.spline.delete_point", "Delete Point", &LEVEL_BUTTON_STYLE,
+		level_spline_delete_point_pressed, nil,
+		"Deletes the selected control point from its spline.",
+	)
+	LEVEL.spline_close = level_button_tip(
+		body, "level.spline.close", "Toggle Closed", &LEVEL_BUTTON_STYLE,
+		level_spline_close_pressed, nil,
+		"Opens or closes the selected spline so its last point connects back to the first.",
+	)
+	LEVEL.spline_reverse = level_button_tip(
+		body, "level.spline.reverse", "Reverse Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_reverse_pressed, nil,
+		"Reverses point order and swaps in/out tangents on the selected spline.",
+	)
+	LEVEL.spline_snap = level_button_tip(
+		body, "level.spline.snap", "Snap Point to Terrain", &LEVEL_BUTTON_STYLE,
+		level_spline_snap_pressed, nil,
+		"Moves the selected point's Y to the active terrain height at its XZ position.",
+	)
+	LEVEL.spline_duplicate = level_button_tip(
+		body, "level.spline.duplicate", "Duplicate Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_duplicate_pressed, nil,
+		"Copies the selected spline with a fresh stable ID, offset along +X.",
+	)
+	LEVEL.spline_delete = level_button_tip(
+		body, "level.spline.delete", "Delete Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_delete_pressed, nil,
+		"Deletes the selected spline from the level.",
+	)
+
+	f := &LEVEL.spline_fields
+	f.pos_label = level_label_tip(
+		body, "level.spline.pos.label", "Point position (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Selected control point in spline space (world space unless the spline uses Local).",
+	)
+	f.pos_row = level_hbox(body, "level.spline.pos.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		f.pos[i] = level_text_box_tip(
+			f.pos_row, fmt.tprintf("level.spline.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Control point position axis in metres.",
+		)
+	}
+	f.in_label = level_label_tip(
+		body, "level.spline.in.label", "In tangent (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Incoming Bezier tangent offset from the point in metres.",
+	)
+	f.in_row = level_hbox(body, "level.spline.in.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		f.in_tangent[i] = level_text_box_tip(
+			f.in_row, fmt.tprintf("level.spline.in.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Incoming tangent offset axis in metres.",
+		)
+	}
+	f.out_label = level_label_tip(
+		body, "level.spline.out.label", "Out tangent (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Outgoing Bezier tangent offset from the point in metres.",
+	)
+	f.out_row = level_hbox(body, "level.spline.out.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		f.out_tangent[i] = level_text_box_tip(
+			f.out_row, fmt.tprintf("level.spline.out.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Outgoing tangent offset axis in metres.",
+		)
+	}
+	f.width_label = level_label_tip(
+		body, "level.spline.width.label", "Width", &LEVEL_LABEL_STYLE,
+		"Per-point width carried into Level_Spline_Sample.width.",
+	)
+	f.width_box = level_text_box_tip(
+		body, "level.spline.width", "1", &LEVEL_FIELD_STYLE, 24,
+		"Per-point width in metres (clamped above zero).",
+	)
+	f.roll_label = level_label_tip(
+		body, "level.spline.roll.label", "Roll (rad)", &LEVEL_LABEL_STYLE,
+		"Per-point roll in radians applied to the sample frame around the tangent.",
+	)
+	f.roll_box = level_text_box_tip(
+		body, "level.spline.roll", "0", &LEVEL_FIELD_STYLE, 24,
+		"Per-point roll in radians.",
+	)
+	f.mode_label = level_label_tip(
+		body, "level.spline.mode.label", "Tangent mode", &LEVEL_LABEL_STYLE,
+		"Free edits tangents independently; Aligned keeps opposite directions; Mirrored keeps equal opposite vectors.",
+	)
+	mode_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("Free", 0, mode_items[:])
+	level_combo_item("Aligned", 1, mode_items[:])
+	level_combo_item("Mirrored", 2, mode_items[:])
+	f.mode_combo = level_combo(body, "level.spline.mode", &LEVEL_CONTROL_STYLE, mode_items[:], 1)
+	level_tip(f.mode_combo, "Free, Aligned or Mirrored tangent coupling for the selected point.")
+	f.mode_last = -1
+	f.sync_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	f.sync_point_index = -1
+	f.edit_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	f.edit_point_index = -1
+	level_set_spline_fields_visible(false)
+}
+
 level_step :: proc(_: rawptr) {
 	if !EXT.built do return
 
@@ -2368,6 +2637,8 @@ level_step :: proc(_: rawptr) {
 	level_sync_layer_status()
 	level_sync_brush_details()
 	level_sync_brush_fields()
+	level_sync_spline_status()
+	level_sync_spline_fields()
 	level_sync_sculpt()
 	level_sync_splat_status()
 	level_sync_terrain_method()
@@ -2652,18 +2923,182 @@ level_brush_gizmo_end :: proc "c" (user: rawptr) {
 }
 
 @(private)
+level_spline_gizmo_release :: proc() {
+	ep := EXT.ep
+	if LEVEL.spline_gizmo_published && ep != nil && ep.clear_gizmo_object != nil {
+		ep.clear_gizmo_object(ep.instance)
+	}
+	LEVEL.spline_gizmo_published = false
+	LEVEL.spline_gizmo_dragging = false
+	LEVEL.spline_gizmo_point_index = -1
+	if LEVEL.spline_gizmo_before_valid {
+		level_spline_free(&LEVEL.spline_gizmo_before, EXT.allocator)
+		LEVEL.spline_gizmo_before = {}
+		LEVEL.spline_gizmo_before_valid = false
+	}
+}
+
+@(private)
+level_spline_gizmo_pose :: proc() -> (pivot: [3]f32, rotation: quaternion128, ok: bool) {
+	rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return {}, rotation, false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	point_index := LEVEL.selected_spline_point
+	if point_index >= 0 && point_index < len(spline.points) {
+		pivot = level_spline_point_world(spline, spline.points[point_index])
+		return pivot, rotation, true
+	}
+	if len(spline.points) == 0 do return {}, rotation, false
+	sum: [3]f32
+	for point in spline.points {
+		world := level_spline_point_world(spline, point)
+		for axis in 0 ..< 3 do sum[axis] += world[axis]
+	}
+	for axis in 0 ..< 3 do pivot[axis] = sum[axis] / f32(len(spline.points))
+	return pivot, rotation, true
+}
+
+@(private)
+level_spline_gizmo_begin :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.spline_gizmo_dragging = true
+	LEVEL.spline_gizmo_start_pivot = LEVEL.spline_gizmo_pivot
+	LEVEL.spline_gizmo_start_rotation = LEVEL.spline_gizmo_rotation
+	LEVEL.spline_gizmo_start_scale = LEVEL.spline_gizmo_scale
+	for axis in 0 ..< 3 {
+		if abs(LEVEL.spline_gizmo_start_scale[axis]) <= 1e-4 {
+			LEVEL.spline_gizmo_start_scale[axis] = 1
+		}
+	}
+	if LEVEL.spline_gizmo_before_valid {
+		level_spline_free(&LEVEL.spline_gizmo_before, EXT.allocator)
+		LEVEL.spline_gizmo_before = {}
+		LEVEL.spline_gizmo_before_valid = false
+	}
+	LEVEL.spline_gizmo_point_index = -1
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index >= 0 {
+		spline := &LEVEL_DOC_VALUE.splines[index]
+		LEVEL.spline_gizmo_point_index = LEVEL.selected_spline_point
+		if LEVEL.spline_gizmo_point_index >= len(spline.points) {
+			LEVEL.spline_gizmo_point_index = -1
+		}
+		LEVEL.spline_gizmo_before = level_spline_clone(spline, EXT.allocator)
+		LEVEL.spline_gizmo_before_valid = true
+	}
+}
+
+@(private)
+level_spline_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_State) {
+	context = runtime.default_context()
+	_ = user
+	if state == nil || !LEVEL.spline_gizmo_before_valid do return
+	index := level_spline_index_by_id(LEVEL.spline_gizmo_before.id)
+	if index < 0 do return
+	spline := &LEVEL_DOC_VALUE.splines[index]
+
+	start_pivot := LEVEL.spline_gizmo_start_pivot
+	delta: [3]f32
+	for axis in 0 ..< 3 do delta[axis] = state.position[axis] - start_pivot[axis]
+	rotation := level_brush_quat_normalize(
+		mth.quat_mul(state.rotation, mth.quat_conjugate(LEVEL.spline_gizmo_start_rotation)),
+	)
+	scale := [3]f32{1, 1, 1}
+	for axis in 0 ..< 3 {
+		base := LEVEL.spline_gizmo_start_scale[axis]
+		if abs(base) <= 1e-4 do base = 1
+		factor := state.scale[axis] / base
+		if !(factor > 0) || factor != factor do factor = 1
+		if abs(factor - 1) < 1e-6 do factor = 1
+		scale[axis] = factor
+	}
+
+	level_spline_transform_apply(
+		spline, LEVEL.spline_gizmo_before, start_pivot, delta, rotation, scale,
+		LEVEL.spline_gizmo_point_index,
+	)
+}
+
+@(private)
+level_spline_gizmo_end :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.spline_gizmo_dragging = false
+	if !LEVEL.spline_gizmo_before_valid do return
+	before := LEVEL.spline_gizmo_before
+	LEVEL.spline_gizmo_before = {}
+	LEVEL.spline_gizmo_before_valid = false
+	LEVEL.spline_gizmo_point_index = -1
+	index := level_spline_index_by_id(before.id)
+	if index < 0 {
+		level_spline_free(&before, EXT.allocator)
+		return
+	}
+	after := level_spline_clone(&LEVEL_DOC_VALUE.splines[index], EXT.allocator)
+	if level_spline_state_equal(before, after) {
+		level_spline_free(&before, EXT.allocator)
+		level_spline_free(&after, EXT.allocator)
+		return
+	}
+	_ = level_undo_push_spline_edit(before, after, "Transform spline")
+}
+
+@(private)
+level_sync_spline_gizmo :: proc() {
+	ep := EXT.ep
+	if ep == nil do return
+	if LEVEL.selected_spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
+			level_spline_gizmo_release()
+		}
+		return
+	}
+	if ep.set_gizmo_object == nil || LEVEL.spline_gizmo_dragging do return
+	pivot, rotation, ok := level_spline_gizmo_pose()
+	if !ok {
+		if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
+			level_spline_gizmo_release()
+		}
+		return
+	}
+	state := CoreUI.UI_Gizmo3D_State {
+		position = pivot,
+		rotation = rotation,
+		scale    = {1, 1, 1},
+	}
+	if !ep.set_gizmo_object(
+		ep.instance, &state, rawptr(&EXT),
+		level_spline_gizmo_begin, level_spline_gizmo_update, level_spline_gizmo_end,
+	) {
+		return
+	}
+	LEVEL.spline_gizmo_published = true
+	LEVEL.spline_gizmo_pivot = pivot
+	LEVEL.spline_gizmo_rotation = rotation
+	LEVEL.spline_gizmo_scale = {1, 1, 1}
+}
+
+@(private)
 level_sync_brush_gizmo :: proc() {
 	level_brush_selection_prune()
+	level_spline_selection_prune()
 	ep := EXT.ep
 	if ep == nil do return
 
-	// One gizmo at a time: an entity selection wins over brush selection.
+	// One gizmo at a time: an entity selection wins over authoring objects, and
+	// brush selection wins over spline selection.
 	if ep.selected_entity != nil {
 		entity: u32
 		if ep.selected_entity(ep.instance, &entity) {
 			level_brush_selection_clear()
+			level_spline_selection_clear()
 			if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging {
 				level_brush_gizmo_release()
+			}
+			if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
+				level_spline_gizmo_release()
 			}
 			return
 		}
@@ -2673,7 +3108,11 @@ level_sync_brush_gizmo :: proc() {
 		if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging {
 			level_brush_gizmo_release()
 		}
+		level_sync_spline_gizmo()
 		return
+	}
+	if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
+		level_spline_gizmo_release()
 	}
 	if ep.set_gizmo_object == nil || LEVEL.brush_gizmo_dragging do return
 
@@ -2754,6 +3193,139 @@ has := count > 0
 			hidden_suffix,
 		),
 	)
+}
+
+@(private)
+level_sync_spline_status :: proc() {
+	if LEVEL.spline_status == 0 do return
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	has_spline := index >= 0
+	has_point := false
+	if has_spline {
+		spline := &LEVEL_DOC_VALUE.splines[index]
+		has_point = LEVEL.selected_spline_point >= 0 && LEVEL.selected_spline_point < len(spline.points)
+	}
+	if LEVEL.spline_add != 0 do level_set_enabled(LEVEL.spline_add, level_doc_open())
+	for widget in ([5]u64{
+		LEVEL.spline_add_point,
+		LEVEL.spline_close,
+		LEVEL.spline_reverse,
+		LEVEL.spline_duplicate,
+		LEVEL.spline_delete,
+	}) {
+		if widget != 0 do level_set_enabled(widget, has_spline)
+	}
+	if LEVEL.spline_delete_point != 0 do level_set_enabled(LEVEL.spline_delete_point, has_point)
+	if LEVEL.spline_snap != 0 do level_set_enabled(LEVEL.spline_snap, has_point)
+
+	if !has_spline {
+		count := len(LEVEL_DOC_VALUE.splines)
+		if count == 0 {
+			level_set_text(LEVEL.spline_status, "Splines: none")
+		} else {
+			level_set_text(LEVEL.spline_status, fmt.tprintf("Splines: %d (select a row in Scene Hierarchy)", count))
+		}
+		return
+	}
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	if has_point {
+		point := spline.points[LEVEL.selected_spline_point]
+		level_set_text(
+			LEVEL.spline_status,
+			fmt.tprintf(
+				"Spline #%v: point %d/%d at (%.2f, %.2f, %.2f)",
+				u64(spline.id), LEVEL.selected_spline_point + 1, len(spline.points),
+				point.position.x, point.position.y, point.position.z,
+			),
+		)
+		return
+	}
+	closed := spline.closed ? "closed" : "open"
+	space := spline.space == .Local ? "local" : "world"
+	level_set_text(
+		LEVEL.spline_status,
+		fmt.tprintf("Spline #%v: %d point(s), %s, %s", u64(spline.id), len(spline.points), closed, space),
+	)
+}
+
+@(private)
+level_sync_spline_fields :: proc() {
+	f := &LEVEL.spline_fields
+	if f.pos_row == 0 do return
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	point_visible := false
+	if index >= 0 {
+		spline := &LEVEL_DOC_VALUE.splines[index]
+		point_visible = LEVEL.selected_spline_point >= 0 &&
+			LEVEL.selected_spline_point < len(spline.points)
+	}
+	if f.visible != point_visible do level_set_spline_fields_visible(point_visible)
+	if !point_visible {
+		level_spline_edit_finish()
+		return
+	}
+
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	point_index := LEVEL.selected_spline_point
+	point := &spline.points[point_index]
+	focused := level_focused()
+	if f.edit_active && (f.edit_spline_id != spline.id ||
+	   f.edit_point_index != point_index || !level_spline_field_focused(focused)) {
+		level_spline_edit_finish()
+	}
+
+	selection_changed := f.sync_spline_id != spline.id || f.sync_point_index != point_index
+	if selection_changed {
+		f.sync_spline_id = spline.id
+		f.sync_point_index = point_index
+		f.mode_last = i32(point.tangent_mode)
+		level_set_selected(f.mode_combo, f.mode_last)
+	} else {
+		mode_index := level_get_selected(f.mode_combo)
+		if mode_index != f.mode_last {
+			f.mode_last = mode_index
+			if mode_index >= 0 && mode_index <= i32(LEVEL_SPLINE_TANGENT_MODE.Mirrored) {
+				level_spline_edit_begin(spline, point_index)
+				point = &spline.points[point_index]
+				point.tangent_mode = LEVEL_SPLINE_TANGENT_MODE(mode_index)
+				level_spline_point_enforce_mode(point)
+				level_touch_authoring()
+			}
+		} else if focused != f.mode_combo && mode_index != i32(point.tangent_mode) {
+			f.mode_last = i32(point.tangent_mode)
+			level_set_selected(f.mode_combo, f.mode_last)
+		}
+	}
+
+	position := point.position
+	in_tangent := point.in_tangent
+	out_tangent := point.out_tangent
+	width := point.width
+	roll := point.roll
+	position_changed := false
+	in_changed := false
+	out_changed := false
+	for i in 0 ..< 3 {
+		if level_field_parse(f.pos[i], focused, &position[i], 3) do position_changed = true
+		if level_field_parse(f.in_tangent[i], focused, &in_tangent[i], 3) do in_changed = true
+		if level_field_parse(f.out_tangent[i], focused, &out_tangent[i], 3) do out_changed = true
+	}
+	width_changed := level_field_parse(f.width_box, focused, &width, 3)
+	roll_changed := level_field_parse(f.roll_box, focused, &roll, 3)
+	if !position_changed && !in_changed && !out_changed && !width_changed && !roll_changed {
+		return
+	}
+
+	level_spline_edit_begin(spline, point_index)
+	point = &spline.points[point_index]
+	if position_changed do point.position = position
+	if in_changed do level_spline_point_set_in_tangent(point, in_tangent)
+	if out_changed do level_spline_point_set_out_tangent(point, out_tangent)
+	if width_changed do point.width = max(width, 0.001)
+	if roll_changed do point.roll = roll
+	level_touch_authoring()
 }
 
 // level_sync_brush_fields edits one selected brush's numeric transform, primitive
@@ -3240,6 +3812,242 @@ level_brush_visibility_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 }
 
+@(private)
+level_spline_push_difference :: proc(before: LEVEL_SPLINE, spline: ^LEVEL_SPLINE, label: string) {
+	after := level_spline_clone(spline, EXT.allocator)
+	if level_spline_state_equal(before, after) {
+		before_local := before
+		after_local := after
+		level_spline_free(&before_local, EXT.allocator)
+		level_spline_free(&after_local, EXT.allocator)
+		return
+	}
+	_ = level_undo_push_spline_edit(before, after, label)
+}
+
+@(private)
+level_spline_add_default_entry :: proc() -> int {
+	if !level_doc_open() do return -1
+	position := [3]f32{0, 0, f32(len(LEVEL_DOC_VALUE.splines)) * 5}
+	index := level_spline_add_default(&LEVEL_DOC_VALUE.splines, position, EXT.allocator)
+	if index < 0 do return -1
+	_ = level_undo_push_spline_add(index)
+	level_brush_selection_clear()
+	_ = level_spline_selection_set(LEVEL_DOC_VALUE.splines[index].id, -1)
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
+	return index
+}
+
+@(private)
+level_spline_extend_selected :: proc() -> int {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return -1
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	position := [3]f32{0, 0, 0}
+	if len(spline.points) > 0 {
+		last := spline.points[len(spline.points) - 1]
+		direction := last.out_tangent
+		length := mth.vec3_len(direction)
+		if length > LEVEL_SPLINE_EPSILON {
+			position = last.position + mth.vec3_norm(direction) * max(length, 2)
+		} else {
+			position = last.position + {2, 0, 0}
+		}
+	}
+	before := level_spline_clone(spline, EXT.allocator)
+	new_index := level_spline_add_point(spline, position, EXT.allocator)
+	if new_index < 0 {
+		level_spline_free(&before, EXT.allocator)
+		return -1
+	}
+	if len(spline.points) > 1 {
+		point := &spline.points[new_index]
+		point.in_tangent = {-1, 0, 0}
+		point.out_tangent = {1, 0, 0}
+		point.tangent_mode = .Aligned
+	}
+	level_spline_push_difference(before, spline, "Add spline point")
+	LEVEL.selected_spline_point = new_index
+	f := &LEVEL.spline_fields
+	f.sync_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	return new_index
+}
+
+@(private)
+level_spline_delete_selected_point :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	point_index := LEVEL.selected_spline_point
+	if point_index < 0 || point_index >= len(spline.points) do return false
+	before := level_spline_clone(spline, EXT.allocator)
+	level_spline_remove_point(spline, point_index)
+	level_spline_push_difference(before, spline, "Delete spline point")
+	if len(spline.points) == 0 {
+		LEVEL.selected_spline_point = -1
+	} else {
+		LEVEL.selected_spline_point = min(point_index, len(spline.points) - 1)
+	}
+	return true
+}
+
+@(private)
+level_spline_toggle_closed :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	before := level_spline_clone(spline, EXT.allocator)
+	spline.closed = !spline.closed
+	level_touch_authoring()
+	level_spline_push_difference(before, spline, "Toggle spline closed")
+	return true
+}
+
+@(private)
+level_spline_reverse_selected :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	before := level_spline_clone(spline, EXT.allocator)
+	level_spline_reverse(spline)
+	level_spline_push_difference(before, spline, "Reverse spline")
+	return true
+}
+
+@(private)
+level_spline_duplicate_selected :: proc() -> int {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return -1
+	dupe := level_spline_clone(&LEVEL_DOC_VALUE.splines[index], EXT.allocator)
+	dupe.id = level_id_next()
+	level_spline_offset(&dupe, {4, 0, 0})
+	append(&LEVEL_DOC_VALUE.splines, dupe)
+	level_touch_authoring()
+	new_index := len(LEVEL_DOC_VALUE.splines) - 1
+	_ = level_undo_push_spline_add(new_index)
+	level_brush_selection_clear()
+	_ = level_spline_selection_set(dupe.id, -1)
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
+	return new_index
+}
+
+@(private)
+level_spline_delete_selected :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	_ = level_undo_push_spline_remove(index)
+	level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
+	level_spline_selection_clear()
+	LEVEL.hierarchy_selected = -1
+	level_tree_set_selected(LEVEL.hierarchy_tree, -1)
+	return true
+}
+
+@(private)
+level_spline_snap_selected_point :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	point_index := LEVEL.selected_spline_point
+	if point_index < 0 || point_index >= len(spline.points) do return false
+	point := &spline.points[point_index]
+	world := level_spline_point_world(spline, point^)
+	height, ok := level_terrain_height_at(&LEVEL_DOC_VALUE.terrain, world.x, world.z)
+	if !ok do return false
+	before := level_spline_clone(spline, EXT.allocator)
+	new_world := [3]f32{world.x, height, world.z}
+	if spline.space == .Local {
+		inverse := mth.quat_conjugate(level_brush_quat_normalize(spline.rotation))
+		point.position = brush_quat_rotate(inverse, new_world - spline.position)
+	} else {
+		point.position = new_world
+	}
+	level_touch_authoring()
+	level_spline_push_difference(before, spline, "Snap spline point to terrain")
+	return true
+}
+
+@(private)
+level_spline_add_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if level_spline_add_default_entry() < 0 {
+		level_log("splines: open a level first\n", true)
+		return
+	}
+	level_log(fmt.tprintf("splines: added spline (%d splines)\n", len(LEVEL_DOC_VALUE.splines)), true)
+}
+
+@(private)
+level_spline_add_point_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if level_spline_extend_selected() < 0 do level_log("splines: select a spline first\n", true)
+}
+
+@(private)
+level_spline_delete_point_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_delete_selected_point() do level_log("splines: select a spline point first\n", true)
+}
+
+@(private)
+level_spline_close_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_toggle_closed() do level_log("splines: select a spline first\n", true)
+}
+
+@(private)
+level_spline_reverse_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_reverse_selected() do level_log("splines: select a spline first\n", true)
+}
+
+@(private)
+level_spline_snap_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_snap_selected_point() {
+		level_log("splines: select a point over the active terrain\n", true)
+	}
+}
+
+@(private)
+level_spline_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if level_spline_duplicate_selected() < 0 do level_log("splines: select a spline first\n", true)
+}
+
+@(private)
+level_spline_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_delete_selected() do level_log("splines: select a spline first\n", true)
+}
+
 // level_viewport_shown reports whether the Viewport tab is the active tab of
 // the viewport cell. A graph editor covering the cell must suppress the world
 // overlays, or its panels let the wireframes and terrain show through.
@@ -3278,8 +4086,17 @@ level_clear_overlay_lines :: proc(renderer: ^Core.Renderer_Service_ABI) {
 }
 
 @(private)
+level_clear_spline_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if LEVEL.spline_overlay_active && renderer.overlay_layer_lines_clear != nil {
+		renderer.overlay_layer_lines_clear(1)
+		LEVEL.spline_overlay_active = false
+	}
+}
+
+@(private)
 level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	level_clear_overlay_lines(renderer)
+	level_clear_spline_overlay(renderer)
 	if LEVEL.mesh_active && renderer.terrain_mesh_clear != nil {
 		renderer.terrain_mesh_clear()
 		LEVEL.mesh_active = false
@@ -3293,6 +4110,11 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 @(private)
 level_free_brush_wire :: proc() {
 	level_brush_edit_release()
+	if LEVEL.spline_overlay_active && EXT.renderer != nil &&
+	   EXT.renderer.overlay_layer_lines_clear != nil {
+		EXT.renderer.overlay_layer_lines_clear(1)
+	}
+	LEVEL.spline_overlay_active = false
 	delete(LEVEL.brush_wire_vertices)
 	delete(LEVEL.brush_wire_edges)
 	LEVEL.brush_wire_vertices = nil
@@ -3412,6 +4234,7 @@ level_sync_overlay :: proc() {
 		return
 	}
 	level_apply_scene_clip(renderer)
+	level_sync_spline_overlay(renderer)
 
 	debug_view: Core.Debug_View = .Off
 	if renderer.get_debug_view != nil do debug_view = renderer.get_debug_view()
@@ -4326,6 +5149,69 @@ level_overlay_line :: proc(
 	count^ += 1
 	LEVEL_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
 	count^ += 1
+}
+
+@(private)
+level_spline_overlay_line :: proc(
+	count: ^int,
+	a, b: [3]f32,
+	color: [4]f32,
+) {
+	if count^ + 2 > LEVEL_SPLINE_OVERLAY_CAP do return
+	LEVEL_SPLINE_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = a, color = color}
+	count^ += 1
+	LEVEL_SPLINE_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
+	count^ += 1
+}
+
+// level_sync_spline_overlay publishes all spline curves, tangent handles and
+// point markers on overlay line layer 1 so they cannot overwrite layer 0.
+@(private)
+level_sync_spline_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if renderer == nil do return
+	if len(LEVEL_DOC_VALUE.splines) == 0 {
+		level_clear_spline_overlay(renderer)
+		return
+	}
+	if renderer.overlay_layer_lines_set == nil do return
+
+	count := 0
+	for &spline in LEVEL_DOC_VALUE.splines {
+		selected_spline := spline.id == LEVEL.selected_spline_id
+		curve_color := selected_spline ? [4]f32{2.2, 1.4, 0.35, 1} : [4]f32{0.8, 0.9, 1.8, 1}
+		handle_color := [4]f32{0.75, 0.55, 0.35, 1}
+		shape_spans := level_spline_span_count(&spline)
+		for span in 0 ..< shape_spans {
+			previous := level_spline_eval_span(&spline, span, 0)
+			for step in 1 ..= LEVEL_SPLINE_OVERLAY_SEGMENTS {
+				u := f32(step) / f32(LEVEL_SPLINE_OVERLAY_SEGMENTS)
+				current := level_spline_eval_span(&spline, span, u)
+				level_spline_overlay_line(&count, previous, current, curve_color)
+				previous = current
+			}
+		}
+		for point, point_index in spline.points {
+			position := level_spline_point_world(&spline, point)
+			out_end := position + level_spline_tangent_world(&spline, point.out_tangent)
+			in_end := position + level_spline_tangent_world(&spline, point.in_tangent)
+			level_spline_overlay_line(&count, position, out_end, handle_color)
+			level_spline_overlay_line(&count, position, in_end, handle_color)
+			selected_point := selected_spline && point_index == LEVEL.selected_spline_point
+			point_color := selected_point ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{1.6, 0.55, 1.2, 1}
+			size := selected_point ? f32(0.24) : f32(0.16)
+			level_spline_overlay_line(&count, position - {size, 0, 0}, position + {size, 0, 0}, point_color)
+			level_spline_overlay_line(&count, position - {0, size, 0}, position + {0, size, 0}, point_color)
+			level_spline_overlay_line(&count, position - {0, 0, size}, position + {0, 0, size}, point_color)
+		}
+	}
+
+	if count == 0 {
+		level_clear_spline_overlay(renderer)
+		return
+	}
+	if renderer.overlay_layer_lines_set(1, &LEVEL_SPLINE_OVERLAY_VERTS[0], u32(count)) {
+		LEVEL.spline_overlay_active = true
+	}
 }
 
 @(private)
