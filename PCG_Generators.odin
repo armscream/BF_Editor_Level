@@ -1,0 +1,773 @@
+// PCG generator records, per-generator jobs, preview state and the layered
+// preview buffers. Records live in the level document and persist in `.blevel`;
+// previews and jobs are transient runtime state owned by the extension.
+package BF_Editor_Level
+
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import CoreUI "../../Core/UI"
+import mth "../../Core/BF_Math"
+import EditorJob "../../Core/Editor_Job"
+import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+
+LEVEL_PCG_OVERLAY_CAP :: 32768
+LEVEL_PCG_MESH_CAP :: 32768
+LEVEL_PCG_MESH_POINT_BUDGET :: 1024
+
+LEVEL_PCG_PREVIEW :: struct {
+	id:          CoreEditor.Level_Object_ID,
+	points:      []LEVEL_PCG_POINT, // owned
+	bounds:      mth.AABB,
+	have_bounds: bool,
+	status:      LEVEL_PCG_STATUS,
+	message:     string, // owned
+	source_hash: u64,
+}
+
+LEVEL_PCG_JOB_REQUEST :: struct {
+	generator_id: CoreEditor.Level_Object_ID,
+	seed:         u64,
+	bounds:       mth.AABB,
+	have_bounds:  bool,
+	graph_text:   []u8,
+	terrain:      LEVEL_PCG_TERRAIN_SNAPSHOT,
+	have_spline:  bool,
+	spline:       LEVEL_SPLINE,
+	source_hash:  u64,
+}
+
+LEVEL_PCG_JOB :: struct {
+	generator_id: CoreEditor.Level_Object_ID,
+	job:          EditorJob.Editor_Job,
+	request:      LEVEL_PCG_JOB_REQUEST,
+	result:       LEVEL_PCG_EVAL_RESULT,
+	have_result:  bool,
+}
+
+LEVEL_PCG_RUNTIME :: struct {
+	initialized:    bool,
+	show_preview:   bool,
+	previews:       [dynamic]LEVEL_PCG_PREVIEW,
+	jobs:           [dynamic]^LEVEL_PCG_JOB,
+	overlay_active: bool,
+	mesh_active:    bool,
+}
+
+LEVEL_PCG_STATE_VALUE: LEVEL_PCG_RUNTIME
+
+@(private)
+LEVEL_PCG_OVERLAY_VERTS: [LEVEL_PCG_OVERLAY_CAP]Core.Overlay_Line_Vertex
+@(private)
+LEVEL_PCG_MESH_VERTS: [LEVEL_PCG_MESH_CAP]Core.Overlay_Line_Vertex
+
+@(private)
+level_pcg_state_ensure :: proc() {
+	if LEVEL_PCG_STATE_VALUE.initialized do return
+	LEVEL_PCG_STATE_VALUE.initialized = true
+	LEVEL_PCG_STATE_VALUE.show_preview = true
+	LEVEL_PCG_STATE_VALUE.previews = make([dynamic]LEVEL_PCG_PREVIEW, 0, 4, EXT.allocator)
+	LEVEL_PCG_STATE_VALUE.jobs = make([dynamic]^LEVEL_PCG_JOB, 0, 2, EXT.allocator)
+}
+
+@(private)
+level_pcg_generator_index_by_id :: proc(id: CoreEditor.Level_Object_ID) -> int {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
+	for generator, i in LEVEL_DOC_VALUE.generators {
+		if generator.id == id do return i
+	}
+	return -1
+}
+
+@(private)
+level_pcg_generator_add_default :: proc(
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> int {
+	if generators^ == nil {
+		generators^ = make([dynamic]LEVEL_PCG_GENERATOR, 0, 4, allocator)
+	}
+	append(generators, LEVEL_PCG_GENERATOR {
+		id            = level_id_next(),
+		graph_path    = strings.clone(LEVEL_PCG_GRAPH_DEFAULT_PATH, allocator),
+		graph_version = 1,
+		seed          = 1337,
+		output_policy = .Preview_Only,
+		last_status   = .Idle,
+	})
+	level_touch_authoring()
+	return len(generators^) - 1
+}
+
+@(private)
+level_pcg_generator_insert_copy :: proc(
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	index: int,
+	src: ^LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> bool {
+	if generators == nil || src == nil do return false
+	if generators^ == nil {
+		generators^ = make([dynamic]LEVEL_PCG_GENERATOR, 0, 4, allocator)
+	}
+	if index < 0 do return false
+	insert_index := index
+	if insert_index > len(generators^) do insert_index = len(generators^)
+	append(generators, LEVEL_PCG_GENERATOR{})
+	for i := len(generators^) - 1; i > insert_index; i -= 1 {
+		generators^[i] = generators^[i - 1]
+	}
+	generators^[insert_index] = level_pcg_generator_clone(src, allocator)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_pcg_generator_remove_at :: proc(
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	index: int,
+	allocator := context.allocator,
+) -> bool {
+	if generators == nil || index < 0 || index >= len(generators^) do return false
+	level_pcg_generator_free(&generators^[index], allocator)
+	ordered_remove(generators, index)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_pcg_generator_replace_with_clone :: proc(
+	id: CoreEditor.Level_Object_ID,
+	source: ^LEVEL_PCG_GENERATOR,
+) -> bool {
+	index := level_pcg_generator_index_by_id(id)
+	if index < 0 do return false
+	generators := &LEVEL_DOC_VALUE.generators
+	level_pcg_generator_free(&generators^[index], EXT.allocator)
+	generators^[index] = level_pcg_generator_clone(source, EXT.allocator)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_pcg_generator_input_spline_id :: proc(generator: ^LEVEL_PCG_GENERATOR) -> CoreEditor.Level_Object_ID {
+	if generator == nil do return CoreEditor.LEVEL_OBJECT_ID_INVALID
+	for ref in generator.input_refs {
+		if ref.kind == .Spline do return ref.object_id
+	}
+	return CoreEditor.LEVEL_OBJECT_ID_INVALID
+}
+
+@(private)
+level_pcg_generator_set_spline_input :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	spline_id: CoreEditor.Level_Object_ID,
+	allocator := EXT.allocator,
+) {
+	if generator == nil do return
+	if generator.input_refs != nil do clear(&generator.input_refs)
+	if spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if generator.input_refs == nil {
+			generator.input_refs = make([dynamic]LEVEL_PCG_INPUT_REF, 0, 2, allocator)
+		}
+		append(&generator.input_refs, LEVEL_PCG_INPUT_REF{kind = .Spline, object_id = spline_id})
+	}
+	level_touch_authoring()
+}
+
+@(private)
+level_pcg_generator_set_status :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	status: LEVEL_PCG_STATUS,
+	message: string,
+) {
+	if generator == nil do return
+	generator.last_status = status
+	level_string_own(&generator.status_message, message, EXT.allocator)
+}
+
+@(private)
+level_pcg_generator_signature :: proc() -> u64 {
+	sig := u64(len(LEVEL_DOC_VALUE.generators))
+	for generator in LEVEL_DOC_VALUE.generators {
+		sig = sig * 0x100_0000_01B3 ~ u64(generator.id)
+		sig = sig * 0x100_0000_01B3 ~ u64(generator.last_status)
+	}
+	return sig
+}
+
+@(private)
+level_pcg_selection_clear :: proc() {
+	LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+}
+
+@(private)
+level_pcg_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	if level_pcg_generator_index_by_id(id) < 0 {
+		level_pcg_selection_clear()
+		return false
+	}
+	LEVEL.selected_generator_id = id
+	return true
+}
+
+@(private)
+level_pcg_selection_prune :: proc() {
+	if LEVEL.selected_generator_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return
+	if level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 {
+		level_pcg_selection_clear()
+	}
+}
+
+@(private)
+level_pcg_preview_find :: proc(id: CoreEditor.Level_Object_ID) -> int {
+	for preview, i in LEVEL_PCG_STATE_VALUE.previews {
+		if preview.id == id do return i
+	}
+	return -1
+}
+
+@(private)
+level_pcg_preview_free :: proc(preview: ^LEVEL_PCG_PREVIEW, allocator := EXT.allocator) {
+	if preview == nil do return
+	if preview.points != nil do delete(preview.points, allocator)
+	if len(preview.message) > 0 do delete(preview.message, allocator)
+	preview^ = {}
+}
+
+@(private)
+level_pcg_preview_set :: proc(
+	id: CoreEditor.Level_Object_ID,
+	points: []LEVEL_PCG_POINT,
+	bounds: mth.AABB,
+	have_bounds: bool,
+	status: LEVEL_PCG_STATUS,
+	message: string,
+	source_hash: u64,
+) {
+	level_pcg_state_ensure()
+	index := level_pcg_preview_find(id)
+	if index < 0 {
+		append(&LEVEL_PCG_STATE_VALUE.previews, LEVEL_PCG_PREVIEW{id = id})
+		index = len(LEVEL_PCG_STATE_VALUE.previews) - 1
+	}
+	preview := &LEVEL_PCG_STATE_VALUE.previews[index]
+	level_pcg_preview_free(preview)
+	preview.id = id
+	if len(points) > 0 {
+		preview.points = make([]LEVEL_PCG_POINT, len(points), EXT.allocator)
+		copy(preview.points, points)
+	}
+	preview.bounds = bounds
+	preview.have_bounds = have_bounds
+	preview.status = status
+	if len(message) > 0 do preview.message = strings.clone(message, EXT.allocator)
+	preview.source_hash = source_hash
+}
+
+@(private)
+level_pcg_preview_remove :: proc(id: CoreEditor.Level_Object_ID) {
+	if !LEVEL_PCG_STATE_VALUE.initialized do return
+	if index := level_pcg_preview_find(id); index >= 0 {
+		level_pcg_preview_free(&LEVEL_PCG_STATE_VALUE.previews[index])
+		ordered_remove(&LEVEL_PCG_STATE_VALUE.previews, index)
+	}
+}
+
+@(private)
+level_pcg_previews_clear :: proc() {
+	if !LEVEL_PCG_STATE_VALUE.initialized do return
+	for &preview in LEVEL_PCG_STATE_VALUE.previews {
+		level_pcg_preview_free(&preview)
+	}
+	clear(&LEVEL_PCG_STATE_VALUE.previews)
+}
+
+@(private)
+level_pcg_spline_snapshot_free :: proc(spline: ^LEVEL_SPLINE, allocator: mem.Allocator) {
+	if spline == nil do return
+	if spline.points != nil {
+		saved := context.allocator
+		context.allocator = allocator
+		delete(spline.points)
+		context.allocator = saved
+	}
+	spline^ = {}
+}
+
+@(private)
+level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
+	if request == nil do return
+	allocator := runtime.heap_allocator()
+	if request.graph_text != nil do delete(request.graph_text, allocator)
+	level_pcg_terrain_snapshot_free(&request.terrain, allocator)
+	if request.have_spline do level_pcg_spline_snapshot_free(&request.spline, allocator)
+	request^ = {}
+}
+
+@(private)
+level_pcg_job_free :: proc(job: ^LEVEL_PCG_JOB) {
+	if job == nil do return
+	if job.job.initialized || job.job.thread != nil {
+		EditorJob.editor_job_cancel(&job.job)
+		EditorJob.editor_job_destroy(&job.job)
+	}
+	level_pcg_request_free(&job.request)
+	if job.have_result do level_pcg_eval_result_free(&job.result, runtime.heap_allocator())
+	free(job, EXT.allocator)
+}
+
+@(private)
+level_pcg_job_find :: proc(id: CoreEditor.Level_Object_ID) -> ^LEVEL_PCG_JOB {
+	for job in LEVEL_PCG_STATE_VALUE.jobs {
+		if job != nil && job.generator_id == id do return job
+	}
+	return nil
+}
+
+@(private)
+level_pcg_jobs_cancel_for :: proc(id: CoreEditor.Level_Object_ID) {
+	if !LEVEL_PCG_STATE_VALUE.initialized do return
+	for i := len(LEVEL_PCG_STATE_VALUE.jobs) - 1; i >= 0; i -= 1 {
+		job := LEVEL_PCG_STATE_VALUE.jobs[i]
+		if job == nil || job.generator_id != id do continue
+		level_pcg_job_free(job)
+		ordered_remove(&LEVEL_PCG_STATE_VALUE.jobs, i)
+	}
+}
+
+// level_pcg_state_reset_document drops previews and jobs that belonged to the
+// previous document; called from level_doc_reset_layers.
+@(private)
+level_pcg_state_reset_document :: proc() {
+	level_pcg_selection_clear()
+	if !LEVEL_PCG_STATE_VALUE.initialized do return
+	for job in LEVEL_PCG_STATE_VALUE.jobs do if job != nil do level_pcg_job_free(job)
+	clear(&LEVEL_PCG_STATE_VALUE.jobs)
+	level_pcg_previews_clear()
+	if LEVEL_PCG_STATE_VALUE.previews != nil do delete(LEVEL_PCG_STATE_VALUE.previews)
+	if LEVEL_PCG_STATE_VALUE.jobs != nil do delete(LEVEL_PCG_STATE_VALUE.jobs)
+	LEVEL_PCG_STATE_VALUE.previews = nil
+	LEVEL_PCG_STATE_VALUE.jobs = nil
+	LEVEL_PCG_STATE_VALUE.overlay_active = false
+	LEVEL_PCG_STATE_VALUE.mesh_active = false
+	LEVEL_PCG_STATE_VALUE.initialized = false
+	LEVEL_PCG_STATE_VALUE.show_preview = true
+}
+
+@(private)
+level_pcg_state_free_all :: proc() {
+	level_pcg_state_reset_document()
+	LEVEL_PCG_STATE_VALUE = {}
+}
+
+@(private)
+level_pcg_hash_bytes :: proc(seed: u64, data: []u8) -> u64 {
+	h := level_pcg_hash64(seed ~ 0xCBF2_9CE4_8422_2325)
+	for value in data {
+		h = (h ~ u64(value)) * 0x0000_0100_0000_01B3
+	}
+	return level_pcg_hash64(h)
+}
+
+@(private)
+level_pcg_generator_source_hash :: proc(
+	seed: u64,
+	bounds: mth.AABB,
+	have_bounds: bool,
+	data: []u8,
+) -> u64 {
+	h := level_pcg_hash_bytes(seed, data)
+	if have_bounds {
+		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.x))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.y))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.z))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.max.x))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.max.y))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.max.z))
+	}
+	return h
+}
+
+@(private)
+level_pcg_resolve_graph_path :: proc(path: string, allocator: mem.Allocator) -> string {
+	if len(path) == 0 do return ""
+	if filepath.is_abs(path) do return strings.clone(path, allocator)
+	root, ok := level_project_root(allocator)
+	if !ok do return ""
+	defer delete(root, allocator)
+	joined, join_err := filepath.join({root, path}, allocator)
+	if join_err != nil do return ""
+	return joined
+}
+
+@(private)
+level_pcg_job_compute_result :: proc(
+	request: ^LEVEL_PCG_JOB_REQUEST,
+	result: ^LEVEL_PCG_EVAL_RESULT,
+) {
+	allocator := runtime.heap_allocator()
+	saved_context := context
+	context = runtime.default_context()
+	context.allocator = allocator
+	defer context = saved_context
+
+	if request == nil || len(request.graph_text) == 0 {
+		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+			message = strings.clone("PCG graph text is empty", allocator),
+		})
+		return
+	}
+	graph: NG.Node_Graph
+	NG.Graph_Defaults(&graph)
+	level_pcg_register_catalog(&graph)
+	if !NG.Graph_Load_Into(&graph, string(request.graph_text), false) {
+		NG.Graph_Free_Storage(&graph)
+		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+			message = strings.clone("PCG graph file could not be parsed", allocator),
+		})
+		return
+	}
+	input := LEVEL_PCG_EVAL_INPUT {
+		generator_id = request.generator_id,
+		seed         = request.seed,
+		bounds       = request.bounds,
+		have_bounds  = request.have_bounds,
+		terrain      = &request.terrain,
+	}
+	if request.have_spline do input.spline = &request.spline
+	result^ = level_pcg_evaluate_graph(&graph, input, allocator)
+	result.source_hash = request.source_hash
+	NG.Graph_Free_Storage(&graph)
+}
+
+@(private)
+level_pcg_job_run :: proc(user: rawptr, job: ^EditorJob.Editor_Job) {
+	_ = job
+	pcg_job := cast(^LEVEL_PCG_JOB)user
+	if pcg_job == nil do return
+	if EditorJob.editor_job_cancelled(&pcg_job.job) do return
+	level_pcg_job_compute_result(&pcg_job.request, &pcg_job.result)
+	pcg_job.have_result = true
+}
+
+@(private)
+level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_PCG_EVAL_RESULT) {
+	generator_index := level_pcg_generator_index_by_id(id)
+	if generator_index < 0 do return
+	status := result.ok ? LEVEL_PCG_STATUS.Ok : LEVEL_PCG_STATUS.Error
+	message: string
+	if !result.ok {
+		if len(result.diagnostics) > 0 {
+			message = result.diagnostics[0].message
+		} else {
+			message = "PCG evaluation failed"
+		}
+	} else {
+		message = fmt.tprintf("Preview: %d point(s)", len(result.points))
+	}
+	generator := &LEVEL_DOC_VALUE.generators[generator_index]
+	generator.last_status = status
+	level_string_own(&generator.status_message, message, EXT.allocator)
+	generator.last_source_hash = result.source_hash
+	level_pcg_preview_set(
+		id, result.points[:], result.bounds, result.have_bounds,
+		status, message, result.source_hash,
+	)
+	level_touch_authoring()
+}
+
+// level_pcg_evaluate_generator builds a snapshot of the generator's graph and
+// inputs and evaluates them on one Editor_Job. Without a scheduler it falls back
+// to a synchronous evaluation so tests and headless hosts still work.
+@(private)
+level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async := true) -> bool {
+	if !level_doc_open() do return false
+	level_pcg_state_ensure()
+	index := level_pcg_generator_index_by_id(id)
+	if index < 0 do return false
+	if LEVEL_PCG_STATE_VALUE.jobs != nil {
+		if job := level_pcg_job_find(id); job != nil {
+			if EditorJob.editor_job_running(&job.job) do return false
+		}
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	resolved := level_pcg_resolve_graph_path(generator.graph_path, EXT.allocator)
+	if len(resolved) == 0 {
+		level_pcg_generator_set_status(generator, .Error, "Could not resolve the PCG graph path")
+		return false
+	}
+	defer delete(resolved, EXT.allocator)
+	_ = level_pcg_graph_sync_for_evaluation(resolved)
+
+	allocator := runtime.heap_allocator()
+	data, read_err := os.read_entire_file(resolved, allocator)
+	if read_err != nil || len(data) == 0 {
+		if data != nil do delete(data, allocator)
+		level_pcg_generator_set_status(generator, .Error, fmt.tprintf("Could not read %s", resolved))
+		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
+		return false
+	}
+
+	request := LEVEL_PCG_JOB_REQUEST {
+		generator_id = generator.id,
+		seed         = generator.seed,
+		bounds       = generator.bounds,
+		have_bounds  = generator.have_bounds,
+		graph_text   = data,
+	}
+	request.source_hash = level_pcg_generator_source_hash(
+		generator.seed, generator.bounds, generator.have_bounds, data,
+	)
+	request.terrain = level_pcg_terrain_snapshot_init(&LEVEL_DOC_VALUE.terrain, allocator)
+	if spline_id := level_pcg_generator_input_spline_id(generator); spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if spline_index := level_spline_index_by_id(spline_id); spline_index >= 0 {
+			src := &LEVEL_DOC_VALUE.splines[spline_index]
+			request.have_spline = true
+			request.spline = src^
+			request.spline.label = ""
+			request.spline.tags = ""
+			request.spline.points = make([dynamic]LEVEL_SPLINE_POINT, 0, len(src.points), allocator)
+			for point in src.points do append(&request.spline.points, point)
+		}
+	}
+
+	if allow_async {
+		job := new(LEVEL_PCG_JOB, EXT.allocator)
+		job.generator_id = id
+		job.request = request
+		initialized := EditorJob.editor_job_init_registry(
+			&job.job, EXT.services, "BF_Editor_Level.PCGStep",
+		)
+		if !initialized {
+			initialized = EditorJob.editor_job_init_global(
+				&job.job, "BF_Editor_Level.PCGStep",
+			)
+		}
+		if initialized {
+			if EditorJob.editor_job_start(&job.job, level_pcg_job_run, rawptr(job)) {
+				append(&LEVEL_PCG_STATE_VALUE.jobs, job)
+				level_pcg_generator_set_status(generator, .Pending, "Evaluating...")
+				level_pcg_preview_set(id, nil, {}, false, .Pending, "Evaluating...", request.source_hash)
+				level_touch_authoring()
+				return true
+			}
+			EditorJob.editor_job_destroy(&job.job)
+		}
+		free(job, EXT.allocator)
+	}
+
+	result: LEVEL_PCG_EVAL_RESULT
+	level_pcg_job_compute_result(&request, &result)
+	level_pcg_install_result(id, &result)
+	ok := result.ok
+	level_pcg_eval_result_free(&result, allocator)
+	level_pcg_request_free(&request)
+	return ok
+}
+
+// level_pcg_step is the .PostUpdate PCG system. It consumes finished generator
+// jobs, cancels jobs whose generator vanished and prunes stale previews.
+@(private)
+level_pcg_step :: proc(_: rawptr) {
+	if !LEVEL_PCG_STATE_VALUE.initialized do return
+	if LEVEL_PCG_STATE_VALUE.jobs != nil {
+		for i := len(LEVEL_PCG_STATE_VALUE.jobs) - 1; i >= 0; i -= 1 {
+			job := LEVEL_PCG_STATE_VALUE.jobs[i]
+			if job == nil {
+				ordered_remove(&LEVEL_PCG_STATE_VALUE.jobs, i)
+				continue
+			}
+			if level_pcg_generator_index_by_id(job.generator_id) < 0 {
+				level_pcg_job_free(job)
+				ordered_remove(&LEVEL_PCG_STATE_VALUE.jobs, i)
+				continue
+			}
+			if EditorJob.editor_job_consume(&job.job) {
+				id := job.generator_id
+				if job.have_result {
+					level_pcg_install_result(id, &job.result)
+					level_pcg_eval_result_free(&job.result, runtime.heap_allocator())
+					job.have_result = false
+				}
+				level_pcg_job_free(job)
+				ordered_remove(&LEVEL_PCG_STATE_VALUE.jobs, i)
+			}
+		}
+	}
+	if LEVEL_PCG_STATE_VALUE.previews != nil {
+		for i := len(LEVEL_PCG_STATE_VALUE.previews) - 1; i >= 0; i -= 1 {
+			preview := &LEVEL_PCG_STATE_VALUE.previews[i]
+			if level_pcg_generator_index_by_id(preview.id) < 0 {
+				level_pcg_preview_free(preview)
+				ordered_remove(&LEVEL_PCG_STATE_VALUE.previews, i)
+			}
+		}
+	}
+}
+
+@(private)
+level_pcg_overlay_line :: proc(a, b: [3]f32, color: [4]f32, count: ^int) {
+	if count^ + 2 > LEVEL_PCG_OVERLAY_CAP do return
+	LEVEL_PCG_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = a, color = color}
+	count^ += 1
+	LEVEL_PCG_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
+	count^ += 1
+}
+
+@(private)
+level_pcg_mesh_triangle :: proc(a, b, c: [3]f32, color: [4]f32, count: ^int) {
+	if count^ + 3 > LEVEL_PCG_MESH_CAP do return
+	LEVEL_PCG_MESH_VERTS[count^] = Core.Overlay_Line_Vertex{position = a, color = color}
+	count^ += 1
+	LEVEL_PCG_MESH_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
+	count^ += 1
+	LEVEL_PCG_MESH_VERTS[count^] = Core.Overlay_Line_Vertex{position = c, color = color}
+	count^ += 1
+}
+
+@(private)
+level_pcg_mesh_marker :: proc(position: [3]f32, size: f32, color: [4]f32, count: ^int) {
+	top := position + {0, size, 0}
+	bottom := position - {0, size, 0}
+	px := position + {size, 0, 0}
+	nx := position - {size, 0, 0}
+	pz := position + {0, 0, size}
+	nz := position - {0, 0, size}
+	level_pcg_mesh_triangle(top, px, pz, color, count)
+	level_pcg_mesh_triangle(top, pz, nx, color, count)
+	level_pcg_mesh_triangle(top, nx, nz, color, count)
+	level_pcg_mesh_triangle(top, nz, px, color, count)
+	level_pcg_mesh_triangle(bottom, pz, px, color, count)
+	level_pcg_mesh_triangle(bottom, nx, pz, color, count)
+	level_pcg_mesh_triangle(bottom, nz, nx, color, count)
+	level_pcg_mesh_triangle(bottom, px, nz, color, count)
+}
+
+@(private)
+level_pcg_clear_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if renderer == nil do return
+	if LEVEL_PCG_STATE_VALUE.overlay_active && renderer.overlay_layer_lines_clear != nil {
+		renderer.overlay_layer_lines_clear(2)
+		LEVEL_PCG_STATE_VALUE.overlay_active = false
+	}
+	if LEVEL_PCG_STATE_VALUE.mesh_active && renderer.overlay_layer_mesh_clear != nil {
+		renderer.overlay_layer_mesh_clear(2)
+		LEVEL_PCG_STATE_VALUE.mesh_active = false
+	}
+}
+
+// level_pcg_sync_overlay publishes preview points on line layer 2 and a small
+// point marker mesh on mesh layer 2. Layers 0/1 stay owned by terrain, brushes
+// and splines.
+@(private)
+level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if renderer == nil do return
+	if !LEVEL_PCG_STATE_VALUE.initialized ||
+	   !LEVEL_PCG_STATE_VALUE.show_preview ||
+	   len(LEVEL_PCG_STATE_VALUE.previews) == 0 {
+		level_pcg_clear_overlay(renderer)
+		return
+	}
+	line_count := 0
+	mesh_count := 0
+	mesh_points := 0
+	for &preview in LEVEL_PCG_STATE_VALUE.previews {
+		if len(preview.points) == 0 && !preview.have_bounds do continue
+		selected := preview.id == LEVEL.selected_generator_id
+		point_color := selected ? [4]f32{2.2, 1.4, 0.35, 1} : [4]f32{0.35, 0.9, 0.55, 1}
+		normal_color := [4]f32{0.35, 0.55, 1.2, 1}
+		bounds_color := selected ? [4]f32{0.9, 0.6, 0.2, 1} : [4]f32{0.25, 0.45, 0.35, 1}
+		if preview.have_bounds {
+			lo := preview.bounds.min
+			hi := preview.bounds.max
+			corners := [8][3]f32{
+				{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z},
+				{lo.x, hi.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, hi.z}, {hi.x, hi.y, hi.z},
+			}
+			edges := [12][2]int{
+				{0, 1}, {0, 2}, {1, 3}, {2, 3},
+				{4, 5}, {4, 6}, {5, 7}, {6, 7},
+				{0, 4}, {1, 5}, {2, 6}, {3, 7},
+			}
+			for edge in edges {
+				level_pcg_overlay_line(corners[edge[0]], corners[edge[1]], bounds_color, &line_count)
+			}
+		}
+		for point in preview.points {
+			if line_count + 8 > LEVEL_PCG_OVERLAY_CAP do break
+			p := point.position
+			level_pcg_overlay_line(p - {0.25, 0, 0}, p + {0.25, 0, 0}, point_color, &line_count)
+			level_pcg_overlay_line(p - {0, 0.25, 0}, p + {0, 0.25, 0}, point_color, &line_count)
+			level_pcg_overlay_line(p - {0, 0, 0.25}, p + {0, 0, 0.25}, point_color, &line_count)
+			level_pcg_overlay_line(p, p + point.normal * 0.5, normal_color, &line_count)
+			if mesh_points < LEVEL_PCG_MESH_POINT_BUDGET && mesh_count + 24 <= LEVEL_PCG_MESH_CAP {
+				level_pcg_mesh_marker(p, 0.16, point_color, &mesh_count)
+				mesh_points += 1
+			}
+		}
+	}
+	if line_count > 0 && renderer.overlay_layer_lines_set != nil {
+		if renderer.overlay_layer_lines_set(2, &LEVEL_PCG_OVERLAY_VERTS[0], u32(line_count)) {
+			LEVEL_PCG_STATE_VALUE.overlay_active = true
+		}
+	} else if LEVEL_PCG_STATE_VALUE.overlay_active && renderer.overlay_layer_lines_clear != nil {
+		renderer.overlay_layer_lines_clear(2)
+		LEVEL_PCG_STATE_VALUE.overlay_active = false
+	}
+	if mesh_count > 0 && renderer.overlay_layer_mesh_set != nil {
+		if renderer.overlay_layer_mesh_set(2, &LEVEL_PCG_MESH_VERTS[0], u32(mesh_count)) {
+			LEVEL_PCG_STATE_VALUE.mesh_active = true
+		}
+	} else if LEVEL_PCG_STATE_VALUE.mesh_active && renderer.overlay_layer_mesh_clear != nil {
+		renderer.overlay_layer_mesh_clear(2)
+		LEVEL_PCG_STATE_VALUE.mesh_active = false
+	}
+}
+
+@(private)
+level_pcg_status_name :: proc(status: LEVEL_PCG_STATUS) -> string {
+	switch status {
+	case .Idle:    return "Idle"
+	case .Pending: return "Evaluating"
+	case .Ok:      return "Ready"
+	case .Error:   return "Error"
+	}
+	return "Idle"
+}
+
+// Generator authoring helpers shared by the panel and undo commands.
+@(private)
+level_pcg_add_default_generator_entry :: proc() -> int {
+	if !level_doc_open() do return -1
+	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, EXT.allocator)
+	if index < 0 do return -1
+	level_pcg_selection_set(LEVEL_DOC_VALUE.generators[index].id)
+	_ = level_undo_push_pcg_add(index)
+	return index
+}
+
+@(private)
+level_pcg_delete_selected_generator :: proc() -> bool {
+	if !level_doc_open() do return false
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return false
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	removed := level_pcg_generator_clone(generator, EXT.allocator)
+	removed_id := generator.id
+	if !level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator) {
+		level_pcg_generator_free(&removed, EXT.allocator)
+		return false
+	}
+	level_pcg_selection_clear()
+	level_pcg_jobs_cancel_for(removed_id)
+	level_pcg_preview_remove(removed_id)
+	_ = level_undo_push_pcg_remove(index, removed)
+	return true
+}

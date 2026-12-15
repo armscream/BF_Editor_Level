@@ -1,0 +1,954 @@
+// PCG authoring data and the deterministic node-graph evaluator. The kernel is
+// UI-independent: point sets live in the PCG data registry, heavy values move
+// through node handles, and every random decision derives from the generator,
+// node, source and sample identity so worker order cannot change results.
+package BF_Editor_Level
+
+import "base:runtime"
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:strings"
+import "core:time"
+import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
+import CGUI "../../Modules/BF_UI/facade"
+import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+
+LEVEL_PCG_GRAPH_TOOL_KEY :: "level_pcg_graph"
+LEVEL_DIALOG_PCG_GRAPH :: u64(0x4C45_5645_4C07)
+LEVEL_PCG_GRAPH_KIND :: "PCG"
+LEVEL_PCG_OUTPUT_TYPE :: "PCG Output"
+LEVEL_PCG_GRAPH_FILE :: "pcg.bgraph"
+LEVEL_PCG_GRAPH_DEFAULT_PATH :: "assets/graphs/pcg/pcg.bgraph"
+
+LEVEL_PCG_TYPE_POINTS :: "point_set"
+LEVEL_PCG_COLOUR_POINTS :: CGUI.Colour{0.42, 0.82, 0.55, 1}
+
+LEVEL_PCG_MAX_POINTS :: 16384
+LEVEL_PCG_POINT_SET_CAPACITY :: 64
+
+LEVEL_PCG_POINT_FLAG :: enum u8 {
+	Pinned,
+	Overridden,
+}
+
+LEVEL_PCG_POINT :: struct {
+	id:         CoreEditor.Level_Object_ID,
+	position:   [3]f32,
+	rotation:   quaternion128,
+	scale:      [3]f32,
+	normal:     [3]f32,
+	density:    f32,
+	seed:       u64,
+	source:     CoreEditor.Level_Object_ID,
+	attributes: u32,
+	flags:      bit_set[LEVEL_PCG_POINT_FLAG; u8],
+}
+
+LEVEL_PCG_POINT_SET :: struct {
+	points: [dynamic]LEVEL_PCG_POINT,
+}
+
+LEVEL_PCG_OUTPUT_POLICY :: enum u8 {
+	Preview_Only,
+	Commit_Entities,
+	Bake_Assets,
+}
+
+LEVEL_PCG_STATUS :: enum u8 {
+	Idle,
+	Pending,
+	Ok,
+	Error,
+}
+
+LEVEL_PCG_INPUT_KIND :: enum u8 {
+	Spline,
+}
+
+LEVEL_PCG_INPUT_REF :: struct {
+	kind:      LEVEL_PCG_INPUT_KIND,
+	object_id: CoreEditor.Level_Object_ID,
+}
+
+LEVEL_PCG_GENERATOR :: struct {
+	id:               CoreEditor.Level_Object_ID,
+	name:             string, // owned; empty derives a label from the id
+	graph_path:       string, // owned; relative to the project or absolute
+	graph_version:    u32,
+	input_refs:       [dynamic]LEVEL_PCG_INPUT_REF,
+	seed:             u64,
+	bounds:           mth.AABB,
+	have_bounds:      bool,
+	output_policy:    LEVEL_PCG_OUTPUT_POLICY,
+	last_source_hash: u64,
+	last_status:      LEVEL_PCG_STATUS,
+	status_message:   string, // owned
+}
+
+LEVEL_PCG_TERRAIN_SNAPSHOT :: struct {
+	valid:          bool,
+	has_heights:    bool,
+	cells:          u32,
+	cell_size:      f32,
+	origin:         [3]f32,
+	heights:        []f32,
+	splat_width:    u32,
+	splat_height:   u32,
+	splat_texels:   []u8,
+}
+
+LEVEL_PCG_DIAGNOSTIC :: struct {
+	node_index: u32,
+	message:    string, // owned
+}
+
+LEVEL_PCG_NODE_STAT :: struct {
+	node_index:  u32,
+	type_name:   string, // owned
+	output_count: int,
+	elapsed_ms:  f32,
+}
+
+LEVEL_PCG_EVAL_INPUT :: struct {
+	generator_id: CoreEditor.Level_Object_ID,
+	seed:         u64,
+	bounds:       mth.AABB,
+	have_bounds:  bool,
+	terrain:      ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	spline:       ^LEVEL_SPLINE,
+}
+
+LEVEL_PCG_EVAL_RESULT :: struct {
+	points:       [dynamic]LEVEL_PCG_POINT,
+	bounds:       mth.AABB,
+	have_bounds:  bool,
+	diagnostics:  [dynamic]LEVEL_PCG_DIAGNOSTIC,
+	node_stats:   [dynamic]LEVEL_PCG_NODE_STAT,
+	source_hash:  u64,
+	ok:           bool,
+}
+
+LEVEL_PCG_EVAL_ENV :: struct {
+	graph:     ^NG.Node_Graph,
+	input:     LEVEL_PCG_EVAL_INPUT,
+	allocator: mem.Allocator,
+	sets:      [dynamic]LEVEL_PCG_POINT_SET,
+	memo:      map[NG.Graph_Node_ID]int,
+	active:    map[NG.Graph_Node_ID]bool,
+	result:    ^LEVEL_PCG_EVAL_RESULT,
+	calls:     int,
+}
+
+@(private)
+level_pcg_hash64 :: proc(value: u64) -> u64 {
+	x := value
+	x = (x ~ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+	x = (x ~ (x >> 27)) * 0x94D0_49BB_1331_11EB
+	return x ~ (x >> 31)
+}
+
+@(private)
+level_pcg_hash_combine :: proc(a, b: u64) -> u64 {
+	return level_pcg_hash64(a ~ (b + 0x9E37_79B9_7F4A_7C15 + (a << 6) + (a >> 2)))
+}
+
+@(private)
+level_pcg_rng_next :: proc(state: ^u64) -> u64 {
+	state^ = level_pcg_hash64(state^ + 0x9E37_79B9_7F4A_7C15)
+	return state^
+}
+
+@(private)
+level_pcg_rng_unit :: proc(state: ^u64) -> f32 {
+	return f32(level_pcg_rng_next(state) >> 40) / 16_777_216.0
+}
+
+@(private)
+level_pcg_make_point_id :: proc(
+	generator_id: CoreEditor.Level_Object_ID,
+	node_index: u32,
+	source_id: CoreEditor.Level_Object_ID,
+	sample_index: u64,
+) -> CoreEditor.Level_Object_ID {
+	gen_hash := level_pcg_hash_combine(u64(generator_id), u64(generator_id >> 64))
+	source_hash := level_pcg_hash_combine(u64(source_id), u64(source_id >> 64))
+	low := level_pcg_hash_combine(
+		level_pcg_hash_combine(gen_hash, source_hash),
+		level_pcg_hash_combine(u64(node_index), sample_index),
+	)
+	high := level_pcg_hash_combine(low ~ 0xA5A5_5A5A_C3C3_3C3C, level_pcg_hash_combine(u64(node_index), sample_index))
+	id := CoreEditor.Level_Object_ID((u128(high) << 64) | u128(low))
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return CoreEditor.Level_Object_ID(1)
+	return id
+}
+
+@(private)
+level_pcg_generator_free :: proc(generator: ^LEVEL_PCG_GENERATOR, allocator := context.allocator) {
+	if generator == nil do return
+	if len(generator.name) > 0 do delete(generator.name, allocator)
+	if len(generator.graph_path) > 0 do delete(generator.graph_path, allocator)
+	if len(generator.status_message) > 0 do delete(generator.status_message, allocator)
+	if generator.input_refs != nil do delete(generator.input_refs)
+	generator^ = {}
+}
+
+@(private)
+level_pcg_generator_clone :: proc(
+	src: ^LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> LEVEL_PCG_GENERATOR {
+	out := src^
+	out.name = ""
+	out.graph_path = ""
+	out.status_message = ""
+	out.input_refs = nil
+	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
+	if len(src.graph_path) > 0 do out.graph_path = strings.clone(src.graph_path, allocator)
+	if len(src.status_message) > 0 do out.status_message = strings.clone(src.status_message, allocator)
+	if len(src.input_refs) > 0 {
+		out.input_refs = make([dynamic]LEVEL_PCG_INPUT_REF, 0, len(src.input_refs), allocator)
+		for ref in src.input_refs do append(&out.input_refs, ref)
+	}
+	return out
+}
+
+@(private)
+level_pcg_generators_clear :: proc(generators: ^[dynamic]LEVEL_PCG_GENERATOR, allocator := context.allocator) {
+	if generators == nil do return
+	for &generator in generators^ do level_pcg_generator_free(&generator, allocator)
+	if generators^ != nil do delete(generators^)
+	generators^ = nil
+}
+
+@(private)
+level_pcg_terrain_snapshot_init :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	allocator: mem.Allocator,
+) -> LEVEL_PCG_TERRAIN_SNAPSHOT {
+	snapshot: LEVEL_PCG_TERRAIN_SNAPSHOT
+	if terrain == nil || terrain.cells == 0 || !(terrain.cell_size > 0) do return snapshot
+	snapshot.valid = true
+	snapshot.cells = terrain.cells
+	snapshot.cell_size = terrain.cell_size
+	snapshot.origin = terrain.origin
+	if terrain.heights != nil {
+		snapshot.has_heights = true
+		snapshot.heights = make([]f32, len(terrain.heights), allocator)
+		copy(snapshot.heights, terrain.heights)
+	}
+	if terrain.splat.texels != nil && terrain.splat.width > 0 && terrain.splat.height > 0 {
+		snapshot.splat_width = terrain.splat.width
+		snapshot.splat_height = terrain.splat.height
+		snapshot.splat_texels = make([]u8, len(terrain.splat.texels), allocator)
+		copy(snapshot.splat_texels, terrain.splat.texels)
+	}
+	return snapshot
+}
+
+@(private)
+level_pcg_terrain_snapshot_free :: proc(
+	snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	allocator: mem.Allocator,
+) {
+	if snapshot == nil do return
+	if snapshot.heights != nil do delete(snapshot.heights, allocator)
+	if snapshot.splat_texels != nil do delete(snapshot.splat_texels, allocator)
+	snapshot^ = {}
+}
+
+@(private)
+level_pcg_snapshot_height_at :: proc(
+	snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	x, z: f32,
+) -> (height: f32, ok: bool) {
+	if snapshot == nil || !snapshot.valid || !snapshot.has_heights || snapshot.heights == nil {
+		return 0, false
+	}
+	if snapshot.cells == 0 || !(snapshot.cell_size > 0) do return 0, false
+	fx := (x - snapshot.origin.x) / snapshot.cell_size
+	fz := (z - snapshot.origin.z) / snapshot.cell_size
+	limit := f32(snapshot.cells)
+	if fx < 0 || fz < 0 || fx > limit || fz > limit do return 0, false
+	x0 := u32(fx)
+	z0 := u32(fz)
+	x1 := min(x0 + 1, snapshot.cells)
+	z1 := min(z0 + 1, snapshot.cells)
+	tx := fx - f32(x0)
+	tz := fz - f32(z0)
+	stride := int(snapshot.cells + 1)
+	base := int(z0) * stride
+	top := int(z1) * stride
+	h00 := snapshot.heights[base + int(x0)]
+	h10 := snapshot.heights[base + int(x1)]
+	h01 := snapshot.heights[top + int(x0)]
+	h11 := snapshot.heights[top + int(x1)]
+	return mth.bilinear(h00, h10, h01, h11, tx, tz), true
+}
+
+@(private)
+level_pcg_snapshot_normal_at :: proc(
+	snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	x, z: f32,
+) -> [3]f32 {
+	if snapshot == nil || !snapshot.valid || !snapshot.has_heights do return {0, 1, 0}
+	step := max(snapshot.cell_size, 0.001)
+	span := f32(snapshot.cells) * snapshot.cell_size
+	min_x := snapshot.origin.x
+	max_x := snapshot.origin.x + span
+	min_z := snapshot.origin.z
+	max_z := snapshot.origin.z + span
+	clamp_x := clamp(x, min_x, max_x)
+	clamp_z := clamp(z, min_z, max_z)
+	height_or :: proc(snap: ^LEVEL_PCG_TERRAIN_SNAPSHOT, px, pz, fallback: f32) -> f32 {
+		if h, ok := level_pcg_snapshot_height_at(snap, px, pz); ok do return h
+		return fallback
+	}
+	center, _ := level_pcg_snapshot_height_at(snapshot, clamp_x, clamp_z)
+	hl := height_or(snapshot, clamp(clamp_x - step, min_x, max_x), clamp_z, center)
+	hr := height_or(snapshot, clamp(clamp_x + step, min_x, max_x), clamp_z, center)
+	hd := height_or(snapshot, clamp_x, clamp(clamp_z - step, min_z, max_z), center)
+	hu := height_or(snapshot, clamp_x, clamp(clamp_z + step, min_z, max_z), center)
+	normal := [3]f32{-(hr - hl) / (2 * step), 1, -(hu - hd) / (2 * step)}
+	return mth.vec3_norm(normal)
+}
+
+@(private)
+level_pcg_snapshot_terrain_bounds :: proc(
+	snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+) -> (bounds: mth.AABB, ok: bool) {
+	if snapshot == nil || !snapshot.valid do return {}, false
+	span := f32(snapshot.cells) * snapshot.cell_size
+	bounds.min = {snapshot.origin.x, snapshot.origin.y, snapshot.origin.z}
+	bounds.max = {snapshot.origin.x + span, snapshot.origin.y, snapshot.origin.z + span}
+	if snapshot.has_heights && len(snapshot.heights) > 0 {
+		lo := snapshot.heights[0]
+		hi := snapshot.heights[0]
+		for h in snapshot.heights {
+			lo = min(lo, h)
+			hi = max(hi, h)
+		}
+		bounds.min.y = lo
+		bounds.max.y = hi
+	}
+	return bounds, true
+}
+
+@(private)
+level_pcg_snapshot_splat_layer :: proc(
+	snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	x, z: f32,
+) -> (layer: u8, ok: bool) {
+	if snapshot == nil || !snapshot.valid || snapshot.splat_texels == nil ||
+	   snapshot.splat_width == 0 || snapshot.splat_height == 0 {
+		return 0, false
+	}
+	span := f32(snapshot.cells) * snapshot.cell_size
+	if !(span > 0) do return 0, false
+	u := clamp((x - snapshot.origin.x) / span, 0, 1)
+	v := clamp((z - snapshot.origin.z) / span, 0, 1)
+	w := int(snapshot.splat_width)
+	h := int(snapshot.splat_height)
+	tx := clamp(int(math.floor(u * f32(w))), 0, w - 1)
+	tz := clamp(int(math.floor(v * f32(h))), 0, h - 1)
+	return snapshot.splat_texels[tz * w + tx], true
+}
+
+@(private)
+level_pcg_eval_diag :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	format: string,
+	args: ..any,
+) {
+	message := fmt.aprintf(format, ..args, allocator = env.allocator)
+	append(&env.result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+		node_index = node != nil ? node.id.index : 0,
+		message    = message,
+	})
+}
+
+@(private)
+level_pcg_eval_result_free :: proc(
+	result: ^LEVEL_PCG_EVAL_RESULT,
+	allocator := context.allocator,
+) {
+	if result == nil do return
+	if result.points != nil do delete(result.points)
+	for &diag in result.diagnostics {
+		if len(diag.message) > 0 do delete(diag.message, allocator)
+	}
+	if result.diagnostics != nil do delete(result.diagnostics)
+	for &stat in result.node_stats {
+		if len(stat.type_name) > 0 do delete(stat.type_name, allocator)
+	}
+	if result.node_stats != nil do delete(result.node_stats)
+	result^ = {}
+}
+
+@(private)
+level_pcg_config_f32 :: proc(
+	graph: ^NG.Node_Graph,
+	node: ^NG.Graph_Node,
+	key: string,
+	fallback: f32,
+) -> f32 {
+	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+		if scalar, ok := level_graph_scalar_of(value); ok do return scalar
+	}
+	return fallback
+}
+
+@(private)
+level_pcg_config_int :: proc(
+	graph: ^NG.Node_Graph,
+	node: ^NG.Graph_Node,
+	key: string,
+	fallback: int,
+) -> int {
+	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+		if scalar, ok := level_graph_scalar_of(value); ok do return int(scalar)
+	}
+	return fallback
+}
+
+@(private)
+level_pcg_input_port :: proc(node: ^NG.Graph_Node, name: string) -> ^NG.Graph_Port {
+	for &port in node.ports {
+		if !port.alive || port.name != name do continue
+		if port.direction != .Input && port.direction != .Both do continue
+		return &port
+	}
+	return nil
+}
+
+@(private)
+level_pcg_env_new_set :: proc(env: ^LEVEL_PCG_EVAL_ENV) -> int {
+	append(&env.sets, LEVEL_PCG_POINT_SET {
+		points = make([dynamic]LEVEL_PCG_POINT, 0, 16, env.allocator),
+	})
+	return len(env.sets) - 1
+}
+
+@(private)
+level_pcg_eval_input_set :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	name: string,
+	depth: int,
+) -> int {
+	port := level_pcg_input_port(node, name)
+	if port == nil {
+		level_pcg_eval_diag(env, node, "%s is missing the '%s' input", node.type_name, name)
+		return -1
+	}
+	for &wire in env.graph.wires {
+		if !wire.alive do continue
+		if wire.to_node != node.id || wire.to_port != port.id do continue
+		source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+		if source == nil {
+			level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", name)
+			return -1
+		}
+		return level_pcg_eval_node(env, source, depth + 1)
+	}
+	level_pcg_eval_diag(env, node, "%s input '%s' is not connected", node.type_name, name)
+	return -1
+}
+
+@(private)
+level_pcg_bounds_valid :: proc(bounds: mth.AABB) -> bool {
+	return bounds.max.x > bounds.min.x && bounds.max.z > bounds.min.z
+}
+
+@(private)
+level_pcg_eval_node :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	if node == nil || depth > 64 {
+		level_pcg_eval_diag(env, node, "PCG graph nesting is too deep")
+		return -1
+	}
+	if cached, found := env.memo[node.id]; found do return cached
+	if active := env.active[node.id]; active {
+		level_pcg_eval_diag(env, node, "PCG graph cycle at node #%d", node.id.index)
+		return -1
+	}
+	env.calls += 1
+	if env.calls > 2_000_000 {
+		level_pcg_eval_diag(env, node, "PCG graph evaluation limit exceeded")
+		return -1
+	}
+	env.active[node.id] = true
+	defer delete_key(&env.active, node.id)
+	start := time.tick_now()
+
+	out := -1
+	switch node.type_name {
+	case "Terrain Grid":
+		out = level_pcg_eval_terrain_grid(env, node, depth)
+	case "Spline Points":
+		out = level_pcg_eval_spline_points(env, node, depth)
+	case "Height Filter":
+		out = level_pcg_eval_height_filter(env, node, depth)
+	case "Slope Filter":
+		out = level_pcg_eval_slope_filter(env, node, depth)
+	case "Splat Filter":
+		out = level_pcg_eval_splat_filter(env, node, depth)
+	case "Random Transform":
+		out = level_pcg_eval_random_transform(env, node, depth)
+	case LEVEL_PCG_OUTPUT_TYPE:
+		out = level_pcg_eval_input_set(env, node, "Points", depth)
+	case:
+		level_pcg_eval_diag(env, node, "Unknown PCG node type '%s'", node.type_name)
+	}
+
+	elapsed := f32(time.duration_seconds(time.tick_diff(start, time.tick_now())) * 1000.0)
+	count := 0
+	if out >= 0 && out < len(env.sets) do count = len(env.sets[out].points)
+	append(&env.result.node_stats, LEVEL_PCG_NODE_STAT {
+		node_index   = node.id.index,
+		type_name    = strings.clone(node.type_name, env.allocator),
+		output_count = count,
+		elapsed_ms   = elapsed,
+	})
+	env.memo[node.id] = out
+	return out
+}
+
+@(private)
+level_pcg_eval_terrain_grid :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	_ = depth
+	bounds := env.input.bounds
+	have_bounds := env.input.have_bounds && level_pcg_bounds_valid(bounds)
+	if !have_bounds && env.input.terrain != nil {
+		bounds, have_bounds = level_pcg_snapshot_terrain_bounds(env.input.terrain)
+	}
+	if !have_bounds {
+		level_pcg_eval_diag(env, node, "Terrain Grid needs generator bounds or a terrain region")
+		return -1
+	}
+	spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 4), 0.01)
+	jitter := max(level_pcg_config_f32(env.graph, node, "Jitter", 0), 0)
+	config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
+	extent_x := bounds.max.x - bounds.min.x
+	extent_z := bounds.max.z - bounds.min.z
+	nx := int(math.floor(extent_x / spacing)) + 1
+	nz := int(math.floor(extent_z / spacing)) + 1
+	if nx < 1 do nx = 1
+	if nz < 1 do nz = 1
+	if i64(nx) * i64(nz) > LEVEL_PCG_MAX_POINTS {
+		scale := f32(math.ceil(math.sqrt(f64(i64(nx) * i64(nz)) / f64(LEVEL_PCG_MAX_POINTS))))
+		spacing *= max(scale, 1)
+		nx = int(math.floor(extent_x / spacing)) + 1
+		nz = int(math.floor(extent_z / spacing)) + 1
+		if nx < 1 do nx = 1
+		if nz < 1 do nz = 1
+	}
+	if i64(nx) * i64(nz) > LEVEL_PCG_MAX_POINTS {
+		level_pcg_eval_diag(env, node, "Terrain Grid exceeds the %d point preview budget", LEVEL_PCG_MAX_POINTS)
+		return -1
+	}
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	jitter = min(jitter, spacing * 0.49)
+	base_seed := env.input.seed ~ config_seed
+	for iz in 0 ..< nz {
+		for ix in 0 ..< nx {
+			sample_index := u64(iz * nx + ix)
+			x := bounds.min.x + f32(ix) * spacing
+			z := bounds.min.z + f32(iz) * spacing
+			point_seed := level_pcg_hash_combine(base_seed, level_pcg_hash_combine(u64(node.id.index), sample_index))
+			if jitter > 0 {
+				rng := point_seed
+				x += (level_pcg_rng_unit(&rng) * 2 - 1) * jitter
+				z += (level_pcg_rng_unit(&rng) * 2 - 1) * jitter
+			}
+			height := bounds.min.y
+			normal := [3]f32{0, 1, 0}
+			if env.input.terrain != nil && env.input.terrain.valid && env.input.terrain.has_heights {
+				h, ok := level_pcg_snapshot_height_at(env.input.terrain, x, z)
+				if !ok do continue
+				height = h
+				normal = level_pcg_snapshot_normal_at(env.input.terrain, x, z)
+			}
+			append(points, LEVEL_PCG_POINT {
+				id       = level_pcg_make_point_id(env.input.generator_id, node.id.index, env.input.generator_id, sample_index),
+				position = {x, height, z},
+				rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+				scale    = {1, 1, 1},
+				normal   = normal,
+				density  = 1,
+				seed     = point_seed,
+				source   = env.input.generator_id,
+			})
+		}
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_spline_points :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	_ = depth
+	spline := env.input.spline
+	if spline == nil || len(spline.points) < 2 {
+		level_pcg_eval_diag(env, node, "Spline Points needs a spline input")
+		return -1
+	}
+	spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 2), 0.01)
+	config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
+	length := level_spline_length(spline)
+	count := int(math.floor(length / spacing)) + 1
+	if spline.closed && count > 1 do count -= 1
+	count = clamp(count, 1, LEVEL_PCG_MAX_POINTS)
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	base_seed := env.input.seed ~ config_seed
+	for i in 0 ..< count {
+		sample_index := u64(i)
+		t := f32(0)
+		if count > 1 {
+			if spline.closed {
+				t = f32(i) / f32(count)
+			} else {
+				t = f32(i) / f32(count - 1)
+			}
+		}
+		sample := level_spline_sample_at(spline, t)
+		rotation := mth.quat_from_basis(
+			sample.binormal.x, sample.normal.x, sample.tangent.x,
+			sample.binormal.y, sample.normal.y, sample.tangent.y,
+			sample.binormal.z, sample.normal.z, sample.tangent.z,
+		)
+		width := max(sample.width, 0.001)
+		point_seed := level_pcg_hash_combine(base_seed, level_pcg_hash_combine(u64(node.id.index), sample_index))
+		append(points, LEVEL_PCG_POINT {
+			id       = level_pcg_make_point_id(env.input.generator_id, node.id.index, spline.id, sample_index),
+			position = sample.position,
+			rotation = rotation,
+			scale    = {width, width, width},
+			normal   = sample.normal,
+			density  = 1,
+			seed     = point_seed,
+			source   = spline.id,
+		})
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_copy_filtered :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	source: int,
+	keep: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool,
+	user: rawptr,
+) -> int {
+	if source < 0 || source >= len(env.sets) do return -1
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	for &point in env.sets[source].points {
+		if keep(&point, user) do append(&env.sets[out].points, point)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_height_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	lo := level_pcg_config_f32(env.graph, node, "Min", -10000)
+	hi := level_pcg_config_f32(env.graph, node, "Max", 10000)
+	if hi < lo do lo, hi = hi, lo
+	Filter :: struct { lo, hi: f32 }
+	filter := Filter{lo, hi}
+	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
+		f := cast(^Filter)user
+		return point.position.y >= f.lo && point.position.y <= f.hi
+	}
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter)
+}
+
+@(private)
+level_pcg_eval_slope_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	max_deg := clamp(level_pcg_config_f32(env.graph, node, "Max Degrees", 45), 0, 180)
+	cos_limit := f32(math.cos(f64(max_deg) * math.PI / 180.0))
+	cos_limit_ref := cos_limit
+	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
+		limit := (cast(^f32)user)^
+		normal := point.normal
+		if mth.vec3_len(normal) <= 1e-5 do normal = {0, 1, 0}
+		up := clamp(mth.vec3_norm(normal).y, -1, 1)
+		return up >= limit
+	}
+	return level_pcg_eval_copy_filtered(env, source, keep, &cos_limit_ref)
+}
+
+@(private)
+level_pcg_eval_splat_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	snapshot := env.input.terrain
+	if snapshot == nil || !snapshot.valid || snapshot.splat_texels == nil {
+		level_pcg_eval_diag(env, node, "Splat Filter needs terrain splat data")
+		return -1
+	}
+	layer := u8(clamp(level_pcg_config_int(env.graph, node, "Layer", 1), 0, 255))
+	Filter :: struct { snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT, layer: u8 }
+	filter := Filter{snapshot, layer}
+	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
+		f := cast(^Filter)user
+		value, ok := level_pcg_snapshot_splat_layer(f.snapshot, point.position.x, point.position.z)
+		return !ok || value == f.layer
+	}
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter)
+}
+
+@(private)
+level_pcg_eval_random_transform :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	jitter := [3]f32{
+		max(level_pcg_config_f32(env.graph, node, "Jitter X", 0), 0),
+		max(level_pcg_config_f32(env.graph, node, "Jitter Y", 0), 0),
+		max(level_pcg_config_f32(env.graph, node, "Jitter Z", 0), 0),
+	}
+	yaw_range := clamp(level_pcg_config_f32(env.graph, node, "Yaw Range", 0), -360, 360)
+	scale_min := max(level_pcg_config_f32(env.graph, node, "Scale Min", 1), 0.001)
+	scale_max := max(level_pcg_config_f32(env.graph, node, "Scale Max", 1), 0.001)
+	if scale_max < scale_min do scale_min, scale_max = scale_max, scale_min
+	for point in env.sets[source].points {
+		rng := level_pcg_hash_combine(point.seed, level_pcg_hash_combine(env.input.seed, u64(node.id.index)))
+		offset := [3]f32{
+			(level_pcg_rng_unit(&rng) * 2 - 1) * jitter.x,
+			(level_pcg_rng_unit(&rng) * 2 - 1) * jitter.y,
+			(level_pcg_rng_unit(&rng) * 2 - 1) * jitter.z,
+		}
+		yaw := (level_pcg_rng_unit(&rng) * 2 - 1) * (yaw_range * 0.5 * math.PI / 180.0)
+		scale := scale_min + (scale_max - scale_min) * level_pcg_rng_unit(&rng)
+		transformed := point
+		transformed.position += offset
+		yaw_quat := quaternion(w = f32(math.cos(f64(yaw) * 0.5)), x = 0, y = f32(math.sin(f64(yaw) * 0.5)), z = 0)
+		transformed.rotation = mth.quat_mul(point.rotation, yaw_quat)
+		transformed.scale *= scale
+		transformed.seed = level_pcg_hash_combine(point.seed, u64(node.id.index))
+		append(&env.sets[out].points, transformed)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_output_node :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
+	for &node in graph.nodes {
+		if node.alive && node.type_name == LEVEL_PCG_OUTPUT_TYPE do return &node
+	}
+	return nil
+}
+
+// level_pcg_evaluate_graph evaluates the graph into an owned point set.
+@(private)
+level_pcg_evaluate_graph :: proc(
+	graph: ^NG.Node_Graph,
+	input: LEVEL_PCG_EVAL_INPUT,
+	allocator := context.allocator,
+) -> LEVEL_PCG_EVAL_RESULT {
+	result: LEVEL_PCG_EVAL_RESULT
+	if graph == nil {
+		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+			message = strings.clone("PCG graph is missing", allocator),
+		})
+		return result
+	}
+	env := LEVEL_PCG_EVAL_ENV {
+		graph     = graph,
+		input     = input,
+		allocator = allocator,
+		result    = &result,
+		sets      = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
+		memo      = make(map[NG.Graph_Node_ID]int, allocator),
+		active    = make(map[NG.Graph_Node_ID]bool, allocator),
+	}
+	defer {
+		for &set in env.sets {
+			if set.points != nil do delete(set.points)
+		}
+		if env.sets != nil do delete(env.sets)
+		delete(env.memo)
+		delete(env.active)
+	}
+	output := level_pcg_eval_output_node(graph)
+	if output == nil {
+		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+			message = strings.clone("PCG graph has no PCG Output node", allocator),
+		})
+		return result
+	}
+	out_set := level_pcg_eval_node(&env, output, 0)
+	if out_set < 0 || out_set >= len(env.sets) {
+		if len(result.diagnostics) == 0 {
+			append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+				message = strings.clone("PCG graph evaluation failed", allocator),
+			})
+		}
+		return result
+	}
+	// Transfer the output point buffer to the result; the env guard must not free it.
+	result.points = env.sets[out_set].points
+	env.sets[out_set].points = nil
+	if len(result.points) > 0 {
+		bounds := mth.AABB{
+			min = result.points[0].position,
+			max = result.points[0].position,
+		}
+		for point in result.points {
+			bounds.min.x = min(bounds.min.x, point.position.x)
+			bounds.min.y = min(bounds.min.y, point.position.y)
+			bounds.min.z = min(bounds.min.z, point.position.z)
+			bounds.max.x = max(bounds.max.x, point.position.x)
+			bounds.max.y = max(bounds.max.y, point.position.y)
+			bounds.max.z = max(bounds.max.z, point.position.z)
+		}
+		result.bounds = bounds
+		result.have_bounds = true
+	}
+	result.ok = true
+	return result
+}
+
+@(private)
+level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
+	if model == nil do return
+	point_type := LEVEL_PCG_TYPE_POINTS
+	point_colour := LEVEL_PCG_COLOUR_POINTS
+	pcg_input :: proc(name, type: string, colour: CGUI.Colour) -> NG.Graph_Port_Desc {
+		return NG.Graph_Port_Desc {
+			name          = name,
+			direction     = .Input,
+			port_kind     = .Data,
+			type          = type,
+			colour        = colour,
+			capacity      = 1,
+			default_value = NG.Graph_Value(f32(0)),
+			visible       = true,
+		}
+	}
+	pcg_output :: proc(name, type: string, colour: CGUI.Colour) -> NG.Graph_Port_Desc {
+		return NG.Graph_Port_Desc {
+			name      = name,
+			direction = .Output,
+			port_kind = .Data,
+			type      = type,
+			colour    = colour,
+			capacity  = -1,
+			visible   = true,
+		}
+	}
+	NG.Graph_Register_Type(model, lg_type("Terrain Grid", "Sampling",
+		"Deterministic grid over the generator bounds or terrain surface",
+		nil,
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Spacing", value = NG.Graph_Value(f32(4))},
+			{key = "Jitter", value = NG.Graph_Value(f32(0))},
+			{key = "Seed", value = NG.Graph_Value(i32(0))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Spline Points", "Sampling",
+		"Evenly spaced points along the generator's spline input",
+		nil,
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Spacing", value = NG.Graph_Value(f32(2))},
+			{key = "Seed", value = NG.Graph_Value(i32(0))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Height Filter", "Filter",
+		"Keeps points inside a world-space Y range",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Min", value = NG.Graph_Value(f32(-10000))},
+			{key = "Max", value = NG.Graph_Value(f32(10000))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Slope Filter", "Filter",
+		"Keeps points whose surface normal is steeper than the limit",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Max Degrees", value = NG.Graph_Value(f32(45))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Splat Filter", "Filter",
+		"Keeps points inside one terrain splat layer",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Layer", value = NG.Graph_Value(i32(1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type("Random Transform", "Transform",
+		"Deterministic per-point jitter, yaw and uniform scale",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]NG.Graph_Config_Entry{
+			{key = "Jitter X", value = NG.Graph_Value(f32(0))},
+			{key = "Jitter Y", value = NG.Graph_Value(f32(0))},
+			{key = "Jitter Z", value = NG.Graph_Value(f32(0))},
+			{key = "Yaw Range", value = NG.Graph_Value(f32(0))},
+			{key = "Scale Min", value = NG.Graph_Value(f32(1))},
+			{key = "Scale Max", value = NG.Graph_Value(f32(1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
+		"The point set the generator previews or commits",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		nil,
+	))
+	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {
+		name        = LEVEL_PCG_GRAPH_KIND,
+		description = "Procedural content generation point graph",
+		execution   = false,
+	})
+}
+
+@(private)
+level_pcg_type_compatible :: proc(user_data: rawptr, from_type, to_type: string) -> bool {
+	_ = user_data
+	if from_type == to_type do return true
+	if from_type == "" || to_type == "" do return true
+	return false
+}

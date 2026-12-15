@@ -160,8 +160,9 @@ LEVEL_SECTION :: enum u8 {
 	Sculpting,
 	Geometry,
 	Splines,
+	PCG,
 }
-LEVEL_SECTION_COUNT :: 8
+LEVEL_SECTION_COUNT :: 9
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -173,6 +174,7 @@ LEVEL_HIERARCHY_KIND :: enum u8 {
 	System,
 	Spline,
 	SplinePoint,
+	Generator,
 }
 
 LEVEL_SECTION_STATE :: struct {
@@ -273,6 +275,20 @@ LEVEL_UI :: struct {
 	brush_clip:              u64,
 	brush_subtract:          u64,
 	brush_visibility:        u64,
+
+	// PCG authoring section.
+	hierarchy_generator_signature: u64,
+	selected_generator_id: CoreEditor.Level_Object_ID,
+	last_spline_id:        CoreEditor.Level_Object_ID,
+	pcg_status:            u64,
+	pcg_add:               u64,
+	pcg_delete:            u64,
+	pcg_evaluate:          u64,
+	pcg_open_graph:        u64,
+	pcg_preview_check:     u64,
+	pcg_spline_status:     u64,
+	pcg_bind_spline:       u64,
+	pcg_clear_spline:      u64,
 
 	// Spline authoring section.
 	spline_status:         u64,
@@ -1123,6 +1139,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Sculpting:   return "Sculpting"
 	case .Geometry:    return "Geometry"
 	case .Splines:     return "Splines"
+	case .PCG:         return "PCG"
 	}
 	return ""
 }
@@ -1146,6 +1163,8 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Convex brush authoring. Add a primitive, then select it in Scene Hierarchy to delete it."
 	case .Splines:
 		return "Cubic Bezier splines. Create a spline, edit points and tangents, and select points in Scene Hierarchy for the shared gizmo."
+	case .PCG:
+		return "Procedural content generators. Create a generator, edit its PCG graph, and evaluate deterministic preview points on overlay layer 2."
 	}
 	return ""
 }
@@ -1476,8 +1495,10 @@ level_build_panel :: proc "c" (
 	level_free_brush_wire()
 	LEVEL = {}
 	LEVEL.hierarchy_revision = ~u64(0)
+	LEVEL.hierarchy_generator_signature = ~u64(0)
 	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
+	level_pcg_state_ensure()
 	level_discover_hdr_presets()
 	log.info("[BF_Editor_Level] build panel: widgets")
 
@@ -1520,6 +1541,7 @@ level_build_panel :: proc "c" (
 	level_build_sculpting(LEVEL.column)
 	level_build_geometry(LEVEL.column)
 	level_build_splines(LEVEL.column)
+	level_build_pcg(LEVEL.column)
 	level_modes_gate()
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.geometry_status_key = -1
@@ -2569,6 +2591,224 @@ level_build_splines :: proc(parent: u64) {
 	level_set_spline_fields_visible(false)
 }
 
+@(private)
+level_build_pcg :: proc(parent: u64) {
+	level_pcg_state_ensure()
+	body := level_section(parent, .PCG, false)
+	LEVEL.pcg_status = level_label(body, "level.pcg.status", "PCG: none", &LEVEL_NOTE_STYLE)
+	level_label_tip(
+		body, "level.pcg.note",
+		"Generators evaluate a PCG graph into preview points on overlay layer 2. Commit and asset baking are later phases.",
+		&LEVEL_NOTE_STYLE,
+		"PCG records persist in .blevel. Preview geometry stays separate from committed MapDB output.",
+	)
+	LEVEL.pcg_add = level_button_tip(
+		body, "level.pcg.add", "Add Generator", &LEVEL_BUTTON_STYLE,
+		level_pcg_add_pressed, nil,
+		"Adds a PCG generator record bound to assets/graphs/pcg/pcg.bgraph.",
+	)
+	LEVEL.pcg_delete = level_button_tip(
+		body, "level.pcg.delete", "Delete Generator", &LEVEL_BUTTON_STYLE,
+		level_pcg_delete_pressed, nil,
+		"Deletes the generator selected in Scene Hierarchy.",
+	)
+	LEVEL.pcg_evaluate = level_button_tip(
+		body, "level.pcg.evaluate", "Evaluate Generator", &LEVEL_BUTTON_STYLE,
+		level_pcg_evaluate_pressed, nil,
+		"Evaluates the selected generator's graph on one editor job and updates its preview.",
+	)
+	LEVEL.pcg_open_graph = level_button_tip(
+		body, "level.pcg.open_graph", "Open PCG Graph", &LEVEL_BUTTON_STYLE,
+		level_pcg_open_graph_pressed, nil,
+		"Opens the PCG node graph panel.",
+	)
+	LEVEL.pcg_preview_check = level_check_tip(
+		body, "level.pcg.preview", "Show preview", &LEVEL_CHECK_STYLE,
+		LEVEL_PCG_STATE_VALUE.show_preview,
+		"Draws evaluated generator points and bounds on overlay line layer 2 and marker meshes on mesh layer 2.",
+	)
+	LEVEL.pcg_spline_status = level_label(
+		body, "level.pcg.spline_status", "Spline input: select a generator", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.pcg_bind_spline = level_button_tip(
+		body, "level.pcg.bind_spline", "Bind Selected Spline", &LEVEL_BUTTON_STYLE,
+		level_pcg_bind_spline_pressed, nil,
+		"Binds the spline selected in Scene Hierarchy as the generator's input.",
+	)
+	LEVEL.pcg_clear_spline = level_button_tip(
+		body, "level.pcg.clear_spline", "Clear Spline Input", &LEVEL_BUTTON_STYLE,
+		level_pcg_clear_spline_pressed, nil,
+		"Clears the generator's spline input.",
+	)
+}
+
+@(private)
+level_pcg_add_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if level_pcg_add_default_generator_entry() < 0 {
+		level_log("pcg: open a level first\n", true)
+		return
+	}
+	level_log(fmt.tprintf("pcg: added generator (%d generators)\n", len(LEVEL_DOC_VALUE.generators)), true)
+}
+
+@(private)
+level_pcg_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_pcg_delete_selected_generator() {
+		level_log("pcg: select a generator first\n", true)
+		return
+	}
+	level_log("pcg: deleted generator\n", true)
+}
+
+@(private)
+level_pcg_evaluate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	if LEVEL.selected_generator_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		level_log("pcg: select a generator first\n", true)
+		return
+	}
+	if !level_pcg_evaluate_generator(LEVEL.selected_generator_id) {
+		level_log("pcg: evaluation failed\n", true)
+		return
+	}
+	level_log("pcg: evaluation started\n", true)
+}
+
+@(private)
+level_pcg_open_graph_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_terrain_graph_pressed(LEVEL_PCG_GRAPH_TOOL_KEY, "pcg")
+}
+
+@(private)
+level_pcg_push_edit :: proc(before: LEVEL_PCG_GENERATOR, generator: ^LEVEL_PCG_GENERATOR, label: string) {
+	after := level_pcg_generator_clone(generator, EXT.allocator)
+	same_refs := len(before.input_refs) == len(after.input_refs)
+	if same_refs {
+		for ref, i in before.input_refs {
+			if after.input_refs[i] != ref {
+				same_refs = false
+				break
+			}
+		}
+	}
+	if same_refs && before.id == after.id && before.seed == after.seed &&
+	   before.name == after.name && before.graph_path == after.graph_path {
+		before_local := before
+		after_local := after
+		level_pcg_generator_free(&before_local, EXT.allocator)
+		level_pcg_generator_free(&after_local, EXT.allocator)
+		return
+	}
+	_ = level_undo_push_pcg_edit(before, after, label)
+}
+
+@(private)
+level_pcg_bind_spline_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 {
+		level_log("pcg: select a generator first\n", true)
+		return
+	}
+	spline_id := LEVEL.selected_spline_id
+	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do spline_id = LEVEL.last_spline_id
+	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID || level_spline_index_by_id(spline_id) < 0 {
+		level_log("pcg: select a spline in Scene Hierarchy first\n", true)
+		return
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	level_pcg_generator_set_spline_input(generator, spline_id)
+	level_pcg_push_edit(before, generator, "Bind PCG spline input")
+}
+
+@(private)
+level_pcg_clear_spline_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	level_pcg_generator_set_spline_input(generator, CoreEditor.LEVEL_OBJECT_ID_INVALID)
+	level_pcg_push_edit(before, generator, "Clear PCG spline input")
+}
+
+@(private)
+level_sync_pcg_status :: proc() {
+	if LEVEL.pcg_status == 0 do return
+	level_pcg_state_ensure()
+	level_pcg_selection_prune()
+	if LEVEL.pcg_preview_check != 0 {
+		on := level_get_checked(LEVEL.pcg_preview_check)
+		if on != LEVEL_PCG_STATE_VALUE.show_preview {
+			LEVEL_PCG_STATE_VALUE.show_preview = on
+		}
+	}
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	has_selected := index >= 0
+	level_set_enabled(LEVEL.pcg_add, level_doc_open())
+	level_set_enabled(LEVEL.pcg_delete, has_selected)
+	level_set_enabled(LEVEL.pcg_evaluate, has_selected)
+	level_set_enabled(LEVEL.pcg_open_graph, EXT.ep != nil)
+	spline_candidate := LEVEL.selected_spline_id
+	if spline_candidate == CoreEditor.LEVEL_OBJECT_ID_INVALID do spline_candidate = LEVEL.last_spline_id
+	level_set_enabled(LEVEL.pcg_bind_spline, has_selected && spline_candidate != CoreEditor.LEVEL_OBJECT_ID_INVALID)
+	has_spline_input := false
+	if has_selected {
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		has_spline_input = level_pcg_generator_input_spline_id(generator) != CoreEditor.LEVEL_OBJECT_ID_INVALID
+	}
+	level_set_enabled(LEVEL.pcg_clear_spline, has_selected && has_spline_input)
+	if !has_selected {
+		count := len(LEVEL_DOC_VALUE.generators)
+		if count == 0 {
+			level_set_text(LEVEL.pcg_status, "PCG: none")
+		} else {
+			level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG: %d generator(s) (select a row in Scene Hierarchy)", count))
+		}
+		level_set_text(LEVEL.pcg_spline_status, "Spline input: select a generator")
+		return
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	points := 0
+	if preview_index := level_pcg_preview_find(generator.id); preview_index >= 0 {
+		points = len(LEVEL_PCG_STATE_VALUE.previews[preview_index].points)
+	}
+	label := len(generator.name) > 0 ? generator.name : fmt.tprintf("#%v", u64(generator.id))
+	status := level_pcg_status_name(generator.last_status)
+	if len(generator.status_message) > 0 {
+		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s: %s (%d pts) - %s", label, status, points, generator.status_message))
+	} else {
+		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s: %s (%d pts)", label, status, points))
+	}
+	spline_id := level_pcg_generator_input_spline_id(generator)
+	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		level_set_text(LEVEL.pcg_spline_status, "Spline input: none")
+	} else if level_spline_index_by_id(spline_id) < 0 {
+		level_set_text(LEVEL.pcg_spline_status, fmt.tprintf("Spline input: missing #%v", u64(spline_id)))
+	} else {
+		level_set_text(LEVEL.pcg_spline_status, fmt.tprintf("Spline input: #%v", u64(spline_id)))
+	}
+}
+
 level_step :: proc(_: rawptr) {
 	if !EXT.built do return
 
@@ -2601,6 +2841,7 @@ level_step :: proc(_: rawptr) {
 	level_modes_step()
 	level_graph_step()
 	level_material_graph_step()
+	level_pcg_graph_step()
 	level_splat_step()
 	level_sculpt_step()
 	level_sync_overlay()
@@ -2639,6 +2880,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_brush_fields()
 	level_sync_spline_status()
 	level_sync_spline_fields()
+	level_sync_pcg_status()
 	level_sync_sculpt()
 	level_sync_splat_status()
 	level_sync_terrain_method()
@@ -4105,6 +4347,7 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 		renderer.overlay_layer_mesh_clear(1)
 		LEVEL.brush_mesh_active = false
 	}
+	level_pcg_clear_overlay(renderer)
 }
 
 @(private)
@@ -4235,6 +4478,7 @@ level_sync_overlay :: proc() {
 	}
 	level_apply_scene_clip(renderer)
 	level_sync_spline_overlay(renderer)
+	level_pcg_sync_overlay(renderer)
 
 	debug_view: Core.Debug_View = .Off
 	if renderer.get_debug_view != nil do debug_view = renderer.get_debug_view()

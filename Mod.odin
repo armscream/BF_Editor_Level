@@ -108,6 +108,7 @@ EXT_STATE :: struct {
 	dialog_registered:              bool,
 	heightmap_dialog_registered:    bool,
 	graph_dialog_registered:        bool,
+	pcg_graph_dialog_registered:    bool,
 	material_dialog_registered:     bool,
 	material_graph_dialog_registered: bool,
 	material_texture_dialog_registered: bool,
@@ -178,6 +179,18 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		}) {
 			log.warn("[BF_Editor_Level] failed to register the level UI system")
 		}
+		if !api.add_system(ctx, Core.System_Registration {
+			name    = "BF_Editor_Level.PCGStep",
+			execute = level_pcg_step,
+			info    = Core.System_Info{
+				stage      = .PostUpdate,
+				domain     = .Editor,
+				read_mask  = Core.access_mask_from_bit(Core.EDITOR_ACCESS_LEVEL_TERRAIN),
+				write_mask = Core.access_mask_from_bit(Core.EDITOR_ACCESS_LEVEL_PCG),
+			},
+		}) {
+			log.warn("[BF_Editor_Level] failed to register the PCG system")
+		}
 	}
 	return true
 }
@@ -212,11 +225,21 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Material Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: PCG Graph")
+	if level_add_tool(
+		LEVEL_PCG_GRAPH_TOOL_KEY, "PCG Graph", "PCG Graph", .Center, false, 0,
+		level_pcg_graph_build,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the PCG Graph panel")
+	}
 	log.info("[BF_Editor_Level] activate: dialogs")
 
 	EXT.dialog_registered = level_add_dialog(LEVEL_DIALOG_HDR, level_dialog_result)
 	EXT.heightmap_dialog_registered = level_add_dialog(LEVEL_DIALOG_HEIGHTMAP, level_heightmap_dialog)
 	EXT.graph_dialog_registered = level_add_dialog(LEVEL_DIALOG_GRAPH, level_graph_dialog)
+	EXT.pcg_graph_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_PCG_GRAPH, level_pcg_graph_dialog,
+	)
 	EXT.material_dialog_registered = level_add_dialog(LEVEL_DIALOG_MATERIAL, level_material_dialog)
 	EXT.material_graph_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_GRAPH, level_material_graph_dialog,
@@ -249,6 +272,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_HDR, &EXT.dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_PCG_GRAPH, &EXT.pcg_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_TEXTURE, &EXT.material_texture_dialog_registered)
@@ -336,4 +360,6 @@ level_free_all :: proc() {
 	level_doc_free()
 	level_graph_free()
 	level_material_graph_free()
+	level_pcg_graph_free()
+	level_pcg_state_free_all()
 }

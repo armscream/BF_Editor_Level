@@ -9,6 +9,7 @@ import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
 
 LEVEL_FILE_MAGIC :: [4]u8{'B', 'L', 'E', 'V'}
@@ -39,6 +40,9 @@ LEVEL_FILE_SECTION_TERRAIN_META :: u32(8)
 LEVEL_FILE_SECTION_BRUSH_FLAGS :: u32(9)
 // Cubic Bezier spline authoring records (transform, flags, points/tangents).
 LEVEL_FILE_SECTION_SPLINES :: u32(10)
+// PCG generator authoring records (graph reference, inputs, seed, bounds,
+// output policy and last evaluation status).
+LEVEL_FILE_SECTION_PCG_GENERATORS :: u32(11)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -46,6 +50,8 @@ LEVEL_FILE_MAX_TERRAIN_SAMPLES :: u32(1 << 22)
 LEVEL_FILE_MAX_BRUSHES :: u32(1 << 16)
 LEVEL_FILE_MAX_SPLINES :: u32(1 << 12)
 LEVEL_FILE_MAX_SPLINE_POINTS :: u32(1 << 16)
+LEVEL_FILE_MAX_PCG_GENERATORS :: u32(1 << 12)
+LEVEL_FILE_MAX_PCG_INPUTS :: u32(64)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -275,6 +281,138 @@ level_file_read_splines :: proc(
 	}
 	success = true
 	return splines, true
+}
+
+@(private)
+level_writer_pcg_generator :: proc(w: ^LEVEL_WRITER, generator: ^LEVEL_PCG_GENERATOR) {
+	level_writer_u64(w, u64(generator.id))
+	level_writer_u64(w, u64(generator.id >> 64))
+	level_writer_string(w, generator.name)
+	level_writer_string(w, generator.graph_path)
+	level_writer_u32(w, generator.graph_version)
+	level_writer_u64(w, generator.seed)
+	for value in ([6]f32{
+		generator.bounds.min.x, generator.bounds.min.y, generator.bounds.min.z,
+		generator.bounds.max.x, generator.bounds.max.y, generator.bounds.max.z,
+	}) {
+		level_writer_f32(w, value)
+	}
+	level_writer_u8(w, generator.have_bounds ? 1 : 0)
+	level_writer_u8(w, u8(generator.output_policy))
+	level_writer_u64(w, generator.last_source_hash)
+	level_writer_u8(w, u8(generator.last_status))
+	level_writer_string(w, generator.status_message)
+	level_writer_u32(w, u32(len(generator.input_refs)))
+	for ref in generator.input_refs {
+		level_writer_u8(w, u8(ref.kind))
+		level_writer_u64(w, u64(ref.object_id))
+		level_writer_u64(w, u64(ref.object_id >> 64))
+	}
+}
+
+@(private)
+level_file_write_pcg_generators :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators do level_writer_pcg_generator(w, &generator)
+}
+
+@(private)
+level_file_read_pcg_generators :: proc(
+	r: ^LEVEL_READER,
+	allocator := context.allocator,
+) -> (generators: [dynamic]LEVEL_PCG_GENERATOR, ok: bool) {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || count > LEVEL_FILE_MAX_PCG_GENERATORS do return nil, false
+	if count == 0 do return nil, true
+	generators = make([dynamic]LEVEL_PCG_GENERATOR, 0, int(count), allocator)
+	success := false
+	defer if !success do level_pcg_generators_clear(&generators, allocator)
+
+	for _ in 0 ..< int(count) {
+		id_low, low_ok := level_reader_u64(r)
+		id_high, high_ok := level_reader_u64(r)
+		if !low_ok || !high_ok do return nil, false
+		name, name_ok := level_reader_string(r, allocator)
+		if !name_ok do return nil, false
+		graph_path, path_ok := level_reader_string(r, allocator)
+		if !path_ok {
+			if len(name) > 0 do delete(name, allocator)
+			return nil, false
+		}
+		graph_version, version_ok := level_reader_u32(r)
+		seed, seed_ok := level_reader_u64(r)
+		if !version_ok || !seed_ok {
+			if len(name) > 0 do delete(name, allocator)
+			if len(graph_path) > 0 do delete(graph_path, allocator)
+			return nil, false
+		}
+		bounds: mth.AABB
+		bounds_values := [6]^f32{
+			&bounds.min.x, &bounds.min.y, &bounds.min.z,
+			&bounds.max.x, &bounds.max.y, &bounds.max.z,
+		}
+		bounds_valid := true
+		for target in bounds_values {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do bounds_valid = false
+			target^ = value
+		}
+		have_bounds, have_bounds_ok := level_reader_u8(r)
+		policy, policy_ok := level_reader_u8(r)
+		last_source_hash, hash_ok := level_reader_u64(r)
+		status, status_ok := level_reader_u8(r)
+		if !bounds_valid || !have_bounds_ok || !policy_ok || !hash_ok || !status_ok ||
+		   int(policy) > int(LEVEL_PCG_OUTPUT_POLICY.Bake_Assets) ||
+		   int(status) > int(LEVEL_PCG_STATUS.Error) {
+			if len(name) > 0 do delete(name, allocator)
+			if len(graph_path) > 0 do delete(graph_path, allocator)
+			return nil, false
+		}
+		status_message, message_ok := level_reader_string(r, allocator)
+		input_count, input_ok := level_reader_u32(r)
+		if !message_ok || !input_ok || input_count > LEVEL_FILE_MAX_PCG_INPUTS {
+			if len(name) > 0 do delete(name, allocator)
+			if len(graph_path) > 0 do delete(graph_path, allocator)
+			if len(status_message) > 0 do delete(status_message, allocator)
+			return nil, false
+		}
+		input_refs: [dynamic]LEVEL_PCG_INPUT_REF
+		if input_count > 0 {
+			input_refs = make([dynamic]LEVEL_PCG_INPUT_REF, 0, int(input_count), allocator)
+			for _ in 0 ..< int(input_count) {
+				kind, kind_ok := level_reader_u8(r)
+				ref_low, ref_low_ok := level_reader_u64(r)
+				ref_high, ref_high_ok := level_reader_u64(r)
+				if !kind_ok || !ref_low_ok || !ref_high_ok || int(kind) > int(LEVEL_PCG_INPUT_KIND.Spline) {
+					delete(input_refs)
+					if len(name) > 0 do delete(name, allocator)
+					if len(graph_path) > 0 do delete(graph_path, allocator)
+					if len(status_message) > 0 do delete(status_message, allocator)
+					return nil, false
+				}
+				append(&input_refs, LEVEL_PCG_INPUT_REF{
+					kind      = LEVEL_PCG_INPUT_KIND(kind),
+					object_id = CoreEditor.Level_Object_ID((u128(ref_high) << 64) | u128(ref_low)),
+				})
+			}
+		}
+		append(&generators, LEVEL_PCG_GENERATOR{
+			id               = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+			name             = name,
+			graph_path       = graph_path,
+			graph_version    = graph_version,
+			input_refs       = input_refs,
+			seed             = seed,
+			bounds           = bounds,
+			have_bounds      = have_bounds != 0,
+			output_policy    = LEVEL_PCG_OUTPUT_POLICY(policy),
+			last_source_hash = last_source_hash,
+			last_status      = LEVEL_PCG_STATUS(status),
+			status_message   = status_message,
+		})
+	}
+	success = true
+	return generators, true
 }
 
 @(private)
@@ -894,6 +1032,12 @@ level_file_save :: proc(path: string) -> bool {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLINES, &splines_writer)
 	}
 
+	if len(LEVEL_DOC_VALUE.generators) > 0 {
+		pcg_writer: LEVEL_WRITER
+		level_file_write_pcg_generators(&pcg_writer, LEVEL_DOC_VALUE.generators[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_GENERATORS, &pcg_writer)
+	}
+
 	extra_writer: LEVEL_WRITER
 	level_file_write_terrain_extra(&extra_writer, &LEVEL_DOC_VALUE.terrain)
 	level_writer_u32(&extra_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
@@ -949,6 +1093,7 @@ level_file_load :: proc(path: string) -> bool {
 	terrain: LEVEL_TERRAIN
 	surface: LEVEL_SURFACE
 	splines: [dynamic]LEVEL_SPLINE
+	generators: [dynamic]LEVEL_PCG_GENERATOR
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
 	has_post: bool
@@ -958,6 +1103,7 @@ level_file_load :: proc(path: string) -> bool {
 			level_terrain_free(&terrain, EXT.allocator)
 			level_surface_clear(&surface, EXT.allocator)
 			level_spline_clear(&splines, EXT.allocator)
+			level_pcg_generators_clear(&generators, EXT.allocator)
 			for &region in regions do level_terrain_free(&region, EXT.allocator)
 			delete(regions)
 		}
@@ -998,6 +1144,12 @@ level_file_load :: proc(path: string) -> bool {
 		if !ok do return false
 		splines = value
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_GENERATORS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_pcg_generators(&reader, EXT.allocator)
+		if !ok do return false
+		generators = value
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		count, count_ok := level_reader_u32(&reader)
@@ -1033,6 +1185,7 @@ level_file_load :: proc(path: string) -> bool {
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
 	LEVEL_DOC_VALUE.splines = splines
+	LEVEL_DOC_VALUE.generators = generators
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_DOC_VALUE.post = post
 	LEVEL_DOC_VALUE.has_post = has_post

@@ -188,12 +188,15 @@ level_hierarchy_step :: proc() {
 	revision := Core.engine_mapdb_revision()
 	brush_signature := level_surface_signature()
 	spline_signature := level_spline_signature()
+	generator_signature := level_pcg_generator_signature()
 	if revision != LEVEL.hierarchy_revision ||
 	   brush_signature != LEVEL.hierarchy_brush_signature ||
-	   spline_signature != LEVEL.hierarchy_spline_signature {
+	   spline_signature != LEVEL.hierarchy_spline_signature ||
+	   generator_signature != LEVEL.hierarchy_generator_signature {
 		LEVEL.hierarchy_revision = revision
 		LEVEL.hierarchy_brush_signature = brush_signature
 		LEVEL.hierarchy_spline_signature = spline_signature
+		LEVEL.hierarchy_generator_signature = generator_signature
 		level_hierarchy_save_expansion()
 		level_hierarchy_rebuild()
 	}
@@ -213,6 +216,7 @@ level_hierarchy_step :: proc() {
 			case .Entity:
 				level_brush_selection_clear()
 				level_spline_selection_clear()
+				level_pcg_selection_clear()
 				if ep != nil && ep.select_entity != nil {
 					_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[index])
 				}
@@ -220,6 +224,7 @@ level_hierarchy_step :: proc() {
 				owner := LEVEL.hierarchy_entities[index]
 				level_brush_selection_clear()
 				level_spline_selection_clear()
+				level_pcg_selection_clear()
 				if ep != nil {
 					if ep.select_entity != nil {
 						_ = ep.select_entity(ep.instance, owner)
@@ -249,6 +254,7 @@ level_hierarchy_step :: proc() {
 				id := LEVEL.hierarchy_object_ids[index]
 				mods := level_pointer().mods
 				level_spline_selection_clear()
+				level_pcg_selection_clear()
 				if (mods & CoreUI.UI_MOD_CTRL) != 0 {
 					_ = level_brush_selection_toggle(id)
 				} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
@@ -270,7 +276,19 @@ level_hierarchy_step :: proc() {
 					point = LEVEL.hierarchy_point_indices[index]
 				}
 				level_brush_selection_clear()
+				level_pcg_selection_clear()
 				if !level_spline_selection_set(id, point) {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+				}
+				if ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
+			case .Generator:
+				id := LEVEL.hierarchy_object_ids[index]
+				level_brush_selection_clear()
+				level_spline_selection_clear()
+				if !level_pcg_selection_set(id) {
 					LEVEL.hierarchy_selected = -1
 					level_tree_set_selected(tree, -1)
 				}
@@ -280,6 +298,7 @@ level_hierarchy_step :: proc() {
 			case .Group:
 				level_brush_selection_clear()
 				level_spline_selection_clear()
+				level_pcg_selection_clear()
 				if ep != nil && ep.clear_selection != nil {
 					ep.clear_selection(ep.instance)
 				}
@@ -292,6 +311,7 @@ level_hierarchy_step :: proc() {
 	if ep.selected_entity(ep.instance, &entity) {
 		if len(LEVEL.selected_brush_ids) > 0 do level_brush_selection_clear()
 		if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_spline_selection_clear()
+		if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_pcg_selection_clear()
 		keep_row := false
 		if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
 			index := int(LEVEL.hierarchy_selected)
@@ -505,6 +525,7 @@ level_hierarchy_find_row :: proc(
 		if LEVEL.hierarchy_kinds[i] != kind || LEVEL.hierarchy_entities[i] != entity do continue
 		if kind == .Brush && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if (kind == .Spline || kind == .SplinePoint) && LEVEL.hierarchy_object_ids[i] != object_id do continue
+		if kind == .Generator && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if kind == .SplinePoint && LEVEL.hierarchy_point_indices[i] != point_index do continue
 		if kind != .Component && kind != .System do return i
 		if LEVEL.hierarchy_keys[i] == key && LEVEL.hierarchy_instances[i] == instance do return i
@@ -531,7 +552,8 @@ level_hierarchy_rebuild :: proc() {
 		sel := int(LEVEL.hierarchy_selected)
 		saved_kind = LEVEL.hierarchy_kinds[sel]
 		saved_entity = LEVEL.hierarchy_entities[sel]
-		if saved_kind == .Brush || saved_kind == .Spline || saved_kind == .SplinePoint {
+		if saved_kind == .Brush || saved_kind == .Spline || saved_kind == .SplinePoint ||
+		   saved_kind == .Generator {
 			saved_object_id = LEVEL.hierarchy_object_ids[sel]
 		}
 		if saved_kind == .SplinePoint do saved_point_index = LEVEL.hierarchy_point_indices[sel]
@@ -617,6 +639,31 @@ if len(LEVEL_DOC_VALUE.splines) > 0 {
 		}
 	}
 }
+
+if len(LEVEL_DOC_VALUE.generators) > 0 {
+		group_label := "Generators"
+		group := level_tree_add(tree, group_label, -1)
+		if group >= 0 {
+			level_hierarchy_record(
+				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+			)
+			for generator in LEVEL_DOC_VALUE.generators {
+				label := len(generator.name) > 0 ? strings.clone(generator.name, EXT.allocator) : fmt.aprintf(
+					"Generator #%v", u64(generator.id), allocator = EXT.allocator,
+				)
+				row := level_tree_add(tree, label, group)
+				if row < 0 {
+					delete(label, EXT.allocator)
+					continue
+				}
+				level_hierarchy_record(
+					label, u32(0), LEVEL_HIERARCHY_KIND.Generator,
+					generator.id, -1, "", "", false,
+				)
+			}
+		}
+	}
 
 root_count := Core.engine_mapdb_roots(nil, 0)
 	if root_count > 0 {
@@ -865,7 +912,7 @@ level_spline_signature :: proc() -> u64 {
 @(private)
 level_hierarchy_kind_is_authoring :: proc(kind: LEVEL_HIERARCHY_KIND) -> bool {
 	#partial switch kind {
-	case .Brush, .Group, .Spline, .SplinePoint:
+	case .Brush, .Group, .Spline, .SplinePoint, .Generator:
 		return true
 	}
 	return false
@@ -889,6 +936,7 @@ level_spline_selection_set :: proc(
 	if resolved_point >= len(spline.points) || resolved_point < -1 do resolved_point = -1
 	LEVEL.selected_spline_id = id
 	LEVEL.selected_spline_point = resolved_point
+	LEVEL.last_spline_id = id
 	return true
 }
 

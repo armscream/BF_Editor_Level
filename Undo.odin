@@ -91,6 +91,24 @@ LEVEL_UNDO_SPLINE_EDIT :: struct {
 }
 
 @(private)
+LEVEL_UNDO_PCG_ADD :: struct {
+	index:     int,
+	generator: LEVEL_PCG_GENERATOR,
+}
+
+@(private)
+LEVEL_UNDO_PCG_REMOVE :: struct {
+	index:     int,
+	generator: LEVEL_PCG_GENERATOR,
+}
+
+@(private)
+LEVEL_UNDO_PCG_EDIT :: struct {
+	before: LEVEL_PCG_GENERATOR,
+	after:  LEVEL_PCG_GENERATOR,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
@@ -103,6 +121,9 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_SPLINE_ADD,
 	LEVEL_UNDO_SPLINE_REMOVE,
 	LEVEL_UNDO_SPLINE_EDIT,
+	LEVEL_UNDO_PCG_ADD,
+	LEVEL_UNDO_PCG_REMOVE,
+	LEVEL_UNDO_PCG_EDIT,
 }
 
 @(private)
@@ -192,6 +213,13 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_SPLINE_EDIT:
 		level_spline_free(&c.before, EXT.allocator)
 		level_spline_free(&c.after, EXT.allocator)
+	case LEVEL_UNDO_PCG_ADD:
+		level_pcg_generator_free(&c.generator, EXT.allocator)
+	case LEVEL_UNDO_PCG_REMOVE:
+		level_pcg_generator_free(&c.generator, EXT.allocator)
+	case LEVEL_UNDO_PCG_EDIT:
+		level_pcg_generator_free(&c.before, EXT.allocator)
+		level_pcg_generator_free(&c.after, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -354,6 +382,43 @@ level_undo_push_spline_edit :: proc(before, after: LEVEL_SPLINE, label := "Edit 
 }
 
 @(private)
+level_undo_push_pcg_add :: proc(index: int) -> bool {
+	generators := &LEVEL_DOC_VALUE.generators
+	if index < 0 || index >= len(generators^) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_ADD {
+		index = index,
+		generator = level_pcg_generator_clone(&generators^[index], EXT.allocator),
+	}
+	return level_undo_push(command, "Add PCG generator")
+}
+
+@(private)
+level_undo_push_pcg_remove :: proc(index: int, generator: LEVEL_PCG_GENERATOR) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_REMOVE{index = index, generator = generator}
+	return level_undo_push(command, "Delete PCG generator")
+}
+
+@(private)
+level_undo_push_pcg_edit :: proc(
+	before: LEVEL_PCG_GENERATOR,
+	after: LEVEL_PCG_GENERATOR,
+	label := "Edit PCG generator",
+) -> bool {
+	if before.id == CoreEditor.LEVEL_OBJECT_ID_INVALID || before.id != after.id {
+		before_local := before
+		after_local := after
+		level_pcg_generator_free(&before_local, EXT.allocator)
+		level_pcg_generator_free(&after_local, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_EDIT{before = before, after = after}
+	return level_undo_push(command, label)
+}
+
+@(private)
 level_spline_insert_copy :: proc(
 	splines: ^[dynamic]LEVEL_SPLINE,
 	index: int,
@@ -508,6 +573,13 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
 	case LEVEL_UNDO_SPLINE_EDIT:
 		return level_spline_replace_with_clone(c.before.id, &c.after)
+	case LEVEL_UNDO_PCG_ADD:
+		return level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, c.index, &c.generator, EXT.allocator)
+	case LEVEL_UNDO_PCG_REMOVE:
+		index := level_pcg_generator_index_by_id(c.generator.id)
+		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)
+	case LEVEL_UNDO_PCG_EDIT:
+		return level_pcg_generator_replace_with_clone(c.before.id, &c.after)
 	}
 	return false
 }
@@ -588,6 +660,13 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_spline_insert_copy(&LEVEL_DOC_VALUE.splines, c.index, &c.spline, EXT.allocator)
 	case LEVEL_UNDO_SPLINE_EDIT:
 		return level_spline_replace_with_clone(c.before.id, &c.before)
+	case LEVEL_UNDO_PCG_ADD:
+		index := level_pcg_generator_index_by_id(c.generator.id)
+		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)
+	case LEVEL_UNDO_PCG_REMOVE:
+		return level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, c.index, &c.generator, EXT.allocator)
+	case LEVEL_UNDO_PCG_EDIT:
+		return level_pcg_generator_replace_with_clone(c.before.id, &c.before)
 	}
 	return false
 }
