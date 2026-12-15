@@ -52,6 +52,9 @@ LEVEL_FILE_SECTION_PREFABS :: u32(13)
 // Authored terrain region display names, aligned with the active region followed
 // by the additional regions in REGIONS order. Absent when all names are empty.
 LEVEL_FILE_SECTION_REGION_META :: u32(14)
+// Brush face/vertex authoring records: stable face IDs, materials and planar UV
+// data, aligned with the BRUSHES order.
+LEVEL_FILE_SECTION_BRUSH_FACES :: u32(15)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -65,6 +68,8 @@ LEVEL_FILE_MAX_PCG_ASSETS :: u32(64)
 LEVEL_FILE_MAX_PCG_COMMITTED :: u32(4096)
 LEVEL_FILE_MAX_PREFAB_INSTANCES :: u32(1 << 10)
 LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
+LEVEL_FILE_MAX_BRUSH_FACES :: u32(1 << 10)
+LEVEL_FILE_MAX_BRUSH_FACE_VERTICES :: u32(1 << 20)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -155,6 +160,28 @@ level_writer_brush :: proc(w: ^LEVEL_WRITER, brush: ^LEVEL_BRUSH) {
 	for plane in brush.planes {
 		for v in plane.normal do level_writer_f32(w, v)
 		level_writer_f32(w, plane.distance)
+	}
+}
+
+@(private)
+level_writer_brush_faces :: proc(w: ^LEVEL_WRITER, brush: ^LEVEL_BRUSH) {
+	level_writer_u32(w, u32(len(brush.faces)))
+	for face in brush.faces {
+		level_writer_u32(w, face.id)
+		level_writer_string(w, face.material)
+		for v in face.uv_u do level_writer_f32(w, v)
+		for v in face.uv_v do level_writer_f32(w, v)
+		for v in face.uv_scale do level_writer_f32(w, v)
+		for v in face.uv_offset do level_writer_f32(w, v)
+		level_writer_f32(w, face.uv_rotation)
+		level_writer_u32(w, face.flags)
+		level_writer_u32(w, face.count)
+		for i in 0 ..< int(face.count) {
+			index := int(face.first) + i
+			vertex: [3]f32
+			if index >= 0 && index < len(brush.face_vertices) do vertex = brush.face_vertices[index]
+			for v in vertex do level_writer_f32(w, v)
+		}
 	}
 }
 
@@ -1201,8 +1228,110 @@ level_file_read_brushes :: proc(
 }
 
 @(private)
+level_file_read_brush_faces :: proc(
+	r: ^LEVEL_READER,
+	surface: ^LEVEL_SURFACE,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(surface.brushes) do return false
+
+	for &brush in surface.brushes {
+		face_count, face_count_ok := level_reader_u32(r)
+		if !face_count_ok || face_count > LEVEL_FILE_MAX_BRUSH_FACES do return false
+		if face_count == 0 do continue
+
+		faces := make([dynamic]LEVEL_BRUSH_FACE, 0, int(face_count), allocator)
+		vertices := make([dynamic][3]f32, 0, int(face_count) * 4, allocator)
+		success := false
+		defer {
+			if !success {
+				for &face in faces {
+					if len(face.material) > 0 do delete(face.material, allocator)
+				}
+				delete(faces)
+				delete(vertices)
+			}
+		}
+
+		total_vertices := 0
+		for _ in 0 ..< int(face_count) {
+			face: LEVEL_BRUSH_FACE
+			id, id_ok := level_reader_u32(r)
+			material, material_ok := level_reader_string(r, allocator)
+			if !id_ok || !material_ok {
+				if len(material) > 0 do delete(material, allocator)
+				return false
+			}
+			valid := true
+			for &v in face.uv_u {
+				value, ok := level_reader_f32(r)
+				if !ok do valid = false
+				v = value
+			}
+			for &v in face.uv_v {
+				value, ok := level_reader_f32(r)
+				if !ok do valid = false
+				v = value
+			}
+			for &v in face.uv_scale {
+				value, ok := level_reader_f32(r)
+				if !ok do valid = false
+				v = value
+			}
+			for &v in face.uv_offset {
+				value, ok := level_reader_f32(r)
+				if !ok do valid = false
+				v = value
+			}
+			rotation, rotation_ok := level_reader_f32(r)
+			flags, flags_ok := level_reader_u32(r)
+			vertex_count, vertex_count_ok := level_reader_u32(r)
+			if !valid || !rotation_ok || !flags_ok || !vertex_count_ok ||
+			   vertex_count > LEVEL_FILE_MAX_BRUSH_FACE_VERTICES ||
+			   total_vertices + int(vertex_count) > int(LEVEL_FILE_MAX_BRUSH_FACE_VERTICES) {
+				if len(material) > 0 do delete(material, allocator)
+				return false
+			}
+			face.id = id
+			face.material = material
+			face.uv_rotation = rotation
+			face.flags = flags
+			face.first = u32(len(vertices))
+			face.count = vertex_count
+			total_vertices += int(vertex_count)
+			vertex_ok := true
+			for _ in 0 ..< int(vertex_count) {
+				vertex: [3]f32
+				for &axis in vertex {
+					value, ok := level_reader_f32(r)
+					if !ok {
+						vertex_ok = false
+						break
+					}
+					axis = value
+				}
+				if !vertex_ok do break
+				append(&vertices, vertex)
+			}
+			if !vertex_ok {
+				if len(material) > 0 do delete(material, allocator)
+				return false
+			}
+			append(&faces, face)
+		}
+		level_brush_faces_free(&brush, allocator)
+		brush.faces = faces[:]
+		brush.face_vertices = vertices[:]
+		success = true
+	}
+	return true
+}
+
+@(private)
 level_file_save :: proc(path: string) -> bool {
 	if len(path) == 0 || !LEVEL_DOC_VALUE.open do return false
+	level_surface_sync_faces(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 
 	sections := make([dynamic]LEVEL_FILE_SECTION, 0, 4, EXT.allocator)
 	defer level_file_sections_free(&sections)
@@ -1261,6 +1390,12 @@ level_file_save :: proc(path: string) -> bool {
 		}
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSH_FLAGS, &flags_writer)
 	}
+	faces_writer: LEVEL_WRITER
+	level_writer_u32(&faces_writer, u32(len(LEVEL_DOC_VALUE.surface.brushes)))
+	for &brush in LEVEL_DOC_VALUE.surface.brushes {
+		level_writer_brush_faces(&faces_writer, &brush)
+	}
+	level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSH_FACES, &faces_writer)
 
 	if len(LEVEL_DOC_VALUE.splines) > 0 {
 		splines_writer: LEVEL_WRITER
@@ -1410,6 +1545,12 @@ level_file_load :: proc(path: string) -> bool {
 			if !hidden_ok do return false
 			brush.hidden = hidden != 0
 		}
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_BRUSH_FACES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_brush_faces(&reader, &surface, EXT.allocator) do return false
+	} else {
+		level_surface_sync_faces(&surface, EXT.allocator)
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SPLINES); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

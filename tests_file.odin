@@ -85,6 +85,15 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect(t, brush_index >= 0)
 	brush_id := LEVEL_DOC_VALUE.surface.brushes[brush_index].id
 	LEVEL_DOC_VALUE.surface.brushes[brush_index].hidden = true
+	brush := &LEVEL_DOC_VALUE.surface.brushes[brush_index]
+	testing.expect_value(t, len(brush.faces), 6)
+	if len(brush.faces) > 0 {
+		brush.faces[0].material = strings.clone("brick", context.allocator)
+		brush.faces[0].uv_scale = {2, 3}
+		brush.faces[0].uv_offset = {0.25, 0.75}
+		brush.faces[0].uv_rotation = 0.5
+		brush.faces[0].flags = 2
+	}
 	testing.expect(t, brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID)
 
 	dir, dir_err := os.temp_directory(context.allocator)
@@ -133,9 +142,20 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(LEVEL_DOC_VALUE.surface.brushes), 1)
 	if len(LEVEL_DOC_VALUE.surface.brushes) == 1 {
-		testing.expect_value(t, LEVEL_DOC_VALUE.surface.brushes[0].id, brush_id)
-		testing.expect_value(t, LEVEL_DOC_VALUE.surface.brushes[0].param, u32(7))
-		testing.expect(t, LEVEL_DOC_VALUE.surface.brushes[0].hidden, "hidden flag round-trips")
+		loaded_brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+		testing.expect_value(t, loaded_brush.id, brush_id)
+		testing.expect_value(t, loaded_brush.param, u32(7))
+		testing.expect(t, loaded_brush.hidden, "hidden flag round-trips")
+		testing.expect_value(t, len(loaded_brush.faces), 6)
+		testing.expect_value(t, len(loaded_brush.face_vertices), 24)
+		if len(loaded_brush.faces) == 6 {
+			face := loaded_brush.faces[0]
+			testing.expect_value(t, face.material, "brick")
+			testing.expect_value(t, face.uv_scale, [2]f32{2, 3})
+			testing.expect_value(t, face.uv_offset, [2]f32{0.25, 0.75})
+			testing.expect(t, abs(face.uv_rotation - 0.5) < 1e-5)
+			testing.expect_value(t, face.flags, u32(2))
+		}
 	}
 	if LEVEL_DOC_VALUE.terrain.splat.texels != nil {
 		weights := level_splat_sample(&LEVEL_DOC_VALUE.terrain.splat, 0.5, 0.5)

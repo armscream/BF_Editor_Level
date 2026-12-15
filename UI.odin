@@ -297,6 +297,8 @@ LEVEL_UI :: struct {
 	brush_clip_keep:         u64,
 	brush_clip:              u64,
 	brush_subtract:          u64,
+	brush_union:             u64,
+	brush_intersect:         u64,
 	brush_visibility:        u64,
 
 	// PCG authoring section.
@@ -1412,7 +1414,7 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 
 @(private)
 level_set_brush_ops_visible :: proc(visible: bool) {
-	for widget in ([8]u64{
+	for widget in ([10]u64{
 		LEVEL.brush_clip_axis_label,
 		LEVEL.brush_clip_axis,
 		LEVEL.brush_clip_offset_label,
@@ -1421,6 +1423,8 @@ level_set_brush_ops_visible :: proc(visible: bool) {
 		LEVEL.brush_clip_keep,
 		LEVEL.brush_clip,
 		LEVEL.brush_subtract,
+		LEVEL.brush_union,
+		LEVEL.brush_intersect,
 	}) {
 		level_set_visible(widget, visible)
 	}
@@ -2736,6 +2740,16 @@ level_build_geometry :: proc(parent: u64) {
 		level_brush_subtract_pressed, nil,
 		"Subtracts the other selected brushes from the first-selected brush, replacing it with convex fragments. Needs two or more selected convex brushes.",
 	)
+	LEVEL.brush_union = level_button_tip(
+		body, "level.brush.union", "Union", &LEVEL_BUTTON_STYLE,
+		level_brush_union_pressed, nil,
+		"Combines the selected convex brushes into a set of convex pieces. The cutters are merged into the first-selected brush.",
+	)
+	LEVEL.brush_intersect = level_button_tip(
+		body, "level.brush.intersect", "Intersect", &LEVEL_BUTTON_STYLE,
+		level_brush_intersect_pressed, nil,
+		"Intersects the selected convex brushes into one convex brush. Leaves the selection unchanged when the brushes do not overlap.",
+	)
 	level_set_visible(LEVEL.brush_detail_status, false)
 	level_set_visible(LEVEL.brush_duplicate, false)
 	level_set_visible(LEVEL.brush_delete, false)
@@ -3939,6 +3953,8 @@ level_brush_gizmo_end :: proc "c" (user: rawptr) {
 		before[filled] = state
 		state.planes = nil
 		state.texture = ""
+		state.faces = nil
+		state.face_vertices = nil
 		after[filled] = level_brush_state_capture(&LEVEL_DOC_VALUE.surface.brushes[index], EXT.allocator)
 		if !level_brush_state_equal(before[filled], after[filled]) do changed = true
 		filled += 1
@@ -4185,6 +4201,8 @@ has := count > 0
 	if LEVEL.brush_visibility != 0 do level_set_visible(LEVEL.brush_visibility, has)
 	level_set_brush_ops_visible(has)
 	if LEVEL.brush_subtract != 0 do level_set_enabled(LEVEL.brush_subtract, count >= 2)
+	if LEVEL.brush_union != 0 do level_set_enabled(LEVEL.brush_union, count >= 2)
+	if LEVEL.brush_intersect != 0 do level_set_enabled(LEVEL.brush_intersect, count >= 2)
 	if LEVEL.brush_detail_count != count {
 		LEVEL.brush_detail_count = count
 		if LEVEL.brush_duplicate != 0 {
@@ -4466,6 +4484,7 @@ if changed {
 	)
 	brush.rotation = normalized
 	brush.param = param
+	level_brush_sync_faces(brush, EXT.allocator)
 }
 level_touch_authoring()
 }
@@ -4758,6 +4777,220 @@ level_brush_subtract_selected :: proc() -> (produced: int, ok: bool) {
 }
 
 @(private)
+level_brush_csg_diagnostic_text :: proc(diagnostic: BRUSH_CSG_DIAGNOSTIC) -> string {
+	switch diagnostic {
+	case .None:
+		return "ok"
+	case .Unsupported_Kind:
+		return "Stairs brushes are unsupported"
+	case .No_Overlap:
+		return "brushes do not overlap"
+	case .Limit_Exceeded:
+		return "too many convex pieces"
+	case .Invalid_Input:
+		return "invalid convex brush"
+	}
+	return "unknown CSG error"
+}
+
+@(private)
+level_brush_union_selected :: proc() -> (produced, consumed: int, ok: bool) {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) < 2 do return 0, 0, false
+	surface := &LEVEL_DOC_VALUE.surface
+	target_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if target_index < 0 do return 0, 0, false
+
+	indices := make([dynamic]int, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(indices)
+	for &brush, index in surface.brushes {
+		if level_brush_selection_has(brush.id) do append(&indices, index)
+	}
+	if len(indices) < 2 do return 0, 0, false
+
+	current := make([dynamic]LEVEL_BRUSH, 0, 8, EXT.allocator)
+	defer {
+		for &piece in current do level_brush_free(&piece, EXT.allocator)
+		delete(current)
+	}
+	first := level_brush_clone(&surface.brushes[target_index], EXT.allocator)
+	first.id = level_id_next()
+	level_brush_sync_faces(&first, EXT.allocator)
+	append(&current, first)
+
+	for other_id in LEVEL.selected_brush_ids[1:] {
+		other_index := level_brush_index_by_id(other_id)
+		if other_index < 0 do continue
+		cutter := &surface.brushes[other_index]
+		parts := make([dynamic]LEVEL_BRUSH, 0, 4, EXT.allocator)
+		append(&parts, level_brush_clone(cutter, EXT.allocator))
+
+		for &piece in current {
+			if len(parts) == 0 do break
+			next := make([dynamic]LEVEL_BRUSH, 0, len(parts) + 2, EXT.allocator)
+			failed := false
+			for pi in 0 ..< len(parts) {
+				fragments, sub_ok := level_brush_subtract(&parts[pi], &piece, EXT.allocator)
+				if !sub_ok {
+					failed = true
+					break
+				}
+				for fi in 0 ..< len(fragments) {
+					if len(current) + len(next) >= BRUSH_CSG_MAX_PIECES {
+						for j in fi ..< len(fragments) {
+							level_brush_free(&fragments[j], EXT.allocator)
+						}
+						failed = true
+						break
+					}
+					append(&next, fragments[fi])
+				}
+				if fragments != nil do delete(fragments)
+				if failed do break
+			}
+			for &part in parts do level_brush_free(&part, EXT.allocator)
+			delete(parts)
+			if failed {
+				for &piece_next in next do level_brush_free(&piece_next, EXT.allocator)
+				delete(next)
+				return 0, 0, false
+			}
+			parts = next
+		}
+		for &remainder in parts {
+			level_brush_recenter_convex(&remainder, EXT.allocator)
+			append(&current, remainder)
+		}
+		// Ownership of the remainder structs moved into `current`.
+		delete(parts)
+	}
+
+	produced = len(current)
+	consumed = len(indices)
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 0, len(indices), EXT.allocator)
+	delta := 0
+	for index in indices {
+		entry := LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
+			before_index = index,
+			before = level_brush_clone(&surface.brushes[index], EXT.allocator),
+			after_index = index + delta,
+		}
+		if index == target_index {
+			entry.after = make([]LEVEL_BRUSH, len(current), EXT.allocator)
+			for &piece, i in current {
+				entry.after[i] = level_brush_clone(&piece, EXT.allocator)
+			}
+		}
+		delta += len(entry.after) - 1
+		append(&entries, entry)
+	}
+
+	applied_all := true
+	for ii := len(indices) - 1; ii >= 0; ii -= 1 {
+		index := indices[ii]
+		inserts: []LEVEL_BRUSH
+		if index == target_index do inserts = current[:]
+		if !level_brush_replace_span(surface, index, 1, inserts, EXT.allocator) {
+			applied_all = false
+			break
+		}
+	}
+	if !applied_all {
+		for &entry in entries {
+			level_brush_free(&entry.before, EXT.allocator)
+			for &brush in entry.after do level_brush_free(&brush, EXT.allocator)
+			if entry.after != nil do delete(entry.after, EXT.allocator)
+		}
+		delete(entries)
+		return 0, 0, false
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_replace(entries[:], "Union brushes")
+	level_brush_selection_clear()
+	for &piece in current do _ = level_brush_selection_add(piece.id)
+	LEVEL.geometry_status_key = -1
+	return produced, consumed, true
+}
+
+@(private)
+level_brush_intersect_selected :: proc() -> (diagnostic: BRUSH_CSG_DIAGNOSTIC, ok: bool) {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) < 2 do return .Invalid_Input, false
+	surface := &LEVEL_DOC_VALUE.surface
+	target_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if target_index < 0 do return .Invalid_Input, false
+
+	indices := make([dynamic]int, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(indices)
+	for &brush, index in surface.brushes {
+		if level_brush_selection_has(brush.id) do append(&indices, index)
+	}
+	if len(indices) < 2 do return .Invalid_Input, false
+
+	current := level_brush_clone(&surface.brushes[target_index], EXT.allocator)
+	defer level_brush_free(&current, EXT.allocator)
+	for other_id in LEVEL.selected_brush_ids[1:] {
+		other_index := level_brush_index_by_id(other_id)
+		if other_index < 0 do continue
+		next, diag, hit := level_brush_intersect(
+			&current, &surface.brushes[other_index], EXT.allocator,
+		)
+		if !hit {
+			return diag, false
+		}
+		level_brush_free(&current, EXT.allocator)
+		current = next
+	}
+
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 0, len(indices), EXT.allocator)
+	delta := 0
+	for index in indices {
+		entry := LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
+			before_index = index,
+			before = level_brush_clone(&surface.brushes[index], EXT.allocator),
+			after_index = index + delta,
+		}
+		if index == target_index {
+			entry.after = make([]LEVEL_BRUSH, 1, EXT.allocator)
+			entry.after[0] = level_brush_clone(&current, EXT.allocator)
+		}
+		delta += len(entry.after) - 1
+		append(&entries, entry)
+	}
+
+	applied_all := true
+	for ii := len(indices) - 1; ii >= 0; ii -= 1 {
+		index := indices[ii]
+		inserts: []LEVEL_BRUSH
+		if index == target_index {
+			single := [1]LEVEL_BRUSH{current}
+			inserts = single[:]
+		}
+		if !level_brush_replace_span(surface, index, 1, inserts, EXT.allocator) {
+			applied_all = false
+			break
+		}
+	}
+	if !applied_all {
+		for &entry in entries {
+			level_brush_free(&entry.before, EXT.allocator)
+			for &brush in entry.after do level_brush_free(&brush, EXT.allocator)
+			if entry.after != nil do delete(entry.after, EXT.allocator)
+		}
+		delete(entries)
+		return .Invalid_Input, false
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_replace(entries[:], "Intersect brushes")
+	level_brush_selection_clear()
+	_ = level_brush_selection_add(current.id)
+	LEVEL.geometry_status_key = -1
+	return .None, true
+}
+
+@(private)
 level_brush_visibility_toggle_selected :: proc() -> int {
 	level_brush_selection_prune()
 	if len(LEVEL.selected_brush_ids) == 0 do return 0
@@ -4834,6 +5067,46 @@ level_brush_subtract_pressed :: proc "c" (user: rawptr, widget: u64) {
 		fmt.tprintf("geometry: subtracted target into %d fragment(s)\n", produced),
 		true,
 	)
+}
+
+@(private)
+level_brush_union_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	produced, consumed, ok := level_brush_union_selected()
+	if !ok {
+		level_log(
+			"geometry: union needs two or more selected convex brushes; Stairs is unsupported\n",
+			true,
+		)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: unioned %d brush(es) into %d convex piece(s)\n", consumed, produced,
+		),
+		true,
+	)
+}
+
+@(private)
+level_brush_intersect_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	diagnostic, ok := level_brush_intersect_selected()
+	if !ok {
+		level_log(
+			fmt.tprintf(
+				"geometry: intersect failed: %s\n",
+				level_brush_csg_diagnostic_text(diagnostic),
+			),
+			true,
+		)
+		return
+	}
+	level_log("geometry: intersected selected brushes into one convex brush\n", true)
 }
 
 @(private)

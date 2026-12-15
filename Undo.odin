@@ -174,6 +174,7 @@ level_brush_clone :: proc(src: ^LEVEL_BRUSH, allocator := context.allocator) -> 
 		out.planes = make([]LEVEL_PLANE, len(src.planes), allocator)
 		copy(out.planes, src.planes)
 	}
+	out.faces, out.face_vertices = level_brush_faces_clone(src, allocator)
 	return out
 }
 

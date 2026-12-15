@@ -1450,20 +1450,41 @@ LEVEL_BRUSH_CLIP_KEEP :: enum u8 {
 	Both,
 }
 
+// LEVEL_BRUSH_FACE is the authoring face record derived from a brush plane and
+// its local-space vertex loop. Material and planar UV fields survive geometry
+// edits by matching the face plane.
+@(private)
+LEVEL_BRUSH_FACE :: struct {
+	id:          u32,
+	first:       u32,
+	count:       u32,
+	material:    string, // owned; empty falls back to LEVEL_BRUSH.texture
+	uv_u:        [3]f32,
+	uv_v:        [3]f32,
+	uv_scale:    [2]f32,
+	uv_offset:   [2]f32,
+	uv_rotation: f32,
+	flags:       u32,
+}
+
 // LEVEL_BRUSH is a convex level-prototyping volume. `size` is the box extent,
 // cylinder radius/height, or stair run/rise; `param` is the cylinder sides or
 // stair step count. Convex brushes own `planes` and an optional material key.
+// `faces` and `face_vertices` are the persisted local-space face/vertex records
+// derived from the plane set.
 @(private)
 LEVEL_BRUSH :: struct {
-	id:       CoreEditor.Level_Object_ID,
-	kind:     LEVEL_BRUSH_KIND,
-	position: [3]f32,
-	rotation: quaternion128,
-	size:     [3]f32,
-	param:    u32,
-	hidden:   bool,          // editor-only preview visibility
-	texture:  string,        // owned; empty means the default material
-	planes:   []LEVEL_PLANE, // owned; Convex only
+	id:            CoreEditor.Level_Object_ID,
+	kind:          LEVEL_BRUSH_KIND,
+	position:      [3]f32,
+	rotation:      quaternion128,
+	size:          [3]f32,
+	param:         u32,
+	hidden:        bool,                  // editor-only preview visibility
+	texture:       string,                // owned; empty means the default material
+	planes:        []LEVEL_PLANE,         // owned; Convex only
+	faces:         []LEVEL_BRUSH_FACE,    // owned; local-space loops
+	face_vertices: [][3]f32,              // owned; concatenated loops
 }
 
 @(private)
@@ -1479,23 +1500,94 @@ level_surface_init :: proc(surface: ^LEVEL_SURFACE, allocator: mem.Allocator) {
 }
 
 @(private)
-level_brush_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
-	if brush.planes != nil do delete(brush.planes, allocator)
-	if len(brush.texture) > 0 do delete(brush.texture, allocator)
+level_brush_faces_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
+	if brush == nil do return
+	for &face in brush.faces {
+		if len(face.material) > 0 do delete(face.material, allocator)
+	}
+	if brush.faces != nil do delete(brush.faces, allocator)
+	if brush.face_vertices != nil do delete(brush.face_vertices, allocator)
+	brush.faces = nil
+	brush.face_vertices = nil
 }
 
-// LEVEL_BRUSH_STATE captures the mutable transform of a brush for group drags
-// and undo commands. `planes` is an owned copy for Convex brushes.
+@(private)
+level_brush_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
+	if brush == nil do return
+	if brush.planes != nil do delete(brush.planes, allocator)
+	if len(brush.texture) > 0 do delete(brush.texture, allocator)
+	level_brush_faces_free(brush, allocator)
+}
+
+// LEVEL_BRUSH_STATE captures the mutable transform, material and face data of a
+// brush for group drags and undo commands.
 @(private)
 LEVEL_BRUSH_STATE :: struct {
-	id:       CoreEditor.Level_Object_ID,
-	position: [3]f32,
-	rotation: quaternion128,
-	size:     [3]f32,
-	param:    u32,
-	hidden:   bool,
-	texture:  string, // owned
-	planes:   []LEVEL_PLANE,
+	id:            CoreEditor.Level_Object_ID,
+	position:      [3]f32,
+	rotation:      quaternion128,
+	size:          [3]f32,
+	param:         u32,
+	hidden:        bool,
+	texture:       string, // owned
+	planes:        []LEVEL_PLANE,
+	faces:         []LEVEL_BRUSH_FACE,
+	face_vertices: [][3]f32,
+}
+
+@(private)
+level_brush_face_clone :: proc(
+	face: LEVEL_BRUSH_FACE,
+	allocator := context.allocator,
+) -> LEVEL_BRUSH_FACE {
+	out := face
+	if len(face.material) > 0 do out.material = strings.clone(face.material, allocator)
+	return out
+}
+
+@(private)
+level_brush_faces_clone :: proc(
+	src: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (faces: []LEVEL_BRUSH_FACE, vertices: [][3]f32) {
+	if src == nil do return nil, nil
+	if len(src.faces) > 0 {
+		faces = make([]LEVEL_BRUSH_FACE, len(src.faces), allocator)
+		for face, i in src.faces do faces[i] = level_brush_face_clone(face, allocator)
+	}
+	if len(src.face_vertices) > 0 {
+		vertices = make([][3]f32, len(src.face_vertices), allocator)
+		copy(vertices, src.face_vertices)
+	}
+	return faces, vertices
+}
+
+@(private)
+level_brush_faces_equal :: proc(a, b: ^LEVEL_BRUSH) -> bool {
+	eps := f32(1e-5)
+	if len(a.faces) != len(b.faces) do return false
+	if len(a.face_vertices) != len(b.face_vertices) do return false
+	for vertex, i in a.face_vertices {
+		other := b.face_vertices[i]
+		for axis in 0 ..< 3 {
+			if abs(vertex[axis] - other[axis]) > eps do return false
+		}
+	}
+	for face, i in a.faces {
+		other := b.faces[i]
+		if face.id != other.id || face.first != other.first || face.count != other.count do return false
+		if face.material != other.material || face.flags != other.flags do return false
+		if abs(face.uv_rotation - other.uv_rotation) > eps do return false
+		for axis in 0 ..< 3 {
+			if abs(face.uv_u[axis] - other.uv_u[axis]) > eps do return false
+			if abs(face.uv_v[axis] - other.uv_v[axis]) > eps do return false
+		}
+		for axis in 0 ..< 2 {
+			if abs(face.uv_scale[axis] - other.uv_scale[axis]) > eps do return false
+			if abs(face.uv_offset[axis] - other.uv_offset[axis]) > eps do return false
+		}
+	}
+	return true
 }
 
 @(private)
@@ -1516,6 +1608,7 @@ level_brush_state_capture :: proc(
 		out.planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
 		copy(out.planes, brush.planes)
 	}
+	out.faces, out.face_vertices = level_brush_faces_clone(brush, allocator)
 	return out
 }
 
@@ -1526,6 +1619,13 @@ level_brush_state_free :: proc(state: ^LEVEL_BRUSH_STATE, allocator := context.a
 	state.planes = nil
 	if len(state.texture) > 0 do delete(state.texture, allocator)
 	state.texture = ""
+	for &face in state.faces {
+		if len(face.material) > 0 do delete(face.material, allocator)
+	}
+	if state.faces != nil do delete(state.faces, allocator)
+	if state.face_vertices != nil do delete(state.face_vertices, allocator)
+	state.faces = nil
+	state.face_vertices = nil
 }
 
 @(private)
@@ -1548,6 +1648,15 @@ level_brush_state_apply :: proc(
 	if len(state.planes) > 0 {
 		brush.planes = make([]LEVEL_PLANE, len(state.planes), allocator)
 		copy(brush.planes, state.planes)
+	}
+	level_brush_faces_free(brush, allocator)
+	if len(state.faces) > 0 {
+		brush.faces = make([]LEVEL_BRUSH_FACE, len(state.faces), allocator)
+		for face, i in state.faces do brush.faces[i] = level_brush_face_clone(face, allocator)
+	}
+	if len(state.face_vertices) > 0 {
+		brush.face_vertices = make([][3]f32, len(state.face_vertices), allocator)
+		copy(brush.face_vertices, state.face_vertices)
 	}
 }
 
@@ -1623,6 +1732,7 @@ level_brush_transform_apply :: proc(
 		delete(brush.planes, allocator)
 		brush.planes = nil
 	}
+	level_brush_sync_faces(brush, allocator)
 }
 
 @(private)
@@ -1649,6 +1759,27 @@ level_brush_state_equal :: proc(a, b: LEVEL_BRUSH_STATE) -> bool {
 	if a.param != b.param do return false
 	if a.hidden != b.hidden do return false
 	if a.texture != b.texture do return false
+	if len(a.faces) != len(b.faces) || len(a.face_vertices) != len(b.face_vertices) do return false
+	for vertex, i in a.face_vertices {
+		other := b.face_vertices[i]
+		for axis in 0 ..< 3 {
+			if abs(vertex[axis] - other[axis]) > eps do return false
+		}
+	}
+	for face, i in a.faces {
+		other := b.faces[i]
+		if face.id != other.id || face.first != other.first || face.count != other.count do return false
+		if face.material != other.material || face.flags != other.flags do return false
+		if abs(face.uv_rotation - other.uv_rotation) > eps do return false
+		for axis in 0 ..< 3 {
+			if abs(face.uv_u[axis] - other.uv_u[axis]) > eps do return false
+			if abs(face.uv_v[axis] - other.uv_v[axis]) > eps do return false
+		}
+		for axis in 0 ..< 2 {
+			if abs(face.uv_scale[axis] - other.uv_scale[axis]) > eps do return false
+			if abs(face.uv_offset[axis] - other.uv_offset[axis]) > eps do return false
+		}
+	}
 	return true
 }
 
@@ -1671,6 +1802,7 @@ level_brush_add_primitive :: proc(
 		size = size,
 		param = param,
 	})
+	level_brush_sync_faces(&surface.brushes[len(surface.brushes) - 1], allocator)
 	level_touch_authoring()
 	return len(surface.brushes) - 1
 }
@@ -1703,6 +1835,7 @@ level_brush_add_convex :: proc(
 		texture = own_texture,
 		planes = own_planes,
 	})
+	level_brush_sync_faces(&surface.brushes[len(surface.brushes) - 1], allocator)
 	level_touch_authoring()
 	return len(surface.brushes) - 1
 }
@@ -1726,6 +1859,12 @@ level_surface_clear :: proc(surface: ^LEVEL_SURFACE, allocator := context.alloca
 	if surface.brushes != nil do delete(surface.brushes)
 	surface.brushes = nil
 	level_touch_authoring()
+}
+
+@(private)
+level_surface_sync_faces :: proc(surface: ^LEVEL_SURFACE, allocator := context.allocator) {
+	if surface == nil do return
+	for &brush in surface.brushes do level_brush_sync_faces(&brush, allocator)
 }
 
 // LEVEL_BRUSH_TYPE is one entry of the geometry type menu. The Geometry section

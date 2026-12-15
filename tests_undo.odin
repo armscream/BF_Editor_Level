@@ -267,6 +267,79 @@ test_level_undo_brush_group :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_level_undo_brush_union :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	_ = level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {4, 4, 4}, 0, context.allocator,
+	)
+	_ = level_brush_add_primitive(
+		surface, .Box, {2, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {4, 4, 4}, 0, context.allocator,
+	)
+	id0 := surface.brushes[0].id
+	id1 := surface.brushes[1].id
+	level_brush_selection_clear()
+	_ = level_brush_selection_add(id0)
+	_ = level_brush_selection_add(id1)
+
+	produced, consumed, ok := level_brush_union_selected()
+	testing.expect(t, ok, "union selected succeeds")
+	testing.expect_value(t, produced, 2)
+	testing.expect_value(t, consumed, 2)
+	testing.expect_value(t, len(surface.brushes), 2)
+	if !ok || len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert union")
+	testing.expect_value(t, len(surface.brushes), 2)
+	testing.expect_value(t, surface.brushes[0].id, id0)
+	testing.expect_value(t, surface.brushes[1].id, id1)
+	testing.expect(t, command.apply(command.user), "redo union")
+	testing.expect_value(t, len(surface.brushes), 2)
+}
+
+@(test)
+test_level_undo_brush_intersect :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	_ = level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {4, 4, 4}, 0, context.allocator,
+	)
+	_ = level_brush_add_primitive(
+		surface, .Box, {2, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {4, 4, 4}, 0, context.allocator,
+	)
+	id0 := surface.brushes[0].id
+	id1 := surface.brushes[1].id
+	level_brush_selection_clear()
+	_ = level_brush_selection_add(id0)
+	_ = level_brush_selection_add(id1)
+
+	diagnostic, ok := level_brush_intersect_selected()
+	testing.expect(t, ok, "intersect selected succeeds")
+	testing.expect_value(t, diagnostic, BRUSH_CSG_DIAGNOSTIC.None)
+	testing.expect_value(t, len(surface.brushes), 1)
+	if !ok || len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert intersect")
+	testing.expect_value(t, len(surface.brushes), 2)
+	testing.expect_value(t, surface.brushes[0].id, id0)
+	testing.expect_value(t, surface.brushes[1].id, id1)
+	testing.expect(t, command.apply(command.user), "redo intersect")
+	testing.expect_value(t, len(surface.brushes), 1)
+}
+
+@(test)
 test_level_undo_brush_remove_many :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)

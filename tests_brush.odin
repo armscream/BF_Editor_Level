@@ -3,6 +3,7 @@
 package BF_Editor_Level
 
 import "core:math"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 
@@ -297,6 +298,167 @@ test_brush_subtract_engulfing_cutter_removes_target :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, len(fragments), 0)
+}
+
+@(private)
+brush_test_find_world_face :: proc(brush: ^LEVEL_BRUSH, normal: [3]f32, distance: f32) -> int {
+	for face, index in brush.faces {
+		plane, ok := level_brush_face_world_plane(brush, face)
+		if !ok do continue
+		if brush_dot3(plane.normal, normal) > 0.99 && abs(plane.distance - distance) < 1e-2 {
+			return index
+		}
+	}
+	return -1
+}
+
+@(test)
+test_brush_face_records_sync_stable_metadata :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 4, 6}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	testing.expect_value(t, len(brush.faces), 6)
+	testing.expect_value(t, len(brush.face_vertices), 24)
+
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	testing.expect(t, face_index >= 0, "+X face exists")
+	if face_index < 0 do return
+	face_id := brush.faces[face_index].id
+	brush.faces[face_index].material = strings.clone("brick", context.allocator)
+	brush.faces[face_index].uv_scale = {2, 3}
+	brush.faces[face_index].uv_offset = {0.5, 0.25}
+	brush.faces[face_index].uv_rotation = 0.5
+	brush.faces[face_index].flags = 4
+
+	brush.position = {4, 0, 0}
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index = brush_test_find_world_face(&brush, {1, 0, 0}, 5)
+	testing.expect(t, face_index >= 0, "moved +X face still exists")
+	if face_index >= 0 {
+		face := brush.faces[face_index]
+		testing.expect_value(t, face.id, face_id)
+		testing.expect_value(t, face.material, "brick")
+		testing.expect_value(t, face.uv_scale, [2]f32{2, 3})
+		testing.expect_value(t, face.uv_offset, [2]f32{0.5, 0.25})
+		testing.expect(t, abs(face.uv_rotation - 0.5) < 1e-5)
+		testing.expect_value(t, face.flags, u32(4))
+	}
+
+	brush.size = {4, 4, 6}
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index = brush_test_find_world_face(&brush, {1, 0, 0}, 6)
+	testing.expect(t, face_index >= 0, "resized +X face still exists")
+	if face_index >= 0 {
+		testing.expect_value(t, brush.faces[face_index].id, face_id)
+		testing.expect_value(t, brush.faces[face_index].material, "brick")
+	}
+}
+
+@(test)
+test_brush_clip_preserves_face_metadata :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	testing.expect(t, face_index >= 0)
+	if face_index < 0 do return
+	brush.faces[face_index].material = strings.clone("brick", context.allocator)
+	brush.faces[face_index].uv_scale = {4, 5}
+
+	split, ok := level_brush_clip(&brush, {normal = {1, 0, 0}, distance = 0}, context.allocator)
+	testing.expect(t, ok, "clip succeeds")
+	defer {
+		if split.front_valid do level_brush_free(&split.front, context.allocator)
+		if split.back_valid do level_brush_free(&split.back, context.allocator)
+	}
+	testing.expect(t, split.front_valid)
+	if !split.front_valid do return
+	face_index = brush_test_find_world_face(&split.front, {1, 0, 0}, 1)
+	testing.expect(t, face_index >= 0, "source +X face survives in the front half")
+	if face_index >= 0 {
+		testing.expect_value(t, split.front.faces[face_index].material, "brick")
+		testing.expect_value(t, split.front.faces[face_index].uv_scale, [2]f32{4, 5})
+	}
+}
+
+@(test)
+test_brush_intersect_boxes :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	a := brush_test_make(.Box, {0, 0, 0}, {4, 4, 4}, 0)
+	b := brush_test_make(.Box, {2, 0, 0}, {4, 4, 4}, 0)
+	result, diagnostic, ok := level_brush_intersect(&a, &b, context.allocator)
+	testing.expect(t, ok, "overlapping boxes intersect")
+	testing.expect_value(t, diagnostic, BRUSH_CSG_DIAGNOSTIC.None)
+	if ok {
+		defer level_brush_free(&result, context.allocator)
+		brush_test_check_solid(t, &result, {0, -2, -2}, {2, 2, 2}, 32, "intersection")
+	}
+
+	far := brush_test_make(.Box, {10, 0, 0}, {4, 4, 4}, 0)
+	_, disjoint, disjoint_ok := level_brush_intersect(&a, &far, context.allocator)
+	testing.expect(t, !disjoint_ok, "disjoint boxes have no intersection")
+	testing.expect_value(t, disjoint, BRUSH_CSG_DIAGNOSTIC.No_Overlap)
+
+	stairs := brush_test_make(.Stairs, {0, 0, 0}, {2, 2, 2}, 3)
+	_, unsupported, unsupported_ok := level_brush_intersect(&a, &stairs, context.allocator)
+	testing.expect(t, !unsupported_ok, "stairs are unsupported")
+	testing.expect_value(t, unsupported, BRUSH_CSG_DIAGNOSTIC.Unsupported_Kind)
+}
+
+@(test)
+test_brush_union_boxes :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	a := brush_test_make(.Box, {0, 0, 0}, {4, 4, 4}, 0)
+	b := brush_test_make(.Box, {2, 0, 0}, {4, 4, 4}, 0)
+	pieces, diagnostic, ok := level_brush_union(&a, &b, context.allocator)
+	testing.expect(t, ok, "overlapping boxes union")
+	testing.expect_value(t, diagnostic, BRUSH_CSG_DIAGNOSTIC.None)
+	defer {
+		for &piece in pieces do level_brush_free(&piece, context.allocator)
+		if pieces != nil do delete(pieces, context.allocator)
+	}
+	testing.expect(t, len(pieces) >= 1)
+	total := f32(0)
+	for &piece in pieces {
+		topology, err := level_brush_topology(&piece, context.allocator)
+		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+		total += brush_test_volume(&topology)
+		level_brush_topology_free(&topology)
+	}
+	testing.expectf(t, abs(total - 96) < 1e-2, "union volume %v != 96", total)
+
+	far := brush_test_make(.Box, {10, 0, 0}, {4, 4, 4}, 0)
+	disjoint, disjoint_diag, disjoint_ok := level_brush_union(&a, &far, context.allocator)
+	testing.expect(t, disjoint_ok, "disjoint boxes union")
+	testing.expect_value(t, disjoint_diag, BRUSH_CSG_DIAGNOSTIC.None)
+	defer {
+		for &piece in disjoint do level_brush_free(&piece, context.allocator)
+		if disjoint != nil do delete(disjoint, context.allocator)
+	}
+	testing.expect_value(t, len(disjoint), 2)
+	total = 0
+	for &piece in disjoint {
+		topology, err := level_brush_topology(&piece, context.allocator)
+		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+		total += brush_test_volume(&topology)
+		level_brush_topology_free(&topology)
+	}
+	testing.expectf(t, abs(total - 128) < 1e-2, "disjoint union volume %v != 128", total)
+
+	stairs := brush_test_make(.Stairs, {0, 0, 0}, {2, 2, 2}, 3)
+	_, unsupported, unsupported_ok := level_brush_union(&a, &stairs, context.allocator)
+	testing.expect(t, !unsupported_ok, "stairs are unsupported")
+	testing.expect_value(t, unsupported, BRUSH_CSG_DIAGNOSTIC.Unsupported_Kind)
 }
 
 @(test)

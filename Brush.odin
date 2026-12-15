@@ -4,6 +4,7 @@
 package BF_Editor_Level
 
 import "core:math"
+import "core:mem"
 import "core:strings"
 
 import mth "../../Core/BF_Math"
@@ -59,6 +60,12 @@ brush_quat_rotate :: proc(q: quaternion128, v: [3]f32) -> [3]f32 {
 		v[1] + q.w * t[1] + (q.z * t[0] - q.x * t[2]),
 		v[2] + q.w * t[2] + (q.x * t[1] - q.y * t[0]),
 	}
+}
+
+@(private)
+brush_quat_inverse_rotate :: proc(q: quaternion128, v: [3]f32) -> [3]f32 {
+	inverse := quaternion(w = q.w, x = -q.x, y = -q.y, z = -q.z)
+	return brush_quat_rotate(inverse, v)
 }
 
 // level_brush_convex_planes builds a default convex pyramid primitive around
@@ -190,6 +197,243 @@ level_brush_topology_free :: proc(topology: ^BRUSH_TOPOLOGY) {
 	delete(topology.faces)
 	delete(topology.edges)
 	topology^ = {}
+}
+
+// brush_plane_from_points derives the outward plane of a face loop from its
+// Newell normal and centroid. The loop is expected to be wound outward.
+@(private)
+brush_plane_from_points :: proc(points: [][3]f32) -> (plane: LEVEL_PLANE, ok: bool) {
+	if len(points) < 3 do return {}, false
+	nx, ny, nz := f32(0), f32(0), f32(0)
+	centroid: [3]f32
+	for i in 0 ..< len(points) {
+		a := points[i]
+		b := points[(i + 1) % len(points)]
+		nx += (a[1] - b[1]) * (a[2] + b[2])
+		ny += (a[2] - b[2]) * (a[0] + b[0])
+		nz += (a[0] - b[0]) * (a[1] + b[1])
+		for axis in 0 ..< 3 do centroid[axis] += a[axis]
+	}
+	length := math.sqrt(nx * nx + ny * ny + nz * nz)
+	if length < BRUSH_PLANE_EPSILON do return {}, false
+	inv_len := 1.0 / length
+	inv_count := 1.0 / f32(len(points))
+	normal := [3]f32{nx * inv_len, ny * inv_len, nz * inv_len}
+	centroid = {
+		centroid[0] * inv_count,
+		centroid[1] * inv_count,
+		centroid[2] * inv_count,
+	}
+	return LEVEL_PLANE{normal = normal, distance = brush_dot3(normal, centroid)}, true
+}
+
+@(private)
+brush_face_loop :: proc(brush: ^LEVEL_BRUSH, face: LEVEL_BRUSH_FACE) -> [][3]f32 {
+	if brush == nil do return nil
+	first := int(face.first)
+	count := int(face.count)
+	if first < 0 || count < 3 || first + count > len(brush.face_vertices) do return nil
+	return brush.face_vertices[first:first + count]
+}
+
+@(private)
+brush_face_local_plane :: proc(brush: ^LEVEL_BRUSH, face: LEVEL_BRUSH_FACE) -> (LEVEL_PLANE, bool) {
+	return brush_plane_from_points(brush_face_loop(brush, face))
+}
+
+@(private)
+level_brush_face_world_plane :: proc(
+	brush: ^LEVEL_BRUSH, face: LEVEL_BRUSH_FACE,
+) -> (LEVEL_PLANE, bool) {
+	local, ok := brush_face_local_plane(brush, face)
+	if !ok do return {}, false
+	normal := brush_quat_rotate(brush.rotation, local.normal)
+	return LEVEL_PLANE {
+		normal = normal,
+		distance = local.distance + brush_dot3(normal, brush.position),
+	}, true
+}
+
+@(private)
+brush_plane_match :: proc(a, b: LEVEL_PLANE) -> bool {
+	if brush_dot3(a.normal, b.normal) < 1 - 1e-4 do return false
+	return abs(a.distance - b.distance) <= BRUSH_TOPOLOGY_EPSILON
+}
+
+// level_brush_sync_faces rebuilds a brush's local-space face loops from its
+// plane-derived topology. Stable face IDs, material and UV data are preserved
+// by matching the face plane, with a same-index fallback so a primitive resize
+// or scale keeps its face records.
+@(private)
+level_brush_sync_faces :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) -> bool {
+	if brush == nil do return false
+	topology, error := level_brush_topology(brush, allocator)
+	defer level_brush_topology_free(&topology)
+	if error != .None {
+		level_brush_faces_free(brush, allocator)
+		return false
+	}
+
+	old_faces := brush.faces
+	old_vertices := brush.face_vertices
+	new_faces := make([dynamic]LEVEL_BRUSH_FACE, 0, len(topology.faces), allocator)
+	new_vertices := make([dynamic][3]f32, 0, len(topology.vertices), allocator)
+	matched := make([]bool, len(old_faces), allocator)
+	defer delete(matched)
+
+	next_id := u32(1)
+	for face in old_faces {
+		if face.id >= next_id do next_id = face.id + 1
+	}
+
+	for face, face_index in topology.faces {
+		first := u32(len(new_vertices))
+		for k in 0 ..< face.count {
+			index := topology.indices[face.first + k]
+			world := topology.vertices[index]
+			relative := [3]f32 {
+				world[0] - brush.position[0],
+				world[1] - brush.position[1],
+				world[2] - brush.position[2],
+			}
+			append(&new_vertices, brush_quat_inverse_rotate(brush.rotation, relative))
+		}
+		loop := new_vertices[int(first):]
+		plane, plane_ok := brush_plane_from_points(loop)
+
+		match := -1
+		if plane_ok {
+			for old_face, old_index in old_faces {
+				if matched[old_index] do continue
+				old_plane, old_ok := brush_face_local_plane(brush, old_face)
+				if old_ok && brush_plane_match(plane, old_plane) {
+					match = old_index
+					break
+				}
+			}
+		}
+		if match < 0 && face_index < len(old_faces) && !matched[face_index] {
+			match = face_index
+		}
+
+		out := LEVEL_BRUSH_FACE{first = first, count = u32(face.count)}
+		if match >= 0 {
+			matched[match] = true
+			old := old_faces[match]
+			out.id = old.id
+			if len(old.material) > 0 do out.material = strings.clone(old.material, allocator)
+			out.uv_u = old.uv_u
+			out.uv_v = old.uv_v
+			out.uv_scale = old.uv_scale
+			out.uv_offset = old.uv_offset
+			out.uv_rotation = old.uv_rotation
+			out.flags = old.flags
+		} else {
+			out.id = next_id
+			next_id += 1
+			if plane_ok {
+				u, v := brush_plane_basis(plane.normal)
+				out.uv_u = u
+				out.uv_v = v
+			}
+			out.uv_scale = {1, 1}
+			out.uv_offset = {0, 0}
+		}
+		append(&new_faces, out)
+	}
+
+	for &face in old_faces {
+		if len(face.material) > 0 do delete(face.material, allocator)
+	}
+	if old_faces != nil do delete(old_faces, allocator)
+	if old_vertices != nil do delete(old_vertices, allocator)
+	brush.faces = new_faces[:]
+	brush.face_vertices = new_vertices[:]
+	return true
+}
+
+// level_brush_inherit_faces copies face IDs, materials and UV data from `src`
+// into `dst` faces that lie on the same world plane. Used by clip, subtract and
+// CSG so surviving faces keep their authoring metadata.
+@(private)
+level_brush_inherit_faces :: proc(
+	dst, src: ^LEVEL_BRUSH, allocator := context.allocator,
+) {
+	if dst == nil || src == nil || dst == src do return
+	if len(dst.faces) == 0 || len(src.faces) == 0 do return
+
+	matches := make([]int, len(dst.faces), allocator)
+	defer delete(matches)
+	for &match in matches do match = -1
+
+	for dst_face, dst_index in dst.faces {
+		dst_plane, dst_ok := level_brush_face_world_plane(dst, dst_face)
+		if !dst_ok do continue
+		for src_face, src_index in src.faces {
+			src_plane, src_ok := level_brush_face_world_plane(src, src_face)
+			if src_ok && brush_plane_match(dst_plane, src_plane) {
+				matches[dst_index] = src_index
+				break
+			}
+		}
+	}
+
+	used := make([dynamic]u32, 0, len(dst.faces), allocator)
+	defer delete(used)
+	next_id := u32(1)
+	for face in dst.faces {
+		if face.id >= next_id do next_id = face.id + 1
+	}
+	for face in src.faces {
+		if face.id >= next_id do next_id = face.id + 1
+	}
+
+	for face, i in dst.faces {
+		if matches[i] < 0 do append(&used, face.id)
+	}
+	for &dst_face, dst_index in dst.faces {
+		src_index := matches[dst_index]
+		if src_index < 0 do continue
+		old := src.faces[src_index]
+		candidate := old.id
+		conflict := false
+		for id in used {
+			if id == candidate {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			candidate = next_id
+			next_id += 1
+		}
+		append(&used, candidate)
+		dst_face.id = candidate
+		if len(dst_face.material) > 0 do delete(dst_face.material, allocator)
+		dst_face.material = ""
+		if len(old.material) > 0 do dst_face.material = strings.clone(old.material, allocator)
+		dst_face.uv_u = old.uv_u
+		dst_face.uv_v = old.uv_v
+		dst_face.uv_scale = old.uv_scale
+		dst_face.uv_offset = old.uv_offset
+		dst_face.uv_rotation = old.uv_rotation
+		dst_face.flags = old.flags
+	}
+}
+
+// level_brush_face_uv evaluates a face's planar UV for a local-space point.
+@(private)
+level_brush_face_uv :: proc(face: LEVEL_BRUSH_FACE, point: [3]f32) -> [2]f32 {
+	u := brush_dot3(face.uv_u, point)
+	v := brush_dot3(face.uv_v, point)
+	c := math.cos(face.uv_rotation)
+	s := math.sin(face.uv_rotation)
+	r_u := u * c - v * s
+	r_v := u * s + v * c
+	return {
+		r_u * face.uv_scale[0] + face.uv_offset[0],
+		r_v * face.uv_scale[1] + face.uv_offset[1],
+	}
 }
 
 // level_brush_topology_build derives the solid from a world-space half-space set:
@@ -396,6 +640,12 @@ level_brush_recenter_convex :: proc(
 		normal := brush_quat_rotate(brush.rotation, plane.normal)
 		plane.distance += brush_dot3(normal, delta)
 	}
+	local_shift := brush_quat_inverse_rotate(brush.rotation, delta)
+	for &vertex in brush.face_vertices {
+		vertex[0] += local_shift[0]
+		vertex[1] += local_shift[1]
+		vertex[2] += local_shift[2]
+	}
 	brush.position = center
 	return true
 }
@@ -440,13 +690,15 @@ level_brush_from_planes :: proc(
 ) -> LEVEL_BRUSH {
 	owned_texture := ""
 	if len(texture) > 0 do owned_texture = strings.clone(texture, allocator)
-	return LEVEL_BRUSH {
+	brush := LEVEL_BRUSH {
 		id = level_id_next(),
 		kind = .Convex,
 		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
 		texture = owned_texture,
 		planes = planes,
 	}
+	level_brush_sync_faces(&brush, allocator)
+	return brush
 }
 
 // BRUSH_SPLIT is the two convex halves of a clip. A side with no volume is
@@ -479,11 +731,13 @@ level_brush_clip :: proc(
 	split.back_valid = brush_planes_have_volume(back_planes, allocator)
 	if split.front_valid {
 		split.front = level_brush_from_planes(front_planes, brush.texture, allocator)
+		level_brush_inherit_faces(&split.front, brush, allocator)
 	} else {
 		delete(front_planes, allocator)
 	}
 	if split.back_valid {
 		split.back = level_brush_from_planes(back_planes, brush.texture, allocator)
+		level_brush_inherit_faces(&split.back, brush, allocator)
 	} else {
 		delete(back_planes, allocator)
 	}
@@ -545,8 +799,116 @@ level_brush_subtract :: proc(
 	fragments = make([]LEVEL_BRUSH, len(results), allocator)
 	for planes, i in results {
 		fragments[i] = level_brush_from_planes(planes, target.texture, allocator)
+		level_brush_inherit_faces(&fragments[i], target, allocator)
 	}
 	return fragments, true
+}
+
+BRUSH_CSG_MAX_PIECES :: 256
+
+@(private)
+BRUSH_CSG_DIAGNOSTIC :: enum u8 {
+	None,
+	Invalid_Input,
+	Unsupported_Kind,
+	No_Overlap,
+	Limit_Exceeded,
+}
+
+@(private)
+brush_csg_check_input :: proc(brush: ^LEVEL_BRUSH, allocator: mem.Allocator) -> BRUSH_CSG_DIAGNOSTIC {
+	if brush == nil do return .Invalid_Input
+	topology, error := level_brush_topology(brush, allocator)
+	defer level_brush_topology_free(&topology)
+	if error == .None do return .None
+	if error == .Unsupported_Kind do return .Unsupported_Kind
+	return .Invalid_Input
+}
+
+@(private)
+brush_normalize_planes :: proc(planes: []LEVEL_PLANE) {
+	for &plane in planes {
+		length := math.sqrt(brush_dot3(plane.normal, plane.normal))
+		if length < BRUSH_PLANE_EPSILON do continue
+		inv := 1.0 / length
+		plane.normal = {plane.normal[0] * inv, plane.normal[1] * inv, plane.normal[2] * inv}
+		plane.distance *= inv
+	}
+}
+
+// level_brush_intersect returns the convex intersection of two convex brushes.
+// The result owns its planes and faces; disjoint or touching solids report
+// No_Overlap instead of producing an empty brush.
+@(private)
+level_brush_intersect :: proc(
+	a, b: ^LEVEL_BRUSH, allocator := context.allocator,
+) -> (result: LEVEL_BRUSH, diagnostic: BRUSH_CSG_DIAGNOSTIC, ok: bool) {
+	if a == nil || b == nil do return {}, .Invalid_Input, false
+	diagnostic = brush_csg_check_input(a, allocator)
+	if diagnostic != .None do return {}, diagnostic, false
+	diagnostic = brush_csg_check_input(b, allocator)
+	if diagnostic != .None do return {}, diagnostic, false
+
+	a_planes, a_ok := level_brush_world_planes(a, allocator)
+	if !a_ok do return {}, .Invalid_Input, false
+	defer delete(a_planes, allocator)
+	b_planes, b_ok := level_brush_world_planes(b, allocator)
+	if !b_ok do return {}, .Invalid_Input, false
+	defer delete(b_planes, allocator)
+
+	combined := make([]LEVEL_PLANE, len(a_planes) + len(b_planes), allocator)
+	copy(combined[:len(a_planes)], a_planes)
+	copy(combined[len(a_planes):], b_planes)
+	brush_normalize_planes(combined)
+
+	topology, topo_error := level_brush_topology_build(combined, allocator)
+	level_brush_topology_free(&topology)
+	if topo_error != .None {
+		delete(combined, allocator)
+		if topo_error == .No_Vertices || topo_error == .Open_Solid {
+			return {}, .No_Overlap, false
+		}
+		return {}, .Invalid_Input, false
+	}
+
+	result = level_brush_from_planes(combined, a.texture, allocator)
+	_ = level_brush_recenter_convex(&result, allocator)
+	level_brush_inherit_faces(&result, a, allocator)
+	level_brush_inherit_faces(&result, b, allocator)
+	return result, .None, true
+}
+
+// level_brush_union returns a convex decomposition of the union of two convex
+// brushes: the first brush plus every fragment of the second that lies outside
+// it. The caller owns the returned slice and its brushes.
+@(private)
+level_brush_union :: proc(
+	a, b: ^LEVEL_BRUSH, allocator := context.allocator,
+) -> (pieces: []LEVEL_BRUSH, diagnostic: BRUSH_CSG_DIAGNOSTIC, ok: bool) {
+	if a == nil || b == nil do return nil, .Invalid_Input, false
+	diagnostic = brush_csg_check_input(a, allocator)
+	if diagnostic != .None do return nil, diagnostic, false
+	diagnostic = brush_csg_check_input(b, allocator)
+	if diagnostic != .None do return nil, diagnostic, false
+
+	remainders, subtract_ok := level_brush_subtract(b, a, allocator)
+	if !subtract_ok do return nil, .Invalid_Input, false
+	if len(remainders) + 1 > BRUSH_CSG_MAX_PIECES {
+		for &fragment in remainders do level_brush_free(&fragment, allocator)
+		delete(remainders, allocator)
+		return nil, .Limit_Exceeded, false
+	}
+
+	pieces = make([]LEVEL_BRUSH, len(remainders) + 1, allocator)
+	pieces[0] = level_brush_clone(a, allocator)
+	pieces[0].id = level_id_next()
+	level_brush_sync_faces(&pieces[0], allocator)
+	for &fragment, i in remainders {
+		level_brush_recenter_convex(&fragment, allocator)
+		pieces[i + 1] = fragment
+	}
+	if remainders != nil do delete(remainders, allocator)
+	return pieces, .None, true
 }
 
 // level_brush_topology returns the brush's world-space solid. Local planes are
