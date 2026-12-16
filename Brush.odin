@@ -7,6 +7,7 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 
+import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 
 // Distances are in world units; EPSILON is the half-space/vertex weld tolerance.
@@ -983,4 +984,206 @@ level_brush_topology :: proc(
 	}
 	defer delete(world, allocator)
 	return level_brush_topology_build(world, allocator)
+}
+
+// brush_ray_planes intersects a ray already in a brush's local space with its
+// half-space set. `origin` and `direction` are in local space; the returned
+// interval [t0, t1] is the span of the ray inside the convex solid.
+@(private)
+brush_ray_planes :: proc(
+	planes: []LEVEL_PLANE,
+	origin, direction: [3]f32,
+	limit: f32,
+) -> (t0, t1: f32, ok: bool) {
+	t0 = 0
+	t1 = limit
+	for plane in planes {
+		denom := brush_dot3(plane.normal, direction)
+		num := plane.distance - brush_dot3(plane.normal, origin)
+		if abs(denom) <= BRUSH_PLANE_EPSILON {
+			if num < -BRUSH_TOPOLOGY_EPSILON do return 0, 0, false
+			continue
+		}
+		t := num / denom
+		if denom > 0 {
+			if t < t1 do t1 = t
+		} else if t > t0 {
+			t0 = t
+		}
+		if t0 > t1 do return 0, 0, false
+	}
+	return t0, t1, true
+}
+
+// level_brush_ray_intersect returns the nearest world-space distance along the
+// ray where it enters the brush. `direction` need not be unit length; a zero
+// `max_distance` means unbounded. Hidden brushes are the caller's concern.
+@(private)
+level_brush_ray_intersect :: proc(
+	brush: ^LEVEL_BRUSH,
+	origin, direction: [3]f32,
+	max_distance := f32(0),
+	allocator := context.allocator,
+) -> (distance: f32, ok: bool) {
+	if brush == nil do return 0, false
+	dir_len := mth.vec3_len(direction)
+	if !(dir_len > 1e-8) do return 0, false
+	dir := [3]f32{direction[0] / dir_len, direction[1] / dir_len, direction[2] / dir_len}
+	limit := max_distance > 0 ? max_distance : f32(1e30)
+	relative := [3]f32{
+		origin[0] - brush.position[0],
+		origin[1] - brush.position[1],
+		origin[2] - brush.position[2],
+	}
+	local_origin := brush_quat_inverse_rotate(brush.rotation, relative)
+	local_dir := brush_quat_inverse_rotate(brush.rotation, dir)
+
+	if brush.kind == .Stairs {
+		boxes := level_brush_stairs_boxes(brush, allocator)
+		defer delete(boxes, allocator)
+		best := limit
+		found := false
+		for &box in boxes {
+			// Step boxes share the brush rotation, so the already-local ray is
+			// valid for each box after converting the box centre to local space.
+			world_offset := [3]f32{
+				box.position[0] - brush.position[0],
+				box.position[1] - brush.position[1],
+				box.position[2] - brush.position[2],
+			}
+			box_center := brush_quat_inverse_rotate(brush.rotation, world_offset)
+			t0, _, hit := brush_ray_planes_box(local_origin, local_dir, box_center, box.size * 0.5, best)
+			if hit && (!found || t0 < best) {
+				best = t0
+				found = true
+			}
+		}
+		return best, found
+	}
+
+	planes, planes_ok := level_brush_local_planes(brush, allocator)
+	if !planes_ok do return 0, false
+	defer delete(planes, allocator)
+	t0, _, hit := brush_ray_planes(planes, local_origin, local_dir, limit)
+	if !hit do return 0, false
+	return t0, true
+}
+
+// brush_ray_planes_box is the axis-aligned slab test used for stair step boxes.
+@(private)
+brush_ray_planes_box :: proc(
+	origin, direction, center, half: [3]f32,
+	limit: f32,
+) -> (t0, t1: f32, ok: bool) {
+	t0 = 0
+	t1 = limit
+	for axis in 0 ..< 3 {
+		o := origin[axis] - center[axis]
+		if abs(direction[axis]) <= BRUSH_PLANE_EPSILON {
+			if abs(o) > half[axis] + BRUSH_TOPOLOGY_EPSILON do return 0, 0, false
+			continue
+		}
+		inv := 1.0 / direction[axis]
+		a := (-half[axis] - o) * inv
+		b := (half[axis] - o) * inv
+		if a > b do a, b = b, a
+		if a > t0 do t0 = a
+		if b < t1 do t1 = b
+		if t0 > t1 do return 0, 0, false
+	}
+	return t0, t1, true
+}
+
+// level_brush_surface_raycast picks the nearest visible brush under a ray.
+// `max_distance` of 0 is unbounded; hidden brushes are skipped unless
+// `include_hidden` is set. Returns the brush index and world distance.
+@(private)
+level_brush_surface_raycast :: proc(
+	surface: ^LEVEL_SURFACE,
+	origin, direction: [3]f32,
+	max_distance := f32(0),
+	include_hidden := false,
+	allocator := context.allocator,
+) -> (index: int, distance: f32, ok: bool) {
+	if surface == nil do return -1, 0, false
+	limit := max_distance > 0 ? max_distance : f32(1e30)
+	index = -1
+	best := limit
+	for &brush, i in surface.brushes {
+		if brush.hidden && !include_hidden do continue
+		t, hit := level_brush_ray_intersect(&brush, origin, direction, best, allocator)
+		if !hit || t > best do continue
+		best = t
+		index = i
+		ok = true
+	}
+	if !ok do return -1, 0, false
+	return index, best, true
+}
+
+// level_brush_grid_snap_delta snaps a translation delta to the grid step.
+@(private)
+level_brush_grid_snap_delta :: proc(delta: [3]f32, step: f32) -> [3]f32 {
+	out := delta
+	if !(step > 0) do return out
+	for axis in 0 ..< 3 do out[axis] = math.round(delta[axis] / step) * step
+	return out
+}
+
+@(private)
+level_brush_id_selected :: proc(ids: []CoreEditor.Level_Object_ID, id: CoreEditor.Level_Object_ID) -> bool {
+	for selected in ids {
+		if selected == id do return true
+	}
+	return false
+}
+
+// level_brush_vertex_snap_adjust compares the current world vertices of the
+// selected brushes against every visible unselected brush and returns the small
+// translation that aligns the closest pair within `radius`.
+@(private)
+level_brush_vertex_snap_adjust :: proc(
+	surface: ^LEVEL_SURFACE,
+	selected_ids: []CoreEditor.Level_Object_ID,
+	radius: f32,
+	allocator := context.allocator,
+) -> (adjust: [3]f32, ok: bool) {
+	if surface == nil || len(selected_ids) == 0 || !(radius > 0) do return {}, false
+
+	moved := make([dynamic][3]f32, 0, 32, allocator)
+	targets := make([dynamic][3]f32, 0, 64, allocator)
+	defer delete(moved)
+	defer delete(targets)
+
+	for &brush in surface.brushes {
+		if brush.hidden do continue
+		topology, topology_error := level_brush_topology(&brush, allocator)
+		if topology_error != .None {
+			level_brush_topology_free(&topology)
+			continue
+		}
+		if level_brush_id_selected(selected_ids, brush.id) {
+			for vertex in topology.vertices do append(&moved, vertex)
+		} else {
+			for vertex in topology.vertices do append(&targets, vertex)
+		}
+		level_brush_topology_free(&topology)
+	}
+	if len(moved) == 0 || len(targets) == 0 do return {}, false
+
+	radius_sq := radius * radius
+	best := radius_sq
+	for moved_vertex in moved {
+		for target in targets {
+			dx := target[0] - moved_vertex[0]
+			dy := target[1] - moved_vertex[1]
+			dz := target[2] - moved_vertex[2]
+			dist_sq := dx * dx + dy * dy + dz * dz
+			if dist_sq > best do continue
+			best = dist_sq
+			adjust = {dx, dy, dz}
+			ok = true
+		}
+	}
+	return adjust, ok
 }

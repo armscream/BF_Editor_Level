@@ -1247,6 +1247,9 @@ level_hierarchy_free :: proc() {
 	level_tree_clear(LEVEL.hierarchy_tree)
 	level_hierarchy_clear_names()
 	level_brush_gizmo_release()
+	level_brush_viewport_release()
+	delete(LEVEL.brush_viewport_start_states)
+	LEVEL.brush_viewport_start_states = nil
 	level_spline_gizmo_release()
 	level_spline_edit_release()
 	delete(LEVEL.brush_gizmo_start_states)

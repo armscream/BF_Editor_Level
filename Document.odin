@@ -128,6 +128,7 @@ level_doc_reset_layers :: proc() {
 	level_terrain_tombstone_clear()
 	level_surface_clear(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 	level_brush_selection_clear()
+	level_brush_viewport_release()
 	level_brush_gizmo_release()
 	level_spline_selection_clear()
 	level_spline_gizmo_release()
@@ -1739,6 +1740,23 @@ level_brush_transform_apply :: proc(
 		brush.planes = nil
 	}
 	level_brush_sync_faces(brush, allocator)
+}
+
+// level_brush_state_translate applies a pure translation to a brush from a
+// pointer-down snapshot. Translation does not touch local planes or faces, so
+// viewport drags avoid rebuilding topology every frame.
+@(private)
+level_brush_state_translate :: proc(
+	brush: ^LEVEL_BRUSH,
+	start: LEVEL_BRUSH_STATE,
+	delta: [3]f32,
+) {
+	if brush == nil do return
+	brush.position = {
+		start.position[0] + delta[0],
+		start.position[1] + delta[1],
+		start.position[2] + delta[2],
+	}
 }
 
 @(private)

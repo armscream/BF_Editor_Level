@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 
+import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
 
@@ -784,4 +785,97 @@ test_brush_bake_mesh_model_and_colliders :: proc(t: ^testing.T) {
 			testing.expect_value(t, len(planes), 6)
 		}
 	}
+}
+
+@(test)
+test_brush_ray_intersects_primitives_and_stairs :: proc(t: ^testing.T) {
+	box := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&box, context.allocator)
+	distance, hit := level_brush_ray_intersect(&box, {0, 0, 5}, {0, 0, -1}, 0, context.allocator)
+	testing.expect(t, hit, "ray hits the box")
+	testing.expectf(t, abs(distance - 4) < 1e-3, "box hit distance %v", distance)
+
+	_, miss := level_brush_ray_intersect(&box, {0, 5, 5}, {0, 0, -1}, 0, context.allocator)
+	testing.expect(t, !miss, "ray above the box misses")
+	_, limited := level_brush_ray_intersect(&box, {0, 0, 5}, {0, 0, -1}, 2, context.allocator)
+	testing.expect(t, !limited, "max distance rejects the hit")
+
+	cylinder := brush_test_make(.Cylinder, {0, 0, 0}, {2, 2, 2}, 8)
+	defer level_brush_free(&cylinder, context.allocator)
+	cyl_distance, cyl_hit := level_brush_ray_intersect(
+		&cylinder, {5, 0, 0}, {-1, 0, 0}, 0, context.allocator,
+	)
+	testing.expect(t, cyl_hit, "ray hits the cylinder")
+	testing.expectf(t, cyl_distance > 3 && cyl_distance < 5, "cylinder hit distance %v", cyl_distance)
+
+	stairs := brush_test_make(.Stairs, {0, 0, 0}, {2, 2, 2}, 4)
+	defer level_brush_free(&stairs, context.allocator)
+	stair_distance, stair_hit := level_brush_ray_intersect(
+		&stairs, {0, 0, 5}, {0, 0, -1}, 0, context.allocator,
+	)
+	testing.expect(t, stair_hit, "ray hits the stair boxes")
+	testing.expectf(t, abs(stair_distance - 4) < 1e-3, "stairs hit distance %v", stair_distance)
+}
+
+@(test)
+test_brush_surface_raycast_skips_hidden :: proc(t: ^testing.T) {
+	surface: LEVEL_SURFACE
+	surface.brushes = make([dynamic]LEVEL_BRUSH, 0, 2, context.allocator)
+	defer level_surface_clear(&surface, context.allocator)
+
+	near := brush_test_make(.Box, {0, 0, 2}, {2, 2, 2}, 0)
+	near.id = CoreEditor.Level_Object_ID(1)
+	near.hidden = true
+	far := brush_test_make(.Box, {0, 0, -2}, {2, 2, 2}, 0)
+	far.id = CoreEditor.Level_Object_ID(2)
+	append(&surface.brushes, near, far)
+
+	index, distance, hit := level_brush_surface_raycast(
+		&surface, {0, 0, 10}, {0, 0, -1}, 0, false, context.allocator,
+	)
+	testing.expect(t, hit, "visible brush is picked")
+	testing.expect_value(t, index, 1)
+	testing.expectf(t, abs(distance - 11) < 1e-3, "hidden near brush was skipped: %v", distance)
+
+	near.hidden = false
+	surface.brushes[0] = near
+	index, distance, hit = level_brush_surface_raycast(
+		&surface, {0, 0, 10}, {0, 0, -1}, 0, false, context.allocator,
+	)
+	testing.expect(t, hit, "near brush is picked again")
+	testing.expect_value(t, index, 0)
+	testing.expectf(t, abs(distance - 7) < 1e-3, "nearer box distance %v", distance)
+}
+
+@(test)
+test_brush_translation_snaps_to_grid_and_vertices :: proc(t: ^testing.T) {
+	snapped := level_brush_grid_snap_delta({0.62, -0.38, 1.13}, 0.25)
+	testing.expectf(t, abs(snapped[0] - 0.5) < 1e-5, "grid x %v", snapped[0])
+	testing.expectf(t, abs(snapped[1] + 0.5) < 1e-5, "grid y %v", snapped[1])
+	testing.expectf(t, abs(snapped[2] - 1.25) < 1e-5, "grid z %v", snapped[2])
+	unchanged := level_brush_grid_snap_delta({0.62, -0.38, 1.13}, 0)
+	testing.expect_value(t, unchanged, [3]f32{0.62, -0.38, 1.13})
+
+	surface: LEVEL_SURFACE
+	surface.brushes = make([dynamic]LEVEL_BRUSH, 0, 2, context.allocator)
+	defer level_surface_clear(&surface, context.allocator)
+
+	moved := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	moved.id = CoreEditor.Level_Object_ID(1)
+	target := brush_test_make(.Box, {2.1, 0, 0}, {2, 2, 2}, 0)
+	target.id = CoreEditor.Level_Object_ID(2)
+	append(&surface.brushes, moved, target)
+	ids := [1]CoreEditor.Level_Object_ID{CoreEditor.Level_Object_ID(1)}
+
+	adjust, ok := level_brush_vertex_snap_adjust(&surface, ids[:], 0.25, context.allocator)
+	testing.expect(t, ok, "nearest vertex pair is within radius")
+	testing.expectf(t, abs(adjust[0] - 0.1) < 1e-4, "vertex snap x %v", adjust[0])
+	testing.expectf(t, abs(adjust[1]) < 1e-4 && abs(adjust[2]) < 1e-4, "vertex snap is axial")
+
+	_, too_far := level_brush_vertex_snap_adjust(&surface, ids[:], 0.05, context.allocator)
+	testing.expect(t, !too_far, "radius rejects the snap")
+
+	surface.brushes[1].hidden = true
+	_, hidden := level_brush_vertex_snap_adjust(&surface, ids[:], 0.25, context.allocator)
+	testing.expect(t, !hidden, "hidden brushes are not snap targets")
 }

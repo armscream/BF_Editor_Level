@@ -136,6 +136,11 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		level_log("terrain: decal stroke cancelled\n")
 	}
 
+	if LEVEL.brush_viewport_dragging || LEVEL.brush_viewport_pending ||
+	   len(LEVEL.brush_viewport_start_states) > 0 {
+		level_brush_viewport_cancel()
+	}
+
 	if LEVEL.brush_gizmo_dragging || len(LEVEL.brush_gizmo_start_states) > 0 {
 		restored := false
 		for state in LEVEL.brush_gizmo_start_states {

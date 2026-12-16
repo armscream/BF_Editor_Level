@@ -371,6 +371,17 @@ LEVEL_UI :: struct {
 	brush_duplicate:   u64,
 	brush_wire_check: u64,
 	brush_fill_check: u64,
+	brush_snap_grid_check:    u64,
+	brush_snap_grid_step:     u64,
+	brush_snap_vertex_check:  u64,
+	brush_snap_vertex_radius: u64,
+	brush_viewport_pending:      bool,
+	brush_viewport_dragging:     bool,
+	brush_viewport_start_pointer: [2]f32,
+	brush_viewport_plane_point:  [3]f32,
+	brush_viewport_plane_normal: [3]f32,
+	brush_viewport_start_hit:    [3]f32,
+	brush_viewport_start_states: [dynamic]LEVEL_BRUSH_STATE,
 
 	brush_clip_axis_label:   u64,
 	brush_clip_axis:         u64,
@@ -3022,6 +3033,28 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.brush.fill", "Show solid brushes", &LEVEL_CHECK_STYLE, true,
 		"Draws the solid preview of visible brushes on preview mesh layer 1.",
 	)
+	level_label_tip(
+		body, "level.geometry.viewport_note",
+		"Geometry mode: click a brush in the viewport to select and drag it (Shift adds, Ctrl toggles, Escape cancels).",
+		&LEVEL_NOTE_STYLE,
+		"Direct viewport drag moves selected brushes in the camera plane; the shared gizmo still rotates and scales them.",
+	)
+	LEVEL.brush_snap_grid_check = level_check_tip(
+		body, "level.brush.snap.grid", "Snap drags to grid", &LEVEL_CHECK_STYLE, false,
+		"Snaps direct viewport brush drags to the grid step below. Vertex snapping overrides the grid when it finds a match.",
+	)
+	LEVEL.brush_snap_grid_step = level_labeled_field(
+		body, "level.brush.snap.grid_step", "Grid snap step (m)", "0.25",
+		"Grid spacing in metres for direct viewport brush drags (must be greater than 0).", 8,
+	)
+	LEVEL.brush_snap_vertex_check = level_check_tip(
+		body, "level.brush.snap.vertex", "Snap drags to vertices", &LEVEL_CHECK_STYLE, false,
+		"Aligns the nearest moved brush vertex with a visible brush vertex inside the snap radius.",
+	)
+	LEVEL.brush_snap_vertex_radius = level_labeled_field(
+		body, "level.brush.snap.radius", "Vertex snap radius (m)", "0.25",
+		"Maximum vertex-to-vertex snap distance in metres for direct viewport brush drags.", 8,
+	)
 
 	// Clip and subtract authoring operations (convex kernel; Stairs unsupported).
 	LEVEL.brush_clip_axis_label = level_label_tip(
@@ -4530,6 +4563,7 @@ level_step :: proc(_: rawptr) {
 	// while the panel is hidden so a build always completes.
 	level_terrain_generation_step()
 	level_hierarchy_step()
+	level_brush_viewport_step()
 	level_sync_brush_gizmo()
 	level_modes_step()
 	level_graph_step()
@@ -7271,6 +7305,9 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 @(private)
 level_free_brush_wire :: proc() {
 	level_brush_edit_release()
+	level_brush_viewport_release()
+	delete(LEVEL.brush_viewport_start_states)
+	LEVEL.brush_viewport_start_states = nil
 	if LEVEL.spline_overlay_active && EXT.renderer != nil &&
 	   EXT.renderer.overlay_layer_lines_clear != nil {
 		EXT.renderer.overlay_layer_lines_clear(1)

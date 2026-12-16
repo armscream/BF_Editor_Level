@@ -288,6 +288,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if EXT.ep.set_pick_provider != nil {
 		_ = EXT.ep.set_pick_provider(EXT.ep, nil, level_terrain_pick_entity)
 	}
+	if EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
+		_ = EXT.ep.set_viewport_press_handler(EXT.ep, nil, level_geometry_viewport_press)
+	}
 	log.info("[BF_Editor_Level] activate: done")
 	return true
 }
@@ -299,6 +302,9 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_undo_drop_all()
 	if EXT.ep != nil && EXT.ep.set_pick_provider != nil {
 		_ = EXT.ep.set_pick_provider(EXT.ep, nil, nil)
+	}
+	if EXT.ep != nil && EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
+		_ = EXT.ep.set_viewport_press_handler(EXT.ep, nil, nil)
 	}
 	level_remove_dialog(LEVEL_DIALOG_HDR, &EXT.dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)
