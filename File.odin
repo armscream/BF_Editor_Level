@@ -58,6 +58,9 @@ LEVEL_FILE_SECTION_BRUSH_FACES :: u32(15)
 // Authored terrain micro-decal records (position, radius, normal push, depth,
 // strength and falloff shoulder).
 LEVEL_FILE_SECTION_DECALS :: u32(16)
+// Additive PCG manual override records keyed by stable point ID, aligned with
+// the PCG_GENERATORS order.
+LEVEL_FILE_SECTION_PCG_OVERRIDES :: u32(17)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -69,6 +72,7 @@ LEVEL_FILE_MAX_PCG_GENERATORS :: u32(1 << 12)
 LEVEL_FILE_MAX_PCG_INPUTS :: u32(64)
 LEVEL_FILE_MAX_PCG_ASSETS :: u32(64)
 LEVEL_FILE_MAX_PCG_COMMITTED :: u32(4096)
+LEVEL_FILE_MAX_PCG_OVERRIDES :: u32(4096)
 LEVEL_FILE_MAX_PREFAB_INSTANCES :: u32(1 << 10)
 LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
 LEVEL_FILE_MAX_BRUSH_FACES :: u32(1 << 10)
@@ -421,6 +425,68 @@ level_file_read_pcg_generator_extras :: proc(
 					entity_index = entity_index,
 				})
 			}
+		}
+	}
+	return true
+}
+
+@(private)
+level_file_write_pcg_overrides :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators {
+		level_writer_u32(w, u32(len(generator.overrides)))
+		for &override in generator.overrides {
+			level_writer_u64(w, u64(override.stable_id))
+			level_writer_u64(w, u64(override.stable_id >> 64))
+			for value in override.position do level_writer_f32(w, value)
+			level_writer_f32(w, override.rotation.x)
+			level_writer_f32(w, override.rotation.y)
+			level_writer_f32(w, override.rotation.z)
+			level_writer_f32(w, override.rotation.w)
+			for value in override.scale do level_writer_f32(w, value)
+		}
+	}
+}
+
+@(private)
+level_file_read_pcg_overrides :: proc(
+	r: ^LEVEL_READER,
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(generators^) do return false
+	for &generator in generators^ {
+		override_count, override_ok := level_reader_u32(r)
+		if !override_ok || override_count > LEVEL_FILE_MAX_PCG_OVERRIDES do return false
+		if override_count == 0 do continue
+		generator.overrides = make([dynamic]LEVEL_PCG_OVERRIDE, 0, int(override_count), allocator)
+		for _ in 0 ..< int(override_count) {
+			low, low_ok := level_reader_u64(r)
+			high, high_ok := level_reader_u64(r)
+			if !low_ok || !high_ok do return false
+			override: LEVEL_PCG_OVERRIDE
+			override.stable_id = CoreEditor.Level_Object_ID((u128(high) << 64) | u128(low))
+			positions := [3]^f32{&override.position.x, &override.position.y, &override.position.z}
+			for target in positions {
+				value, value_ok := level_reader_f32(r)
+				if !value_ok do return false
+				target^ = value
+			}
+			rotation: [4]f32
+			for &value in rotation {
+				read, read_ok := level_reader_f32(r)
+				if !read_ok do return false
+				value = read
+			}
+			override.rotation = quaternion(x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3])
+			scales := [3]^f32{&override.scale.x, &override.scale.y, &override.scale.z}
+			for target in scales {
+				value, value_ok := level_reader_f32(r)
+				if !value_ok do return false
+				target^ = value
+			}
+			append(&generator.overrides, override)
 		}
 	}
 	return true
@@ -1470,6 +1536,18 @@ level_file_save :: proc(path: string) -> bool {
 			level_file_write_pcg_generator_extras(&extras_writer, LEVEL_DOC_VALUE.generators[:])
 			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS, &extras_writer)
 		}
+		write_overrides := false
+		for &generator in LEVEL_DOC_VALUE.generators {
+			if len(generator.overrides) > 0 {
+				write_overrides = true
+				break
+			}
+		}
+		if write_overrides {
+			overrides_writer: LEVEL_WRITER
+			level_file_write_pcg_overrides(&overrides_writer, LEVEL_DOC_VALUE.generators[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_OVERRIDES, &overrides_writer)
+		}
 	}
 
 	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
@@ -1626,6 +1704,10 @@ level_file_load :: proc(path: string) -> bool {
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_GENERATOR_EXTRAS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		if !level_file_read_pcg_generator_extras(&reader, &generators, EXT.allocator) do return false
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_OVERRIDES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_pcg_overrides(&reader, &generators, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PREFABS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

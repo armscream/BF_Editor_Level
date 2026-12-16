@@ -96,6 +96,7 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	LEVEL.hierarchy_object_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 16, EXT.allocator)
 	LEVEL.hierarchy_point_indices = make([dynamic]int, 0, 16, EXT.allocator)
 	LEVEL.selected_brush_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
+	LEVEL.selected_generator_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
 	LEVEL.selected_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.selected_spline_point = -1
 	LEVEL.selected_spline_points = make([dynamic]int, 0, 8, EXT.allocator)
@@ -305,10 +306,19 @@ level_hierarchy_step :: proc() {
 				}
 			case .Generator:
 				id := LEVEL.hierarchy_object_ids[index]
+				mods := level_pointer().mods
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_prefab_selection_clear()
-				if !level_pcg_selection_set(id) {
+				matched := false
+				if (mods & CoreUI.UI_MOD_CTRL) != 0 {
+					matched = level_pcg_selection_toggle(id)
+				} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
+					matched = level_pcg_selection_add(id)
+				} else {
+					matched = level_pcg_selection_set(id)
+				}
+				if !matched || len(LEVEL.selected_generator_ids) == 0 {
 					LEVEL.hierarchy_selected = -1
 					level_tree_set_selected(tree, -1)
 				}
@@ -1252,15 +1262,20 @@ level_hierarchy_free :: proc() {
 	LEVEL.brush_viewport_start_states = nil
 	level_spline_gizmo_release()
 	level_spline_edit_release()
+	level_pcg_gizmo_release()
 	delete(LEVEL.brush_gizmo_start_states)
 	LEVEL.brush_gizmo_start_states = nil
 	delete(LEVEL.selected_brush_ids)
 	LEVEL.selected_brush_ids = nil
+	delete(LEVEL.selected_generator_ids)
+	LEVEL.selected_generator_ids = nil
 	level_spline_selection_clear()
 	delete(LEVEL.selected_spline_points)
 	LEVEL.selected_spline_points = nil
 	delete(LEVEL.spline_gizmo_point_indices)
 	LEVEL.spline_gizmo_point_indices = nil
+	delete(LEVEL.pcg_gizmo_start_generators)
+	LEVEL.pcg_gizmo_start_generators = nil
 	delete(LEVEL.hierarchy_names)
 	delete(LEVEL.hierarchy_entities)
 	delete(LEVEL.hierarchy_kinds)

@@ -322,6 +322,10 @@ test_pcg_generator_records_round_trip :: proc(t: ^testing.T) {
 	generator.last_status = .Error
 	level_string_own(&generator.status_message, "missing input", context.allocator)
 	level_pcg_generator_set_spline_input(generator, CoreEditor.Level_Object_ID(99), context.allocator)
+	_ = level_pcg_generator_set_override(
+		generator, CoreEditor.Level_Object_ID(0xABCD), {1, 2, 3},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, context.allocator,
+	)
 
 	dir, dir_err := os.temp_directory(context.allocator)
 	if dir_err != nil do testing.fail_now(t, "no temp directory")
@@ -355,6 +359,12 @@ test_pcg_generator_records_round_trip :: proc(t: ^testing.T) {
 		if len(loaded.input_refs) == 1 {
 			testing.expect_value(t, loaded.input_refs[0].kind, LEVEL_PCG_INPUT_KIND.Spline)
 			testing.expect_value(t, loaded.input_refs[0].object_id, CoreEditor.Level_Object_ID(99))
+		}
+		testing.expect_value(t, len(loaded.overrides), 1)
+		if len(loaded.overrides) == 1 {
+			testing.expect_value(t, loaded.overrides[0].stable_id, CoreEditor.Level_Object_ID(0xABCD))
+			testing.expect_value(t, loaded.overrides[0].position, [3]f32{1, 2, 3})
+			testing.expect_value(t, loaded.overrides[0].scale, [3]f32{2, 2, 2})
 		}
 	}
 }
@@ -636,20 +646,57 @@ PCG_TEST_COMMIT :: struct {
 }
 
 @(private)
+pcg_test_commit_fill :: proc(entity: ^PCG_TEST_ENTITY, desc: Core.Map_DB_Entity_Desc) {
+	if len(entity.name) > 0 do delete(entity.name, EXT.allocator)
+	if len(entity.source) > 0 do delete(entity.source, EXT.allocator)
+	if len(entity.asset_source) > 0 do delete(entity.asset_source, EXT.allocator)
+	entity^ = PCG_TEST_ENTITY {
+		name         = strings.clone(desc.name, EXT.allocator),
+		source       = strings.clone(desc.render_model.source, EXT.allocator),
+		asset_source = strings.clone(desc.asset_source, EXT.allocator),
+		transform    = desc.transform,
+		alive        = true,
+	}
+}
+
+@(private)
 pcg_test_commit_spawn :: proc(
 	user: rawptr,
 	desc: Core.Map_DB_Entity_Desc,
 ) -> (Core.Map_DB_Service_Result, u32) {
 	state := cast(^PCG_TEST_COMMIT)user
 	index := len(state.entities)
-	append(&state.entities, PCG_TEST_ENTITY {
-		name         = strings.clone(desc.name, context.allocator),
-		source       = strings.clone(desc.render_model.source, context.allocator),
-		asset_source = strings.clone(desc.asset_source, context.allocator),
-		transform    = desc.transform,
-		alive        = true,
-	})
+	append(&state.entities, PCG_TEST_ENTITY{})
+	pcg_test_commit_fill(&state.entities[index], desc)
 	return {}, u32(index)
+}
+
+@(private)
+pcg_test_commit_spawn_at :: proc(
+	user: rawptr,
+	entity_index: u32,
+	desc: Core.Map_DB_Entity_Desc,
+) -> Core.Map_DB_Service_Result {
+	state := cast(^PCG_TEST_COMMIT)user
+	if int(entity_index) >= len(state.entities) || state.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Invalid_Argument}
+	}
+	pcg_test_commit_fill(&state.entities[entity_index], desc)
+	return {}
+}
+
+@(private)
+pcg_test_commit_set_transform :: proc(
+	user: rawptr,
+	entity_index: u32,
+	transform: Core.Map_DB_Transform,
+) -> Core.Map_DB_Service_Result {
+	state := cast(^PCG_TEST_COMMIT)user
+	if int(entity_index) >= len(state.entities) || !state.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Not_Found}
+	}
+	state.entities[entity_index].transform = transform
+	return {}
 }
 
 @(private)
@@ -692,9 +739,9 @@ pcg_test_commit_remove :: proc(
 @(private)
 pcg_test_commit_free :: proc(state: ^PCG_TEST_COMMIT) {
 	for &entity in state.entities {
-		delete(entity.name, context.allocator)
-		delete(entity.source, context.allocator)
-		delete(entity.asset_source, context.allocator)
+		if len(entity.name) > 0 do delete(entity.name, EXT.allocator)
+		if len(entity.source) > 0 do delete(entity.source, EXT.allocator)
+		if len(entity.asset_source) > 0 do delete(entity.asset_source, EXT.allocator)
 	}
 	delete(state.entities)
 	state.entities = nil
@@ -752,6 +799,8 @@ test_pcg_commit_reconciles_entities_by_stable_id :: proc(t: ^testing.T) {
 		spawn  = pcg_test_commit_spawn,
 		get    = pcg_test_commit_get,
 		remove = pcg_test_commit_remove,
+		spawn_at = pcg_test_commit_spawn_at,
+		set_transform = pcg_test_commit_set_transform,
 	}
 	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "first commit succeeds")
 	testing.expect_value(t, len(generator.committed), 9)
@@ -824,6 +873,8 @@ test_pcg_commit_respects_policy_assets_and_budget :: proc(t: ^testing.T) {
 		spawn  = pcg_test_commit_spawn,
 		get    = pcg_test_commit_get,
 		remove = pcg_test_commit_remove,
+		spawn_at = pcg_test_commit_spawn_at,
+		set_transform = pcg_test_commit_set_transform,
 	}
 	testing.expect(t, !level_pcg_commit_generator(generator_id, &hooks), "preview-only policy refuses commit")
 	testing.expect_value(t, len(state.entities), 0)
@@ -836,6 +887,200 @@ test_pcg_commit_respects_policy_assets_and_budget :: proc(t: ^testing.T) {
 	testing.expect(t, !level_pcg_commit_generator(generator_id, &hooks), "over-budget commit is refused")
 	testing.expect_value(t, len(state.entities), 0)
 	testing.expect_value(t, generator.last_status, LEVEL_PCG_STATUS.Error)
+}
+
+@(test)
+test_pcg_generator_bounds_transform_and_selection :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	first := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	second := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	testing.expect(t, first >= 0 && second >= 0)
+	if first < 0 || second < 0 do return
+	first_id := LEVEL_DOC_VALUE.generators[0].id
+	second_id := LEVEL_DOC_VALUE.generators[1].id
+	testing.expect(t, level_pcg_selection_set(first_id))
+	testing.expect(t, level_pcg_selection_add(second_id))
+	testing.expect_value(t, len(LEVEL.selected_generator_ids), 2)
+	testing.expect_value(t, LEVEL.selected_generator_id, second_id)
+	testing.expect(t, level_pcg_selection_has(first_id))
+	testing.expect(t, !level_pcg_selection_toggle(second_id))
+	testing.expect_value(t, len(LEVEL.selected_generator_ids), 1)
+	testing.expect_value(t, LEVEL.selected_generator_id, first_id)
+
+	start := mth.AABB{min = {0, 0, 0}, max = {2, 2, 2}}
+	moved := level_pcg_generator_bounds_transform(
+		start, {1, 1, 1}, {1, 0, 0},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2},
+	)
+	testing.expect(t, abs(moved.min.x - 0) < 1e-4 && abs(moved.max.x - 4) < 1e-4)
+	testing.expect(t, abs(moved.min.y + 1) < 1e-4 && abs(moved.max.y - 3) < 1e-4)
+	testing.expect(t, abs(moved.min.z + 1) < 1e-4 && abs(moved.max.z - 3) < 1e-4)
+}
+
+@(test)
+test_pcg_manual_overrides_apply_and_capture :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_pcg_state_free_all()
+
+	path := pcg_test_write_graph(t, "overrides", 2)
+	defer {
+		delete(path, context.allocator)
+		_ = os.remove(path)
+	}
+
+	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	testing.expect(t, index >= 0)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	generator_id := generator.id
+	level_string_own(&generator.graph_path, path, context.allocator)
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {4, 0, 4}}
+	generator.have_bounds = true
+	generator.output_policy = .Commit_Entities
+	testing.expect(t, level_pcg_generator_add_asset(generator, 7, "models/tree.bmodel", 1, context.allocator) == 0)
+
+	state: PCG_TEST_COMMIT
+	defer pcg_test_commit_free(&state)
+	hooks := LEVEL_PCG_COMMIT_HOOKS {
+		user          = rawptr(&state),
+		spawn         = pcg_test_commit_spawn,
+		spawn_at      = pcg_test_commit_spawn_at,
+		get           = pcg_test_commit_get,
+		remove        = pcg_test_commit_remove,
+		set_transform = pcg_test_commit_set_transform,
+	}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "first commit")
+	testing.expect_value(t, len(generator.committed), 9)
+
+	kept_index := generator.committed[0].entity_index
+	overridden_id := generator.committed[0].stable_id
+	state.entities[kept_index].transform.position = {123, 45, 67}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "second commit captures manual transform")
+	testing.expect_value(t, len(generator.overrides), 1)
+	testing.expect_value(t, generator.overrides[0].stable_id, overridden_id)
+	testing.expect_value(t, generator.overrides[0].position, [3]f32{123, 45, 67})
+	testing.expect_value(t, state.entities[kept_index].transform.position, [3]f32{123, 45, 67})
+
+	// Evaluation applies the override record to the preview point and flags it.
+	testing.expect(t, level_pcg_evaluate_generator(generator_id, false), "evaluate with override")
+	preview_index := level_pcg_preview_find(generator_id)
+	testing.expect(t, preview_index >= 0)
+	if preview_index >= 0 {
+		found := false
+		for point in LEVEL_PCG_STATE_VALUE.previews[preview_index].points {
+			if point.id != overridden_id do continue
+			found = true
+			testing.expect_value(t, point.position, [3]f32{123, 45, 67})
+			testing.expect(t, .Overridden in point.flags)
+		}
+		testing.expect(t, found, "override matched a generated point")
+	}
+
+	// Clearing the committed mapping respawns entities with the override applied.
+	delete(generator.committed)
+	generator.committed = nil
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "respawn commit")
+	respawed_index := u32(0)
+	found_mapping := false
+	for entry in generator.committed {
+		if entry.stable_id == overridden_id {
+			respawed_index = entry.entity_index
+			found_mapping = true
+			break
+		}
+	}
+	testing.expect(t, found_mapping, "override point is committed")
+	if found_mapping {
+		testing.expect_value(t, state.entities[respawed_index].transform.position, [3]f32{123, 45, 67})
+	}
+
+	// An override record with no matching point reports a conflict.
+	_ = level_pcg_generator_set_override(
+		generator, CoreEditor.Level_Object_ID(0xBEEF), {0, 0, 0},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {1, 1, 1}, context.allocator,
+	)
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "commit with conflict still succeeds")
+	testing.expect(t, strings.contains(generator.status_message, "override conflict"), "conflict reported in status")
+}
+
+@(test)
+test_pcg_commit_undo_restores_entities :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_pcg_state_free_all()
+
+	path := pcg_test_write_graph(t, "commit_undo", 2)
+	defer {
+		delete(path, context.allocator)
+		_ = os.remove(path)
+	}
+
+	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, context.allocator)
+	testing.expect(t, index >= 0)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	generator_id := generator.id
+	level_string_own(&generator.graph_path, path, context.allocator)
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {4, 0, 4}}
+	generator.have_bounds = true
+	generator.output_policy = .Commit_Entities
+	testing.expect(t, level_pcg_generator_add_asset(generator, 7, "models/tree.bmodel", 1, context.allocator) == 0)
+
+	state: PCG_TEST_COMMIT
+	defer pcg_test_commit_free(&state)
+	hooks := LEVEL_PCG_COMMIT_HOOKS {
+		user          = rawptr(&state),
+		spawn         = pcg_test_commit_spawn,
+		spawn_at      = pcg_test_commit_spawn_at,
+		get           = pcg_test_commit_get,
+		remove        = pcg_test_commit_remove,
+		set_transform = pcg_test_commit_set_transform,
+	}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "first commit")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) < 1 do return
+	first := TEST_UNDO_STACK[0]
+	testing.expect(t, first.revert(first.user), "revert commit")
+	testing.expect_value(t, len(generator.committed), 0)
+	for entity in state.entities do testing.expect(t, !entity.alive, "created entity removed on undo")
+	testing.expect(t, first.apply(first.user), "redo commit")
+	testing.expect_value(t, len(generator.committed), 9)
+	alive := 0
+	for entity in state.entities do if entity.alive do alive += 1
+	testing.expect_value(t, alive, 9)
+
+	generator.bounds = mth.AABB{min = {0, 0, 0}, max = {1, 0, 1}}
+	testing.expect(t, level_pcg_commit_generator(generator_id, &hooks), "shrink commit")
+	testing.expect_value(t, len(generator.committed), 1)
+	alive = 0
+	for entity in state.entities do if entity.alive do alive += 1
+	testing.expect_value(t, alive, 1)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+	if len(TEST_UNDO_STACK) >= 2 {
+		shrink := TEST_UNDO_STACK[1]
+		testing.expect(t, shrink.revert(shrink.user), "revert shrink commit restores stale entities")
+		testing.expect_value(t, len(generator.committed), 9)
+		alive = 0
+		for entity in state.entities do if entity.alive do alive += 1
+		testing.expect_value(t, alive, 9)
+		testing.expect(t, shrink.apply(shrink.user), "redo shrink commit")
+		testing.expect_value(t, len(generator.committed), 1)
+		alive = 0
+		for entity in state.entities do if entity.alive do alive += 1
+		testing.expect_value(t, alive, 1)
+	}
 }
 
 @(test)

@@ -117,6 +117,29 @@ LEVEL_UNDO_PCG_EDIT :: struct {
 }
 
 @(private)
+LEVEL_UNDO_PCG_COMMIT :: struct {
+	generator_id:     CoreEditor.Level_Object_ID,
+	before_committed: []LEVEL_PCG_COMMITTED_ENTITY,
+	after_committed:  []LEVEL_PCG_COMMITTED_ENTITY,
+	before_overrides: []LEVEL_PCG_OVERRIDE,
+	after_overrides:  []LEVEL_PCG_OVERRIDE,
+	created:          []LEVEL_PCG_ENTITY_SNAPSHOT,
+	removed:          []LEVEL_PCG_ENTITY_SNAPSHOT,
+	hooks:            LEVEL_PCG_COMMIT_HOOKS,
+}
+
+@(private)
+LEVEL_UNDO_PCG_GROUP_ENTRY :: struct {
+	before: LEVEL_PCG_GENERATOR,
+	after:  LEVEL_PCG_GENERATOR,
+}
+
+@(private)
+LEVEL_UNDO_PCG_GROUP :: struct {
+	entries: []LEVEL_UNDO_PCG_GROUP_ENTRY,
+}
+
+@(private)
 LEVEL_UNDO_PREFAB_ADD :: struct {
 	index:    int,
 	instance: LEVEL_PREFAB_INSTANCE,
@@ -160,6 +183,8 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_PCG_ADD,
 	LEVEL_UNDO_PCG_REMOVE,
 	LEVEL_UNDO_PCG_EDIT,
+	LEVEL_UNDO_PCG_COMMIT,
+	LEVEL_UNDO_PCG_GROUP,
 	LEVEL_UNDO_PREFAB_ADD,
 	LEVEL_UNDO_PREFAB_REMOVE,
 	LEVEL_UNDO_PREFAB_EDIT,
@@ -264,6 +289,21 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_PCG_EDIT:
 		level_pcg_generator_free(&c.before, EXT.allocator)
 		level_pcg_generator_free(&c.after, EXT.allocator)
+	case LEVEL_UNDO_PCG_COMMIT:
+		if c.before_committed != nil do delete(c.before_committed, EXT.allocator)
+		if c.after_committed != nil do delete(c.after_committed, EXT.allocator)
+		if c.before_overrides != nil do delete(c.before_overrides, EXT.allocator)
+		if c.after_overrides != nil do delete(c.after_overrides, EXT.allocator)
+		for &snapshot in c.created do level_pcg_entity_snapshot_free(&snapshot, EXT.allocator)
+		if c.created != nil do delete(c.created, EXT.allocator)
+		for &snapshot in c.removed do level_pcg_entity_snapshot_free(&snapshot, EXT.allocator)
+		if c.removed != nil do delete(c.removed, EXT.allocator)
+	case LEVEL_UNDO_PCG_GROUP:
+		for &entry in c.entries {
+			level_pcg_generator_free(&entry.before, EXT.allocator)
+			level_pcg_generator_free(&entry.after, EXT.allocator)
+		}
+		if c.entries != nil do delete(c.entries, EXT.allocator)
 	case LEVEL_UNDO_PREFAB_ADD:
 		level_prefab_instance_free(&c.instance, EXT.allocator)
 	case LEVEL_UNDO_PREFAB_REMOVE:
@@ -514,6 +554,89 @@ level_undo_push_pcg_edit :: proc(
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_PCG_EDIT{before = before, after = after}
 	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_push_pcg_commit :: proc(
+	generator_id: CoreEditor.Level_Object_ID,
+	before_committed, after_committed: []LEVEL_PCG_COMMITTED_ENTITY,
+	before_overrides, after_overrides: []LEVEL_PCG_OVERRIDE,
+	created, removed: []LEVEL_PCG_ENTITY_SNAPSHOT,
+	hooks: LEVEL_PCG_COMMIT_HOOKS,
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_COMMIT {
+		generator_id     = generator_id,
+		before_committed = before_committed,
+		after_committed  = after_committed,
+		before_overrides = before_overrides,
+		after_overrides  = after_overrides,
+		created          = created,
+		removed          = removed,
+		hooks            = hooks,
+	}
+	return level_undo_push(command, "Commit PCG generator")
+}
+
+@(private)
+level_undo_push_pcg_group :: proc(
+	before, after: []LEVEL_PCG_GENERATOR,
+	label := "Transform PCG generators",
+) -> bool {
+	if len(before) == 0 || len(before) != len(after) {
+		for &generator in before do level_pcg_generator_free(&generator, EXT.allocator)
+		for &generator in after do level_pcg_generator_free(&generator, EXT.allocator)
+		if before != nil do delete(before, EXT.allocator)
+		if after != nil do delete(after, EXT.allocator)
+		return false
+	}
+	entries := make([]LEVEL_UNDO_PCG_GROUP_ENTRY, len(before), EXT.allocator)
+	for generator, i in before {
+		entries[i] = LEVEL_UNDO_PCG_GROUP_ENTRY{before = generator, after = after[i]}
+	}
+	delete(before, EXT.allocator)
+	delete(after, EXT.allocator)
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_GROUP{entries = entries}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_pcg_commit_spawn :: proc(
+	hooks: LEVEL_PCG_COMMIT_HOOKS,
+	snapshot: ^LEVEL_PCG_ENTITY_SNAPSHOT,
+) -> (entity_index: u32, ok: bool) {
+	desc := level_pcg_entity_snapshot_desc(snapshot)
+	if hooks.spawn_at != nil {
+		if hooks.spawn_at(hooks.user, snapshot.entity_index, desc).error == .None {
+			return snapshot.entity_index, true
+		}
+	}
+	if hooks.spawn != nil {
+		result, index := hooks.spawn(hooks.user, desc)
+		if result.error == .None do return index, true
+	}
+	return 0, false
+}
+
+@(private)
+level_undo_pcg_commit_apply_state :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	committed: []LEVEL_PCG_COMMITTED_ENTITY,
+	overrides: []LEVEL_PCG_OVERRIDE,
+) {
+	if generator.committed != nil do delete(generator.committed)
+	generator.committed = nil
+	if len(committed) > 0 {
+		generator.committed = make([dynamic]LEVEL_PCG_COMMITTED_ENTITY, 0, len(committed), EXT.allocator)
+		for entry in committed do append(&generator.committed, entry)
+	}
+	if generator.overrides != nil do delete(generator.overrides)
+	generator.overrides = nil
+	if len(overrides) > 0 {
+		generator.overrides = make([dynamic]LEVEL_PCG_OVERRIDE, 0, len(overrides), EXT.allocator)
+		for entry in overrides do append(&generator.overrides, entry)
+	}
 }
 
 @(private)
@@ -825,6 +948,31 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)
 	case LEVEL_UNDO_PCG_EDIT:
 		return level_pcg_generator_replace_with_clone(c.before.id, &c.after)
+	case LEVEL_UNDO_PCG_COMMIT:
+		index := level_pcg_generator_index_by_id(c.generator_id)
+		if index < 0 do return false
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		for &snapshot in c.removed {
+			if c.hooks.remove != nil {
+				if c.hooks.remove(c.hooks.user, snapshot.entity_index).error != .None do return false
+			}
+		}
+		for &snapshot in c.created {
+			new_index, spawned := level_undo_pcg_commit_spawn(c.hooks, &snapshot)
+			if !spawned do return false
+			snapshot.entity_index = new_index
+			for &entry in c.after_committed {
+				if entry.stable_id == snapshot.stable_id do entry.entity_index = new_index
+			}
+		}
+		level_undo_pcg_commit_apply_state(generator, c.after_committed, c.after_overrides)
+		level_touch_authoring()
+		return true
+	case LEVEL_UNDO_PCG_GROUP:
+		for &entry in c.entries {
+			if !level_pcg_generator_replace_with_clone(entry.after.id, &entry.after) do return false
+		}
+		return true
 	case LEVEL_UNDO_PREFAB_ADD:
 		return level_undo_prefab_insert_command(&c.index, &c.instance, &c.hooks)
 	case LEVEL_UNDO_PREFAB_REMOVE:
@@ -923,6 +1071,31 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, c.index, &c.generator, EXT.allocator)
 	case LEVEL_UNDO_PCG_EDIT:
 		return level_pcg_generator_replace_with_clone(c.before.id, &c.before)
+	case LEVEL_UNDO_PCG_COMMIT:
+		index := level_pcg_generator_index_by_id(c.generator_id)
+		if index < 0 do return false
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		for &snapshot in c.created {
+			if c.hooks.remove != nil {
+				if c.hooks.remove(c.hooks.user, snapshot.entity_index).error != .None do return false
+			}
+		}
+		for &snapshot in c.removed {
+			new_index, spawned := level_undo_pcg_commit_spawn(c.hooks, &snapshot)
+			if !spawned do return false
+			snapshot.entity_index = new_index
+			for &entry in c.before_committed {
+				if entry.stable_id == snapshot.stable_id do entry.entity_index = new_index
+			}
+		}
+		level_undo_pcg_commit_apply_state(generator, c.before_committed, c.before_overrides)
+		level_touch_authoring()
+		return true
+	case LEVEL_UNDO_PCG_GROUP:
+		for &entry in c.entries {
+			if !level_pcg_generator_replace_with_clone(entry.before.id, &entry.before) do return false
+		}
+		return true
 	case LEVEL_UNDO_PREFAB_ADD:
 		return level_undo_prefab_remove_command(&c.instance, &c.hooks)
 	case LEVEL_UNDO_PREFAB_REMOVE:

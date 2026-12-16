@@ -189,9 +189,222 @@ level_brush_vertex_positions :: proc(
 	return positions, true
 }
 
+// level_brush_hull_planes_from_vertices derives the supporting planes of a
+// convex point set. Used as the fallback when moving one vertex makes adjacent
+// polygons non-planar, which the plane-only solve cannot represent.
+@(private)
+level_brush_hull_planes_from_vertices :: proc(
+	points: [][3]f32,
+	allocator := context.allocator,
+) -> (planes: []LEVEL_PLANE, ok: bool) {
+	if len(points) < 4 do return nil, false
+	unique := make([dynamic][3]f32, 0, len(points), allocator)
+	defer delete(unique)
+	weld_eps := f32(1e-4)
+	weld_eps2 := weld_eps * weld_eps
+	for point in points {
+		duplicate := false
+		for existing in unique {
+			dx := point[0] - existing[0]
+			dy := point[1] - existing[1]
+			dz := point[2] - existing[2]
+			if dx * dx + dy * dy + dz * dz <= weld_eps2 {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate do append(&unique, point)
+	}
+	if len(unique) < 4 do return nil, false
+
+	centroid: [3]f32
+	for point in unique {
+		for axis in 0 ..< 3 do centroid[axis] += point[axis]
+	}
+	for axis in 0 ..< 3 do centroid[axis] /= f32(len(unique))
+
+	candidates := make([dynamic]LEVEL_PLANE, 0, 16, allocator)
+	defer delete(candidates)
+	support_eps := f32(1e-3)
+	for i in 0 ..< len(unique) {
+		for j in i + 1 ..< len(unique) {
+			for k in j + 1 ..< len(unique) {
+				a := unique[i]
+				b := unique[j]
+				c := unique[k]
+				ab := [3]f32{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
+				ac := [3]f32{c[0] - a[0], c[1] - a[1], c[2] - a[2]}
+				normal := mth.vec3_cross(ab, ac)
+				length := math.sqrt(brush_dot3(normal, normal))
+				if length < 1e-5 do continue
+				inv := 1.0 / length
+				normal = {normal[0] * inv, normal[1] * inv, normal[2] * inv}
+				distance := brush_dot3(normal, a)
+				if brush_dot3(normal, centroid) > distance {
+					normal = {-normal[0], -normal[1], -normal[2]}
+					distance = -distance
+				}
+				supporting := true
+				for point in unique {
+					if brush_dot3(normal, point) > distance + support_eps {
+						supporting = false
+						break
+					}
+				}
+				if !supporting do continue
+				duplicate := false
+				for existing in candidates {
+					if brush_dot3(normal, existing.normal) > 1 - 1e-4 &&
+					   abs(distance - existing.distance) <= support_eps {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					append(&candidates, LEVEL_PLANE{normal = normal, distance = distance})
+				}
+			}
+		}
+	}
+	if len(candidates) < 4 do return nil, false
+	planes = make([]LEVEL_PLANE, len(candidates), allocator)
+	copy(planes, candidates[:])
+	return planes, true
+}
+
+// level_brush_points_move_work moves one or more local-space brush vertices to
+// new local positions on a promoted work brush. The plane-only solve runs first;
+// if an affected face would become non-planar, a convex hull of the moved face
+// loops replaces the plane set. Every moved vertex must remain part of the solid.
+@(private)
+level_brush_points_move_work :: proc(
+	work: ^LEVEL_BRUSH,
+	topology: ^BRUSH_TOPOLOGY,
+	old_points, new_points: [][3]f32,
+	allocator: mem.Allocator,
+) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if work == nil || topology == nil || len(old_points) == 0 ||
+	   len(old_points) != len(new_points) {
+		return .Degenerate, false
+	}
+	if len(topology.faces) != len(work.faces) do return .Degenerate, false
+
+	eps := BRUSH_TOPOLOGY_EPSILON
+	eps2 := eps * eps
+	new_vertices := make([][3]f32, len(work.face_vertices), allocator)
+	defer delete(new_vertices, allocator)
+	copy(new_vertices, work.face_vertices)
+	affected := make([]bool, len(work.faces), allocator)
+	defer delete(affected, allocator)
+	moved := 0
+	for face, face_index in work.faces {
+		first := int(face.first)
+		count := int(face.count)
+		if first < 0 || count < 3 || first + count > len(new_vertices) {
+			return .Degenerate, false
+		}
+		for k in 0 ..< count {
+			vertex := new_vertices[first + k]
+			for old, old_index in old_points {
+				dx := vertex[0] - old[0]
+				dy := vertex[1] - old[1]
+				dz := vertex[2] - old[2]
+				if dx * dx + dy * dy + dz * dz <= eps2 {
+					new_vertices[first + k] = new_points[old_index]
+					affected[face_index] = true
+					moved += 1
+					break
+				}
+			}
+		}
+	}
+	if moved == 0 do return .Invalid_Vertex, false
+
+	candidate := make([]LEVEL_PLANE, len(work.planes), allocator)
+	defer delete(candidate, allocator)
+	copy(candidate, work.planes)
+
+	planarity_eps := f32(1e-4)
+	non_planar := false
+	for face, face_index in work.faces {
+		if !affected[face_index] do continue
+		first := int(face.first)
+		count := int(face.count)
+		loop := new_vertices[first:first + count]
+		plane, plane_ok := brush_plane_from_points(loop)
+		if !plane_ok do return .Degenerate, false
+		for point in loop {
+			if abs(brush_dot3(plane.normal, point) - plane.distance) > planarity_eps {
+				non_planar = true
+				break
+			}
+		}
+		if non_planar do break
+		if face_index >= len(topology.faces) do return .Degenerate, false
+		plane_index := topology.faces[face_index].plane_index
+		if plane_index < 0 || plane_index >= len(candidate) do return .Degenerate, false
+		candidate[plane_index] = plane
+	}
+
+	if non_planar {
+		hull_planes, hull_ok := level_brush_hull_planes_from_vertices(new_vertices, allocator)
+		defer if hull_planes != nil do delete(hull_planes, allocator)
+		if !hull_ok do return .Degenerate, false
+		hull_topology, hull_error := level_brush_topology_build(hull_planes, allocator)
+		defer level_brush_topology_free(&hull_topology)
+		if hull_error != .None do return .Degenerate, false
+		if !(brush_topology_volume(&hull_topology) > 1e-6) do return .Degenerate, false
+		for target in new_points {
+			found := false
+			for vertex in hull_topology.vertices {
+				dx := vertex[0] - target[0]
+				dy := vertex[1] - target[1]
+				dz := vertex[2] - target[2]
+				if dx * dx + dy * dy + dz * dz <= eps2 * 16 {
+					found = true
+					break
+				}
+			}
+			if !found do return .Topology_Changed, false
+		}
+		if work.planes != nil do delete(work.planes, allocator)
+		work.planes = hull_planes
+		hull_planes = nil
+		level_brush_sync_faces(work, allocator)
+		return .None, true
+	}
+
+	new_topology, new_error := level_brush_topology_build(candidate, allocator)
+	defer level_brush_topology_free(&new_topology)
+	if new_error != .None do return .Degenerate, false
+	if len(new_topology.vertices) != len(topology.vertices) ||
+	   len(new_topology.faces) != len(topology.faces) {
+		return .Topology_Changed, false
+	}
+	if !(brush_topology_volume(&new_topology) > 1e-6) do return .Degenerate, false
+	for target in new_points {
+		found := false
+		for vertex in new_topology.vertices {
+			dx := vertex[0] - target[0]
+			dy := vertex[1] - target[1]
+			dz := vertex[2] - target[2]
+			if dx * dx + dy * dy + dz * dz <= eps2 * 16 {
+				found = true
+				break
+			}
+		}
+		if !found do return .Topology_Changed, false
+	}
+
+	replacement := make([]LEVEL_PLANE, len(candidate), allocator)
+	copy(replacement, candidate)
+	if work.planes != nil do delete(work.planes, allocator)
+	work.planes = replacement
+	level_brush_sync_faces(work, allocator)
+	return .None, true
+}
+
 // level_brush_vertex_move moves one topology vertex to a local-space position.
-// Every incident face must stay planar and the convex topology must keep the
-// same face/vertex counts.
 @(private)
 level_brush_vertex_move :: proc(
 	brush: ^LEVEL_BRUSH,
@@ -207,86 +420,44 @@ level_brush_vertex_move :: proc(
 	defer level_brush_topology_free(&topology)
 	if topo_error != .None do return .Degenerate, false
 	if vertex_index < 0 || vertex_index >= len(topology.vertices) do return .Invalid_Vertex, false
-	if len(topology.faces) != len(work.faces) do return .Degenerate, false
 
-	old_position := topology.vertices[vertex_index]
-	eps := BRUSH_TOPOLOGY_EPSILON
-	eps2 := eps * eps
-	new_vertices := make([][3]f32, len(work.face_vertices), allocator)
-	defer delete(new_vertices, allocator)
-	copy(new_vertices, work.face_vertices)
-	affected := make([]bool, len(work.faces), allocator)
-	defer delete(affected)
-	moved := 0
-	for face, face_index in work.faces {
-		first := int(face.first)
-		count := int(face.count)
-		if first < 0 || count < 3 || first + count > len(new_vertices) {
-			return .Degenerate, false
-		}
-		for k in 0 ..< count {
-			vertex := new_vertices[first + k]
-			dx := vertex[0] - old_position[0]
-			dy := vertex[1] - old_position[1]
-			dz := vertex[2] - old_position[2]
-			if dx * dx + dy * dy + dz * dz <= eps2 {
-				new_vertices[first + k] = position
-				affected[face_index] = true
-				moved += 1
-			}
-		}
+	old_points := [1][3]f32{topology.vertices[vertex_index]}
+	new_points := [1][3]f32{position}
+	err, moved := level_brush_points_move_work(
+		&work, &topology, old_points[:], new_points[:], allocator,
+	)
+	if !moved do return err, false
+	level_brush_edit_commit(brush, &work, allocator)
+	return .None, true
+}
+
+// level_brush_edge_translate moves both endpoints of one topology edge by the
+// same local-space delta.
+@(private)
+level_brush_edge_translate :: proc(
+	brush: ^LEVEL_BRUSH,
+	edge_index: int,
+	delta: [3]f32,
+	allocator := context.allocator,
+) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	work, work_error, work_ok := level_brush_edit_work(brush, allocator)
+	if !work_ok do return work_error, false
+	defer level_brush_free(&work, allocator)
+
+	topology, topo_error := level_brush_local_topology(&work, allocator)
+	defer level_brush_topology_free(&topology)
+	if topo_error != .None do return .Degenerate, false
+	if edge_index < 0 || edge_index >= len(topology.edges) do return .Invalid_Edge, false
+	edge := topology.edges[edge_index]
+	old_points := [2][3]f32{topology.vertices[edge[0]], topology.vertices[edge[1]]}
+	new_points := [2][3]f32{old_points[0] + delta, old_points[1] + delta}
+	err, moved := level_brush_points_move_work(
+		&work, &topology, old_points[:], new_points[:], allocator,
+	)
+	if !moved {
+		if err == .Invalid_Vertex do return .Invalid_Edge, false
+		return err, false
 	}
-	if moved == 0 do return .Invalid_Vertex, false
-
-	candidate := make([]LEVEL_PLANE, len(work.planes), allocator)
-	defer delete(candidate, allocator)
-	copy(candidate, work.planes)
-
-	planarity_eps := f32(1e-4)
-	for face, face_index in work.faces {
-		if !affected[face_index] do continue
-		first := int(face.first)
-		count := int(face.count)
-		loop := new_vertices[first:first + count]
-		plane, plane_ok := brush_plane_from_points(loop)
-		if !plane_ok do return .Degenerate, false
-		for point in loop {
-			if abs(brush_dot3(plane.normal, point) - plane.distance) > planarity_eps {
-				return .Non_Planar_Face, false
-			}
-		}
-		// Replace the plane this face came from via topology face order.
-		if face_index >= len(topology.faces) do return .Degenerate, false
-		plane_index := topology.faces[face_index].plane_index
-		if plane_index < 0 || plane_index >= len(candidate) do return .Degenerate, false
-		candidate[plane_index] = plane
-	}
-
-	new_topology, new_error := level_brush_topology_build(candidate, allocator)
-	defer level_brush_topology_free(&new_topology)
-	if new_error != .None do return .Degenerate, false
-	if len(new_topology.vertices) != len(topology.vertices) ||
-	   len(new_topology.faces) != len(topology.faces) {
-		return .Topology_Changed, false
-	}
-	if !(brush_topology_volume(&new_topology) > 1e-6) do return .Degenerate, false
-	found := false
-	for vertex in new_topology.vertices {
-		dx := vertex[0] - position[0]
-		dy := vertex[1] - position[1]
-		dz := vertex[2] - position[2]
-		if dx * dx + dy * dy + dz * dz <= eps2 * 16 {
-			found = true
-			break
-		}
-	}
-	if !found do return .Topology_Changed, false
-
-	replacement := make([]LEVEL_PLANE, len(candidate), allocator)
-	copy(replacement, candidate)
-	if work.planes != nil do delete(work.planes, allocator)
-	work.planes = replacement
-	level_brush_sync_faces(&work, allocator)
 	level_brush_edit_commit(brush, &work, allocator)
 	return .None, true
 }

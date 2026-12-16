@@ -9,6 +9,239 @@ import "core:fmt"
 import "core:strings"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
+
+// LEVEL_PCG_ENTITY_SNAPSHOT stores an owned descriptor for entities created or
+// removed by a commit so undo/redo can recreate them through the commit hooks.
+LEVEL_PCG_ENTITY_SNAPSHOT :: struct {
+	stable_id:   CoreEditor.Level_Object_ID,
+	entity_index: u32,
+	name:        string,
+	transform:   Core.Map_DB_Transform,
+	has_transform: bool,
+	model_source: string,
+	has_model:   bool,
+	asset_id:    Core.Asset_ID,
+	asset_source: string,
+	has_bounds:  bool,
+	bounds:      mth.AABB,
+}
+
+@(private)
+level_pcg_entity_snapshot_free :: proc(snapshot: ^LEVEL_PCG_ENTITY_SNAPSHOT, allocator := context.allocator) {
+	if snapshot == nil do return
+	if len(snapshot.name) > 0 do delete(snapshot.name, allocator)
+	if len(snapshot.model_source) > 0 do delete(snapshot.model_source, allocator)
+	if len(snapshot.asset_source) > 0 do delete(snapshot.asset_source, allocator)
+	snapshot^ = {}
+}
+
+@(private)
+level_pcg_entity_snapshot_desc :: proc(
+	snapshot: ^LEVEL_PCG_ENTITY_SNAPSHOT,
+) -> Core.Map_DB_Entity_Desc {
+	return Core.Map_DB_Entity_Desc {
+		name          = snapshot.name,
+		transform     = snapshot.transform,
+		has_transform = snapshot.has_transform,
+		render_model  = Core.Map_DB_Render_Model_Desc{
+			source    = snapshot.model_source,
+			has_model = snapshot.has_model,
+		},
+		has_bounds   = snapshot.has_bounds,
+		bounds       = snapshot.bounds,
+		asset_id     = snapshot.asset_id,
+		asset_source = snapshot.asset_source,
+	}
+}
+
+@(private)
+level_pcg_entity_snapshot_from_desc :: proc(
+	stable_id: CoreEditor.Level_Object_ID,
+	entity_index: u32,
+	desc: Core.Map_DB_Entity_Desc,
+	allocator := context.allocator,
+) -> LEVEL_PCG_ENTITY_SNAPSHOT {
+	snapshot := LEVEL_PCG_ENTITY_SNAPSHOT {
+		stable_id     = stable_id,
+		entity_index  = entity_index,
+		transform     = desc.transform,
+		has_transform = desc.has_transform,
+		has_model     = desc.render_model.has_model,
+		asset_id      = desc.asset_id,
+		has_bounds    = desc.has_bounds,
+		bounds        = desc.bounds,
+	}
+	if len(desc.name) > 0 do snapshot.name = strings.clone(desc.name, allocator)
+	if len(desc.render_model.source) > 0 {
+		snapshot.model_source = strings.clone(desc.render_model.source, allocator)
+	}
+	if len(desc.asset_source) > 0 do snapshot.asset_source = strings.clone(desc.asset_source, allocator)
+	return snapshot
+}
+
+@(private)
+level_pcg_entity_snapshot_from_info :: proc(
+	stable_id: CoreEditor.Level_Object_ID,
+	entity_index: u32,
+	info: ^Core.Map_DB_Entity_Info,
+	allocator := context.allocator,
+) -> LEVEL_PCG_ENTITY_SNAPSHOT {
+	snapshot := LEVEL_PCG_ENTITY_SNAPSHOT {
+		stable_id     = stable_id,
+		entity_index  = entity_index,
+		transform     = info.transform,
+		has_transform = info.has_transform,
+		has_model     = info.has_render_model,
+		asset_id      = info.asset_id,
+		has_bounds    = info.has_bounds,
+		bounds        = info.bounds_local,
+	}
+	if info.name_length > 0 {
+		snapshot.name = strings.clone(string(info.name[:info.name_length]), allocator)
+	}
+	if info.model_length > 0 {
+		snapshot.model_source = strings.clone(string(info.model[:info.model_length]), allocator)
+	}
+	if info.asset_source_length > 0 {
+		snapshot.asset_source = strings.clone(string(info.asset_source[:info.asset_source_length]), allocator)
+	}
+	return snapshot
+}
+
+@(private)
+level_pcg_override_index :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	stable_id: CoreEditor.Level_Object_ID,
+) -> int {
+	if generator == nil do return -1
+	for override, index in generator.overrides {
+		if override.stable_id == stable_id do return index
+	}
+	return -1
+}
+
+@(private)
+level_pcg_generator_set_override :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	stable_id: CoreEditor.Level_Object_ID,
+	position: [3]f32,
+	rotation: quaternion128,
+	scale: [3]f32,
+	allocator := context.allocator,
+) -> int {
+	if generator == nil || stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
+	override := LEVEL_PCG_OVERRIDE {
+		stable_id = stable_id,
+		position  = position,
+		rotation  = rotation,
+		scale     = scale,
+	}
+	if index := level_pcg_override_index(generator, stable_id); index >= 0 {
+		generator.overrides[index] = override
+		level_touch_authoring()
+		return index
+	}
+	if generator.overrides == nil {
+		generator.overrides = make([dynamic]LEVEL_PCG_OVERRIDE, 0, 4, allocator)
+	}
+	append(&generator.overrides, override)
+	level_touch_authoring()
+	return len(generator.overrides) - 1
+}
+
+@(private)
+level_pcg_generator_clear_overrides :: proc(generator: ^LEVEL_PCG_GENERATOR) -> bool {
+	if generator == nil || len(generator.overrides) == 0 do return false
+	clear(&generator.overrides)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_pcg_transform_equal :: proc(
+	a_pos: [3]f32, a_rot: quaternion128, a_scale: [3]f32,
+	b_pos: [3]f32, b_rot: quaternion128, b_scale: [3]f32,
+) -> bool {
+	eps := f32(1e-3)
+	for axis in 0 ..< 3 {
+		if abs(a_pos[axis] - b_pos[axis]) > eps do return false
+		if abs(a_scale[axis] - b_scale[axis]) > eps do return false
+	}
+	return abs(a_rot.x - b_rot.x) <= eps && abs(a_rot.y - b_rot.y) <= eps &&
+	       abs(a_rot.z - b_rot.z) <= eps && abs(a_rot.w - b_rot.w) <= eps
+}
+
+// level_pcg_apply_overrides applies the generator's manual override records to a
+// point slice. It returns how many overrides matched a point and how many no
+// longer match generated output (source conflicts).
+@(private)
+level_pcg_apply_overrides :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	points: []LEVEL_PCG_POINT,
+) -> (matched: int, conflicts: int) {
+	if generator == nil || len(generator.overrides) == 0 do return 0, 0
+	for override in generator.overrides {
+		found := false
+		for &point in points {
+			if point.id != override.stable_id do continue
+			point.position = override.position
+			point.rotation = override.rotation
+			point.scale = override.scale
+			point.flags |= {.Overridden}
+			found = true
+			matched += 1
+			break
+		}
+		if !found do conflicts += 1
+	}
+	return
+}
+
+@(private)
+level_pcg_resolve_asset_id :: proc(asset: ^LEVEL_PCG_ASSET) -> Core.Asset_ID {
+	if asset == nil || len(asset.source) == 0 do return Core.ASSET_INVALID
+	db := Core.engine_asset_db()
+	if !Core.asset_db_is_valid(db) do return asset.asset_id
+	if id := Core.asset_find(db, .Model, asset.source); id != Core.ASSET_INVALID {
+		asset.asset_id = id
+		return id
+	}
+	if id := Core.asset_intern(db, .Model, asset.source); id != Core.ASSET_INVALID {
+		asset.asset_id = id
+		return id
+	}
+	return asset.asset_id
+}
+
+@(private)
+level_pcg_committed_equal :: proc(
+	a, b: []LEVEL_PCG_COMMITTED_ENTITY,
+) -> bool {
+	if len(a) != len(b) do return false
+	for entry, i in a {
+		if entry.stable_id != b[i].stable_id || entry.entity_index != b[i].entity_index {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+level_pcg_overrides_equal :: proc(a, b: []LEVEL_PCG_OVERRIDE) -> bool {
+	if len(a) != len(b) do return false
+	for entry, i in a {
+		other := b[i]
+		if entry.stable_id != other.stable_id do return false
+		if !level_pcg_transform_equal(
+			entry.position, entry.rotation, entry.scale,
+			other.position, other.rotation, other.scale,
+		) {
+			return false
+		}
+	}
+	return true
+}
 
 @(private)
 level_pcg_generator_label :: proc(
@@ -92,11 +325,33 @@ level_pcg_commit_default_get :: proc(
 }
 
 @(private)
+level_pcg_commit_default_spawn_at :: proc(
+	user: rawptr,
+	entity_index: u32,
+	desc: Core.Map_DB_Entity_Desc,
+) -> Core.Map_DB_Service_Result {
+	_ = user
+	return Core.engine_mapdb_add_entity_at(entity_index, desc)
+}
+
+@(private)
+level_pcg_commit_default_set_transform :: proc(
+	user: rawptr,
+	entity_index: u32,
+	transform: Core.Map_DB_Transform,
+) -> Core.Map_DB_Service_Result {
+	_ = user
+	return Core.engine_mapdb_set_entity_transform(entity_index, transform)
+}
+
+@(private)
 level_pcg_commit_hooks_default :: proc() -> LEVEL_PCG_COMMIT_HOOKS {
 	return LEVEL_PCG_COMMIT_HOOKS {
 		spawn  = level_pcg_commit_default_spawn,
 		remove = level_pcg_commit_default_remove,
 		get    = level_pcg_commit_default_get,
+		spawn_at = level_pcg_commit_default_spawn_at,
+		set_transform = level_pcg_commit_default_set_transform,
 	}
 }
 
@@ -136,6 +391,7 @@ level_pcg_commit_generator :: proc(
 		)
 		return false
 	}
+	for &asset in generator.assets do _ = level_pcg_resolve_asset_id(&asset)
 
 	if !level_pcg_evaluate_generator(id, false) {
 		return false
@@ -176,6 +432,11 @@ level_pcg_commit_generator :: proc(
 	}
 	user := hooks_arg != nil ? hooks.user : nil
 
+	before_committed := make([]LEVEL_PCG_COMMITTED_ENTITY, len(generator.committed), EXT.allocator)
+	copy(before_committed, generator.committed[:])
+	before_overrides := make([]LEVEL_PCG_OVERRIDE, len(generator.overrides), EXT.allocator)
+	copy(before_overrides, generator.overrides[:])
+
 	prefix := fmt.tprintf("PCG #%v ", u64(generator.id))
 	point_by_id := make(map[CoreEditor.Level_Object_ID]int, len(points))
 	defer delete(point_by_id)
@@ -211,10 +472,54 @@ level_pcg_commit_generator :: proc(
 		}
 	}
 
+	// Manual entity transforms on kept entities become explicit override records so
+	// they survive entity removal and regeneration.
+	captured_overrides := 0
+	for point, point_index in points {
+		entity_index, kept := kept_by_id[point.id]
+		if !kept do continue
+		info: Core.Map_DB_Entity_Info
+		if hooks.get(user, entity_index, &info).error != .None do continue
+		if !info.has_transform do continue
+		transform := info.transform
+		if level_pcg_transform_equal(
+			transform.position, transform.rotation, transform.scale,
+			point.position, point.rotation, point.scale,
+		) {
+			continue
+		}
+		_ = level_pcg_generator_set_override(
+			generator, point.id, transform.position, transform.rotation, transform.scale,
+			EXT.allocator,
+		)
+		points[point_index].position = transform.position
+		points[point_index].rotation = transform.rotation
+		points[point_index].scale = transform.scale
+		points[point_index].flags |= {.Overridden}
+		captured_overrides += 1
+	}
+	if captured_overrides > 0 && preview_index >= 0 {
+		preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
+		if len(preview.points) > 0 {
+			bounds := mth.AABB{min = preview.points[0].position, max = preview.points[0].position}
+			for point in preview.points {
+				bounds.min.x = min(bounds.min.x, point.position.x)
+				bounds.min.y = min(bounds.min.y, point.position.y)
+				bounds.min.z = min(bounds.min.z, point.position.z)
+				bounds.max.x = max(bounds.max.x, point.position.x)
+				bounds.max.y = max(bounds.max.y, point.position.y)
+				bounds.max.z = max(bounds.max.z, point.position.z)
+			}
+			preview.bounds = bounds
+			preview.have_bounds = true
+		}
+	}
+
 	new_by_id := make(map[CoreEditor.Level_Object_ID]u32, len(points))
 	defer delete(new_by_id)
 	created := make([dynamic]u32, 0, len(points))
 	defer delete(created)
+	created_snapshots := make([dynamic]LEVEL_PCG_ENTITY_SNAPSHOT, 0, len(points), EXT.allocator)
 
 	for point, point_index in points {
 		if _, existing := kept_by_id[point.id]; existing do continue
@@ -234,28 +539,51 @@ level_pcg_commit_generator :: proc(
 			asset_source = asset.source,
 		}
 		result, entity_index := hooks.spawn(user, desc)
-		delete(name)
 		if result.error != .None {
+			delete(name)
 			message := level_pcg_commit_error_text(result)
 			for created_index in created {
 				_ = hooks.remove(user, created_index)
 			}
+			for &snapshot in created_snapshots {
+				level_pcg_entity_snapshot_free(&snapshot, EXT.allocator)
+			}
+			delete(created_snapshots)
+			delete(before_committed, EXT.allocator)
+			delete(before_overrides, EXT.allocator)
 			level_pcg_generator_set_status(
 				generator, .Error,
 				fmt.tprintf("PCG commit failed while creating entity #%d: %s", point_index, message),
 			)
 			return false
 		}
+		append(
+			&created_snapshots,
+			level_pcg_entity_snapshot_from_desc(point.id, entity_index, desc, EXT.allocator),
+		)
+		delete(name)
 		new_by_id[point.id] = entity_index
 		append(&created, entity_index)
 	}
 
 	failed_entries := make([dynamic]LEVEL_PCG_COMMITTED_ENTITY, 0, len(stale))
 	defer delete(failed_entries)
+	removed_snapshots := make([dynamic]LEVEL_PCG_ENTITY_SNAPSHOT, 0, len(stale), EXT.allocator)
 	for entry in stale {
-		if hooks.remove(user, entry.entity_index).error != .None {
+		info: Core.Map_DB_Entity_Info
+		if hooks.get(user, entry.entity_index, &info).error != .None {
 			append(&failed_entries, entry)
+			continue
 		}
+		snapshot := level_pcg_entity_snapshot_from_info(
+			entry.stable_id, entry.entity_index, &info, EXT.allocator,
+		)
+		if hooks.remove(user, entry.entity_index).error != .None {
+			level_pcg_entity_snapshot_free(&snapshot, EXT.allocator)
+			append(&failed_entries, entry)
+			continue
+		}
+		append(&removed_snapshots, snapshot)
 	}
 	removed := len(stale) - len(failed_entries)
 
@@ -273,12 +601,45 @@ level_pcg_commit_generator :: proc(
 	if generator.committed != nil do delete(generator.committed)
 	generator.committed = committed
 
+	override_conflicts := 0
+	for override in generator.overrides {
+		if _, matched := point_by_id[override.stable_id]; !matched do override_conflicts += 1
+	}
+
+	after_committed := make([]LEVEL_PCG_COMMITTED_ENTITY, len(generator.committed), EXT.allocator)
+	copy(after_committed, generator.committed[:])
+	after_overrides := make([]LEVEL_PCG_OVERRIDE, len(generator.overrides), EXT.allocator)
+	copy(after_overrides, generator.overrides[:])
+	changed := !level_pcg_committed_equal(before_committed, after_committed) ||
+		!level_pcg_overrides_equal(before_overrides, after_overrides) ||
+		len(created_snapshots) > 0 || len(removed_snapshots) > 0
+	if changed {
+		_ = level_undo_push_pcg_commit(
+			generator.id, before_committed, after_committed,
+			before_overrides, after_overrides,
+			created_snapshots[:], removed_snapshots[:], hooks,
+		)
+	} else {
+		delete(before_committed, EXT.allocator)
+		delete(before_overrides, EXT.allocator)
+		delete(after_committed, EXT.allocator)
+		delete(after_overrides, EXT.allocator)
+		for &snapshot in created_snapshots do level_pcg_entity_snapshot_free(&snapshot, EXT.allocator)
+		delete(created_snapshots)
+		for &snapshot in removed_snapshots do level_pcg_entity_snapshot_free(&snapshot, EXT.allocator)
+		delete(removed_snapshots)
+	}
+
+	conflict_suffix := ""
+	if override_conflicts > 0 {
+		conflict_suffix = fmt.tprintf(", %d override conflict(s)", override_conflicts)
+	}
 	if len(failed_entries) > 0 {
 		level_pcg_generator_set_status(
 			generator, .Error,
 			fmt.tprintf(
-				"Committed %d entities (%d new), but could not remove %d stale entities",
-				len(committed), len(created), len(failed_entries),
+				"Committed %d entities (%d new), but could not remove %d stale entities%s",
+				len(committed), len(created), len(failed_entries), conflict_suffix,
 			),
 		)
 		level_touch_authoring()
@@ -287,8 +648,9 @@ level_pcg_commit_generator :: proc(
 	level_pcg_generator_set_status(
 		generator, .Ok,
 		fmt.tprintf(
-			"Committed %d entities (%d new, %d removed, %d stale mappings dropped)",
+			"Committed %d entities (%d new, %d removed, %d stale mappings dropped, %d overrides)%s",
 			len(committed), len(created), removed, dropped_stale,
+			len(generator.overrides), conflict_suffix,
 		),
 	)
 	level_touch_authoring()

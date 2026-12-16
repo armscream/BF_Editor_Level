@@ -141,6 +141,11 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		level_brush_viewport_cancel()
 	}
 
+	if LEVEL.brush_handle_dragging || LEVEL.brush_handle_pending ||
+	   LEVEL.brush_handle_start_state_valid {
+		level_brush_handle_cancel()
+	}
+
 	if LEVEL.brush_gizmo_dragging || len(LEVEL.brush_gizmo_start_states) > 0 {
 		restored := false
 		for state in LEVEL.brush_gizmo_start_states {
@@ -173,6 +178,24 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		}
 		LEVEL.spline_gizmo_dragging = false
 		clear(&LEVEL.spline_gizmo_point_indices)
+	}
+
+	if LEVEL.pcg_gizmo_dragging || len(LEVEL.pcg_gizmo_start_generators) > 0 {
+		restored := false
+		for i in 0 ..< len(LEVEL.pcg_gizmo_start_generators) {
+			start := &LEVEL.pcg_gizmo_start_generators[i]
+			index := level_pcg_generator_index_by_id(start.id)
+			if index < 0 do continue
+			level_pcg_generator_free(&LEVEL_DOC_VALUE.generators[index], EXT.allocator)
+			LEVEL_DOC_VALUE.generators[index] = level_pcg_generator_clone(start, EXT.allocator)
+			restored = true
+		}
+		LEVEL.pcg_gizmo_dragging = false
+		for &start in LEVEL.pcg_gizmo_start_generators {
+			level_pcg_generator_free(&start, EXT.allocator)
+		}
+		clear(&LEVEL.pcg_gizmo_start_generators)
+		if restored do level_touch_authoring()
 	}
 
 	if LEVEL.prefab_gizmo_dragging || LEVEL.prefab_gizmo_before_valid {

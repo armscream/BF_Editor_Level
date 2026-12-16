@@ -383,6 +383,20 @@ LEVEL_UI :: struct {
 	brush_viewport_start_hit:    [3]f32,
 	brush_viewport_start_states: [dynamic]LEVEL_BRUSH_STATE,
 
+	brush_handle_pending:           bool,
+	brush_handle_dragging:          bool,
+	brush_handle_kind:              LEVEL_BRUSH_HANDLE_KIND,
+	brush_handle_index:             int,
+	brush_handle_brush_id:          CoreEditor.Level_Object_ID,
+	brush_handle_start_pointer:     [2]f32,
+	brush_handle_plane_point:       [3]f32,
+	brush_handle_plane_normal:      [3]f32,
+	brush_handle_start_hit:         [3]f32,
+	brush_handle_start_local_a:     [3]f32,
+	brush_handle_start_local_b:     [3]f32,
+	brush_handle_start_state:       LEVEL_BRUSH_STATE,
+	brush_handle_start_state_valid: bool,
+
 	brush_clip_axis_label:   u64,
 	brush_clip_axis:         u64,
 	brush_clip_offset_label: u64,
@@ -400,7 +414,8 @@ LEVEL_UI :: struct {
 
 	// PCG authoring section.
 	hierarchy_generator_signature: u64,
-	selected_generator_id: CoreEditor.Level_Object_ID,
+	selected_generator_id:  CoreEditor.Level_Object_ID,
+	selected_generator_ids: [dynamic]CoreEditor.Level_Object_ID,
 
 	// Prefab instance authoring section.
 	hierarchy_prefab_signature: u64,
@@ -445,6 +460,7 @@ LEVEL_UI :: struct {
 	pcg_policy_last:       i32,
 	pcg_policy_generator:  CoreEditor.Level_Object_ID,
 	pcg_commit:            u64,
+	pcg_clear_overrides:   u64,
 	pcg_committed_status:  u64,
 
 	// Spline authoring section.
@@ -788,6 +804,17 @@ LEVEL_UI :: struct {
 	prefab_gizmo_start_transform: Core.Map_DB_Transform,
 	prefab_gizmo_before:         LEVEL_PREFAB_INSTANCE,
 	prefab_gizmo_before_valid:   bool,
+
+	// Shared group gizmo published for the selected PCG generator bounds.
+	pcg_gizmo_published:       bool,
+	pcg_gizmo_dragging:        bool,
+	pcg_gizmo_pivot:           [3]f32,
+	pcg_gizmo_rotation:        quaternion128,
+	pcg_gizmo_scale:           [3]f32,
+	pcg_gizmo_start_pivot:     [3]f32,
+	pcg_gizmo_start_rotation:  quaternion128,
+	pcg_gizmo_start_scale:     [3]f32,
+	pcg_gizmo_start_generators: [dynamic]LEVEL_PCG_GENERATOR,
 }
 
 @(private)
@@ -3608,6 +3635,11 @@ level_build_pcg :: proc(parent: u64) {
 		level_pcg_commit_pressed, nil,
 		"Evaluates and commits the selected generator to MapDB entities, preserving existing entities and removing stale ones.",
 	)
+	LEVEL.pcg_clear_overrides = level_button_tip(
+		body, "level.pcg.clear_overrides", "Clear Overrides", &LEVEL_BUTTON_STYLE,
+		level_pcg_clear_overrides_pressed, nil,
+		"Removes all manual transform override records for the selected generator. Manual entity transforms are captured as overrides during commit.",
+	)
 	LEVEL.pcg_committed_status = level_label(
 		body, "level.pcg.committed_status", "Committed: none", &LEVEL_NOTE_STYLE,
 	)
@@ -4245,6 +4277,22 @@ level_pcg_asset_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 }
 
 @(private)
+level_pcg_clear_overrides_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	if len(generator.overrides) == 0 do return
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	_ = level_pcg_generator_clear_overrides(generator)
+	level_pcg_push_edit(before, generator, "Clear PCG overrides")
+	level_log("pcg: cleared manual overrides\n", reveal = true)
+}
+
+@(private)
 level_pcg_clear_assets_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
@@ -4361,11 +4409,13 @@ level_sync_pcg_status :: proc() {
 		level_set_text(LEVEL.pcg_asset_status, "Assets: select a generator")
 		level_set_text(LEVEL.pcg_committed_status, "Committed: none")
 		level_set_enabled(LEVEL.pcg_clear_assets, false)
+		level_set_enabled(LEVEL.pcg_clear_overrides, false)
 		level_set_enabled(LEVEL.pcg_commit, false)
 		return
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
 	level_set_enabled(LEVEL.pcg_clear_assets, len(generator.assets) > 0)
+	level_set_enabled(LEVEL.pcg_clear_overrides, len(generator.overrides) > 0)
 	policy := i32(generator.output_policy)
 	if LEVEL.pcg_policy_generator != generator.id {
 		LEVEL.pcg_policy_generator = generator.id
@@ -4403,11 +4453,21 @@ level_sync_pcg_status :: proc() {
 		)
 	}
 	if len(generator.committed) == 0 {
-		level_set_text(LEVEL.pcg_committed_status, "Committed: none")
+		if len(generator.overrides) > 0 {
+			level_set_text(
+				LEVEL.pcg_committed_status,
+				fmt.tprintf("Committed: none (%d override(s))", len(generator.overrides)),
+			)
+		} else {
+			level_set_text(LEVEL.pcg_committed_status, "Committed: none")
+		}
 	} else {
 		level_set_text(
 			LEVEL.pcg_committed_status,
-			fmt.tprintf("Committed: %d entities", len(generator.committed)),
+			fmt.tprintf(
+				"Committed: %d entities (%d override(s))",
+				len(generator.committed), len(generator.overrides),
+			),
 		)
 	}
 	points := 0
@@ -4564,6 +4624,7 @@ level_step :: proc(_: rawptr) {
 	level_terrain_generation_step()
 	level_hierarchy_step()
 	level_brush_viewport_step()
+	level_brush_handle_step()
 	level_sync_brush_gizmo()
 	level_modes_step()
 	level_graph_step()
@@ -5040,6 +5101,180 @@ level_spline_gizmo_end :: proc "c" (user: rawptr) {
 }
 
 @(private)
+level_pcg_gizmo_release :: proc() {
+	ep := EXT.ep
+	if LEVEL.pcg_gizmo_published && ep != nil && ep.clear_gizmo_object != nil {
+		ep.clear_gizmo_object(ep.instance)
+	}
+	LEVEL.pcg_gizmo_published = false
+	LEVEL.pcg_gizmo_dragging = false
+	for &generator in LEVEL.pcg_gizmo_start_generators {
+		level_pcg_generator_free(&generator, EXT.allocator)
+	}
+	clear(&LEVEL.pcg_gizmo_start_generators)
+}
+
+@(private)
+level_pcg_gizmo_pose :: proc() -> (pivot: [3]f32, rotation: quaternion128, ok: bool) {
+	rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
+	lo := [3]f32{1e30, 1e30, 1e30}
+	hi := [3]f32{-1e30, -1e30, -1e30}
+	for id in LEVEL.selected_generator_ids {
+		index := level_pcg_generator_index_by_id(id)
+		if index < 0 do continue
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		if !generator.have_bounds do continue
+		for axis in 0 ..< 3 {
+			lo[axis] = min(lo[axis], generator.bounds.min[axis])
+			hi[axis] = max(hi[axis], generator.bounds.max[axis])
+		}
+		ok = true
+	}
+	if !ok do return {}, rotation, false
+	pivot = {
+		(lo[0] + hi[0]) * 0.5,
+		(lo[1] + hi[1]) * 0.5,
+		(lo[2] + hi[2]) * 0.5,
+	}
+	return pivot, rotation, true
+}
+
+@(private)
+level_pcg_gizmo_begin :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.pcg_gizmo_dragging = true
+	LEVEL.pcg_gizmo_start_pivot = LEVEL.pcg_gizmo_pivot
+	LEVEL.pcg_gizmo_start_rotation = LEVEL.pcg_gizmo_rotation
+	LEVEL.pcg_gizmo_start_scale = LEVEL.pcg_gizmo_scale
+	for axis in 0 ..< 3 {
+		if abs(LEVEL.pcg_gizmo_start_scale[axis]) <= 1e-4 {
+			LEVEL.pcg_gizmo_start_scale[axis] = 1
+		}
+	}
+	for &generator in LEVEL.pcg_gizmo_start_generators {
+		level_pcg_generator_free(&generator, EXT.allocator)
+	}
+	clear(&LEVEL.pcg_gizmo_start_generators)
+	for id in LEVEL.selected_generator_ids {
+		index := level_pcg_generator_index_by_id(id)
+		if index < 0 do continue
+		append(
+			&LEVEL.pcg_gizmo_start_generators,
+			level_pcg_generator_clone(&LEVEL_DOC_VALUE.generators[index], EXT.allocator),
+		)
+	}
+}
+
+@(private)
+level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_State) {
+	context = runtime.default_context()
+	_ = user
+	if state == nil || len(LEVEL.pcg_gizmo_start_generators) == 0 do return
+
+	start_pivot := LEVEL.pcg_gizmo_start_pivot
+	delta: [3]f32
+	for axis in 0 ..< 3 do delta[axis] = state.position[axis] - start_pivot[axis]
+	rotation := level_brush_quat_normalize(
+		mth.quat_mul(state.rotation, mth.quat_conjugate(LEVEL.pcg_gizmo_start_rotation)),
+	)
+	scale := [3]f32{1, 1, 1}
+	for axis in 0 ..< 3 {
+		base := LEVEL.pcg_gizmo_start_scale[axis]
+		if abs(base) <= 1e-4 do base = 1
+		factor := state.scale[axis] / base
+		if !(factor > 0) || factor != factor do factor = 1
+		if abs(factor - 1) < 1e-6 do factor = 1
+		scale[axis] = factor
+	}
+
+	changed := false
+	for start in LEVEL.pcg_gizmo_start_generators {
+		index := level_pcg_generator_index_by_id(start.id)
+		if index < 0 do continue
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		if !start.have_bounds do continue
+		generator.bounds = level_pcg_generator_bounds_transform(
+			start.bounds, start_pivot, delta, rotation, scale,
+		)
+		generator.have_bounds = true
+		changed = true
+	}
+	if changed do level_touch_authoring()
+}
+
+@(private)
+level_pcg_gizmo_end :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.pcg_gizmo_dragging = false
+	if len(LEVEL.pcg_gizmo_start_generators) == 0 do return
+
+	before := make([dynamic]LEVEL_PCG_GENERATOR, 0, len(LEVEL.pcg_gizmo_start_generators), EXT.allocator)
+	after := make([dynamic]LEVEL_PCG_GENERATOR, 0, len(LEVEL.pcg_gizmo_start_generators), EXT.allocator)
+	for i in 0 ..< len(LEVEL.pcg_gizmo_start_generators) {
+		start := &LEVEL.pcg_gizmo_start_generators[i]
+		index := level_pcg_generator_index_by_id(start.id)
+		if index < 0 {
+			level_pcg_generator_free(start, EXT.allocator)
+			continue
+		}
+		current := &LEVEL_DOC_VALUE.generators[index]
+		if start.have_bounds == current.have_bounds &&
+		   level_pcg_bounds_equal(start.bounds, current.bounds) {
+			level_pcg_generator_free(start, EXT.allocator)
+			continue
+		}
+		append(&before, start^)
+		start^ = {}
+		append(&after, level_pcg_generator_clone(current, EXT.allocator))
+	}
+	clear(&LEVEL.pcg_gizmo_start_generators)
+	if len(before) == 0 {
+		delete(before)
+		delete(after)
+		return
+	}
+	_ = level_undo_push_pcg_group(before[:], after[:], "Transform PCG generators")
+}
+
+@(private)
+level_sync_pcg_gizmo :: proc() {
+	level_pcg_selection_prune()
+	ep := EXT.ep
+	if ep == nil do return
+	if len(LEVEL.selected_generator_ids) == 0 {
+		if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
+			level_pcg_gizmo_release()
+		}
+		return
+	}
+	if ep.set_gizmo_object == nil || LEVEL.pcg_gizmo_dragging do return
+	pivot, rotation, ok := level_pcg_gizmo_pose()
+	if !ok {
+		if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
+			level_pcg_gizmo_release()
+		}
+		return
+	}
+	state := CoreUI.UI_Gizmo3D_State {
+		position = pivot,
+		rotation = rotation,
+		scale    = {1, 1, 1},
+	}
+	if !ep.set_gizmo_object(
+		ep.instance, &state, rawptr(&EXT),
+		level_pcg_gizmo_begin, level_pcg_gizmo_update, level_pcg_gizmo_end,
+	) {
+		return
+	}
+	LEVEL.pcg_gizmo_published = true
+	LEVEL.pcg_gizmo_pivot = pivot
+	LEVEL.pcg_gizmo_rotation = rotation
+	LEVEL.pcg_gizmo_scale = {1, 1, 1}
+}
+
+@(private)
 level_sync_prefab_gizmo :: proc() {
 	level_prefab_selection_prune()
 	ep := EXT.ep
@@ -5049,7 +5284,11 @@ level_sync_prefab_gizmo :: proc() {
 		if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
 			level_prefab_gizmo_release()
 		}
+		level_sync_pcg_gizmo()
 		return
+	}
+	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
+		level_pcg_gizmo_release()
 	}
 	if ep.set_gizmo_object == nil || LEVEL.prefab_gizmo_dragging do return
 	instance := &LEVEL_DOC_VALUE.prefabs[index]
@@ -5086,6 +5325,9 @@ level_sync_spline_gizmo :: proc() {
 	if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
 		level_prefab_gizmo_release()
 	}
+	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
+		level_pcg_gizmo_release()
+	}
 	if ep.set_gizmo_object == nil || LEVEL.spline_gizmo_dragging do return
 	pivot, rotation, ok := level_spline_gizmo_pose()
 	if !ok {
@@ -5115,6 +5357,7 @@ level_sync_spline_gizmo :: proc() {
 level_sync_brush_gizmo :: proc() {
 	level_brush_selection_prune()
 	level_spline_selection_prune()
+	level_pcg_selection_prune()
 	ep := EXT.ep
 	if ep == nil do return
 
@@ -5125,6 +5368,7 @@ level_sync_brush_gizmo :: proc() {
 		if ep.selected_entity(ep.instance, &entity) {
 			level_brush_selection_clear()
 			level_spline_selection_clear()
+			level_pcg_selection_clear()
 			if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging {
 				level_brush_gizmo_release()
 			}
@@ -5133,6 +5377,9 @@ level_sync_brush_gizmo :: proc() {
 			}
 			if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
 				level_prefab_gizmo_release()
+			}
+			if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
+				level_pcg_gizmo_release()
 			}
 			return
 		}
@@ -5150,6 +5397,9 @@ level_sync_brush_gizmo :: proc() {
 	}
 	if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
 		level_prefab_gizmo_release()
+	}
+	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
+		level_pcg_gizmo_release()
 	}
 	if ep.set_gizmo_object == nil || LEVEL.brush_gizmo_dragging do return
 
@@ -7306,6 +7556,7 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 level_free_brush_wire :: proc() {
 	level_brush_edit_release()
 	level_brush_viewport_release()
+	level_brush_handle_release()
 	delete(LEVEL.brush_viewport_start_states)
 	LEVEL.brush_viewport_start_states = nil
 	if LEVEL.spline_overlay_active && EXT.renderer != nil &&
@@ -7369,6 +7620,43 @@ level_rebuild_brush_wire :: proc() {
 		level_brush_topology_free(&topology)
 	}
 	LEVEL.brush_wire_revision = LEVEL_AUTHORING_REVISION
+}
+
+// level_overlay_brush_handles draws vertex and edge-midpoint handles for the
+// single selected brush so Geometry mode can pick and drag them in the viewport.
+@(private)
+level_overlay_brush_handles :: proc(count: ^int) {
+	if len(LEVEL.selected_brush_ids) != 1 do return
+	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if index < 0 do return
+	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+	topology, topo_error := level_brush_local_topology(brush, context.temp_allocator)
+	defer if topo_error == .None do level_brush_topology_free(&topology)
+	if topo_error != .None do return
+
+	selected_vertex := int(LEVEL.brush_edit_fields.vertex_last)
+	selected_edge := int(LEVEL.brush_edit_fields.edge_last)
+	for vertex, vertex_index in topology.vertices {
+		world := level_brush_local_to_world(brush, vertex)
+		selected := vertex_index == selected_vertex
+		color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.4, 1.6, 2.2, 1}
+		size := selected ? f32(0.14) : f32(0.08)
+		level_overlay_line(count, world - {size, 0, 0}, world + {size, 0, 0}, color)
+		level_overlay_line(count, world - {0, size, 0}, world + {0, size, 0}, color)
+		level_overlay_line(count, world - {0, 0, size}, world + {0, 0, size}, color)
+	}
+	for edge, edge_index in topology.edges {
+		if int(edge[0]) >= len(topology.vertices) || int(edge[1]) >= len(topology.vertices) {
+			continue
+		}
+		mid_local := (topology.vertices[edge[0]] + topology.vertices[edge[1]]) * 0.5
+		world := level_brush_local_to_world(brush, mid_local)
+		selected := edge_index == selected_edge
+		color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{1.6, 1.0, 0.4, 1}
+		size := selected ? f32(0.11) : f32(0.06)
+		level_overlay_line(count, world - {size, size, 0}, world + {size, size, 0}, color)
+		level_overlay_line(count, world - {size, -size, 0}, world + {size, -size, 0}, color)
+	}
 }
 
 // level_sync_splat_render publishes the active region's layer-id map for the
@@ -7490,6 +7778,7 @@ level_sync_overlay :: proc() {
 				brush_color,
 			)
 		}
+		if LEVEL_MODES.active == .Geometry do level_overlay_brush_handles(&count)
 	}
 
 	if layer_pass && LEVEL.sculpt_hit && LEVEL_MODES.active == .Sculpt {

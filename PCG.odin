@@ -48,11 +48,22 @@ LEVEL_PCG_COMMITTED_ENTITY :: struct {
 	entity_index: u32, // live MapDB reference; validated against the entity on reconcile
 }
 
+// A manual transform override keyed by stable point ID. Overrides survive
+// regeneration and are persisted in `.blevel` section 17.
+LEVEL_PCG_OVERRIDE :: struct {
+	stable_id: CoreEditor.Level_Object_ID,
+	position:  [3]f32,
+	rotation:  quaternion128,
+	scale:     [3]f32,
+}
+
 LEVEL_PCG_COMMIT_HOOKS :: struct {
-	user:   rawptr,
-	spawn:  proc(user: rawptr, desc: Core.Map_DB_Entity_Desc) -> (Core.Map_DB_Service_Result, u32),
-	remove: proc(user: rawptr, entity_index: u32) -> Core.Map_DB_Service_Result,
-	get:    proc(user: rawptr, entity_index: u32, out: ^Core.Map_DB_Entity_Info) -> Core.Map_DB_Service_Result,
+	user:          rawptr,
+	spawn:         proc(user: rawptr, desc: Core.Map_DB_Entity_Desc) -> (Core.Map_DB_Service_Result, u32),
+	spawn_at:      proc(user: rawptr, entity_index: u32, desc: Core.Map_DB_Entity_Desc) -> Core.Map_DB_Service_Result,
+	remove:        proc(user: rawptr, entity_index: u32) -> Core.Map_DB_Service_Result,
+	get:           proc(user: rawptr, entity_index: u32, out: ^Core.Map_DB_Entity_Info) -> Core.Map_DB_Service_Result,
+	set_transform: proc(user: rawptr, entity_index: u32, transform: Core.Map_DB_Transform) -> Core.Map_DB_Service_Result,
 }
 
 LEVEL_PCG_POINT :: struct {
@@ -103,6 +114,7 @@ LEVEL_PCG_GENERATOR :: struct {
 	input_refs:       [dynamic]LEVEL_PCG_INPUT_REF,
 	assets:           [dynamic]LEVEL_PCG_ASSET, // model references selected per point
 	committed:        [dynamic]LEVEL_PCG_COMMITTED_ENTITY,
+	overrides:        [dynamic]LEVEL_PCG_OVERRIDE,
 	seed:             u64,
 	bounds:           mth.AABB,
 	have_bounds:      bool,
@@ -222,6 +234,7 @@ level_pcg_generator_free :: proc(generator: ^LEVEL_PCG_GENERATOR, allocator := c
 	}
 	if generator.assets != nil do delete(generator.assets)
 	if generator.committed != nil do delete(generator.committed)
+	if generator.overrides != nil do delete(generator.overrides)
 	generator^ = {}
 }
 
@@ -237,6 +250,7 @@ level_pcg_generator_clone :: proc(
 	out.input_refs = nil
 	out.assets = nil
 	out.committed = nil
+	out.overrides = nil
 	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
 	if len(src.graph_path) > 0 do out.graph_path = strings.clone(src.graph_path, allocator)
 	if len(src.status_message) > 0 do out.status_message = strings.clone(src.status_message, allocator)
@@ -255,6 +269,10 @@ level_pcg_generator_clone :: proc(
 	if len(src.committed) > 0 {
 		out.committed = make([dynamic]LEVEL_PCG_COMMITTED_ENTITY, 0, len(src.committed), allocator)
 		for entry in src.committed do append(&out.committed, entry)
+	}
+	if len(src.overrides) > 0 {
+		out.overrides = make([dynamic]LEVEL_PCG_OVERRIDE, 0, len(src.overrides), allocator)
+		for entry in src.overrides do append(&out.overrides, entry)
 	}
 	return out
 }

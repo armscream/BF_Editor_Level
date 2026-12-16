@@ -205,8 +205,29 @@ level_pcg_generator_signature :: proc() -> u64 {
 }
 
 @(private)
+level_pcg_selection_ensure :: proc() {
+	if LEVEL.selected_generator_ids == nil {
+		LEVEL.selected_generator_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
+	}
+}
+
+@(private)
 level_pcg_selection_clear :: proc() {
+	clear(&LEVEL.selected_generator_ids)
 	LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+}
+
+@(private)
+level_pcg_selection_find :: proc(id: CoreEditor.Level_Object_ID) -> int {
+	for existing, i in LEVEL.selected_generator_ids {
+		if existing == id do return i
+	}
+	return -1
+}
+
+@(private)
+level_pcg_selection_has :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return id != CoreEditor.LEVEL_OBJECT_ID_INVALID && level_pcg_selection_find(id) >= 0
 }
 
 @(private)
@@ -215,16 +236,103 @@ level_pcg_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 		level_pcg_selection_clear()
 		return false
 	}
+	level_pcg_selection_ensure()
+	clear(&LEVEL.selected_generator_ids)
+	append(&LEVEL.selected_generator_ids, id)
 	LEVEL.selected_generator_id = id
 	return true
 }
 
 @(private)
-level_pcg_selection_prune :: proc() {
-	if LEVEL.selected_generator_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return
-	if level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 {
-		level_pcg_selection_clear()
+level_pcg_selection_add :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	if level_pcg_generator_index_by_id(id) < 0 do return false
+	level_pcg_selection_ensure()
+	if !level_pcg_selection_has(id) do append(&LEVEL.selected_generator_ids, id)
+	LEVEL.selected_generator_id = id
+	return true
+}
+
+@(private)
+level_pcg_selection_toggle :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
+	if index := level_pcg_selection_find(id); index >= 0 {
+		ordered_remove(&LEVEL.selected_generator_ids, index)
+		if LEVEL.selected_generator_id == id {
+			if len(LEVEL.selected_generator_ids) > 0 {
+				LEVEL.selected_generator_id = LEVEL.selected_generator_ids[len(LEVEL.selected_generator_ids) - 1]
+			} else {
+				LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+			}
+		}
+		return LEVEL.selected_generator_id == id
 	}
+	return level_pcg_selection_add(id)
+}
+
+@(private)
+level_pcg_selection_prune :: proc() {
+	for i := len(LEVEL.selected_generator_ids) - 1; i >= 0; i -= 1 {
+		if level_pcg_generator_index_by_id(LEVEL.selected_generator_ids[i]) < 0 {
+			ordered_remove(&LEVEL.selected_generator_ids, i)
+		}
+	}
+	if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
+	   level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 {
+		LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	}
+	if LEVEL.selected_generator_id == CoreEditor.LEVEL_OBJECT_ID_INVALID &&
+	   len(LEVEL.selected_generator_ids) > 0 {
+		LEVEL.selected_generator_id = LEVEL.selected_generator_ids[len(LEVEL.selected_generator_ids) - 1]
+	}
+}
+
+@(private)
+level_pcg_generator_bounds_transform :: proc(
+	start: mth.AABB,
+	pivot, delta: [3]f32,
+	rotation: quaternion128,
+	scale: [3]f32,
+) -> mth.AABB {
+	factor := [3]f32 {
+		max(scale[0], 1e-4),
+		max(scale[1], 1e-4),
+		max(scale[2], 1e-4),
+	}
+	lo := [3]f32{1e30, 1e30, 1e30}
+	hi := [3]f32{-1e30, -1e30, -1e30}
+	for i in 0 ..< 8 {
+		corner := [3]f32 {
+			(i & 1) != 0 ? start.max.x : start.min.x,
+			(i & 2) != 0 ? start.max.y : start.min.y,
+			(i & 4) != 0 ? start.max.z : start.min.z,
+		}
+		offset := [3]f32 {
+			(corner[0] - pivot[0]) * factor[0],
+			(corner[1] - pivot[1]) * factor[1],
+			(corner[2] - pivot[2]) * factor[2],
+		}
+		rotated := brush_quat_rotate(rotation, offset)
+		world := [3]f32 {
+			pivot[0] + rotated[0] + delta[0],
+			pivot[1] + rotated[1] + delta[1],
+			pivot[2] + rotated[2] + delta[2],
+		}
+		for axis in 0 ..< 3 {
+			lo[axis] = min(lo[axis], world[axis])
+			hi[axis] = max(hi[axis], world[axis])
+		}
+	}
+	return mth.AABB{min = lo, max = hi}
+}
+
+@(private)
+level_pcg_bounds_equal :: proc(a, b: mth.AABB) -> bool {
+	eps := f32(1e-4)
+	for axis in 0 ..< 3 {
+		if abs(a.min[axis] - b.min[axis]) > eps do return false
+		if abs(a.max[axis] - b.max[axis]) > eps do return false
+	}
+	return true
 }
 
 @(private)
@@ -468,6 +576,7 @@ level_pcg_job_run :: proc(user: rawptr, job: ^EditorJob.Editor_Job) {
 level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_PCG_EVAL_RESULT) {
 	generator_index := level_pcg_generator_index_by_id(id)
 	if generator_index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[generator_index]
 	status := result.ok ? LEVEL_PCG_STATUS.Ok : LEVEL_PCG_STATUS.Error
 	message: string
 	if !result.ok {
@@ -477,9 +586,31 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 			message = "PCG evaluation failed"
 		}
 	} else {
-		message = fmt.tprintf("Preview: %d point(s)", len(result.points))
+		matched, conflicts := level_pcg_apply_overrides(generator, result.points[:])
+		if matched > 0 && len(result.points) > 0 {
+			bounds := mth.AABB{min = result.points[0].position, max = result.points[0].position}
+			for point in result.points {
+				bounds.min.x = min(bounds.min.x, point.position.x)
+				bounds.min.y = min(bounds.min.y, point.position.y)
+				bounds.min.z = min(bounds.min.z, point.position.z)
+				bounds.max.x = max(bounds.max.x, point.position.x)
+				bounds.max.y = max(bounds.max.y, point.position.y)
+				bounds.max.z = max(bounds.max.z, point.position.z)
+			}
+			result.bounds = bounds
+			result.have_bounds = true
+		}
+		if matched > 0 && conflicts > 0 {
+			message = fmt.tprintf(
+				"Preview: %d point(s), %d override(s), %d conflict(s)",
+				len(result.points), matched, conflicts,
+			)
+		} else if matched > 0 {
+			message = fmt.tprintf("Preview: %d point(s), %d override(s)", len(result.points), matched)
+		} else {
+			message = fmt.tprintf("Preview: %d point(s)", len(result.points))
+		}
 	}
-	generator := &LEVEL_DOC_VALUE.generators[generator_index]
 	generator.last_status = status
 	level_string_own(&generator.status_message, message, EXT.allocator)
 	generator.last_source_hash = result.source_hash
@@ -695,7 +826,7 @@ level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	mesh_points := 0
 	for &preview in LEVEL_PCG_STATE_VALUE.previews {
 		if len(preview.points) == 0 && !preview.have_bounds do continue
-		selected := preview.id == LEVEL.selected_generator_id
+		selected := preview.id == LEVEL.selected_generator_id || level_pcg_selection_has(preview.id)
 		point_color := selected ? [4]f32{2.2, 1.4, 0.35, 1} : [4]f32{0.35, 0.9, 0.55, 1}
 		normal_color := [4]f32{0.35, 0.55, 1.2, 1}
 		bounds_color := selected ? [4]f32{0.9, 0.6, 0.2, 1} : [4]f32{0.25, 0.45, 0.35, 1}
