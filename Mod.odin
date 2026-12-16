@@ -110,6 +110,7 @@ EXT_STATE :: struct {
 	graph_dialog_registered:        bool,
 	pcg_graph_dialog_registered:    bool,
 	pcg_graph_path_dialog_registered: bool,
+	script_graph_dialog_registered: bool,
 	pcg_asset_dialog_registered:    bool,
 	prefab_dialog_registered:       bool,
 	prefab_load_dialog_registered:  bool,
@@ -244,6 +245,13 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the PCG Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: Script Graph")
+	if level_add_tool(
+		LEVEL_SCRIPT_GRAPH_TOOL_KEY, "Script Graph", "Script Graph", .Center, false, 0,
+		level_script_graph_build,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the Script Graph panel")
+	}
 	log.info("[BF_Editor_Level] activate: dialogs")
 
 	EXT.dialog_registered = level_add_dialog(LEVEL_DIALOG_HDR, level_dialog_result)
@@ -254,6 +262,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	)
 	EXT.pcg_graph_path_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_PCG_GRAPH_PATH, level_pcg_graph_path_dialog,
+	)
+	EXT.script_graph_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_SCRIPT_GRAPH, level_script_graph_dialog,
 	)
 	EXT.pcg_asset_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_PCG_ASSET, level_pcg_asset_dialog,
@@ -325,6 +336,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_GRAPH, &EXT.pcg_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_GRAPH_PATH, &EXT.pcg_graph_path_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_SCRIPT_GRAPH, &EXT.script_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_ASSET, &EXT.pcg_asset_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PREFAB, &EXT.prefab_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PREFAB_LOAD, &EXT.prefab_load_dialog_registered)
@@ -423,6 +435,7 @@ level_free_all :: proc() {
 	level_graph_free()
 	level_material_graph_free()
 	level_pcg_graph_free()
+	level_script_graph_free()
 	level_pcg_state_free_all()
 	level_prefab_author_release()
 }

@@ -4843,6 +4843,7 @@ level_step :: proc(_: rawptr) {
 	level_graph_step()
 	level_material_graph_step()
 	level_pcg_graph_step()
+	level_script_graph_step()
 	level_splat_step()
 	level_sculpt_step()
 	level_sync_overlay()

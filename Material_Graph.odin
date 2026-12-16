@@ -481,7 +481,7 @@ level_material_graph_configure :: proc(gui: ^CGUI.GUI) {
 
 	level_material_graph_register_catalog(model)
 	level_graph_apply_config(
-		gui, graph, LEVEL_MATERIAL_GRAPH_KIND, level_material_type_compatible,
+		gui, graph, LEVEL_MATERIAL_GRAPH_KIND, level_material_type_compatible, false,
 		NG.Graph_Callbacks {
 			node_double_click   = level_material_node_double_click,
 			wire_connect_failed = level_material_wire_connect_failed,

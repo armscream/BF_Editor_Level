@@ -324,10 +324,11 @@ level_graph_apply_config :: proc(
 	graph: CGUI.Widget_ID,
 	kind: string,
 	type_compatible: proc(user_data: rawptr, from_type, to_type: string) -> bool,
+	allow_cycles: bool,
 	callbacks: NG.Graph_Callbacks,
 ) {
 	NG.node_graph_set_connection_policy(gui, graph, NG.Graph_Connection_Policy {
-		allow_cycles    = false,
+		allow_cycles    = allow_cycles,
 		type_compatible = type_compatible,
 	})
 	NG.node_graph_set_kind(gui, graph, kind)
@@ -349,7 +350,7 @@ level_graph_configure :: proc(gui: ^CGUI.GUI) {
 
 	level_graph_register_catalog(model)
 	level_graph_apply_config(
-		gui, graph, LEVEL_GRAPH_KIND, level_graph_type_compatible,
+		gui, graph, LEVEL_GRAPH_KIND, level_graph_type_compatible, false,
 		NG.Graph_Callbacks {
 			node_double_click   = level_graph_node_double_click,
 			wire_connect_failed = level_graph_wire_connect_failed,

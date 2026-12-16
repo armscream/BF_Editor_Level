@@ -119,7 +119,7 @@ level_pcg_graph_configure :: proc(gui: ^CGUI.GUI) {
 	if model == nil do return
 	level_pcg_register_catalog(model)
 	level_graph_apply_config(
-		gui, graph, LEVEL_PCG_GRAPH_KIND, level_pcg_type_compatible,
+		gui, graph, LEVEL_PCG_GRAPH_KIND, level_pcg_type_compatible, false,
 		NG.Graph_Callbacks {
 			node_double_click   = level_pcg_graph_node_double_click,
 			wire_connect_failed = level_pcg_graph_wire_connect_failed,
