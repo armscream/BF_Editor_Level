@@ -276,10 +276,15 @@ LEVEL_BRUSH_EDIT_FIELDS :: struct {
 	edge_bevel_label:   u64,
 	edge_bevel_box:     u64,
 	edge_bevel:         u64,
+	edge_second_label:  u64,
+	edge_second_combo:  u64,
+	edge_split:         u64,
+	edge_bridge:        u64,
 	vertex_brush_id:    CoreEditor.Level_Object_ID,
 	vertex_sig:         u64,
 	vertex_last:        i32,
 	edge_last:          i32,
+	edge_second_last:   i32,
 	export_name_label:  u64,
 	export_name_box:    u64,
 	export_bake:        u64,
@@ -1615,13 +1620,14 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 level_set_brush_edit_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_edit_fields
 	f.visible = visible
-	for widget in ([18]u64{
+	for widget in ([22]u64{
 		f.face_offset_label, f.face_offset_box, f.face_extrude, f.face_inset,
 		f.vertex_label, f.vertex_combo,
 		f.vertex_pos_label, f.vertex_pos_row, f.vertex_pos[0], f.vertex_pos[1], f.vertex_pos[2],
 		f.vertex_apply,
 		f.edge_label, f.edge_combo,
 		f.edge_bevel_label, f.edge_bevel_box, f.edge_bevel,
+		f.edge_second_label, f.edge_second_combo, f.edge_split, f.edge_bridge,
 		0,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
@@ -3444,6 +3450,25 @@ level_build_geometry :: proc(parent: u64) {
 		level_brush_edge_bevel_pressed, nil,
 		"Cuts the selected edge with a plane bisecting its two adjacent faces, adding a convex bevel face.",
 	)
+	ef.edge_second_label = level_label_tip(
+		body, "level.brush.edge.second.label", "Edge B", &LEVEL_LABEL_STYLE,
+		"Second edge for Bridge Edges. It must be coplanar with Edge and not share a vertex.",
+	)
+	empty_second_edge_items := [1]CoreUI.UI_Widget_String{{}}
+	ef.edge_second_combo = level_combo(
+		body, "level.brush.edge.second", &LEVEL_CONTROL_STYLE, empty_second_edge_items[:], -1,
+	)
+	level_tip(ef.edge_second_combo, "Second edge for Bridge Edges. It must be coplanar with Edge and not share a vertex.")
+	ef.edge_split = level_button_tip(
+		body, "level.brush.edge.split", "Split Edge", &LEVEL_BUTTON_STYLE,
+		level_brush_edge_split_pressed, nil,
+		"Splits the selected brush with a plane through Edge's midpoint perpendicular to Edge, replacing it with two convex brushes.",
+	)
+	ef.edge_bridge = level_button_tip(
+		body, "level.brush.edge.bridge", "Bridge Edges", &LEVEL_BUTTON_STYLE,
+		level_brush_edge_bridge_pressed, nil,
+		"Splits the selected brush along the plane through Edge and Edge B, creating a shared bridge face between them. The edges must be coplanar and not share a vertex.",
+	)
 	ef.export_name_label = level_label_tip(
 		body, "level.brush.export.label", "Export name", &LEVEL_LABEL_STYLE,
 		"File stem for the baked brush mesh, model and convex collision file.",
@@ -3459,6 +3484,7 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	LEVEL.brush_edit_fields.vertex_last = -1
 	LEVEL.brush_edit_fields.edge_last = -1
+	LEVEL.brush_edit_fields.edge_second_last = -1
 	LEVEL.brush_edit_fields.vertex_sig = ~u64(0)
 	level_set_brush_edit_fields_visible(false)
 	level_set_brush_face_fields_visible(false)
@@ -6181,6 +6207,7 @@ level_sync_brush_edit_fields :: proc() {
 		f.vertex_sig = ~u64(0)
 		f.vertex_last = -1
 		f.edge_last = -1
+		f.edge_second_last = -1
 		return
 	}
 
@@ -6207,14 +6234,19 @@ level_sync_brush_edit_fields :: proc() {
 			)
 		}
 		level_set_combo_items(f.edge_combo, enames[:])
+		level_set_combo_items(f.edge_second_combo, enames[:])
 		if f.vertex_last < 0 || int(f.vertex_last) >= len(topology.vertices) {
 			f.vertex_last = len(topology.vertices) > 0 ? 0 : -1
 		}
 		if f.edge_last < 0 || int(f.edge_last) >= len(topology.edges) {
 			f.edge_last = len(topology.edges) > 0 ? 0 : -1
 		}
+		if f.edge_second_last < 0 || int(f.edge_second_last) >= len(topology.edges) {
+			f.edge_second_last = len(topology.edges) > 1 ? 1 : (len(topology.edges) > 0 ? 0 : -1)
+		}
 		if f.vertex_last >= 0 do level_set_selected(f.vertex_combo, f.vertex_last)
 		if f.edge_last >= 0 do level_set_selected(f.edge_combo, f.edge_last)
+		if f.edge_second_last >= 0 do level_set_selected(f.edge_second_combo, f.edge_second_last)
 	} else {
 		vsel := level_get_selected(f.vertex_combo)
 		if vsel != f.vertex_last {
@@ -6230,6 +6262,14 @@ level_sync_brush_edit_fields :: proc() {
 				f.edge_last = esel
 			} else if f.edge_last >= 0 {
 				level_set_selected(f.edge_combo, f.edge_last)
+			}
+		}
+		esel_b := level_get_selected(f.edge_second_combo)
+		if esel_b != f.edge_second_last {
+			if esel_b >= 0 && int(esel_b) < len(topology.edges) {
+				f.edge_second_last = esel_b
+			} else if f.edge_second_last >= 0 {
+				level_set_selected(f.edge_second_combo, f.edge_second_last)
 			}
 		}
 	}
@@ -6409,6 +6449,130 @@ level_brush_edge_bevel_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	level_brush_edit_commit_undo(brush, before, "Bevel brush edge")
 	level_log(fmt.tprintf("geometry: bevelled edge %d by %.2f m\n", edge_index + 1, depth), true)
+}
+
+@(private)
+level_brush_replace_selected_with_split :: proc(
+	index: int, split: ^BRUSH_SPLIT, label: string,
+) -> bool {
+	if split == nil do return false
+	surface := &LEVEL_DOC_VALUE.surface
+	if index < 0 || index >= len(surface.brushes) do return false
+	kept := make([dynamic]LEVEL_BRUSH, 0, 2, EXT.allocator)
+	defer {
+		for &part in kept do level_brush_free(&part, EXT.allocator)
+		delete(kept)
+	}
+	if split.front_valid {
+		append(&kept, split.front)
+		split.front_valid = false
+	}
+	if split.back_valid {
+		append(&kept, split.back)
+		split.back_valid = false
+	}
+	if len(kept) == 0 do return false
+	for &part in kept do level_brush_recenter_convex(&part, EXT.allocator)
+
+	before := level_brush_clone(&surface.brushes[index], EXT.allocator)
+	after := make([]LEVEL_BRUSH, len(kept), EXT.allocator)
+	for &part, i in kept do after[i] = level_brush_clone(&part, EXT.allocator)
+	if !level_brush_replace_span(surface, index, 1, kept[:], EXT.allocator) {
+		level_brush_free(&before, EXT.allocator)
+		for &part in after do level_brush_free(&part, EXT.allocator)
+		delete(after, EXT.allocator)
+		return false
+	}
+	entries := make([]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 1, EXT.allocator)
+	entries[0] = LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
+		before_index = index,
+		before       = before,
+		after        = after,
+		after_index  = index,
+	}
+	produced_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(kept), EXT.allocator)
+	defer delete(produced_ids)
+	for &part in kept do append(&produced_ids, part.id)
+	level_touch_authoring()
+	_ = level_undo_push_brush_replace(entries, label)
+	level_brush_selection_clear()
+	for id in produced_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	LEVEL.brush_edit_fields.vertex_sig = ~u64(0)
+	LEVEL.brush_face_fields.face_sig = ~u64(0)
+	return true
+}
+
+@(private)
+level_brush_edge_split_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	edge_index := int(LEVEL.brush_edit_fields.edge_last)
+	if edge_index < 0 {
+		level_log("geometry: select an edge first\n", true)
+		return
+	}
+	level_brush_edit_finish()
+	split, error, split_ok := level_brush_edge_split(brush, edge_index, EXT.allocator)
+	if !split_ok {
+		level_log(
+			fmt.tprintf("geometry: edge split failed: %s\n", level_brush_edit_error_text(error)),
+			true,
+		)
+		return
+	}
+	index := level_brush_index_by_id(brush.id)
+	if !level_brush_replace_selected_with_split(index, &split, "Split brush edge") {
+		if split.front_valid do level_brush_free(&split.front, EXT.allocator)
+		if split.back_valid do level_brush_free(&split.back, EXT.allocator)
+		level_log("geometry: edge split failed: could not replace brush\n", true)
+		return
+	}
+	level_log(fmt.tprintf("geometry: split brush at edge %d\n", edge_index + 1), true)
+}
+
+@(private)
+level_brush_edge_bridge_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	edge_a := int(LEVEL.brush_edit_fields.edge_last)
+	edge_b := int(LEVEL.brush_edit_fields.edge_second_last)
+	if edge_a < 0 || edge_b < 0 {
+		level_log("geometry: select two edges first\n", true)
+		return
+	}
+	level_brush_edit_finish()
+	split, error, bridge_ok := level_brush_edge_bridge(brush, edge_a, edge_b, EXT.allocator)
+	if !bridge_ok {
+		level_log(
+			fmt.tprintf("geometry: edge bridge failed: %s\n", level_brush_edit_error_text(error)),
+			true,
+		)
+		return
+	}
+	index := level_brush_index_by_id(brush.id)
+	if !level_brush_replace_selected_with_split(index, &split, "Bridge brush edges") {
+		if split.front_valid do level_brush_free(&split.front, EXT.allocator)
+		if split.back_valid do level_brush_free(&split.back, EXT.allocator)
+		level_log("geometry: edge bridge failed: could not replace brush\n", true)
+		return
+	}
+	level_log(
+		fmt.tprintf("geometry: bridged edges %d and %d\n", edge_a + 1, edge_b + 1),
+		true,
+	)
 }
 
 @(private)

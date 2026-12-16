@@ -16,6 +16,8 @@ LEVEL_BRUSH_EDIT_ERROR :: enum u8 {
 	Invalid_Vertex,
 	Invalid_Edge,
 	Non_Planar_Face,
+	Non_Coplanar_Edges,
+	Invalid_Bridge,
 	Degenerate,
 	Topology_Changed,
 }
@@ -28,9 +30,11 @@ level_brush_edit_error_text :: proc(error: LEVEL_BRUSH_EDIT_ERROR) -> string {
 	case .Unsupported_Kind: return "Stairs brushes are unsupported"
 	case .Invalid_Face:     return "face not found"
 	case .Invalid_Vertex:   return "vertex not found"
-	case .Invalid_Edge:     return "edge not found"
-	case .Non_Planar_Face:  return "edit would make a face non-planar"
-	case .Degenerate:       return "edit would make the brush degenerate"
+	case .Invalid_Edge:        return "edge not found"
+	case .Non_Planar_Face:     return "edit would make a face non-planar"
+	case .Non_Coplanar_Edges:  return "selected edges are not coplanar"
+	case .Invalid_Bridge:      return "selected edges do not define a cutting plane"
+	case .Degenerate:          return "edit would make the brush degenerate"
 	case .Topology_Changed: return "edit would change the brush topology"
 	}
 	return "unknown brush edit error"
@@ -460,6 +464,105 @@ level_brush_edge_translate :: proc(
 	}
 	level_brush_edit_commit(brush, &work, allocator)
 	return .None, true
+}
+
+// level_brush_edge_plane validates that two local-space edges are distinct,
+// non-adjacent and coplanar, and returns the world-space plane through them.
+@(private)
+level_brush_edge_bridge_plane :: proc(
+	brush: ^LEVEL_BRUSH,
+	topology: ^BRUSH_TOPOLOGY,
+	edge_a, edge_b: int,
+) -> (plane: LEVEL_PLANE, error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if edge_a < 0 || edge_a >= len(topology.edges) ||
+	   edge_b < 0 || edge_b >= len(topology.edges) {
+		return {}, .Invalid_Edge, false
+	}
+	if edge_a == edge_b do return {}, .Invalid_Edge, false
+	ea := topology.edges[edge_a]
+	eb := topology.edges[edge_b]
+	for a in ea {
+		for b in eb {
+			if a == b do return {}, .Invalid_Edge, false
+		}
+	}
+	a0 := level_brush_local_to_world(brush, topology.vertices[ea[0]])
+	a1 := level_brush_local_to_world(brush, topology.vertices[ea[1]])
+	b0 := level_brush_local_to_world(brush, topology.vertices[eb[0]])
+	b1 := level_brush_local_to_world(brush, topology.vertices[eb[1]])
+	da := [3]f32{a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2]}
+	db := [3]f32{b0[0] - a0[0], b0[1] - a0[1], b0[2] - a0[2]}
+	normal := mth.vec3_cross(da, db)
+	length := math.sqrt(brush_dot3(normal, normal))
+	if length < BRUSH_TOPOLOGY_EPSILON do return {}, .Invalid_Edge, false
+	inv := 1.0 / length
+	normal = {normal[0] * inv, normal[1] * inv, normal[2] * inv}
+	breadth := [3]f32{b1[0] - a0[0], b1[1] - a0[1], b1[2] - a0[2]}
+	if abs(brush_dot3(normal, breadth)) > BRUSH_TOPOLOGY_EPSILON {
+		return {}, .Non_Coplanar_Edges, false
+	}
+	return LEVEL_PLANE{normal = normal, distance = brush_dot3(normal, a0)}, .None, true
+}
+
+// level_brush_edge_split cuts the brush with the plane through the midpoint of
+// the selected edge perpendicular to that edge. Both halves are convex and the
+// caller owns the split's two brushes.
+@(private)
+level_brush_edge_split :: proc(
+	brush: ^LEVEL_BRUSH,
+	edge_index: int,
+	allocator := context.allocator,
+) -> (split: BRUSH_SPLIT, error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if brush == nil do return {}, .Invalid_Brush, false
+	if brush.kind == .Stairs do return {}, .Unsupported_Kind, false
+	topology, topo_error := level_brush_local_topology(brush, allocator)
+	defer level_brush_topology_free(&topology)
+	if topo_error != .None do return {}, .Degenerate, false
+	if edge_index < 0 || edge_index >= len(topology.edges) do return {}, .Invalid_Edge, false
+	edge := topology.edges[edge_index]
+	a := level_brush_local_to_world(brush, topology.vertices[edge[0]])
+	b := level_brush_local_to_world(brush, topology.vertices[edge[1]])
+	dir := [3]f32{b[0] - a[0], b[1] - a[1], b[2] - a[2]}
+	length := math.sqrt(brush_dot3(dir, dir))
+	if length < BRUSH_TOPOLOGY_EPSILON do return {}, .Degenerate, false
+	inv := 1.0 / length
+	dir = {dir[0] * inv, dir[1] * inv, dir[2] * inv}
+	mid := [3]f32{(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5}
+	plane := LEVEL_PLANE{normal = dir, distance = brush_dot3(dir, mid)}
+	split, ok = level_brush_clip(brush, plane, allocator)
+	if !ok do return {}, .Degenerate, false
+	if !split.front_valid || !split.back_valid {
+		if split.front_valid do level_brush_free(&split.front, allocator)
+		if split.back_valid do level_brush_free(&split.back, allocator)
+		return {}, .Degenerate, false
+	}
+	return split, .None, true
+}
+
+// level_brush_edge_bridge cuts the brush with the plane containing two selected
+// edges, creating a shared bridge face between them. The caller owns the
+// split's two brushes.
+@(private)
+level_brush_edge_bridge :: proc(
+	brush: ^LEVEL_BRUSH,
+	edge_a, edge_b: int,
+	allocator := context.allocator,
+) -> (split: BRUSH_SPLIT, error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if brush == nil do return {}, .Invalid_Brush, false
+	if brush.kind == .Stairs do return {}, .Unsupported_Kind, false
+	topology, topo_error := level_brush_local_topology(brush, allocator)
+	defer level_brush_topology_free(&topology)
+	if topo_error != .None do return {}, .Degenerate, false
+	plane, plane_error, plane_ok := level_brush_edge_bridge_plane(brush, &topology, edge_a, edge_b)
+	if !plane_ok do return {}, plane_error, false
+	split, ok = level_brush_clip(brush, plane, allocator)
+	if !ok do return {}, .Degenerate, false
+	if !split.front_valid || !split.back_valid {
+		if split.front_valid do level_brush_free(&split.front, allocator)
+		if split.back_valid do level_brush_free(&split.back, allocator)
+		return {}, .Invalid_Bridge, false
+	}
+	return split, .None, true
 }
 
 // level_brush_edge_bevel cuts the edge at `edge_index` with a plane bisecting

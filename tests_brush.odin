@@ -742,6 +742,156 @@ test_brush_edge_bevel_adds_face :: proc(t: ^testing.T) {
 	testing.expect(t, !unsupported, "zero depth is rejected")
 }
 
+@(private)
+brush_test_find_vertical_edge :: proc(topology: ^BRUSH_TOPOLOGY, x, z: f32) -> int {
+	for edge, i in topology.edges {
+		a := topology.vertices[edge[0]]
+		b := topology.vertices[edge[1]]
+		if abs(abs(b.y - a.y) - 2) > 1e-3 do continue
+		if abs(a.x - x) > 1e-3 || abs(b.x - x) > 1e-3 do continue
+		if abs(a.z - z) > 1e-3 || abs(b.z - z) > 1e-3 do continue
+		return i
+	}
+	return -1
+}
+
+@(test)
+test_brush_edge_split_halves_volume_and_keeps_faces :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	if face_index >= 0 do brush.faces[face_index].material = strings.clone("brick", context.allocator)
+	old_face_ids := make([]u32, len(brush.faces), context.allocator)
+	defer delete(old_face_ids, context.allocator)
+	for face, i in brush.faces do old_face_ids[i] = face.id
+
+	local, local_error := level_brush_local_topology(&brush, context.allocator)
+	defer level_brush_topology_free(&local)
+	testing.expect_value(t, local_error, BRUSH_TOPOLOGY_ERROR.None)
+	split_edge := -1
+	for edge, i in local.edges {
+		a := local.vertices[edge[0]]
+		b := local.vertices[edge[1]]
+		if abs(b.y - a.y) > 1e-3 && abs(a.x + 1) < 1e-3 && abs(b.x + 1) < 1e-3 {
+			// Prefer an edge away from the marked +X face.
+			if abs(a.z + 1) < 1e-3 && abs(b.z + 1) < 1e-3 {
+				split_edge = i
+				break
+			}
+		}
+	}
+	testing.expect(t, split_edge >= 0)
+
+	split, err, ok := level_brush_edge_split(&brush, split_edge, context.allocator)
+	testing.expect(t, ok, "edge split produces two convex halves")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	if !ok do return
+	defer {
+		if split.front_valid do level_brush_free(&split.front, context.allocator)
+		if split.back_valid do level_brush_free(&split.back, context.allocator)
+	}
+	testing.expect(t, split.front_valid && split.back_valid)
+	front_topology, front_error := level_brush_topology(&split.front, context.allocator)
+	defer level_brush_topology_free(&front_topology)
+	back_topology, back_error := level_brush_topology(&split.back, context.allocator)
+	defer level_brush_topology_free(&back_topology)
+	testing.expect_value(t, front_error, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect_value(t, back_error, BRUSH_TOPOLOGY_ERROR.None)
+	front_volume := brush_test_volume(&front_topology)
+	back_volume := brush_test_volume(&back_topology)
+	testing.expectf(t, abs(front_volume - 4) < 1e-2, "front volume %v", front_volume)
+	testing.expectf(t, abs(back_volume - 4) < 1e-2, "back volume %v", back_volume)
+
+	preserved := 0
+	for brush_part in ([2]^LEVEL_BRUSH{&split.front, &split.back}) {
+		for face in brush_part.faces {
+			for old_id in old_face_ids {
+				if face.id == old_id do preserved += 1
+			}
+		}
+	}
+	testing.expect(t, preserved >= 5, "surviving outer faces keep stable IDs")
+
+	_, invalid_err, invalid_ok := level_brush_edge_split(&brush, 99, context.allocator)
+	testing.expect(t, !invalid_ok)
+	testing.expect_value(t, invalid_err, LEVEL_BRUSH_EDIT_ERROR.Invalid_Edge)
+	_, stairs_err, stairs_ok := level_brush_edge_split(&LEVEL_BRUSH{kind = .Stairs}, 0, context.allocator)
+	testing.expect(t, !stairs_ok)
+	testing.expect_value(t, stairs_err, LEVEL_BRUSH_EDIT_ERROR.Unsupported_Kind)
+}
+
+@(test)
+test_brush_edge_bridge_cuts_diagonal_face :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	if face_index >= 0 do brush.faces[face_index].material = strings.clone("brick", context.allocator)
+
+	local, local_error := level_brush_local_topology(&brush, context.allocator)
+	defer level_brush_topology_free(&local)
+	testing.expect_value(t, local_error, BRUSH_TOPOLOGY_ERROR.None)
+	edge_a := brush_test_find_vertical_edge(&local, 1, 1)
+	edge_b := brush_test_find_vertical_edge(&local, -1, -1)
+	testing.expect(t, edge_a >= 0 && edge_b >= 0 && edge_a != edge_b)
+
+	split, err, ok := level_brush_edge_bridge(&brush, edge_a, edge_b, context.allocator)
+	testing.expect(t, ok, "opposite vertical edges form a diagonal bridge cut")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	if !ok do return
+	defer {
+		if split.front_valid do level_brush_free(&split.front, context.allocator)
+		if split.back_valid do level_brush_free(&split.back, context.allocator)
+	}
+	testing.expect(t, split.front_valid && split.back_valid)
+	front_topology, front_error := level_brush_topology(&split.front, context.allocator)
+	defer level_brush_topology_free(&front_topology)
+	back_topology, back_error := level_brush_topology(&split.back, context.allocator)
+	defer level_brush_topology_free(&back_topology)
+	testing.expect_value(t, front_error, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect_value(t, back_error, BRUSH_TOPOLOGY_ERROR.None)
+	front_volume := brush_test_volume(&front_topology)
+	back_volume := brush_test_volume(&back_topology)
+	testing.expectf(t, abs(front_volume - 4) < 1e-2, "front volume %v", front_volume)
+	testing.expectf(t, abs(back_volume - 4) < 1e-2, "back volume %v", back_volume)
+
+	material_kept := false
+	for brush_part in ([2]^LEVEL_BRUSH{&split.front, &split.back}) {
+		for face in brush_part.faces {
+			if face.material == "brick" do material_kept = true
+		}
+	}
+	testing.expect(t, material_kept, "face material survives a bridge cut")
+
+	// Adjacent edges share a vertex and cannot define a bridge into the solid.
+	adjacent := -1
+	ea := local.edges[edge_a]
+	for edge, i in local.edges {
+		if i == edge_a do continue
+		if edge[0] == ea[0] || edge[0] == ea[1] || edge[1] == ea[0] || edge[1] == ea[1] {
+			adjacent = i
+			break
+		}
+	}
+	testing.expect(t, adjacent >= 0)
+	_, adjacent_err, adjacent_ok := level_brush_edge_bridge(&brush, edge_a, adjacent, context.allocator)
+	testing.expect(t, !adjacent_ok)
+	testing.expect_value(t, adjacent_err, LEVEL_BRUSH_EDIT_ERROR.Invalid_Edge)
+	_, same_err, same_ok := level_brush_edge_bridge(&brush, edge_a, edge_a, context.allocator)
+	testing.expect(t, !same_ok)
+	testing.expect_value(t, same_err, LEVEL_BRUSH_EDIT_ERROR.Invalid_Edge)
+	_, invalid_err, invalid_ok := level_brush_edge_bridge(&brush, edge_a, 99, context.allocator)
+	testing.expect(t, !invalid_ok)
+	testing.expect_value(t, invalid_err, LEVEL_BRUSH_EDIT_ERROR.Invalid_Edge)
+}
+
 @(test)
 test_brush_mesh_groups_materials_and_uvs :: proc(t: ^testing.T) {
 	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
