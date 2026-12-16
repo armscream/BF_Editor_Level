@@ -4762,6 +4762,7 @@ level_step :: proc(_: rawptr) {
 	// The document and the viewport preview follow the level even while the
 	// panel is toggled off, so they refresh before the visibility gate.
 	if level_doc_refresh() do level_modes_gate()
+	shared_session_step()
 	if level_doc_version() != LEVEL.post_doc_version {
 		level_load_post()
 	}

@@ -33,10 +33,15 @@ level_service_register :: proc(
 		terrain_height_at = level_service_terrain_height_at,
 		terrain_normal_at = level_service_terrain_normal_at,
 		terrain_splat_at  = level_service_terrain_splat_at,
+		shared_session_host = shared_session_request_host,
+		shared_session_join = shared_session_request_join,
+		shared_session_stop = shared_session_request_stop,
+		shared_session_sync_now = shared_session_request_sync,
+		shared_session_status = shared_session_status_query,
 	}
 	if !api.add_service(ctx, Core.Service_Registration {
 		name     = CoreEditor.LEVEL_AUTHORING_SERVICE_NAME,
-		instance = rawptr(&LEVEL_SERVICE_STATE_VALUE),
+		instance = rawptr(&LEVEL_SERVICE),
 		destroy  = level_service_destroy,
 	}) {
 		LEVEL_SERVICE_STATE_VALUE = {}
@@ -50,7 +55,8 @@ level_service_register :: proc(
 // `active` makes a stale vtable harmless if a caller races teardown.
 @(private)
 level_service_destroy :: proc(instance: rawptr) {
-	if st := cast(^LEVEL_SERVICE_STATE)instance; st != nil do st.active = false
+	_ = instance
+	LEVEL_SERVICE_STATE_VALUE.active = false
 }
 
 @(private)

@@ -1447,7 +1447,25 @@ level_file_read_brush_faces :: proc(
 
 @(private)
 level_file_save :: proc(path: string) -> bool {
-	if len(path) == 0 || !LEVEL_DOC_VALUE.open do return false
+	if len(path) == 0 do return false
+	data, ok := level_file_encode()
+	if !ok do return false
+	defer delete(data, EXT.allocator)
+
+	tmp := fmt.aprintf("%s.tmp", path, allocator = EXT.allocator)
+	defer delete(tmp, EXT.allocator)
+	if write_err := os.write_entire_file(tmp, data); write_err != nil do return false
+	_ = os.remove(path)
+	if rename_err := os.rename(tmp, path); rename_err != nil {
+		_ = os.remove(tmp)
+		return false
+	}
+	return true
+}
+
+@(private)
+level_file_encode :: proc() -> (data: []u8, ok: bool) {
+	if !LEVEL_DOC_VALUE.open do return nil, false
 	level_surface_sync_faces(&LEVEL_DOC_VALUE.surface, EXT.allocator)
 
 	sections := make([dynamic]LEVEL_FILE_SECTION, 0, 4, EXT.allocator)
@@ -1599,8 +1617,7 @@ level_file_save :: proc(path: string) -> bool {
 	for section, index in sections {
 		container_sections[index] = {id = section.id, data = section.data[:]}
 	}
-	return formats.container_write_file(
-		path,
+	return formats.container_encode(
 		LEVEL_FILE_MAGIC,
 		LEVEL_FILE_VERSION,
 		0,
@@ -1615,7 +1632,12 @@ level_file_load :: proc(path: string) -> bool {
 	data, err := os.read_entire_file(path, EXT.allocator)
 	if err != nil do return false
 	defer delete(data, EXT.allocator)
+	return level_file_decode(data)
+}
 
+@(private)
+level_file_decode :: proc(data: []u8) -> bool {
+	if len(data) == 0 || !LEVEL_DOC_VALUE.open do return false
 	container, parsed := formats.container_parse(data, LEVEL_FILE_MAGIC, EXT.allocator)
 	if !parsed do return false
 	defer formats.container_destroy(&container, EXT.allocator)

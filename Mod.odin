@@ -126,6 +126,7 @@ EXT := EXT_STATE{}
 
 module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.allocator = context.allocator
+	shared_session_init(EXT.allocator)
 	log.info("[BF_Editor_Level] loaded")
 	return true
 }
@@ -300,6 +301,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	EXT.built = false
+	shared_session_shutdown()
 	level_clear_cancel_handler()
 	level_io_unregister()
 	level_undo_drop_all()
@@ -330,6 +332,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 }
 
 module_unload :: proc(ctx: ^Core.Lib_Context) {
+	shared_session_shutdown()
 	level_clear_cancel_handler()
 	level_remove_hotkeys()
 	level_io_unregister()
