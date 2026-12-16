@@ -120,6 +120,83 @@ test_level_undo_terrain_stroke :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_level_undo_terrain_region_lifecycle_and_resize :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	terrain := &LEVEL_DOC_VALUE.terrain
+	testing.expect(t, level_terrain_reserve(terrain, 4, 1.0, 8.0, {0, 0, 0}))
+	testing.expect(t, level_terrain_set(terrain, 0, 0, 7))
+
+	// Duplicate region: undo restores the original active region and redo the copy.
+	before, captured := level_undo_capture_terrain_state()
+	testing.expect(t, captured)
+	new_id := level_terrain_region_duplicate(0, context.allocator)
+	testing.expect(t, new_id != 0)
+	testing.expect(t, level_undo_push_terrain_state(before, "Duplicate terrain region"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert duplicate")
+	testing.expect_value(t, level_terrain_region_count(), 1)
+	testing.expect_value(t, level_terrain_active().region_id, u64(0))
+	testing.expectf(t, abs(level_terrain_active().heights[0] - 7) < 1e-4, "restored height")
+	testing.expect(t, command.apply(command.user), "redo duplicate")
+	testing.expect_value(t, level_terrain_region_count(), 2)
+	testing.expect_value(t, level_terrain_active().region_id, new_id)
+
+	// Resize region: undo restores cells/height_scale/origin and redo reapplies.
+	before, captured = level_undo_capture_terrain_state()
+	testing.expect(t, captured)
+	testing.expect(t, level_terrain_region_resize(0, 8, 1.0, 12.0, context.allocator))
+	testing.expect(t, level_undo_push_terrain_state(before, "Resize terrain region"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+	if len(TEST_UNDO_STACK) != 2 do return
+	command = TEST_UNDO_STACK[1]
+	testing.expect(t, command.revert(command.user), "revert resize")
+	testing.expect_value(t, level_terrain_active().cells, u32(4))
+	testing.expect_value(t, level_terrain_active().height_scale, f32(8))
+	testing.expectf(t, abs(level_terrain_active().origin.x - 5) < 1e-4, "restored origin %v", level_terrain_active().origin.x)
+	testing.expect(t, command.apply(command.user), "redo resize")
+	testing.expect_value(t, level_terrain_active().cells, u32(8))
+	testing.expect_value(t, level_terrain_active().height_scale, f32(12))
+
+	// Delete active region: undo brings it back, redo promotes the other region.
+	before, captured = level_undo_capture_terrain_state()
+	testing.expect(t, captured)
+	testing.expect(t, level_terrain_delete_active(context.allocator))
+	testing.expect(t, level_undo_push_terrain_state(before, "Delete terrain"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 3)
+	if len(TEST_UNDO_STACK) != 3 do return
+	command = TEST_UNDO_STACK[2]
+	testing.expect(t, command.revert(command.user), "revert delete")
+	testing.expect_value(t, level_terrain_region_count(), 2)
+	testing.expect_value(t, level_terrain_active().region_id, new_id)
+	testing.expect_value(t, level_terrain_active().cells, u32(8))
+	testing.expect(t, command.apply(command.user), "redo delete")
+	testing.expect_value(t, level_terrain_region_count(), 1)
+	testing.expect_value(t, level_terrain_active().region_id, u64(0))
+
+	// Add region: undo and redo keep the region list consistent.
+	before, captured = level_undo_capture_terrain_state()
+	testing.expect(t, captured)
+	added_id := level_terrain_region_add(context.allocator)
+	testing.expect(t, added_id != 0)
+	testing.expect(t, level_undo_push_terrain_state(before, "Add terrain region"))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 4)
+	if len(TEST_UNDO_STACK) != 4 do return
+	command = TEST_UNDO_STACK[3]
+	testing.expect(t, command.revert(command.user), "revert add")
+	testing.expect_value(t, level_terrain_region_count(), 1)
+	testing.expect(t, command.apply(command.user), "redo add")
+	testing.expect_value(t, level_terrain_region_count(), 2)
+	testing.expect_value(t, level_terrain_active().region_id, added_id)
+}
+
+@(test)
 test_level_undo_splat_stroke :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)

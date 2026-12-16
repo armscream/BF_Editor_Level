@@ -123,6 +123,90 @@ test_spline_flatten_terrain_blends_corridor_without_touching_outside :: proc(t: 
 }
 
 @(test)
+test_spline_terrain_modes_raise_carve_and_splat_paint :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_terrain_free(&LEVEL_DOC_VALUE.terrain, context.allocator)
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	terrain := &LEVEL_DOC_VALUE.terrain
+	testing.expect(t, level_terrain_reserve(terrain, 8, 1.0, 1.0, {0, 0, 0}, context.allocator))
+	terrain.surface_rules = LEVEL_TERRAIN_SURFACE_RULES_DEFAULT
+
+	spline := LEVEL_SPLINE {
+		id = level_id_next(),
+		space = .World,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		points = make([dynamic]LEVEL_SPLINE_POINT, 0, 2, context.allocator),
+	}
+	defer {
+		level_spline_free(&spline, context.allocator)
+	}
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {2, 3, 4}, width = 4})
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {6, 3, 4}, width = 4})
+
+	stride := int(terrain.cells + 1)
+	center_index := 4 * stride + 4
+	outside_index := 0
+	changed, ok := level_spline_apply_terrain(
+		terrain, &spline, .Raise, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, changed > 0)
+	testing.expectf(t, abs(terrain.heights[center_index] - 3) < 1e-3, "raised centre %v", terrain.heights[center_index])
+	testing.expectf(t, abs(terrain.heights[outside_index]) < 1e-5, "outside unchanged")
+
+	// Raise is one-way: a lower spline target does not lower the corridor.
+	for &point in spline.points do point.position.y = -1
+	changed, ok = level_spline_apply_terrain(
+		terrain, &spline, .Raise, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, changed, 0)
+	testing.expectf(t, abs(terrain.heights[center_index] - 3) < 1e-3, "raise did not lower centre %v", terrain.heights[center_index])
+
+	// Carve lowers toward a lower spline target and is also one-way.
+	for &point in spline.points do point.position.y = 1
+	changed, ok = level_spline_apply_terrain(
+		terrain, &spline, .Carve, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, changed > 0)
+	testing.expectf(t, abs(terrain.heights[center_index] - 1) < 1e-3, "carved centre %v", terrain.heights[center_index])
+	testing.expectf(t, abs(terrain.heights[outside_index]) < 1e-5, "outside unchanged after carve")
+
+	for &point in spline.points do point.position.y = 3
+	changed, ok = level_spline_apply_terrain(
+		terrain, &spline, .Carve, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect_value(t, changed, 0)
+
+	// Splat painting writes the corridor layer and leaves the outside on base.
+	painted, paint_ok := level_spline_paint_splat(
+		terrain, &spline, 3, 1, 1, context.allocator,
+	)
+	testing.expect(t, paint_ok)
+	testing.expect(t, painted > 0)
+	testing.expect_value(t, level_splat_layer_at(&terrain.splat, 0.5, 0.5), u8(3))
+	testing.expect_value(t, level_splat_layer_at(&terrain.splat, 0.05, 0.05), LEVEL_SPLAT_BASE_LAYER)
+	testing.expect(t, terrain.splat.layer_count >= 4)
+	_, base_ok := level_spline_paint_splat(terrain, &spline, LEVEL_SPLAT_BASE_LAYER, 1, 1, context.allocator)
+	testing.expect(t, !base_ok, "base layer is not a valid spline paint target")
+}
+
+@(test)
 test_hierarchy_filter_matches_case_insensitive_substrings :: proc(t: ^testing.T) {
 	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", ""))
 	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", "lantern"))

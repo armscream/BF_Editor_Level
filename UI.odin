@@ -552,10 +552,13 @@ LEVEL_UI :: struct {
 	spline_snap:           u64,
 	spline_snap_mesh:      u64,
 	spline_mesh_radius:    u64,
+	spline_terrain_mode:   u64,
 	spline_apply_terrain:  u64,
 	spline_terrain_width:  u64,
 	spline_terrain_strength: u64,
 	spline_terrain_offset: u64,
+	spline_paint_splat:    u64,
+	spline_splat_layer:    u64,
 	spline_fields:         LEVEL_SPLINE_FIELDS,
 	spline_overlay_active: bool,
 
@@ -3665,10 +3668,21 @@ level_build_splines :: proc(parent: u64) {
 		body, "level.spline.mesh_radius", "Mesh snap radius (m)", "1.0",
 		"Maximum distance in metres from a selected spline point to a visible brush surface for mesh snapping.", 8,
 	)
+	terrain_mode_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("Flatten to spline", 0, terrain_mode_items[:])
+	level_combo_item("Raise toward spline", 1, terrain_mode_items[:])
+	level_combo_item("Carve toward spline", 2, terrain_mode_items[:])
+	LEVEL.spline_terrain_mode = level_combo(
+		body, "level.spline.terrain_mode", &LEVEL_CONTROL_STYLE, terrain_mode_items[:], 0,
+	)
+	level_tip(
+		LEVEL.spline_terrain_mode,
+		"Flatten blends both ways; Raise only raises above the spline; Carve only lowers below it.",
+	)
 	LEVEL.spline_apply_terrain = level_button_tip(
-		body, "level.spline.apply_terrain", "Flatten Terrain to Spline", &LEVEL_BUTTON_STYLE,
+		body, "level.spline.apply_terrain", "Apply Spline to Terrain", &LEVEL_BUTTON_STYLE,
 		level_spline_apply_terrain_pressed, nil,
-		"Blends the active terrain toward the selected spline's height along its width, writing deformation deltas and one undo command.",
+		"Applies the selected terrain mode to the active terrain along the spline corridor, writing deformation deltas and one undo command.",
 	)
 	LEVEL.spline_terrain_width = level_labeled_field(
 		body, "level.spline.terrain_width", "Terrain width scale", "1.0",
@@ -3676,11 +3690,20 @@ level_build_splines :: proc(parent: u64) {
 	)
 	LEVEL.spline_terrain_strength = level_labeled_field(
 		body, "level.spline.terrain_strength", "Terrain strength (0..1)", "1.0",
-		"Blend strength applied to terrain heights under the spline corridor.", 8,
+		"Blend strength applied to terrain heights and splat coverage under the spline corridor.", 8,
 	)
 	LEVEL.spline_terrain_offset = level_labeled_field(
 		body, "level.spline.terrain_offset", "Terrain height offset (m)", "0",
 		"Vertical offset added to the spline profile height before blending.", 8,
+	)
+	LEVEL.spline_paint_splat = level_button_tip(
+		body, "level.spline.paint_splat", "Paint Splat to Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_paint_splat_pressed, nil,
+		"Paints the chosen splat layer along the spline corridor using the terrain width scale and strength, with one undo command.",
+	)
+	LEVEL.spline_splat_layer = level_labeled_field(
+		body, "level.spline.splat_layer", "Splat layer id", "1",
+		"Material splat layer id painted by Paint Splat to Spline (1..255).", 4,
 	)
 	LEVEL.spline_duplicate = level_button_tip(
 		body, "level.spline.duplicate", "Duplicate Spline", &LEVEL_BUTTON_STYLE,
@@ -6170,6 +6193,11 @@ level_sync_spline_status :: proc() {
 		can_apply := has_spline && terrain.cells > 0 && terrain.heights != nil &&
 			!terrain.source_tiled
 		level_set_enabled(LEVEL.spline_apply_terrain, can_apply)
+		if LEVEL.spline_paint_splat != 0 {
+			can_splat := can_apply && terrain.splat.texels != nil &&
+				terrain.splat.width > 0 && terrain.splat.height > 0
+			level_set_enabled(LEVEL.spline_paint_splat, can_splat)
+		}
 	}
 
 	if !has_spline {
@@ -8377,7 +8405,19 @@ level_spline_snap_selected_point_to_mesh :: proc() -> bool {
 }
 
 @(private)
-level_spline_flatten_terrain_selected :: proc() -> (changed: int, ok: bool) {
+level_spline_terrain_mode_selected :: proc() -> LEVEL_SPLINE_TERRAIN_MODE {
+	if LEVEL.spline_terrain_mode == 0 do return .Flatten
+	switch level_get_selected(LEVEL.spline_terrain_mode) {
+	case 1: return .Raise
+	case 2: return .Carve
+	}
+	return .Flatten
+}
+
+// level_spline_apply_terrain_selected runs the selected corridor mode against the
+// active terrain and records one deformation undo command.
+@(private)
+level_spline_apply_terrain_selected :: proc() -> (changed: int, ok: bool) {
 	level_spline_selection_prune()
 	index := level_spline_index_by_id(LEVEL.selected_spline_id)
 	if index < 0 do return 0, false
@@ -8386,6 +8426,7 @@ level_spline_flatten_terrain_selected :: proc() -> (changed: int, ok: bool) {
 		return 0, false
 	}
 	spline := &LEVEL_DOC_VALUE.splines[index]
+	mode := level_spline_terrain_mode_selected()
 	width_scale := level_spline_field_f32(LEVEL.spline_terrain_width, 1.0)
 	strength := level_spline_field_f32(LEVEL.spline_terrain_strength, 1.0)
 	height_offset := level_spline_field_f32(LEVEL.spline_terrain_offset, 0)
@@ -8395,8 +8436,8 @@ level_spline_flatten_terrain_selected :: proc() -> (changed: int, ok: bool) {
 	record := len(terrain.heights) <= LEVEL_UNDO_TERRAIN_MAX_SAMPLES
 	before: []f32
 	if record do before = level_undo_copy_f32(terrain.heights, EXT.allocator)
-	changed_count, applied := level_spline_flatten_terrain(
-		terrain, spline, width_scale, strength, height_offset, EXT.allocator,
+	changed_count, applied := level_spline_apply_terrain(
+		terrain, spline, mode, width_scale, strength, height_offset, EXT.allocator,
 	)
 	if !applied || changed_count == 0 {
 		if before != nil do delete(before, EXT.allocator)
@@ -8404,10 +8445,53 @@ level_spline_flatten_terrain_selected :: proc() -> (changed: int, ok: bool) {
 	}
 	if record {
 		after := level_undo_copy_f32(terrain.heights, EXT.allocator)
-		_ = level_undo_push_terrain(before, after, "Flatten terrain to spline")
+		label := "Flatten terrain to spline"
+		#partial switch mode {
+		case .Raise: label = "Raise terrain to spline"
+		case .Carve: label = "Carve terrain to spline"
+		}
+		_ = level_undo_push_terrain(before, after, label)
 	}
 	_ = level_terrain_save_delta_sidecar(terrain, EXT.allocator)
 	LEVEL.terrain_status_key = ~u64(0)
+	return changed_count, true
+}
+
+// level_spline_paint_splat_selected paints the configured splat layer along the
+// selected spline corridor and records one splat undo command.
+@(private)
+level_spline_paint_splat_selected :: proc() -> (changed: int, ok: bool) {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return 0, false
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.source_tiled do return 0, false
+	splat := &terrain.splat
+	if splat.texels == nil || splat.width == 0 || splat.height == 0 do return 0, false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	width_scale := level_spline_field_f32(LEVEL.spline_terrain_width, 1.0)
+	strength := level_spline_field_f32(LEVEL.spline_terrain_strength, 1.0)
+	if !(width_scale > 0) do width_scale = 1.0
+	if !(strength > 0) do strength = 1.0
+	layer_value := int(level_spline_field_f32(LEVEL.spline_splat_layer, 1))
+	layer_value = clamp(layer_value, 1, LEVEL_SPLAT_MAX_LAYERS - 1)
+	layer := u8(layer_value)
+
+	record := len(splat.texels) <= LEVEL_UNDO_SPLAT_MAX_BYTES
+	before: []u8
+	if record do before = level_undo_copy_u8(splat.texels, EXT.allocator)
+	changed_count, applied := level_spline_paint_splat(
+		terrain, spline, layer, width_scale, strength, EXT.allocator,
+	)
+	if !applied || changed_count == 0 {
+		if before != nil do delete(before, EXT.allocator)
+		return 0, applied
+	}
+	if record {
+		after := level_undo_copy_u8(splat.texels, EXT.allocator)
+		_ = level_undo_push_splat(before, after)
+	}
+	LEVEL.splat_status_key = ~u64(0)
 	return changed_count, true
 }
 
@@ -8500,7 +8584,7 @@ level_spline_apply_terrain_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
 	_ = widget
-	changed, ok := level_spline_flatten_terrain_selected()
+	changed, ok := level_spline_apply_terrain_selected()
 	if !ok {
 		level_log("splines: select a spline over materialized terrain\n", true)
 		return
@@ -8509,7 +8593,24 @@ level_spline_apply_terrain_pressed :: proc "c" (user: rawptr, widget: u64) {
 		level_log("splines: terrain already matches the spline corridor\n", true)
 		return
 	}
-	level_log(fmt.tprintf("splines: blended %d terrain sample(s) to the spline\n", changed), true)
+	level_log(fmt.tprintf("splines: updated %d terrain sample(s) from the spline\n", changed), true)
+}
+
+@(private)
+level_spline_paint_splat_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	changed, ok := level_spline_paint_splat_selected()
+	if !ok {
+		level_log("splines: select a spline over materialized terrain with a splat map\n", true)
+		return
+	}
+	if changed == 0 {
+		level_log("splines: splat corridor already matches the selected layer\n", true)
+		return
+	}
+	level_log(fmt.tprintf("splines: painted %d splat texel(s) along the spline\n", changed), true)
 }
 
 @(private)
@@ -10466,13 +10567,23 @@ level_shelved_pressed :: proc "c" (user: rawptr, widget: u64) {
 @(private)
 level_region_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
-	_ = level_terrain_region_add(EXT.allocator)
+	before, captured := level_undo_capture_terrain_state()
+	if level_terrain_region_add(EXT.allocator) != 0 {
+		if captured do _ = level_undo_push_terrain_state(before, "Add terrain region")
+	} else if captured {
+		level_terrain_doc_snapshot_free(&before, EXT.allocator)
+	}
 }
 
 @(private)
 level_region_remove_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
-	_ = level_terrain_region_remove(0, EXT.allocator)
+	before, captured := level_undo_capture_terrain_state()
+	if level_terrain_region_remove(0, EXT.allocator) {
+		if captured do _ = level_undo_push_terrain_state(before, "Remove terrain region")
+	} else if captured {
+		level_terrain_doc_snapshot_free(&before, EXT.allocator)
+	}
 }
 
 @(private)
@@ -10484,9 +10595,12 @@ level_region_next_pressed :: proc "c" (user: rawptr, widget: u64) {
 @(private)
 level_region_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
+	before, captured := level_undo_capture_terrain_state()
 	if id := level_terrain_region_duplicate(0, EXT.allocator); id != 0 {
+		if captured do _ = level_undo_push_terrain_state(before, "Duplicate terrain region")
 		level_log(fmt.tprintf("terrain: duplicated active region as region %d\n", id), reveal = true)
 	} else {
+		if captured do level_terrain_doc_snapshot_free(&before, EXT.allocator)
 		level_log("terrain: could not duplicate the active region\n", reveal = true)
 	}
 }
@@ -10496,13 +10610,16 @@ level_region_resize_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	cells, cell_size, height_scale, _, fields_ok := level_terrain_read_fields()
 	if !fields_ok do return
+	before, captured := level_undo_capture_terrain_state()
 	if !level_terrain_region_resize(0, cells, cell_size, height_scale, EXT.allocator) {
+		if captured do level_terrain_doc_snapshot_free(&before, EXT.allocator)
 		level_log(
 			"terrain: resize failed (the active region must be materialized and at most 4096 cells)\n",
 			reveal = true,
 		)
 		return
 	}
+	if captured do _ = level_undo_push_terrain_state(before, "Resize terrain region")
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.terrain_fields_key = ~u64(0)
 	LEVEL.terrain_region_sig = ~u64(0)
@@ -10529,14 +10646,19 @@ level_terrain_new_pressed :: proc "c" (user: rawptr, widget: u64) {
 	region_id := LEVEL_DOC_VALUE.terrain.region_id
 	name := strings.clone(LEVEL_DOC_VALUE.terrain.name, EXT.allocator)
 	defer delete(name, EXT.allocator)
+	before, captured := level_undo_capture_terrain_state()
 
 	terrain, started := level_terrain_start(cells, cell_size, height_scale)
-	if !started do return
+	if !started {
+		if captured do level_terrain_doc_snapshot_free(&before, EXT.allocator)
+		return
+	}
 	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
 	level_terrain_set_height_curve(terrain, curve)
 	terrain.region_id = region_id
 	if len(name) > 0 do level_string_own(&terrain.name, name, EXT.allocator)
 	level_terrain_finish(terrain, "")
+	if captured do _ = level_undo_push_terrain_state(before, "Create blank terrain")
 	LEVEL.terrain_fields_key = ~u64(0)
 	LEVEL.terrain_region_sig = ~u64(0)
 	LEVEL.terrain_region_name_id = ~u64(0)
@@ -10576,10 +10698,13 @@ level_terrain_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	LEVEL.sculpt_stroking = false
 	if LEVEL.splat_stroking || LEVEL.splat_undo_before != nil do level_undo_end_splat_stroke()
 	LEVEL.splat_stroking = false
+	before, captured := level_undo_capture_terrain_state()
 	if !level_terrain_delete_active(EXT.allocator) {
+		if captured do level_terrain_doc_snapshot_free(&before, EXT.allocator)
 		level_log("terrain: nothing to delete\n")
 		return
 	}
+	if captured do _ = level_undo_push_terrain_state(before, "Delete terrain")
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.splat_status_key = ~u64(0)
 	LEVEL.splat_layers_last = -1
@@ -11767,10 +11892,12 @@ Level_Project_Patch :: struct {
 level_project_root :: proc(allocator: mem.Allocator) -> (string, bool) {
 	exe_dir, dir_err := os.get_executable_directory(allocator)
 	if dir_err != nil do return "", false
+	defer delete(exe_dir, allocator)
 	root, root_err := filepath.join({exe_dir, "..", ".."}, allocator)
 	if root_err != nil do return "", false
 	cleaned, clean_err := filepath.clean(root, allocator)
 	if clean_err != nil do return root, true
+	delete(root, allocator)
 	return cleaned, true
 }
 

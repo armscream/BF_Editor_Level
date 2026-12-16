@@ -27,14 +27,25 @@ level_spline_terrain_bounds :: proc(
 	return
 }
 
-// level_spline_flatten_terrain blends the active heightfield toward the spline's
+// LEVEL_SPLINE_TERRAIN_MODE selects how a spline corridor edits the surface:
+// Flatten blends both ways, Raise only raises toward the spline and Carve only
+// lowers toward it.
+@(private)
+LEVEL_SPLINE_TERRAIN_MODE :: enum u8 {
+	Flatten,
+	Raise,
+	Carve,
+}
+
+// level_spline_apply_terrain blends the active heightfield toward the spline's
 // world-space height along a corridor. `width_scale` scales each sample's width
 // (full width in metres), `strength` scales the blend (0..1) and `height_offset`
 // shifts the target profile vertically.
 @(private)
-level_spline_flatten_terrain :: proc(
+level_spline_apply_terrain :: proc(
 	terrain: ^LEVEL_TERRAIN,
 	spline: ^LEVEL_SPLINE,
+	mode := LEVEL_SPLINE_TERRAIN_MODE.Flatten,
 	width_scale := f32(1),
 	strength := f32(1),
 	height_offset := f32(0),
@@ -124,7 +135,14 @@ level_spline_flatten_terrain :: proc(
 			if blend <= TERRAIN_BRUSH_EPSILON do continue
 			index := z * stride + x
 			current := terrain.heights[index]
-			next := mth.lerp(current, targets[local], blend)
+			target := targets[local]
+			#partial switch mode {
+			case .Raise:
+				if target <= current do continue
+			case .Carve:
+				if target >= current do continue
+			}
+			next := mth.lerp(current, target, blend)
 			delta := next - current
 			if abs(delta) <= TERRAIN_BRUSH_EPSILON do continue
 			terrain.deltas[index] += delta
@@ -136,6 +154,128 @@ level_spline_flatten_terrain :: proc(
 	if changed > 0 {
 		terrain.revision += 1
 		level_touch_authoring()
+	}
+	return changed, true
+}
+
+// level_spline_flatten_terrain is the flatten-only convenience wrapper kept for
+// callers that predate the terrain modes.
+@(private)
+level_spline_flatten_terrain :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	spline: ^LEVEL_SPLINE,
+	width_scale := f32(1),
+	strength := f32(1),
+	height_offset := f32(0),
+	allocator := context.allocator,
+) -> (changed: int, ok: bool) {
+	return level_spline_apply_terrain(
+		terrain, spline, .Flatten, width_scale, strength, height_offset, allocator,
+	)
+}
+
+// level_spline_paint_splat paints one splat layer along the spline corridor with
+// the same smoothstep width falloff used by terrain flattening. Coverage is
+// dithered into the layer-id map deterministically, like the splat brush.
+@(private)
+level_spline_paint_splat :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	spline: ^LEVEL_SPLINE,
+	layer: u8,
+	width_scale := f32(1),
+	strength := f32(1),
+	allocator := context.allocator,
+) -> (changed: int, ok: bool) {
+	if terrain == nil || spline == nil do return 0, false
+	if layer == LEVEL_SPLAT_BASE_LAYER do return 0, false
+	splat := &terrain.splat
+	if terrain.cells == 0 || terrain.source_tiled do return 0, false
+	if splat.texels == nil || splat.width == 0 || splat.height == 0 do return 0, false
+	if !(width_scale > 0) || !(strength > 0) do return 0, false
+	if level_spline_span_count(spline) <= 0 do return 0, false
+
+	samples := level_spline_build_samples(spline, LEVEL_SPLINE_SAMPLE_SEGMENTS, allocator)
+	defer delete(samples, allocator)
+	if len(samples) == 0 do return 0, false
+
+	min_x, min_z, max_x, max_z := level_spline_terrain_bounds(samples, width_scale)
+	span := f32(terrain.cells) * terrain.cell_size
+	if !(span > 0) do return 0, false
+	w := int(splat.width)
+	h := int(splat.height)
+	inv_texel_x := f32(w) / span
+	inv_texel_z := f32(h) / span
+	min_tx := int(math.floor((min_x - terrain.origin.x) * inv_texel_x))
+	max_tx := int(math.ceil((max_x - terrain.origin.x) * inv_texel_x))
+	min_ty := int(math.floor((min_z - terrain.origin.z) * inv_texel_z))
+	max_ty := int(math.ceil((max_z - terrain.origin.z) * inv_texel_z))
+	x0 := clamp(min_tx, 0, w)
+	x1 := clamp(max_tx, 0, w - 1)
+	y0 := clamp(min_ty, 0, h)
+	y1 := clamp(max_ty, 0, h - 1)
+	if x1 < x0 || y1 < y0 do return 0, true
+
+	span_x := x1 - x0 + 1
+	span_y := y1 - y0 + 1
+	weights := make([]f32, span_x * span_y, allocator)
+	defer delete(weights, allocator)
+
+	for sample in samples {
+		radius := max(sample.width, f32(0.01)) * 0.5 * width_scale
+		if !(radius > 0) do continue
+		radius_sq := radius * radius
+		sx0 := int(clamp(
+			math.floor((sample.position.x - radius - terrain.origin.x) * inv_texel_x),
+			f32(x0), f32(x1),
+		))
+		sx1 := int(clamp(
+			math.ceil((sample.position.x + radius - terrain.origin.x) * inv_texel_x),
+			f32(x0), f32(x1),
+		))
+		sy0 := int(clamp(
+			math.floor((sample.position.z - radius - terrain.origin.z) * inv_texel_z),
+			f32(y0), f32(y1),
+		))
+		sy1 := int(clamp(
+			math.ceil((sample.position.z + radius - terrain.origin.z) * inv_texel_z),
+			f32(y0), f32(y1),
+		))
+		for ty in sy0 ..= sy1 {
+			wz := terrain.origin.z + (f32(ty) + 0.5) / inv_texel_z
+			for tx in sx0 ..= sx1 {
+				wx := terrain.origin.x + (f32(tx) + 0.5) / inv_texel_x
+				dx := wx - sample.position.x
+				dz := wz - sample.position.z
+				dist_sq := dx * dx + dz * dz
+				if dist_sq >= radius_sq do continue
+				d := math.sqrt(dist_sq) / radius
+				falloff := 1 - d
+				falloff = falloff * falloff * (3 - 2 * falloff)
+				local := (ty - y0) * span_x + (tx - x0)
+				if falloff <= weights[local] do continue
+				weights[local] = falloff
+			}
+		}
+	}
+
+	strength_clamped := clamp(strength, 0, 1)
+	for ty in y0 ..= y1 {
+		for tx in x0 ..= x1 {
+			local := (ty - y0) * span_x + (tx - x0)
+			weight := weights[local]
+			if weight <= 1e-6 do continue
+			coverage := clamp(strength_clamped * weight, 0, 1)
+			if coverage <= LEVEL_SPLAT_BAYER4[(ty & 3) * 4 + (tx & 3)] do continue
+			index := ty * w + tx
+			if splat.texels[index] == layer do continue
+			splat.texels[index] = layer
+			changed += 1
+		}
+	}
+
+	if changed > 0 {
+		level_splat_ensure_layer(splat, layer)
+		level_splat_touch(splat)
 	}
 	return changed, true
 }

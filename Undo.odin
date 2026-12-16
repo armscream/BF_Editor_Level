@@ -23,6 +23,12 @@ LEVEL_UNDO_SPLAT :: struct {
 }
 
 @(private)
+LEVEL_UNDO_TERRAIN_STATE :: struct {
+	before: LEVEL_TERRAIN_DOC_SNAPSHOT,
+	after:  LEVEL_TERRAIN_DOC_SNAPSHOT,
+}
+
+@(private)
 LEVEL_UNDO_BRUSH_ADD :: struct {
 	index: int,
 	brush: LEVEL_BRUSH,
@@ -193,6 +199,7 @@ LEVEL_UNDO_LAYERS :: struct {
 @(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
+	LEVEL_UNDO_TERRAIN_STATE,
 	LEVEL_UNDO_SPLAT,
 	LEVEL_UNDO_BRUSH_ADD,
 	LEVEL_UNDO_BRUSH_REMOVE,
@@ -277,6 +284,9 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_TERRAIN:
 		if c.before != nil do delete(c.before, EXT.allocator)
 		if c.after != nil do delete(c.after, EXT.allocator)
+	case LEVEL_UNDO_TERRAIN_STATE:
+		level_terrain_doc_snapshot_free(&c.before, EXT.allocator)
+		level_terrain_doc_snapshot_free(&c.after, EXT.allocator)
 	case LEVEL_UNDO_SPLAT:
 		if c.before != nil do delete(c.before, EXT.allocator)
 		if c.after != nil do delete(c.after, EXT.allocator)
@@ -431,6 +441,31 @@ level_undo_push_layers :: proc(
 ) -> bool {
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_LAYERS{before = before, after = after}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_capture_terrain_state :: proc() -> (snapshot: LEVEL_TERRAIN_DOC_SNAPSHOT, ok: bool) {
+	snapshot, ok = level_terrain_doc_snapshot_capture(EXT.allocator)
+	if !ok {
+		level_log("authoring: terrain is too large or tiled for undo; operation not recorded\n")
+	}
+	return snapshot, ok
+}
+
+@(private)
+level_undo_push_terrain_state :: proc(
+	before: LEVEL_TERRAIN_DOC_SNAPSHOT,
+	label: string,
+) -> bool {
+	after, captured := level_terrain_doc_snapshot_capture(EXT.allocator)
+	if !captured {
+		before_local := before
+		level_terrain_doc_snapshot_free(&before_local, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_TERRAIN_STATE{before = before, after = after}
 	return level_undo_push(command, label)
 }
 
@@ -982,6 +1017,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		terrain.revision += 1
 		level_touch_authoring()
 		return true
+	case LEVEL_UNDO_TERRAIN_STATE:
+		return level_terrain_doc_snapshot_apply(c.after, EXT.allocator)
 	case LEVEL_UNDO_SPLAT:
 		splat := &LEVEL_DOC_VALUE.terrain.splat
 		if splat.texels == nil || len(splat.texels) != len(c.after) do return false
@@ -1108,6 +1145,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		terrain.revision += 1
 		level_touch_authoring()
 		return true
+	case LEVEL_UNDO_TERRAIN_STATE:
+		return level_terrain_doc_snapshot_apply(c.before, EXT.allocator)
 	case LEVEL_UNDO_SPLAT:
 		splat := &LEVEL_DOC_VALUE.terrain.splat
 		if splat.texels == nil || len(splat.texels) != len(c.before) do return false

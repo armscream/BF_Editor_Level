@@ -737,34 +737,53 @@ level_terrain_region_rename :: proc(
 	return true
 }
 
-// level_terrain_clone copies a materialized region's heightfield, splat and look
-// settings into a new grid at `origin`. The clone gets no backing entity until
-// level_terrain_entity_ensure runs.
+// level_terrain_copy deep-copies a materialized region's heightfield, splat and
+// look settings without touching the MapDB entity or physics collider. It does
+// not accept tiled source regions, whose heights are streamed from the map.
 @(private)
-level_terrain_clone :: proc(
+level_terrain_copy :: proc(
 	src: ^LEVEL_TERRAIN,
-	origin: [3]f32,
 	allocator := context.allocator,
 ) -> (dst: LEVEL_TERRAIN, ok: bool) {
-	if src == nil || src.source_tiled || src.cells == 0 do return {}, false
-	if src.heights == nil || src.base == nil || src.deltas == nil do return {}, false
-	if len(src.heights) != len(src.base) || len(src.base) != len(src.deltas) do return {}, false
+	if src == nil || src.source_tiled do return {}, false
+	if src.cells == 0 {
+		if src.heights != nil || src.base != nil || src.deltas != nil do return {}, false
+	} else {
+		if src.heights == nil || src.base == nil || src.deltas == nil do return {}, false
+		if len(src.heights) != len(src.base) || len(src.base) != len(src.deltas) {
+			return {}, false
+		}
+	}
 
 	dst = src^
-	dst.heights = make([]f32, len(src.heights), allocator)
-	dst.base = make([]f32, len(src.base), allocator)
-	dst.deltas = make([]f32, len(src.deltas), allocator)
-	copy(dst.heights, src.heights)
-	copy(dst.base, src.base)
-	copy(dst.deltas, src.deltas)
-	dst.splat = level_splat_copy(&src.splat, allocator)
-	dst.splat_layer_asset = len(src.splat_layer_asset) > 0 ? strings.clone(src.splat_layer_asset, allocator) : ""
-	dst.source = len(src.source) > 0 ? strings.clone(src.source, allocator) : ""
-	dst.material = len(src.material) > 0 ? strings.clone(src.material, allocator) : ""
-	dst.material_graph = len(src.material_graph) > 0 ? strings.clone(src.material_graph, allocator) : ""
-	dst.name = len(src.name) > 0 ? strings.clone(src.name, allocator) : ""
+	dst.heights = nil
+	dst.base = nil
+	dst.deltas = nil
+	dst.splat = {}
+	dst.source = ""
 	dst.tiles_tmp = ""
-	dst.origin = origin
+	dst.material = ""
+	dst.material_graph = ""
+	dst.name = ""
+	dst.splat_layer_asset = ""
+	if len(src.heights) > 0 {
+		dst.heights = make([]f32, len(src.heights), allocator)
+		copy(dst.heights, src.heights)
+	}
+	if len(src.base) > 0 {
+		dst.base = make([]f32, len(src.base), allocator)
+		copy(dst.base, src.base)
+	}
+	if len(src.deltas) > 0 {
+		dst.deltas = make([]f32, len(src.deltas), allocator)
+		copy(dst.deltas, src.deltas)
+	}
+	dst.splat = level_splat_copy(&src.splat, allocator)
+	if len(src.splat_layer_asset) > 0 do dst.splat_layer_asset = strings.clone(src.splat_layer_asset, allocator)
+	if len(src.source) > 0 do dst.source = strings.clone(src.source, allocator)
+	if len(src.material) > 0 do dst.material = strings.clone(src.material, allocator)
+	if len(src.material_graph) > 0 do dst.material_graph = strings.clone(src.material_graph, allocator)
+	if len(src.name) > 0 do dst.name = strings.clone(src.name, allocator)
 	dst.entity = 0
 	dst.has_entity = false
 	dst.deleted = false
@@ -776,8 +795,149 @@ level_terrain_clone :: proc(
 	dst.collider_cell_size = 0
 	dst.collider_origin = {}
 	dst.revision += 1
+	return dst, true
+}
+
+// level_terrain_clone copies a materialized region's heightfield, splat and look
+// settings into a new grid at `origin`. The clone gets no backing entity until
+// level_terrain_entity_ensure runs.
+@(private)
+level_terrain_clone :: proc(
+	src: ^LEVEL_TERRAIN,
+	origin: [3]f32,
+	allocator := context.allocator,
+) -> (dst: LEVEL_TERRAIN, ok: bool) {
+	if src == nil || src.source_tiled || src.cells == 0 do return {}, false
+	dst, ok = level_terrain_copy(src, allocator)
+	if !ok do return {}, false
+	dst.origin = origin
 	level_terrain_entity_ensure(&dst)
 	return dst, true
+}
+
+// LEVEL_TERRAIN_UNDO_STATE_MAX_BYTES bounds the memory retained by one terrain
+// lifecycle undo snapshot (each command keeps before and after snapshots).
+@(private)
+LEVEL_TERRAIN_UNDO_STATE_MAX_BYTES :: 64 * 1024 * 1024
+
+// LEVEL_TERRAIN_DOC_SNAPSHOT stores every authored region, active first, as a
+// deep copy. It backs undo for region lifecycle, resize and blank-terrain edits.
+@(private)
+LEVEL_TERRAIN_DOC_SNAPSHOT :: struct {
+	regions: []LEVEL_TERRAIN,
+}
+
+@(private)
+level_terrain_region_by_id :: proc(region_id: u64) -> ^LEVEL_TERRAIN {
+	for i in 0 ..< level_terrain_region_count() {
+		region := level_terrain_region_at(i)
+		if region != nil && region.region_id == region_id do return region
+	}
+	return nil
+}
+
+@(private)
+level_terrain_doc_snapshot_capture :: proc(
+	allocator := context.allocator,
+) -> (snapshot: LEVEL_TERRAIN_DOC_SNAPSHOT, ok: bool) {
+	count := level_terrain_region_count()
+	total_bytes := 0
+	for i in 0 ..< count {
+		src := level_terrain_region_at(i)
+		if src == nil || src.source_tiled do return {}, false
+		total_bytes += level_terrain_tombstone_bytes(src)
+		if total_bytes > LEVEL_TERRAIN_UNDO_STATE_MAX_BYTES do return {}, false
+	}
+	regions := make([]LEVEL_TERRAIN, count, allocator)
+	for i in 0 ..< count {
+		src := level_terrain_region_at(i)
+		dst, copied := level_terrain_copy(src, allocator)
+		if !copied {
+			for j in 0 ..< i do level_terrain_free(&regions[j], allocator)
+			delete(regions, allocator)
+			return {}, false
+		}
+		regions[i] = dst
+	}
+	return LEVEL_TERRAIN_DOC_SNAPSHOT{regions = regions}, true
+}
+
+@(private)
+level_terrain_doc_snapshot_free :: proc(
+	snapshot: ^LEVEL_TERRAIN_DOC_SNAPSHOT,
+	allocator := context.allocator,
+) {
+	if snapshot == nil do return
+	for &region in snapshot.regions do level_terrain_free(&region, allocator)
+	if snapshot.regions != nil do delete(snapshot.regions, allocator)
+	snapshot^ = {}
+}
+
+// level_terrain_doc_snapshot_apply replaces the authored regions with clones of
+// `snapshot`. Backing MapDB nodes are reused when a region id matches, released
+// when a region disappears, and created for restored regions that had none.
+@(private)
+level_terrain_doc_snapshot_apply :: proc(
+	snapshot: LEVEL_TERRAIN_DOC_SNAPSHOT,
+	allocator := context.allocator,
+) -> bool {
+	count := len(snapshot.regions)
+	next := make([]LEVEL_TERRAIN, count, allocator)
+	for &src, i in snapshot.regions {
+		dst, copied := level_terrain_copy(&src, allocator)
+		if !copied {
+			for j in 0 ..< i do level_terrain_free(&next[j], allocator)
+			delete(next, allocator)
+			return false
+		}
+		old := level_terrain_region_by_id(src.region_id)
+		if old != nil && old.has_entity {
+			dst.entity = old.entity
+			dst.has_entity = true
+			dst.entity_offset = old.entity_offset
+			dst.entity_position = old.entity_position
+		}
+		next[i] = dst
+	}
+
+	current_count := level_terrain_region_count()
+	for i in 0 ..< current_count {
+		old := level_terrain_region_at(i)
+		if old == nil || !old.has_entity do continue
+		kept := false
+		for &dst in next {
+			if dst.has_entity && dst.entity == old.entity {
+				kept = true
+				break
+			}
+		}
+		if !kept do level_terrain_entity_release(old)
+	}
+
+	level_terrain_free(&LEVEL_DOC_VALUE.terrain, allocator)
+	for &region in LEVEL_DOC_VALUE.other_terrains do level_terrain_free(&region, allocator)
+	delete(LEVEL_DOC_VALUE.other_terrains)
+	LEVEL_DOC_VALUE.other_terrains = nil
+	if count > 0 {
+		LEVEL_DOC_VALUE.terrain = next[0]
+		if count > 1 {
+			LEVEL_DOC_VALUE.other_terrains = make([dynamic]LEVEL_TERRAIN, 0, count - 1, allocator)
+			for i in 1 ..< count do append(&LEVEL_DOC_VALUE.other_terrains, next[i])
+		}
+	}
+	delete(next, allocator)
+
+	new_count := level_terrain_region_count()
+	for i in 0 ..< new_count {
+		region := level_terrain_region_at(i)
+		if region == nil do continue
+		if region.has_entity && level_terrain_entity_bind(region) do continue
+		level_terrain_entity_ensure(region)
+		if region.has_entity do _ = level_terrain_entity_bind(region)
+	}
+	LEVEL_DOC_VALUE.version += 1
+	level_touch_authoring()
+	return true
 }
 
 // level_terrain_region_duplicate copies region `index` beside it along +X with a
