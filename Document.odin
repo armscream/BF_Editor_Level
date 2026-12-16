@@ -1524,6 +1524,7 @@ level_brush_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
 @(private)
 LEVEL_BRUSH_STATE :: struct {
 	id:            CoreEditor.Level_Object_ID,
+	kind:          LEVEL_BRUSH_KIND,
 	position:      [3]f32,
 	rotation:      quaternion128,
 	size:          [3]f32,
@@ -1597,6 +1598,7 @@ level_brush_state_capture :: proc(
 ) -> LEVEL_BRUSH_STATE {
 	out := LEVEL_BRUSH_STATE {
 		id       = brush.id,
+		kind     = brush.kind,
 		position = brush.position,
 		rotation = brush.rotation,
 		size     = brush.size,
@@ -1634,6 +1636,7 @@ level_brush_state_apply :: proc(
 	state: LEVEL_BRUSH_STATE,
 	allocator := context.allocator,
 ) {
+	brush.kind = state.kind
 	brush.position = state.position
 	brush.rotation = state.rotation
 	brush.size = state.size
@@ -1742,6 +1745,7 @@ level_brush_state_equal :: proc(a, b: LEVEL_BRUSH_STATE) -> bool {
 		if abs(a.position[i] - b.position[i]) > eps do return false
 		if abs(a.size[i] - b.size[i]) > eps do return false
 	}
+	if a.kind != b.kind do return false
 	if abs(a.rotation.w - b.rotation.w) > eps ||
 	   abs(a.rotation.x - b.rotation.x) > eps ||
 	   abs(a.rotation.y - b.rotation.y) > eps ||

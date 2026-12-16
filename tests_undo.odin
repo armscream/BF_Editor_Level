@@ -774,6 +774,50 @@ test_level_brush_hollow_selection_and_undo :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_level_undo_brush_face_extrude_restores_kind :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	_ = level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	brush := &surface.brushes[0]
+	face_index := brush_test_find_world_face(brush, {1, 0, 0}, 1)
+	if face_index < 0 do return
+	face_id := brush.faces[face_index].id
+	before := level_brush_state_capture(brush, context.allocator)
+	err, ok := level_brush_face_push(brush, face_id, 1, context.allocator)
+	testing.expect(t, ok, "extrude succeeds")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	if !ok {
+		level_brush_state_free(&before, context.allocator)
+		return
+	}
+	after := level_brush_state_capture(brush, context.allocator)
+	before_slice := make([]LEVEL_BRUSH_STATE, 1, context.allocator)
+	after_slice := make([]LEVEL_BRUSH_STATE, 1, context.allocator)
+	before_slice[0] = before
+	after_slice[0] = after
+	testing.expect(t, level_undo_push_brush_group(before_slice, after_slice, "Extrude brush face"))
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert extrude")
+	restored := &LEVEL_DOC_VALUE.surface.brushes[0]
+	testing.expect_value(t, restored.kind, LEVEL_BRUSH_KIND.Box)
+	testing.expect_value(t, len(restored.planes), 0)
+	testing.expect(t, command.apply(command.user), "redo extrude")
+	redone := &LEVEL_DOC_VALUE.surface.brushes[0]
+	testing.expect_value(t, redone.kind, LEVEL_BRUSH_KIND.Convex)
+	testing.expect(t, abs(redone.planes[0].distance) > 1, "extruded plane restored")
+}
+
+@(test)
 test_level_undo_drop_all :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)

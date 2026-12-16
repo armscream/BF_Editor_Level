@@ -3,11 +3,14 @@
 package BF_Editor_Level
 
 import "core:math"
+import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 
 import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
 
 @(private)
 brush_test_make :: proc(
@@ -546,4 +549,239 @@ test_brush_wire_cache_builds_edges :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(LEVEL.brush_wire_vertices), 8)
 	testing.expect_value(t, len(LEVEL.brush_wire_edges), 12)
 	testing.expect_value(t, LEVEL.brush_wire_revision, LEVEL_AUTHORING_REVISION)
+}
+
+@(private)
+brush_test_temp_path :: proc(t: ^testing.T, name: string) -> string {
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	path, join_err := filepath.join({dir, name}, context.allocator)
+	if join_err != nil do testing.fail_now(t, "could not build temp path")
+	delete(dir, context.allocator)
+	_ = os.remove(path)
+	return path
+}
+
+@(test)
+test_brush_face_extrude_inset :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	testing.expect(t, face_index >= 0, "+X face exists")
+	if face_index < 0 do return
+	face_id := brush.faces[face_index].id
+	brush.faces[face_index].material = strings.clone("brick", context.allocator)
+
+	err, ok := level_brush_face_push(&brush, face_id, 1, context.allocator)
+	testing.expect(t, ok, "extrude succeeds")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Convex)
+	brush_test_check_solid(t, &brush, {-1, -1, -1}, {2, 1, 1}, 12, "extruded")
+	face_index = brush_test_find_world_face(&brush, {1, 0, 0}, 2)
+	testing.expect(t, face_index >= 0, "moved +X face exists")
+	if face_index >= 0 {
+		testing.expect_value(t, brush.faces[face_index].id, face_id)
+		testing.expect_value(t, brush.faces[face_index].material, "brick")
+	}
+
+	err, ok = level_brush_face_push(&brush, face_id, -2, context.allocator)
+	testing.expect(t, ok, "inset succeeds")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	brush_test_check_solid(t, &brush, {-1, -1, -1}, {0, 1, 1}, 4, "inset")
+
+	_, rejected := level_brush_face_push(&brush, face_id, -5, context.allocator)
+	testing.expect(t, !rejected, "inset past the opposite face is rejected")
+	brush_test_check_solid(t, &brush, {-1, -1, -1}, {0, 1, 1}, 4, "unchanged after reject")
+}
+
+@(test)
+test_brush_vertex_move_and_planarity_guard :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	planes := level_brush_convex_planes({2, 2, 2}, context.allocator)
+	pyramid := LEVEL_BRUSH {
+		kind = .Convex,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		planes = planes,
+	}
+	defer level_brush_free(&pyramid, context.allocator)
+	positions, positions_ok := level_brush_vertex_positions(&pyramid, context.allocator)
+	testing.expect(t, positions_ok, "pyramid local vertices exist")
+	defer delete(positions, context.allocator)
+	apex := -1
+	for position, i in positions {
+		if apex < 0 || position.y > positions[apex].y do apex = i
+	}
+	testing.expect(t, apex >= 0)
+	topology, topo_error := level_brush_topology(&pyramid, context.allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	old_volume := brush_test_volume(&topology)
+	level_brush_topology_free(&topology)
+
+	err, ok := level_brush_vertex_move(&pyramid, apex, {0, 1.5, 0}, context.allocator)
+	testing.expect(t, ok, "apex move keeps triangular faces planar")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	topology, topo_error = level_brush_topology(&pyramid, context.allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	new_volume := brush_test_volume(&topology)
+	level_brush_topology_free(&topology)
+	testing.expect(t, new_volume > old_volume, "moved apex changes volume")
+
+	box := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&box, context.allocator)
+	err, ok = level_brush_vertex_move(&box, 0, {0.5, 0.5, -0.5}, context.allocator)
+	testing.expect(t, !ok, "box corner move makes quadrilateral faces non-planar")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.Non_Planar_Face)
+	testing.expect_value(t, box.kind, LEVEL_BRUSH_KIND.Box)
+	testing.expect_value(t, len(box.planes), 0)
+}
+
+@(test)
+test_brush_edge_bevel_adds_face :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	testing.expect(t, face_index >= 0)
+	if face_index >= 0 do brush.faces[face_index].material = strings.clone("brick", context.allocator)
+	old_face_ids := make([]u32, len(brush.faces), context.allocator)
+	defer delete(old_face_ids, context.allocator)
+	for face, i in brush.faces do old_face_ids[i] = face.id
+
+	err, ok := level_brush_edge_bevel(&brush, 0, 0.25, context.allocator)
+	testing.expect(t, ok, "edge bevel succeeds")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Convex)
+	testing.expect_value(t, len(brush.faces), 7)
+	topology, topo_error := level_brush_topology(&brush, context.allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	volume := brush_test_volume(&topology)
+	level_brush_topology_free(&topology)
+	testing.expectf(t, abs(volume - (8 - 0.25 * 0.25 * 2)) < 1e-2, "bevel volume %v", volume)
+	preserved := 0
+	for face in brush.faces {
+		for old_id in old_face_ids {
+			if face.id == old_id do preserved += 1
+		}
+	}
+	testing.expect(t, preserved >= 4, "original face IDs survive bevel")
+
+	_, unsupported := level_brush_edge_bevel(&brush, 0, 0, context.allocator)
+	testing.expect(t, !unsupported, "zero depth is rejected")
+}
+
+@(test)
+test_brush_mesh_groups_materials_and_uvs :: proc(t: ^testing.T) {
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	brush.texture = strings.clone("stone", context.allocator)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	face_index := brush_test_find_world_face(&brush, {1, 0, 0}, 1)
+	testing.expect(t, face_index >= 0)
+	if face_index < 0 do return
+	brush.faces[face_index].material = strings.clone("brick", context.allocator)
+	brush.faces[face_index].uv_scale = {2, 3}
+
+	brushes := [1]LEVEL_BRUSH{brush}
+	mesh, ok := level_brush_mesh_build(brushes[:], context.allocator)
+	testing.expect(t, ok, "box tessellates")
+	defer level_brush_mesh_free(&mesh, context.allocator)
+	testing.expect_value(t, mesh.vertex_count, 24)
+	testing.expect_value(t, mesh.triangle_count, 12)
+	testing.expect_value(t, len(mesh.groups), 2)
+	found_brick := false
+	for &group in mesh.groups {
+		if group.material == "brick" {
+			found_brick = true
+			testing.expect_value(t, len(group.records), 4)
+			testing.expect_value(t, len(group.indices), 6)
+			testing.expect(t, abs(group.records[0].uv[0]) > 0.1 || abs(group.records[0].uv[1]) > 0.1)
+		}
+	}
+	testing.expect(t, found_brick, "per-face material group exists")
+}
+
+@(test)
+test_brush_bake_mesh_model_and_colliders :: proc(t: ^testing.T) {
+	box := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
+	box.texture = strings.clone("stone", context.allocator)
+	defer level_brush_free(&box, context.allocator)
+	stairs := brush_test_make(.Stairs, {4, 0, 0}, {2, 2, 2}, 2)
+	stairs.texture = strings.clone("wood", context.allocator)
+	defer level_brush_free(&stairs, context.allocator)
+	brushes := [2]LEVEL_BRUSH{box, stairs}
+
+	mesh_path := brush_test_temp_path(t, "bf_brush_bake.bmesh")
+	model_path := brush_test_temp_path(t, "bf_brush_bake.bmodel")
+	collider_path := brush_test_temp_path(t, "bf_brush_bake.bcol")
+	defer {
+		_ = os.remove(mesh_path)
+		_ = os.remove(model_path)
+		_ = os.remove(collider_path)
+		delete(mesh_path, context.allocator)
+		delete(model_path, context.allocator)
+		delete(collider_path, context.allocator)
+	}
+	result := level_brush_bake(
+		brushes[:], mesh_path, model_path, collider_path,
+		"bf_brush_bake", "brushes/meshes/bf_brush_bake.bmesh", context.allocator,
+	)
+	defer level_brush_bake_result_free(&result, context.allocator)
+	testing.expect(t, result.ok, "brush bake succeeds")
+	if !result.ok do return
+	testing.expect(t, result.vertex_count > 0)
+	testing.expect(t, result.triangle_count > 0)
+	testing.expect_value(t, result.hull_count, 3)
+
+	mesh_data, mesh_err := os.read_entire_file(mesh_path, context.allocator)
+	testing.expect(t, mesh_err == nil, "bmesh file exists")
+	if mesh_err == nil {
+		defer delete(mesh_data, context.allocator)
+		view, parsed := formats.bmesh_view_parse(mesh_data, context.allocator)
+		testing.expect(t, parsed, "bmesh parses")
+		if parsed {
+			defer formats.bmesh_view_destroy(&view)
+			testing.expect_value(t, len(view.submeshes), 2)
+			testing.expect_value(t, view.info.vertex_count, u32(result.vertex_count))
+			testing.expect_value(t, view.info.triangle_count, u32(result.triangle_count))
+		}
+	}
+
+	model_data, model_err := os.read_entire_file(model_path, context.allocator)
+	testing.expect(t, model_err == nil, "bmodel file exists")
+	if model_err == nil {
+		defer delete(model_data, context.allocator)
+		view, parsed := formats.bmodel_view_parse(model_data, context.allocator)
+		testing.expect(t, parsed, "bmodel parses")
+		if parsed {
+			defer formats.bmodel_view_destroy(&view)
+			testing.expect_value(t, len(view.models), 1)
+			testing.expect_value(t, len(view.meshes), 2)
+			testing.expect_value(t, formats.bmodel_name(&view, view.models[0]), "bf_brush_bake")
+		}
+	}
+
+	collider_data, collider_err := os.read_entire_file(collider_path, context.allocator)
+	testing.expect(t, collider_err == nil, "bcol file exists")
+	if collider_err == nil {
+		defer delete(collider_data, context.allocator)
+		file, parsed := formats.bcol_parse(collider_data, context.allocator)
+		testing.expect(t, parsed, "bcol parses")
+		if parsed {
+			defer formats.bcol_destroy(&file)
+			testing.expect_value(t, len(file.hulls), 3)
+			vertices := formats.bcol_hull_vertices(&file, file.hulls[0])
+			planes := formats.bcol_hull_planes(&file, file.hulls[0])
+			testing.expect_value(t, len(vertices), 8)
+			testing.expect_value(t, len(planes), 6)
+		}
+	}
 }

@@ -251,6 +251,36 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	flags_box:       u64,
 }
 
+// LEVEL_BRUSH_EDIT_FIELDS holds convex brush edit operations (face push/pull,
+// constrained vertex move, edge bevel) for the single selected brush plus the
+// always-visible brush mesh bake controls.
+@(private)
+LEVEL_BRUSH_EDIT_FIELDS :: struct {
+	visible:            bool,
+	face_offset_label:  u64,
+	face_offset_box:    u64,
+	face_extrude:       u64,
+	face_inset:         u64,
+	vertex_label:       u64,
+	vertex_combo:       u64,
+	vertex_pos_label:   u64,
+	vertex_pos_row:     u64,
+	vertex_pos:         [3]u64,
+	vertex_apply:       u64,
+	edge_label:         u64,
+	edge_combo:         u64,
+	edge_bevel_label:   u64,
+	edge_bevel_box:     u64,
+	edge_bevel:         u64,
+	vertex_brush_id:    CoreEditor.Level_Object_ID,
+	vertex_sig:         u64,
+	vertex_last:        i32,
+	edge_last:          i32,
+	export_name_label:  u64,
+	export_name_box:    u64,
+	export_bake:        u64,
+}
+
 // LEVEL_SPLINE_FIELDS edits the selected spline's transform/label/tags and the
 // selected control point's numeric fields.
 @(private)
@@ -334,6 +364,7 @@ LEVEL_UI :: struct {
 	geometry_steps:  u64,
 	brush_fields:      LEVEL_BRUSH_FIELDS,
 	brush_face_fields: LEVEL_BRUSH_FACE_FIELDS,
+	brush_edit_fields: LEVEL_BRUSH_EDIT_FIELDS,
 	brush_duplicate:   u64,
 	brush_wire_check: u64,
 	brush_fill_check: u64,
@@ -1482,6 +1513,23 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 		f.uv_rot_label, f.uv_rot_box,
 		f.flags_label, f.flags_box,
 		0, 0, 0,
+	}) {
+		if widget != 0 do level_set_visible(widget, visible)
+	}
+}
+
+@(private)
+level_set_brush_edit_fields_visible :: proc(visible: bool) {
+	f := &LEVEL.brush_edit_fields
+	f.visible = visible
+	for widget in ([18]u64{
+		f.face_offset_label, f.face_offset_box, f.face_extrude, f.face_inset,
+		f.vertex_label, f.vertex_combo,
+		f.vertex_pos_label, f.vertex_pos_row, f.vertex_pos[0], f.vertex_pos[1], f.vertex_pos[2],
+		f.vertex_apply,
+		f.edge_label, f.edge_combo,
+		f.edge_bevel_label, f.edge_bevel_box, f.edge_bevel,
+		0,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -3027,6 +3075,89 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.brush.face.flags", "", &LEVEL_FIELD_STYLE, 24,
 		"Authoring flag bits stored with the face record (reserved for tool use).",
 	)
+	// Convex brush edit operations and mesh/collision bake.
+	ef := &LEVEL.brush_edit_fields
+	ef.face_offset_label = level_label_tip(
+		body, "level.brush.face_offset.label", "Face offset (m)", &LEVEL_LABEL_STYLE,
+		"Distance in metres the selected face moves along its outward normal.",
+	)
+	ef.face_offset_box = level_text_box_tip(
+		body, "level.brush.face_offset", "0.5", &LEVEL_FIELD_STYLE, 32,
+		"Distance in metres the selected face moves along its outward normal.",
+	)
+	ef.face_extrude = level_button_tip(
+		body, "level.brush.face.extrude", "Extrude Face", &LEVEL_BUTTON_STYLE,
+		level_brush_face_extrude_pressed, nil,
+		"Moves the selected face plane outward along its normal. Converts primitives to a convex plane set.",
+	)
+	ef.face_inset = level_button_tip(
+		body, "level.brush.face.inset", "Inset Face", &LEVEL_BUTTON_STYLE,
+		level_brush_face_inset_pressed, nil,
+		"Moves the selected face plane inward along its normal. Rejected if the brush becomes degenerate.",
+	)
+	ef.vertex_label = level_label_tip(
+		body, "level.brush.vertex.label", "Vertex", &LEVEL_LABEL_STYLE,
+		"Selects a local-space brush vertex for numeric editing.",
+	)
+	empty_edit_items := [1]CoreUI.UI_Widget_String{{}}
+	ef.vertex_combo = level_combo(
+		body, "level.brush.vertex", &LEVEL_CONTROL_STYLE, empty_edit_items[:], -1,
+	)
+	level_tip(ef.vertex_combo, "Selects a local-space brush vertex for numeric editing.")
+	ef.vertex_pos_label = level_label_tip(
+		body, "level.brush.vertex.pos.label", "Vertex local (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Target position in brush-local metres for Move Vertex.",
+	)
+	ef.vertex_pos_row = level_hbox(body, "level.brush.vertex.pos.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		ef.vertex_pos[i] = level_text_box_tip(
+			ef.vertex_pos_row, fmt.tprintf("level.brush.vertex.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Target position component in brush-local metres.",
+		)
+	}
+	ef.vertex_apply = level_button_tip(
+		body, "level.brush.vertex.apply", "Move Vertex", &LEVEL_BUTTON_STYLE,
+		level_brush_vertex_apply_pressed, nil,
+		"Moves the selected vertex to the typed local position. Rejected if an incident face becomes non-planar or the topology changes.",
+	)
+	ef.edge_label = level_label_tip(
+		body, "level.brush.edge.label", "Edge", &LEVEL_LABEL_STYLE,
+		"Selects a brush edge for beveling.",
+	)
+	ef.edge_combo = level_combo(
+		body, "level.brush.edge", &LEVEL_CONTROL_STYLE, empty_edit_items[:], -1,
+	)
+	level_tip(ef.edge_combo, "Selects a brush edge for beveling.")
+	ef.edge_bevel_label = level_label_tip(
+		body, "level.brush.edge.bevel.label", "Bevel depth (m)", &LEVEL_LABEL_STYLE,
+		"Perpendicular chamfer depth in metres from the selected edge.",
+	)
+	ef.edge_bevel_box = level_text_box_tip(
+		body, "level.brush.edge.bevel", "0.25", &LEVEL_FIELD_STYLE, 32,
+		"Perpendicular chamfer depth in metres from the selected edge.",
+	)
+	ef.edge_bevel = level_button_tip(
+		body, "level.brush.edge.bevel.apply", "Bevel Edge", &LEVEL_BUTTON_STYLE,
+		level_brush_edge_bevel_pressed, nil,
+		"Cuts the selected edge with a plane bisecting its two adjacent faces, adding a convex bevel face.",
+	)
+	ef.export_name_label = level_label_tip(
+		body, "level.brush.export.label", "Export name", &LEVEL_LABEL_STYLE,
+		"File stem for the baked brush mesh, model and convex collision file.",
+	)
+	ef.export_name_box = level_text_box_tip(
+		body, "level.brush.export.name", "brushes", &LEVEL_FIELD_STYLE, 64,
+		"File stem for the baked brush mesh, model and convex collision file.",
+	)
+	ef.export_bake = level_button_tip(
+		body, "level.brush.export.bake", "Bake Brush Mesh", &LEVEL_BUTTON_STYLE,
+		level_brush_bake_pressed, nil,
+		"Bakes the selected brushes to .bmesh/.bmodel plus convex .bcol hulls under the asset root.",
+	)
+	LEVEL.brush_edit_fields.vertex_last = -1
+	LEVEL.brush_edit_fields.edge_last = -1
+	LEVEL.brush_edit_fields.vertex_sig = ~u64(0)
+	level_set_brush_edit_fields_visible(false)
 	level_set_brush_face_fields_visible(false)
 }
 
@@ -3972,6 +4103,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_brush_details()
 	level_sync_brush_fields()
 	level_sync_brush_faces()
+	level_sync_brush_edit_fields()
 	level_sync_spline_status()
 	level_sync_spline_fields()
 	level_sync_pcg_status()
@@ -5077,6 +5209,392 @@ level_sync_brush_faces :: proc() {
 	}
 	if changed || flags_changed do face.flags = flags
 	level_touch_authoring()
+}
+
+@(private)
+level_brush_topology_signature :: proc(brush: ^LEVEL_BRUSH, topology: ^BRUSH_TOPOLOGY) -> u64 {
+	sig := u64(14695981039346656037)
+	mix :: proc(hash: u64, value: u64) -> u64 {
+		return (hash ~ value) * 1099511628211
+	}
+	sig = mix(sig, u64(brush.id))
+	sig = mix(sig, u64(len(topology.vertices)))
+	sig = mix(sig, u64(len(topology.edges)))
+	for vertex in topology.vertices {
+		for axis in 0 ..< 3 do sig = mix(sig, u64(transmute(u32)vertex[axis]))
+	}
+	for edge in topology.edges {
+		sig = mix(sig, u64(edge[0]))
+		sig = mix(sig, u64(edge[1]))
+	}
+	return sig
+}
+
+// level_sync_brush_edit_fields keeps the vertex/edge edit combos and selected
+// vertex position in step with the single selected convex-capable brush.
+@(private)
+level_sync_brush_edit_fields :: proc() {
+	f := &LEVEL.brush_edit_fields
+	if f.vertex_combo == 0 do return
+	level_brush_selection_prune()
+	single := len(LEVEL.selected_brush_ids) == 1
+	index := -1
+	if single do index = level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if index < 0 do single = false
+	brush: ^LEVEL_BRUSH
+	if single do brush = &LEVEL_DOC_VALUE.surface.brushes[index]
+	show := single && brush.kind != .Stairs
+	if f.visible != show do level_set_brush_edit_fields_visible(show)
+	if !show {
+		f.vertex_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		f.vertex_sig = ~u64(0)
+		f.vertex_last = -1
+		f.edge_last = -1
+		return
+	}
+
+	topology, topo_error := level_brush_local_topology(brush, context.temp_allocator)
+	defer if topo_error == .None do level_brush_topology_free(&topology)
+	if topo_error != .None do return
+	sig := level_brush_topology_signature(brush, &topology)
+	if f.vertex_brush_id != brush.id || f.vertex_sig != sig {
+		f.vertex_brush_id = brush.id
+		f.vertex_sig = sig
+		vnames := make([dynamic]string, 0, len(topology.vertices), context.temp_allocator)
+		for vertex, i in topology.vertices {
+			append(
+				&vnames,
+				fmt.tprintf("Vertex %d (%.2f, %.2f, %.2f)", i + 1, vertex.x, vertex.y, vertex.z),
+			)
+		}
+		level_set_combo_items(f.vertex_combo, vnames[:])
+		enames := make([dynamic]string, 0, len(topology.edges), context.temp_allocator)
+		for edge, i in topology.edges {
+			append(
+				&enames,
+				fmt.tprintf("Edge %d (v%d-v%d)", i + 1, int(edge[0]) + 1, int(edge[1]) + 1),
+			)
+		}
+		level_set_combo_items(f.edge_combo, enames[:])
+		if f.vertex_last < 0 || int(f.vertex_last) >= len(topology.vertices) {
+			f.vertex_last = len(topology.vertices) > 0 ? 0 : -1
+		}
+		if f.edge_last < 0 || int(f.edge_last) >= len(topology.edges) {
+			f.edge_last = len(topology.edges) > 0 ? 0 : -1
+		}
+		if f.vertex_last >= 0 do level_set_selected(f.vertex_combo, f.vertex_last)
+		if f.edge_last >= 0 do level_set_selected(f.edge_combo, f.edge_last)
+	} else {
+		vsel := level_get_selected(f.vertex_combo)
+		if vsel != f.vertex_last {
+			if vsel >= 0 && int(vsel) < len(topology.vertices) {
+				f.vertex_last = vsel
+			} else if f.vertex_last >= 0 {
+				level_set_selected(f.vertex_combo, f.vertex_last)
+			}
+		}
+		esel := level_get_selected(f.edge_combo)
+		if esel != f.edge_last {
+			if esel >= 0 && int(esel) < len(topology.edges) {
+				f.edge_last = esel
+			} else if f.edge_last >= 0 {
+				level_set_selected(f.edge_combo, f.edge_last)
+			}
+		}
+	}
+
+	if f.vertex_last >= 0 && int(f.vertex_last) < len(topology.vertices) {
+		focused := level_focused()
+		position := topology.vertices[int(f.vertex_last)]
+		for i in 0 ..< 3 {
+			level_field_show(f.vertex_pos[i], focused, position[i], 3)
+		}
+	}
+}
+
+@(private)
+level_brush_edit_single_brush :: proc() -> (brush: ^LEVEL_BRUSH, ok: bool) {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) != 1 do return nil, false
+	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+	if index < 0 do return nil, false
+	return &LEVEL_DOC_VALUE.surface.brushes[index], true
+}
+
+@(private)
+level_parse_f32_box :: proc(widget: u64, fallback: f32) -> (value: f32, ok: bool) {
+	if widget == 0 do return fallback, false
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(widget, buf[:]))
+	if len(text) == 0 do return fallback, false
+	parsed, parse_ok := strconv.parse_f32(text)
+	if !parse_ok do return fallback, false
+	return parsed, true
+}
+
+@(private)
+level_brush_edit_commit_undo :: proc(
+	brush: ^LEVEL_BRUSH,
+	before: LEVEL_BRUSH_STATE,
+	label: string,
+) {
+	after := level_brush_state_capture(brush, EXT.allocator)
+	level_touch_authoring()
+	before_slice := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
+	after_slice := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
+	before_slice[0] = before
+	after_slice[0] = after
+	_ = level_undo_push_brush_group(before_slice, after_slice, label)
+	LEVEL.geometry_status_key = -1
+	LEVEL.brush_edit_fields.vertex_sig = ~u64(0)
+	LEVEL.brush_face_fields.face_sig = ~u64(0)
+}
+
+@(private)
+level_brush_face_push_action :: proc(extrude: bool) {
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	face_id := LEVEL.brush_face_fields.face_id
+	if face_id == 0 {
+		level_log("geometry: select a face first\n", true)
+		return
+	}
+	offset, parsed := level_parse_f32_box(LEVEL.brush_edit_fields.face_offset_box, 0.5)
+	if !parsed || !(offset > 0) {
+		level_log("geometry: face offset must be a positive number\n", true)
+		return
+	}
+	if !extrude do offset = -offset
+	level_brush_edit_finish()
+	before := level_brush_state_capture(brush, EXT.allocator)
+	error, pushed := level_brush_face_push(brush, face_id, offset, EXT.allocator)
+	if !pushed {
+		level_brush_state_free(&before, EXT.allocator)
+		level_log(
+			fmt.tprintf("geometry: face edit failed: %s\n", level_brush_edit_error_text(error)),
+			true,
+		)
+		return
+	}
+	level_brush_edit_commit_undo(
+		brush, before, extrude ? "Extrude brush face" : "Inset brush face",
+	)
+	level_log(
+		fmt.tprintf(
+			"geometry: %s face by %.2f m\n", extrude ? "extruded" : "inset", abs(offset),
+		),
+		true,
+	)
+}
+
+@(private)
+level_brush_face_extrude_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_brush_face_push_action(true)
+}
+
+@(private)
+level_brush_face_inset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_brush_face_push_action(false)
+}
+
+@(private)
+level_brush_vertex_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	vertex_index := int(LEVEL.brush_edit_fields.vertex_last)
+	if vertex_index < 0 {
+		level_log("geometry: select a vertex first\n", true)
+		return
+	}
+	position: [3]f32
+	for axis in 0 ..< 3 {
+		value, parsed := level_parse_f32_box(LEVEL.brush_edit_fields.vertex_pos[axis], 0)
+		if !parsed {
+			level_log("geometry: vertex position needs three numbers\n", true)
+			return
+		}
+		position[axis] = value
+	}
+	level_brush_edit_finish()
+	before := level_brush_state_capture(brush, EXT.allocator)
+	error, moved := level_brush_vertex_move(brush, vertex_index, position, EXT.allocator)
+	if !moved {
+		level_brush_state_free(&before, EXT.allocator)
+		level_log(
+			fmt.tprintf("geometry: vertex move failed: %s\n", level_brush_edit_error_text(error)),
+			true,
+		)
+		return
+	}
+	level_brush_edit_commit_undo(brush, before, "Move brush vertex")
+	level_log(fmt.tprintf("geometry: moved vertex %d\n", vertex_index + 1), true)
+}
+
+@(private)
+level_brush_edge_bevel_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	edge_index := int(LEVEL.brush_edit_fields.edge_last)
+	if edge_index < 0 {
+		level_log("geometry: select an edge first\n", true)
+		return
+	}
+	depth, parsed := level_parse_f32_box(LEVEL.brush_edit_fields.edge_bevel_box, 0.25)
+	if !parsed || !(depth > 0) {
+		level_log("geometry: bevel depth must be a positive number\n", true)
+		return
+	}
+	level_brush_edit_finish()
+	before := level_brush_state_capture(brush, EXT.allocator)
+	error, bevelled := level_brush_edge_bevel(brush, edge_index, depth, EXT.allocator)
+	if !bevelled {
+		level_brush_state_free(&before, EXT.allocator)
+		level_log(
+			fmt.tprintf("geometry: edge bevel failed: %s\n", level_brush_edit_error_text(error)),
+			true,
+		)
+		return
+	}
+	level_brush_edit_commit_undo(brush, before, "Bevel brush edge")
+	level_log(fmt.tprintf("geometry: bevelled edge %d by %.2f m\n", edge_index + 1, depth), true)
+}
+
+@(private)
+level_asset_output_root :: proc(allocator: mem.Allocator) -> (string, bool) {
+	if EXT.settings != nil && len(EXT.settings.asset_root_absolute) > 0 {
+		cleaned, clean_err := filepath.clean(EXT.settings.asset_root_absolute, allocator)
+		if clean_err == nil do return cleaned, true
+		return strings.clone(EXT.settings.asset_root_absolute, allocator), true
+	}
+	root, root_ok := level_project_root(allocator)
+	if !root_ok do return "", false
+	defer delete(root, allocator)
+	asset_root := "import"
+	if EXT.settings != nil && len(EXT.settings.asset_root) > 0 {
+		asset_root = EXT.settings.asset_root
+	}
+	joined, join_err := filepath.join({root, asset_root}, allocator)
+	if join_err != nil do return "", false
+	return joined, true
+}
+
+@(private)
+level_brush_export_stem :: proc(text: string, allocator: mem.Allocator) -> string {
+	trimmed := strings.trim_space(text)
+	builder: strings.Builder
+	strings.builder_init(&builder, 0, max(len(trimmed), 8), allocator)
+	wrote := false
+	for r in trimmed {
+		valid := r <= 127 && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-')
+		if valid {
+			strings.write_byte(&builder, u8(r))
+			wrote = true
+		} else {
+			strings.write_byte(&builder, '_')
+		}
+	}
+	if !wrote do strings.write_string(&builder, "brushes")
+	return strings.to_string(builder)
+}
+
+@(private)
+level_brush_bake_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 {
+		level_log("geometry: select brushes to bake\n", true)
+		return
+	}
+	selected := make([dynamic]LEVEL_BRUSH, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(selected)
+	for &brush in LEVEL_DOC_VALUE.surface.brushes {
+		if level_brush_selection_has(brush.id) do append(&selected, brush)
+	}
+	if len(selected) == 0 {
+		level_log("geometry: select brushes to bake\n", true)
+		return
+	}
+
+	name_buf: [128]u8
+	stem := level_brush_export_stem(
+		level_get_text(LEVEL.brush_edit_fields.export_name_box, name_buf[:]), EXT.allocator,
+	)
+	defer delete(stem, EXT.allocator)
+	root, root_ok := level_asset_output_root(EXT.allocator)
+	if !root_ok {
+		level_log("geometry: could not resolve the asset root\n", true)
+		return
+	}
+	defer delete(root, EXT.allocator)
+	brushes_dir, _ := filepath.join({root, "brushes"}, EXT.allocator)
+	defer delete(brushes_dir, EXT.allocator)
+	meshes_dir, _ := filepath.join({brushes_dir, "meshes"}, EXT.allocator)
+	defer delete(meshes_dir, EXT.allocator)
+	models_dir, _ := filepath.join({brushes_dir, "models"}, EXT.allocator)
+	defer delete(models_dir, EXT.allocator)
+	colliders_dir, _ := filepath.join({brushes_dir, "colliders"}, EXT.allocator)
+	defer delete(colliders_dir, EXT.allocator)
+	for dir in ([]string{meshes_dir, models_dir, colliders_dir}) {
+		if err := os.make_directory_all(dir); err != nil {
+			level_log(fmt.tprintf("geometry: could not create %s\n", dir), true)
+			return
+		}
+	}
+	mesh_name := fmt.aprintf("%s.bmesh", stem, allocator = EXT.allocator)
+	defer delete(mesh_name, EXT.allocator)
+	model_name := fmt.aprintf("%s.bmodel", stem, allocator = EXT.allocator)
+	defer delete(model_name, EXT.allocator)
+	collider_name := fmt.aprintf("%s.bcol", stem, allocator = EXT.allocator)
+	defer delete(collider_name, EXT.allocator)
+	mesh_path, _ := filepath.join({meshes_dir, mesh_name}, EXT.allocator)
+	defer delete(mesh_path, EXT.allocator)
+	model_path, _ := filepath.join({models_dir, model_name}, EXT.allocator)
+	defer delete(model_path, EXT.allocator)
+	collider_path, _ := filepath.join({colliders_dir, collider_name}, EXT.allocator)
+	defer delete(collider_path, EXT.allocator)
+	mesh_source := fmt.aprintf("brushes/meshes/%s", mesh_name, allocator = EXT.allocator)
+	defer delete(mesh_source, EXT.allocator)
+
+	result := level_brush_bake(
+		selected[:], mesh_path, model_path, collider_path,
+		stem, mesh_source, EXT.allocator,
+	)
+	defer level_brush_bake_result_free(&result, EXT.allocator)
+	if !result.ok {
+		level_log(fmt.tprintf("geometry: bake failed: %s\n", result.message), true)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: baked %d brush(es) (%d v, %d tri, %d hull(s)) -> %s\n",
+			len(selected), result.vertex_count, result.triangle_count, result.hull_count, result.model_path,
+		),
+		true,
+	)
 }
 
 // level_brush_duplicate_selected copies every selected brush beside the source
