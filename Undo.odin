@@ -90,6 +90,14 @@ LEVEL_UNDO_SPLINE_EDIT :: struct {
 	after:  LEVEL_SPLINE,
 }
 
+// LEVEL_UNDO_SPLINE_SNAPSHOT stores the whole spline list for operations that
+// change multiple splines atomically (split, join).
+@(private)
+LEVEL_UNDO_SPLINE_SNAPSHOT :: struct {
+	before: []LEVEL_SPLINE,
+	after:  []LEVEL_SPLINE,
+}
+
 @(private)
 LEVEL_UNDO_PCG_ADD :: struct {
 	index:     int,
@@ -142,6 +150,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_SPLINE_ADD,
 	LEVEL_UNDO_SPLINE_REMOVE,
 	LEVEL_UNDO_SPLINE_EDIT,
+	LEVEL_UNDO_SPLINE_SNAPSHOT,
 	LEVEL_UNDO_PCG_ADD,
 	LEVEL_UNDO_PCG_REMOVE,
 	LEVEL_UNDO_PCG_EDIT,
@@ -238,6 +247,9 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_SPLINE_EDIT:
 		level_spline_free(&c.before, EXT.allocator)
 		level_spline_free(&c.after, EXT.allocator)
+	case LEVEL_UNDO_SPLINE_SNAPSHOT:
+		level_spline_free_list(c.before, EXT.allocator)
+		level_spline_free_list(c.after, EXT.allocator)
 	case LEVEL_UNDO_PCG_ADD:
 		level_pcg_generator_free(&c.generator, EXT.allocator)
 	case LEVEL_UNDO_PCG_REMOVE:
@@ -410,6 +422,40 @@ level_undo_push_spline_edit :: proc(before, after: LEVEL_SPLINE, label := "Edit 
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_SPLINE_EDIT{before = before, after = after}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_spline_clone_list :: proc(src: []LEVEL_SPLINE, allocator := context.allocator) -> []LEVEL_SPLINE {
+	if len(src) == 0 do return nil
+	out := make([]LEVEL_SPLINE, len(src), allocator)
+	for &spline, index in src do out[index] = level_spline_clone(&spline, allocator)
+	return out
+}
+
+@(private)
+level_spline_free_list :: proc(list: []LEVEL_SPLINE, allocator := context.allocator) {
+	if list == nil do return
+	for &spline in list do level_spline_free(&spline, allocator)
+	delete(list, allocator)
+}
+
+@(private)
+level_spline_replace_all :: proc(source: []LEVEL_SPLINE) -> bool {
+	next := make([dynamic]LEVEL_SPLINE, 0, len(source), EXT.allocator)
+	for &spline in source do append(&next, level_spline_clone(&spline, EXT.allocator))
+	level_spline_clear(&LEVEL_DOC_VALUE.splines, EXT.allocator)
+	LEVEL_DOC_VALUE.splines = next
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_undo_push_spline_snapshot :: proc(
+	before, after: []LEVEL_SPLINE, label: string,
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SPLINE_SNAPSHOT{before = before, after = after}
 	return level_undo_push(command, label)
 }
 
@@ -750,6 +796,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
 	case LEVEL_UNDO_SPLINE_EDIT:
 		return level_spline_replace_with_clone(c.before.id, &c.after)
+	case LEVEL_UNDO_SPLINE_SNAPSHOT:
+		return level_spline_replace_all(c.after)
 	case LEVEL_UNDO_PCG_ADD:
 		return level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, c.index, &c.generator, EXT.allocator)
 	case LEVEL_UNDO_PCG_REMOVE:
@@ -843,6 +891,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_spline_insert_copy(&LEVEL_DOC_VALUE.splines, c.index, &c.spline, EXT.allocator)
 	case LEVEL_UNDO_SPLINE_EDIT:
 		return level_spline_replace_with_clone(c.before.id, &c.before)
+	case LEVEL_UNDO_SPLINE_SNAPSHOT:
+		return level_spline_replace_all(c.before)
 	case LEVEL_UNDO_PCG_ADD:
 		index := level_pcg_generator_index_by_id(c.generator.id)
 		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)

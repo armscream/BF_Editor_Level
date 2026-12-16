@@ -70,10 +70,16 @@ test_undo_teardown :: proc(old_ep: ^CoreEditor.Editor_Extension_Point, old_alloc
 	LEVEL.sculpt_undo_before = nil
 	LEVEL.splat_undo_before = nil
 	level_brush_gizmo_release()
+	level_spline_gizmo_release()
+	level_spline_selection_clear()
 	delete(LEVEL.brush_gizmo_start_states)
 	delete(LEVEL.selected_brush_ids)
+	delete(LEVEL.selected_spline_points)
+	delete(LEVEL.spline_gizmo_point_indices)
 	LEVEL.brush_gizmo_start_states = nil
 	LEVEL.selected_brush_ids = nil
+	LEVEL.selected_spline_points = nil
+	LEVEL.spline_gizmo_point_indices = nil
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE = {}
 	LEVEL_AUTHORING_REVISION = 0

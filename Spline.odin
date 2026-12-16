@@ -177,6 +177,97 @@ level_spline_offset :: proc(spline: ^LEVEL_SPLINE, offset: [3]f32) {
 }
 
 @(private)
+level_spline_position_to_space :: proc(spline: ^LEVEL_SPLINE, world: [3]f32) -> [3]f32 {
+	if spline == nil || spline.space != .Local do return world
+	inverse := mth.quat_conjugate(level_brush_quat_normalize(spline.rotation))
+	return brush_quat_rotate(inverse, world - spline.position)
+}
+
+@(private)
+level_spline_tangent_to_space :: proc(spline: ^LEVEL_SPLINE, world_tangent: [3]f32) -> [3]f32 {
+	if spline == nil || spline.space != .Local do return world_tangent
+	inverse := mth.quat_conjugate(level_brush_quat_normalize(spline.rotation))
+	return brush_quat_rotate(inverse, world_tangent)
+}
+
+// level_spline_split_at splits an open spline at an interior point into two
+// open splines sharing that boundary point. The original keeps its id and
+// leading points; the returned spline gets `new_id` and trailing points.
+@(private)
+level_spline_split_at :: proc(
+	spline: ^LEVEL_SPLINE,
+	point_index: int,
+	new_id: CoreEditor.Level_Object_ID,
+	allocator := context.allocator,
+) -> (second: LEVEL_SPLINE, ok: bool) {
+	if spline == nil || spline.closed do return {}, false
+	count := len(spline.points)
+	if point_index <= 0 || point_index >= count - 1 do return {}, false
+	second = LEVEL_SPLINE {
+		id       = new_id,
+		space    = spline.space,
+		position = spline.position,
+		rotation = spline.rotation,
+		parent   = spline.parent,
+	}
+	if len(spline.label) > 0 do second.label = strings.clone(spline.label, allocator)
+	if len(spline.tags) > 0 do second.tags = strings.clone(spline.tags, allocator)
+	second.points = make([dynamic]LEVEL_SPLINE_POINT, 0, count - point_index, allocator)
+	for i in point_index ..< count do append(&second.points, spline.points[i])
+	resize(&spline.points, point_index + 1)
+	level_touch_authoring()
+	return second, true
+}
+
+// level_spline_join appends `other` to `target` in world space, welding the
+// closest endpoint of `other` onto the last point of `target` and preserving
+// the other point data in the target's space. `other` is left untouched.
+@(private)
+level_spline_join :: proc(
+	target, other: ^LEVEL_SPLINE,
+	reverse_other := false,
+	allocator := context.allocator,
+) -> bool {
+	_ = allocator
+	if target == nil || other == nil || target.id == other.id do return false
+	if target.closed || other.closed do return false
+	target_count := len(target.points)
+	other_count := len(other.points)
+	if target_count == 0 || other_count == 0 do return false
+
+	reverse := reverse_other
+	target_last_world := level_spline_point_world(target, target.points[target_count - 1])
+	other_first_world := level_spline_point_world(other, other.points[0])
+	other_last_world := level_spline_point_world(other, other.points[other_count - 1])
+	if other_count > 1 {
+		first_distance := mth.vec3_len(other_first_world - target_last_world)
+		last_distance := mth.vec3_len(other_last_world - target_last_world)
+		if last_distance < first_distance - LEVEL_SPLINE_EPSILON do reverse = true
+	}
+
+	boundary_source := other.points[reverse ? other_count - 1 : 0]
+	boundary_out := reverse ? boundary_source.in_tangent : boundary_source.out_tangent
+	target.points[target_count - 1].out_tangent = level_spline_tangent_to_space(
+		target, level_spline_tangent_world(other, boundary_out),
+	)
+
+	for step in 1 ..< other_count {
+		source_index := reverse ? other_count - 1 - step : step
+		src := other.points[source_index]
+		world_position := level_spline_point_world(other, src)
+		world_in := level_spline_tangent_world(other, reverse ? src.out_tangent : src.in_tangent)
+		world_out := level_spline_tangent_world(other, reverse ? src.in_tangent : src.out_tangent)
+		next := src
+		next.position = level_spline_position_to_space(target, world_position)
+		next.in_tangent = level_spline_tangent_to_space(target, world_in)
+		next.out_tangent = level_spline_tangent_to_space(target, world_out)
+		append(&target.points, next)
+	}
+	level_touch_authoring()
+	return true
+}
+
+@(private)
 level_spline_point_enforce_mode :: proc(point: ^LEVEL_SPLINE_POINT) {
 	if point == nil do return
 	switch point.tangent_mode {
@@ -574,8 +665,9 @@ level_spline_build_samples :: proc(
 	return out
 }
 
-// level_spline_transform_apply stages a shared gizmo delta onto either one point
-// (`point_index` >= 0) or the whole spline. `start` is the drag-start snapshot.
+// level_spline_transform_apply stages a shared gizmo delta onto selected points
+// (`point_indices` or `point_index` >= 0) or the whole spline when neither is
+// set. `start` is the drag-start snapshot.
 @(private)
 level_spline_transform_apply :: proc(
 	spline: ^LEVEL_SPLINE,
@@ -584,6 +676,7 @@ level_spline_transform_apply :: proc(
 	rotation: quaternion128,
 	scale: [3]f32,
 	point_index: int,
+	point_indices: []int = nil,
 ) {
 	if spline == nil || len(spline.points) != len(start.points) do return
 	start_local := start
@@ -596,7 +689,18 @@ level_spline_transform_apply :: proc(
 	inverse_rotation := mth.quat_conjugate(level_brush_quat_normalize(spline.rotation))
 
 	for i in 0 ..< len(spline.points) {
-		if point_index >= 0 && i != point_index do continue
+		if len(point_indices) > 0 {
+			selected := false
+			for selected_index in point_indices {
+				if selected_index == i {
+					selected = true
+					break
+				}
+			}
+			if !selected do continue
+		} else if point_index >= 0 && i != point_index {
+			continue
+		}
 		start_point := start_local.points[i]
 		world := level_spline_point_world(&start_local, start_point)
 		offset := world - pivot

@@ -98,6 +98,8 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	LEVEL.selected_brush_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
 	LEVEL.selected_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.selected_spline_point = -1
+	LEVEL.selected_spline_points = make([dynamic]int, 0, 8, EXT.allocator)
+	LEVEL.spline_gizmo_point_indices = make([dynamic]int, 0, 8, EXT.allocator)
 	LEVEL.brush_gizmo_start_states = make([dynamic]LEVEL_BRUSH_STATE, 0, 8, EXT.allocator)
 	LEVEL.brush_gizmo_rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
 	LEVEL.brush_gizmo_scale = {1, 1, 1}
@@ -277,14 +279,24 @@ level_hierarchy_step :: proc() {
 				}
 			case .Spline, .SplinePoint:
 				id := LEVEL.hierarchy_object_ids[index]
-				point := -1
-				if LEVEL.hierarchy_kinds[index] == .SplinePoint {
-					point = LEVEL.hierarchy_point_indices[index]
-				}
 				level_brush_selection_clear()
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
-				if !level_spline_selection_set(id, point) {
+				matched := false
+				if LEVEL.hierarchy_kinds[index] == .SplinePoint {
+					point := LEVEL.hierarchy_point_indices[index]
+					mods := level_pointer().mods
+					if (mods & CoreUI.UI_MOD_CTRL) != 0 {
+						matched = level_spline_selection_toggle_point(id, point)
+					} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
+						matched = level_spline_selection_add_point(id, point)
+					} else {
+						matched = level_spline_selection_set(id, point)
+					}
+				} else {
+					matched = level_spline_selection_set(id, -1)
+				}
+				if !matched {
 					LEVEL.hierarchy_selected = -1
 					level_tree_set_selected(tree, -1)
 				}
@@ -969,9 +981,51 @@ level_hierarchy_kind_is_authoring :: proc(kind: LEVEL_HIERARCHY_KIND) -> bool {
 }
 
 @(private)
+level_spline_points_ensure :: proc() {
+	if LEVEL.selected_spline_points == nil {
+		LEVEL.selected_spline_points = make([dynamic]int, 0, 8, EXT.allocator)
+	}
+}
+
+@(private)
+level_spline_gizmo_points_ensure :: proc() {
+	if LEVEL.spline_gizmo_point_indices == nil {
+		LEVEL.spline_gizmo_point_indices = make([dynamic]int, 0, 8, EXT.allocator)
+	}
+}
+
+@(private)
 level_spline_selection_clear :: proc() {
+	clear(&LEVEL.selected_spline_points)
 	LEVEL.selected_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.selected_spline_point = -1
+}
+
+@(private)
+level_spline_selection_point_find :: proc(point_index: int) -> int {
+	for existing, i in LEVEL.selected_spline_points {
+		if existing == point_index do return i
+	}
+	return -1
+}
+
+@(private)
+level_spline_point_selected :: proc(point_index: int) -> bool {
+	if point_index < 0 || LEVEL.selected_spline_point < 0 do return false
+	if len(LEVEL.selected_spline_points) == 0 {
+		return point_index == LEVEL.selected_spline_point
+	}
+	return level_spline_selection_point_find(point_index) >= 0
+}
+
+@(private)
+level_spline_point_selection_count :: proc() -> int {
+	if LEVEL.selected_spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID ||
+	   LEVEL.selected_spline_point < 0 {
+		return 0
+	}
+	if len(LEVEL.selected_spline_points) == 0 do return 1
+	return len(LEVEL.selected_spline_points)
 }
 
 @(private)
@@ -984,15 +1038,73 @@ level_spline_selection_set :: proc(
 	spline := &LEVEL_DOC_VALUE.splines[index]
 	resolved_point := point_index
 	if resolved_point >= len(spline.points) || resolved_point < -1 do resolved_point = -1
+	level_spline_points_ensure()
+	clear(&LEVEL.selected_spline_points)
 	LEVEL.selected_spline_id = id
 	LEVEL.selected_spline_point = resolved_point
+	if resolved_point >= 0 do append(&LEVEL.selected_spline_points, resolved_point)
 	LEVEL.last_spline_id = id
+	return true
+}
+
+@(private)
+level_spline_selection_add_point :: proc(
+	id: CoreEditor.Level_Object_ID,
+	point_index: int,
+) -> bool {
+	index := level_spline_index_by_id(id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	if point_index < 0 || point_index >= len(spline.points) do return false
+	level_spline_points_ensure()
+	if LEVEL.selected_spline_id != id || LEVEL.selected_spline_point < 0 {
+		clear(&LEVEL.selected_spline_points)
+		LEVEL.selected_spline_id = id
+		append(&LEVEL.selected_spline_points, point_index)
+	} else if level_spline_selection_point_find(point_index) < 0 {
+		append(&LEVEL.selected_spline_points, point_index)
+	}
+	LEVEL.selected_spline_point = point_index
+	LEVEL.last_spline_id = id
+	return true
+}
+
+@(private)
+level_spline_selection_toggle_point :: proc(
+	id: CoreEditor.Level_Object_ID,
+	point_index: int,
+) -> bool {
+	index := level_spline_index_by_id(id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	if point_index < 0 || point_index >= len(spline.points) do return false
+	level_spline_points_ensure()
+	if LEVEL.selected_spline_id != id || LEVEL.selected_spline_point < 0 {
+		clear(&LEVEL.selected_spline_points)
+		LEVEL.selected_spline_id = id
+		append(&LEVEL.selected_spline_points, point_index)
+		LEVEL.selected_spline_point = point_index
+		LEVEL.last_spline_id = id
+		return true
+	}
+	if existing := level_spline_selection_point_find(point_index); existing >= 0 {
+		ordered_remove(&LEVEL.selected_spline_points, existing)
+		if len(LEVEL.selected_spline_points) == 0 {
+			level_spline_selection_clear()
+			return false
+		}
+		LEVEL.selected_spline_point = LEVEL.selected_spline_points[len(LEVEL.selected_spline_points) - 1]
+		return true
+	}
+	append(&LEVEL.selected_spline_points, point_index)
+	LEVEL.selected_spline_point = point_index
 	return true
 }
 
 @(private)
 level_spline_selection_prune :: proc() {
 	if LEVEL.selected_spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		clear(&LEVEL.selected_spline_points)
 		LEVEL.selected_spline_point = -1
 		return
 	}
@@ -1002,8 +1114,32 @@ level_spline_selection_prune :: proc() {
 		return
 	}
 	spline := &LEVEL_DOC_VALUE.splines[index]
-	if LEVEL.selected_spline_point >= len(spline.points) || LEVEL.selected_spline_point < -1 {
+	count := len(spline.points)
+	for i := len(LEVEL.selected_spline_points) - 1; i >= 0; i -= 1 {
+		point_index := LEVEL.selected_spline_points[i]
+		valid := point_index >= 0 && point_index < count
+		if valid {
+			for earlier in 0 ..< i {
+				if LEVEL.selected_spline_points[earlier] == point_index {
+					valid = false
+					break
+				}
+			}
+		}
+		if !valid do ordered_remove(&LEVEL.selected_spline_points, i)
+	}
+	if LEVEL.selected_spline_point >= count || LEVEL.selected_spline_point < -1 {
 		LEVEL.selected_spline_point = -1
+	}
+	if LEVEL.selected_spline_point >= 0 {
+		level_spline_points_ensure()
+		if len(LEVEL.selected_spline_points) == 0 {
+			append(&LEVEL.selected_spline_points, LEVEL.selected_spline_point)
+		} else if level_spline_selection_point_find(LEVEL.selected_spline_point) < 0 {
+			LEVEL.selected_spline_point = LEVEL.selected_spline_points[len(LEVEL.selected_spline_points) - 1]
+		}
+	} else {
+		clear(&LEVEL.selected_spline_points)
 	}
 }
 
@@ -1117,6 +1253,11 @@ level_hierarchy_free :: proc() {
 	LEVEL.brush_gizmo_start_states = nil
 	delete(LEVEL.selected_brush_ids)
 	LEVEL.selected_brush_ids = nil
+	level_spline_selection_clear()
+	delete(LEVEL.selected_spline_points)
+	LEVEL.selected_spline_points = nil
+	delete(LEVEL.spline_gizmo_point_indices)
+	LEVEL.spline_gizmo_point_indices = nil
 	delete(LEVEL.hierarchy_names)
 	delete(LEVEL.hierarchy_entities)
 	delete(LEVEL.hierarchy_kinds)

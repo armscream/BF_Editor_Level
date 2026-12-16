@@ -232,6 +232,138 @@ test_spline_local_space_and_transform_apply :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_spline_multipoint_transform_apply :: proc(t: ^testing.T) {
+spline := LEVEL_SPLINE {
+	id = 8,
+	space = .World,
+	rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+	points = make([dynamic]LEVEL_SPLINE_POINT, 0, 3, context.allocator),
+}
+defer delete(spline.points)
+append(&spline.points,
+	spline_test_point({0, 0, 0}, {}, {}),
+	spline_test_point({5, 0, 0}, {}, {}),
+	spline_test_point({10, 0, 0}, {}, {}),
+)
+start := level_spline_clone(&spline, context.allocator)
+defer level_spline_free(&start, context.allocator)
+selected := [2]int{0, 2}
+level_spline_transform_apply(
+	&spline, start, {5, 0, 0}, {0, 2, 0},
+	quaternion(w = 1, x = 0, y = 0, z = 0), {1, 1, 1}, -1, selected[:],
+)
+testing.expect(t, abs(spline.points[0].position.y - 2) < 1e-4, "first selected point moves")
+testing.expect(t, abs(spline.points[1].position.y) < 1e-5, "unselected point stays")
+testing.expect(t, abs(spline.points[2].position.y - 2) < 1e-4, "last selected point moves")
+}
+
+@(test)
+test_spline_split_join_kernel :: proc(t: ^testing.T) {
+spline := LEVEL_SPLINE {
+	id = 9,
+	label = "",
+	tags = "",
+	space = .World,
+	rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+	points = make([dynamic]LEVEL_SPLINE_POINT, 0, 4, context.allocator),
+}
+defer level_spline_free(&spline, context.allocator)
+append(&spline.points,
+	spline_test_point({0, 0, 0}, {}, {1, 0, 0}),
+	spline_test_point({1, 0, 0}, {-1, 0, 0}, {1, 0, 0}),
+	spline_test_point({2, 1, 0}, {-1, 0, 0}, {1, 0, 0}),
+	spline_test_point({3, 1, 0}, {-1, 0, 0}, {}),
+)
+_, bad_ok := level_spline_split_at(&spline, 0, 100, context.allocator)
+testing.expect(t, !bad_ok, "endpoint split rejected")
+second, ok := level_spline_split_at(&spline, 2, 101, context.allocator)
+defer level_spline_free(&second, context.allocator)
+testing.expect(t, ok, "split succeeds")
+if !ok do return
+testing.expect_value(t, spline.id, CoreEditor.Level_Object_ID(9))
+testing.expect_value(t, second.id, CoreEditor.Level_Object_ID(101))
+testing.expect_value(t, len(spline.points), 3)
+testing.expect_value(t, len(second.points), 2)
+testing.expect(t, abs(second.points[0].position.x - 2) < 1e-4, "second starts at split point")
+testing.expect(t, !spline.closed && !second.closed, "split pieces stay open")
+
+testing.expect(t, level_spline_join(&spline, &second, false, context.allocator), "join succeeds")
+testing.expect_value(t, len(spline.points), 4)
+testing.expect(t, abs(spline.points[3].position.x - 3) < 1e-4, "joined tail keeps position")
+testing.expect(t, abs(spline.points[3].position.y - 1) < 1e-4)
+
+closed := spline
+closed.closed = true
+_, closed_ok := level_spline_split_at(&closed, 1, 102, context.allocator)
+testing.expect(t, !closed_ok, "closed split rejected")
+}
+
+@(test)
+test_spline_multipoint_selection_and_split_undo :: proc(t: ^testing.T) {
+sync.mutex_lock(&TEST_SERVICE_MUTEX)
+defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+old_ep, old_alloc := test_undo_setup()
+defer test_undo_teardown(old_ep, old_alloc)
+
+testing.expect(t, level_spline_add_default_entry() >= 0, "add spline")
+spline_id := LEVEL_DOC_VALUE.splines[0].id
+_ = level_spline_selection_set(spline_id, 0)
+testing.expect(t, level_spline_selection_add_point(spline_id, 2), "add second point")
+testing.expect_value(t, level_spline_point_selection_count(), 2)
+testing.expect(t, level_spline_point_selected(0) && level_spline_point_selected(2))
+testing.expect(t, level_spline_selection_toggle_point(spline_id, 0), "toggle first point off")
+testing.expect_value(t, level_spline_point_selection_count(), 1)
+testing.expect(t, level_spline_point_selected(2))
+testing.expect(t, !level_spline_selection_toggle_point(spline_id, 2), "toggle last point clears")
+testing.expect(t, LEVEL.selected_spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID)
+
+_ = level_spline_selection_set(spline_id, 1)
+testing.expect(t, level_spline_split_selected(), "split selected spline")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines), 2)
+testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+split_command := TEST_UNDO_STACK[1]
+testing.expect(t, split_command.revert(split_command.user), "revert split")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines), 1)
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines[0].points), 3)
+testing.expect(t, split_command.apply(split_command.user), "redo split")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines), 2)
+
+_ = level_spline_selection_set(spline_id, -1)
+testing.expect(t, level_spline_join_selected(), "join nearest spline")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines), 1)
+testing.expect_value(t, len(TEST_UNDO_STACK), 3)
+join_command := TEST_UNDO_STACK[2]
+testing.expect(t, join_command.revert(join_command.user), "revert join")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines), 2)
+	testing.expect(t, join_command.apply(join_command.user), "redo join")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.splines), 1)
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.splines[0].points), 3)
+}
+
+@(test)
+test_spline_multipoint_delete_undo :: proc(t: ^testing.T) {
+sync.mutex_lock(&TEST_SERVICE_MUTEX)
+defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+old_ep, old_alloc := test_undo_setup()
+defer test_undo_teardown(old_ep, old_alloc)
+
+testing.expect(t, level_spline_add_default_entry() >= 0, "add spline")
+spline_id := LEVEL_DOC_VALUE.splines[0].id
+_ = level_spline_selection_set(spline_id, 0)
+testing.expect(t, level_spline_selection_add_point(spline_id, 2))
+testing.expect(t, level_spline_delete_selected_point(), "delete selected points")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines[0].points), 1)
+testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+command := TEST_UNDO_STACK[1]
+testing.expect(t, command.revert(command.user), "revert point delete")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines[0].points), 3)
+testing.expect(t, command.apply(command.user), "redo point delete")
+testing.expect_value(t, len(LEVEL_DOC_VALUE.splines[0].points), 1)
+}
+
+@(test)
 test_spline_blevel_roundtrip :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
