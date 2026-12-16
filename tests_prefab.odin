@@ -105,6 +105,41 @@ prefab_test_build :: proc(name: string) -> PREFAB {
 }
 
 @(test)
+test_prefab_author_helpers_build_nodes :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	prefab := prefab_author_create("", context.allocator)
+	defer prefab_destroy(&prefab)
+	testing.expect_value(t, prefab.name, "Prefab")
+	testing.expect_value(t, len(prefab.nodes), 1)
+	testing.expect_value(t, prefab.nodes[0].kind, PREFAB_NODE_KIND.Node)
+	testing.expect_value(t, prefab.nodes[0].parent, PREFAB_NODE_ROOT)
+
+	mesh, mesh_ok := prefab_author_add_node(
+		&prefab, .Mesh, "Body", 0, "models/body.bmodel",
+	)
+	testing.expect(t, mesh_ok, "mesh node added")
+	testing.expect_value(t, prefab.nodes[mesh].kind, PREFAB_NODE_KIND.Mesh)
+	testing.expect_value(t, prefab.nodes[mesh].parent, u32(0))
+	testing.expect_value(t, prefab.nodes[mesh].asset_source, "models/body.bmodel")
+
+	light, light_ok := prefab_author_add_node(&prefab, .Light, "", -1, "")
+	testing.expect(t, light_ok, "light node added")
+	testing.expect_value(t, prefab.nodes[light].name, "Light")
+	testing.expect_value(t, prefab.nodes[light].parent, PREFAB_NODE_ROOT)
+	testing.expect(t, prefab.nodes[light].has_light)
+	testing.expect_value(t, prefab.nodes[light].light.kind, Core.Map_DB_Light_Kind.Point)
+
+	nested, nested_ok := prefab_author_add_node(
+		&prefab, .Prefab_Ref, "Child", 99, "child.bprefab",
+	)
+	testing.expect(t, nested_ok, "nested prefab node added")
+	testing.expect_value(t, prefab.nodes[nested].parent, PREFAB_NODE_ROOT)
+	testing.expect_value(t, prefab.nodes[nested].prefab_source, "child.bprefab")
+}
+
+@(test)
 test_prefab_round_trip :: proc(t: ^testing.T) {
 	old_id := LEVEL_NEXT_OBJECT_ID
 	defer LEVEL_NEXT_OBJECT_ID = old_id

@@ -55,6 +55,9 @@ LEVEL_FILE_SECTION_REGION_META :: u32(14)
 // Brush face/vertex authoring records: stable face IDs, materials and planar UV
 // data, aligned with the BRUSHES order.
 LEVEL_FILE_SECTION_BRUSH_FACES :: u32(15)
+// Authored terrain micro-decal records (position, radius, normal push, depth,
+// strength and falloff shoulder).
+LEVEL_FILE_SECTION_DECALS :: u32(16)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -70,6 +73,7 @@ LEVEL_FILE_MAX_PREFAB_INSTANCES :: u32(1 << 10)
 LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
 LEVEL_FILE_MAX_BRUSH_FACES :: u32(1 << 10)
 LEVEL_FILE_MAX_BRUSH_FACE_VERTICES :: u32(1 << 20)
+LEVEL_FILE_MAX_DECALS :: u32(1 << 16)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -694,6 +698,53 @@ level_file_read_region_meta :: proc(
 		region.name = name
 	}
 	return true
+}
+
+@(private)
+level_file_write_decals :: proc(w: ^LEVEL_WRITER, decals: []Terrain_Decal_Desc) {
+	level_writer_u32(w, u32(len(decals)))
+	for desc in decals {
+		for v in desc.position do level_writer_f32(w, v)
+		level_writer_f32(w, desc.radius)
+		level_writer_f32(w, desc.normal[0])
+		level_writer_f32(w, desc.normal[1])
+		level_writer_f32(w, desc.depth)
+		level_writer_f32(w, desc.strength)
+		level_writer_f32(w, desc.shoulder)
+	}
+}
+
+@(private)
+level_file_read_decals :: proc(r: ^LEVEL_READER) -> (decals: [dynamic]Terrain_Decal_Desc, ok: bool) {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || count > LEVEL_FILE_MAX_DECALS do return nil, false
+	decals = make([dynamic]Terrain_Decal_Desc, 0, int(count), EXT.allocator)
+	success := false
+	defer if !success do delete(decals)
+	for _ in 0 ..< int(count) {
+		desc: Terrain_Decal_Desc
+		for &v in desc.position {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do return nil, false
+			v = value
+		}
+		values: [5]f32
+		for &v in values {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do return nil, false
+			v = value
+		}
+		desc.radius = values[0]
+		desc.normal = {values[1], values[2]}
+		desc.depth = values[3]
+		desc.strength = values[4]
+		shoulder, shoulder_ok := level_reader_f32(r)
+		if !shoulder_ok do return nil, false
+		desc.shoulder = shoulder
+		append(&decals, desc)
+	}
+	success = true
+	return decals, true
 }
 
 // level_file_write_terrain_meta persists the fields the legacy TERRAIN section
@@ -1427,6 +1478,12 @@ level_file_save :: proc(path: string) -> bool {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_PREFABS, &prefabs_writer)
 	}
 
+	if len(LEVEL_DOC_VALUE.decals) > 0 {
+		decals_writer: LEVEL_WRITER
+		level_file_write_decals(&decals_writer, LEVEL_DOC_VALUE.decals[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_DECALS, &decals_writer)
+	}
+
 	any_region_name := len(LEVEL_DOC_VALUE.terrain.name) > 0
 	if !any_region_name {
 		for &region in LEVEL_DOC_VALUE.other_terrains {
@@ -1501,6 +1558,7 @@ level_file_load :: proc(path: string) -> bool {
 	splines: [dynamic]LEVEL_SPLINE
 	generators: [dynamic]LEVEL_PCG_GENERATOR
 	prefabs: [dynamic]LEVEL_PREFAB_INSTANCE
+	decals: [dynamic]Terrain_Decal_Desc
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
 	has_post: bool
@@ -1512,6 +1570,7 @@ level_file_load :: proc(path: string) -> bool {
 			level_spline_clear(&splines, EXT.allocator)
 			level_pcg_generators_clear(&generators, EXT.allocator)
 			level_prefab_instances_clear(&prefabs, EXT.allocator)
+			if decals != nil do delete(decals)
 			for &region in regions do level_terrain_free(&region, EXT.allocator)
 			delete(regions)
 		}
@@ -1574,6 +1633,12 @@ level_file_load :: proc(path: string) -> bool {
 		if !ok do return false
 		prefabs = value
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_DECALS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_decals(&reader)
+		if !ok do return false
+		decals = value
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		count, count_ok := level_reader_u32(&reader)
@@ -1615,6 +1680,7 @@ level_file_load :: proc(path: string) -> bool {
 	LEVEL_DOC_VALUE.splines = splines
 	LEVEL_DOC_VALUE.generators = generators
 	LEVEL_DOC_VALUE.prefabs = prefabs
+	LEVEL_DOC_VALUE.decals = decals
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_DOC_VALUE.post = post
 	LEVEL_DOC_VALUE.has_post = has_post
@@ -1623,6 +1689,8 @@ level_file_load :: proc(path: string) -> bool {
 	// the render mesh republishes and the material graph restore runs even when
 	// the same map is reopened without an identity change.
 	LEVEL_DOC_VALUE.version += 1
+	level_decals_invalidate()
+	level_decals_touch()
 	for &region in LEVEL_DOC_VALUE.other_terrains {
 		if region.region_id == 0 do region.region_id = u64(level_id_next())
 	}

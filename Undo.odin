@@ -138,6 +138,12 @@ LEVEL_UNDO_PREFAB_EDIT :: struct {
 }
 
 @(private)
+LEVEL_UNDO_DECALS :: struct {
+	before: []Terrain_Decal_Desc,
+	after:  []Terrain_Decal_Desc,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
@@ -157,6 +163,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_PREFAB_ADD,
 	LEVEL_UNDO_PREFAB_REMOVE,
 	LEVEL_UNDO_PREFAB_EDIT,
+	LEVEL_UNDO_DECALS,
 }
 
 @(private)
@@ -264,6 +271,9 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_PREFAB_EDIT:
 		level_prefab_instance_free(&c.before, EXT.allocator)
 		level_prefab_instance_free(&c.after, EXT.allocator)
+	case LEVEL_UNDO_DECALS:
+		if c.before != nil do delete(c.before, EXT.allocator)
+		if c.after != nil do delete(c.after, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -288,6 +298,16 @@ level_undo_push :: proc(command: ^LEVEL_UNDO_COMMAND, label: string) -> bool {
 		return false
 	}
 	return true
+}
+
+@(private)
+level_undo_push_decals :: proc(
+	before, after: []Terrain_Decal_Desc,
+	label := "Edit decals",
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_DECALS{before = before, after = after}
+	return level_undo_push(command, label)
 }
 
 @(private)
@@ -811,6 +831,9 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_undo_prefab_remove_command(&c.instance, &c.hooks)
 	case LEVEL_UNDO_PREFAB_EDIT:
 		return level_prefab_instance_apply_edit(&c.after, c.before.transform, c.after.transform, c.hooks)
+	case LEVEL_UNDO_DECALS:
+		level_decals_replace(c.after)
+		return true
 	}
 	return false
 }
@@ -906,6 +929,9 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_undo_prefab_insert_command(&c.index, &c.instance, &c.hooks)
 	case LEVEL_UNDO_PREFAB_EDIT:
 		return level_prefab_instance_apply_edit(&c.before, c.after.transform, c.before.transform, c.hooks)
+	case LEVEL_UNDO_DECALS:
+		level_decals_replace(c.before)
+		return true
 	}
 	return false
 }

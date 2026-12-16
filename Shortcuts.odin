@@ -123,6 +123,11 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		level_log("splat: stroke cancelled\n")
 	}
 
+	if LEVEL_DECALS.track_active {
+		level_decal_track_cancel()
+		level_log("terrain: decal stroke cancelled\n")
+	}
+
 	if LEVEL.brush_gizmo_dragging || len(LEVEL.brush_gizmo_start_states) > 0 {
 		restored := false
 		for state in LEVEL.brush_gizmo_start_states {

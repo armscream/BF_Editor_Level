@@ -26,6 +26,7 @@ LEVEL_DOC :: struct {
 	splines:        [dynamic]LEVEL_SPLINE,
 	generators:     [dynamic]LEVEL_PCG_GENERATOR,
 	prefabs:        [dynamic]LEVEL_PREFAB_INSTANCE,
+	decals:         [dynamic]Terrain_Decal_Desc,
 	// post is the level's per-level post-processing/effects override, mirroring
 	// the .bmap POST section. has_post is false when the level uses project
 	// defaults.
@@ -137,6 +138,7 @@ level_doc_reset_layers :: proc() {
 	level_prefab_edit_release()
 	level_prefab_selection_clear()
 	level_prefab_instances_clear(&LEVEL_DOC_VALUE.prefabs, EXT.allocator)
+	level_decals_free()
 	LEVEL_NEXT_OBJECT_ID = 0
 	LEVEL_DOC_VALUE.post = {}
 	LEVEL_DOC_VALUE.has_post = false

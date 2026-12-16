@@ -33,6 +33,9 @@ LEVEL_DIALOG_HEIGHTMAP :: u64(0x4C45_5645_4C02)
 LEVEL_DIALOG_MATERIAL  :: u64(0x4C45_5645_4C04)
 LEVEL_DIALOG_PREFAB    :: u64(0x4C45_5645_4C0A)
 LEVEL_DIALOG_TERRAIN_GRAPH :: u64(0x4C45_5645_4C0B)
+LEVEL_DIALOG_PREFAB_LOAD   :: u64(0x4C45_5645_4C0C)
+LEVEL_DIALOG_PREFAB_SAVE   :: u64(0x4C45_5645_4C0D)
+LEVEL_DIALOG_PREFAB_SOURCE :: u64(0x4C45_5645_4C0E)
 
 @(private)
 LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
@@ -355,7 +358,7 @@ LEVEL_UI :: struct {
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
 	terrain_live:    [18]u64,
-	sculpt_tools:    [17]u64,
+	sculpt_tools:    [22]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
 	geometry_tools:  [2]u64,
@@ -397,6 +400,21 @@ LEVEL_UI :: struct {
 	prefab_fields:              LEVEL_PREFAB_FIELDS,
 	prefab_place_point:         [3]f32,
 	prefab_place_have:          bool,
+	prefab_author:              PREFAB,
+	prefab_author_active:       bool,
+	prefab_author_path:         string,
+	prefab_author_status:       u64,
+	prefab_author_name_box:     u64,
+	prefab_author_node_kind:    u64,
+	prefab_author_node_name:    u64,
+	prefab_author_node_parent:  u64,
+	prefab_author_node_source:  u64,
+	prefab_author_pick_source:  u64,
+	prefab_author_add_node:     u64,
+	prefab_author_new:          u64,
+	prefab_author_load:         u64,
+	prefab_author_save:         u64,
+	prefab_author_unpack:       u64,
 	last_spline_id:        CoreEditor.Level_Object_ID,
 	pcg_status:            u64,
 	pcg_add:               u64,
@@ -505,6 +523,12 @@ LEVEL_UI :: struct {
 	sculpt_stroking:    bool,
 	sculpt_last_tick:   time.Tick,
 	sculpt_undo_before: []f32,
+	decal_radius:       LEVEL_SLIDER,
+	decal_depth:        LEVEL_SLIDER,
+	decal_strength:     LEVEL_SLIDER,
+	decal_shoulder:     LEVEL_SLIDER,
+	decal_track:        u64,
+	decal_track_mode:   bool,
 
 	// Splat painting: the layer selector, brush controls and the last hit.
 	splat_layer:        u64,
@@ -1823,6 +1847,7 @@ level_build_panel :: proc "c" (
 	level_free_presets()
 	level_hierarchy_free()
 	level_free_brush_wire()
+	level_prefab_author_release()
 	LEVEL = {}
 	LEVEL.terrain_collider_enabled = true
 	LEVEL.hierarchy_revision = ~u64(0)
@@ -2773,15 +2798,34 @@ level_build_sculpting :: proc(parent: u64) {
 	level_tip(LEVEL.sculpt_rule_depth.slider, "Per-layer maximum deformation in metres. 0 is unbounded.")
 
 	// Micro-decal authoring: a footprint is a normal-depth mark, not geometry.
+	level_label_tip(
+		body, "level.sculpt.decal.label", "Decals", &LEVEL_LABEL_STYLE,
+		"Normal-depth footprints and tracks. They shade the terrain surface, never the height field or collider, and are saved in .blevel.",
+	)
+	LEVEL.decal_radius = level_slider_row(body, "sculpt.decal.radius", "Decal radius (m)", {0.05, 16, 0.5, 0.05})
+	LEVEL.decal_depth = level_slider_row(body, "sculpt.decal.depth", "Decal depth", {0, 1, 0.25, 0.05})
+	LEVEL.decal_strength = level_slider_row(body, "sculpt.decal.strength", "Decal strength", {0, 1, 1, 0.05})
+	LEVEL.decal_shoulder = level_slider_row(body, "sculpt.decal.shoulder", "Decal shoulder", {0, 1, 0, 0.05})
+	level_tip(LEVEL.decal_radius.slider, "Half-length of a footprint or track mark in metres.")
+	level_tip(LEVEL.decal_depth.slider, "Visual occlusion depth of the mark, 0..1.")
+	level_tip(LEVEL.decal_strength.slider, "Coverage weight of each decal mark, 0..1.")
+	level_tip(
+		LEVEL.decal_shoulder.slider,
+		"Falloff shape: 0 is a soft smooth falloff, 1 flattens the core and tightens the edge transition.",
+	)
 	LEVEL.decal_stamp = level_button_tip(
 		body, "level.sculpt.decal", "Place Footprint Decal", &LEVEL_BUTTON_STYLE,
 		level_decal_stamp_pressed, nil,
-		"Places a footprint decal at the current brush cursor. Hover the terrain first; it changes shading, not height.",
+		"Places one footprint decal at the current brush cursor. Hover the terrain first; it changes shading, not height.",
 	)
 	LEVEL.decal_clear = level_button_tip(
 		body, "level.sculpt.decal.clear", "Clear decals", &LEVEL_BUTTON_STYLE,
 		level_decal_clear_pressed, nil,
-		"Removes every terrain decal. This is not undoable yet.",
+		"Removes every terrain decal. Undoable.",
+	)
+	LEVEL.decal_track = level_check_tip(
+		body, "level.sculpt.decal.track", "Track Drag", &LEVEL_CHECK_STYLE, false,
+		"When enabled, left-dragging over the terrain stamps a connected track of decals instead of sculpting. One undo command per drag.",
 	)
 
 	LEVEL.sculpt_tools = {
@@ -2802,10 +2846,15 @@ level_build_sculpting :: proc(parent: u64) {
 		LEVEL.sculpt_rule_depth.slider,
 		LEVEL.decal_stamp,
 		LEVEL.decal_clear,
+		LEVEL.decal_radius.slider,
+		LEVEL.decal_depth.slider,
+		LEVEL.decal_strength.slider,
+		LEVEL.decal_shoulder.slider,
+		LEVEL.decal_track,
 	}
 	level_label_tip(
-		body, "level.sculpt.note", "Left-drag over the terrain to sculpt; Place Footprint Decal marks the terrain.",
-		&LEVEL_NOTE_STYLE, "Requires Sculpt mode and a generated terrain. Sculpt strokes are undoable and save a deformation sidecar.",
+		body, "level.sculpt.note", "Left-drag over the terrain to sculpt; Track Drag stamps decals, or Place Footprint Decal marks one spot.",
+		&LEVEL_NOTE_STYLE, "Requires Sculpt mode and a generated terrain. Sculpt strokes and decals are undoable; decals save in .blevel.",
 	)
 }
 
@@ -3495,6 +3544,79 @@ level_build_prefabs :: proc(parent: u64) {
 		)
 	}
 	level_set_prefab_fields_visible(false)
+
+	// Prefab authoring draft: build a .bprefab in the panel, then save or unpack.
+	level_label_tip(
+		body, "level.prefab.author.label", "Prefab authoring", &LEVEL_LABEL_STYLE,
+		"Create or load a .bprefab draft, add nodes, save it, or unpack it into MapDB entities.",
+	)
+	LEVEL.prefab_author_status = level_label(body, "level.prefab.author.status", "Authoring: no draft", &LEVEL_NOTE_STYLE)
+	author_row := level_hbox(body, "level.prefab.author.row", &LEVEL_ROW_STYLE)
+	LEVEL.prefab_author_new = level_button_tip(
+		author_row, "level.prefab.author.new", "New Draft", &LEVEL_BUTTON_STYLE,
+		level_prefab_author_new_pressed, nil,
+		"Starts a new prefab draft with one Root node.",
+	)
+	LEVEL.prefab_author_load = level_button_tip(
+		author_row, "level.prefab.author.load", "Load...", &LEVEL_BUTTON_STYLE,
+		level_prefab_author_load_pressed, nil,
+		"Loads an existing .bprefab into the authoring draft.",
+	)
+	LEVEL.prefab_author_save = level_button_tip(
+		author_row, "level.prefab.author.save", "Save...", &LEVEL_BUTTON_STYLE,
+		level_prefab_author_save_pressed, nil,
+		"Saves the draft to a .bprefab file.",
+	)
+	LEVEL.prefab_author_unpack = level_button_tip(
+		author_row, "level.prefab.author.unpack", "Unpack Draft", &LEVEL_BUTTON_STYLE,
+		level_prefab_author_unpack_pressed, nil,
+		"Unpacks the draft into ordinary MapDB entities in the open level.",
+	)
+	LEVEL.prefab_author_name_box = level_text_box_tip(
+		body, "level.prefab.author.name", "Prefab", &LEVEL_FIELD_STYLE, 64,
+		"Prefab display name saved in the .bprefab file.",
+	)
+	level_label_tip(
+		body, "level.prefab.author.node.kind.label", "Node kind", &LEVEL_LABEL_STYLE,
+		"Node, Mesh, Light or nested Prefab Ref.",
+	)
+	kind_items: [4]CoreUI.UI_Widget_String
+	level_combo_items(PREFAB_AUTHOR_KIND_NAMES[:], kind_items[:])
+	LEVEL.prefab_author_node_kind = level_combo(
+		body, "level.prefab.author.node.kind", &LEVEL_CONTROL_STYLE, kind_items[:], 0,
+	)
+	level_tip(LEVEL.prefab_author_node_kind, "Kind of the node added by Add Node.")
+	LEVEL.prefab_author_node_name = level_text_box_tip(
+		body, "level.prefab.author.node.name", "Node", &LEVEL_FIELD_STYLE, 64,
+		"Name for the new node. Empty uses the kind default.",
+	)
+	LEVEL.prefab_author_node_parent = level_text_box_tip(
+		body, "level.prefab.author.node.parent", "-1", &LEVEL_FIELD_STYLE, 16,
+		"Parent node index, or -1 for the prefab root.",
+	)
+	LEVEL.prefab_author_node_source = level_text_box_tip(
+		body, "level.prefab.author.node.source", "", &LEVEL_FIELD_STYLE, 256,
+		"Asset source for a Mesh (.bmodel) or nested Prefab Ref (.bprefab) node.",
+	)
+	LEVEL.prefab_author_pick_source = level_button_tip(
+		body, "level.prefab.author.node.pick_source", "Pick Source...", &LEVEL_BUTTON_STYLE,
+		level_prefab_author_pick_source_pressed, nil,
+		"Picks the source for the selected node kind: .bmodel for Mesh, .bprefab for Prefab Ref.",
+	)
+	LEVEL.prefab_author_add_node = level_button_tip(
+		body, "level.prefab.author.add_node", "Add Node", &LEVEL_BUTTON_STYLE,
+		level_prefab_author_add_node_pressed, nil,
+		"Adds a node to the prefab draft. The parent index is clamped to the draft's nodes.",
+	)
+}
+
+@(private)
+PREFAB_AUTHOR_KIND_NAMES := [4]string{"Node", "Mesh", "Light", "Prefab Ref"}
+
+@(private)
+LEVEL_PREFAB_MESH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("Cooked models"), pattern = cstring("bmodel")},
+	{name = cstring("All files"), pattern = cstring("*")},
 }
 
 @(private)
@@ -3559,6 +3681,231 @@ level_prefab_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 	level_log("prefab: deleted instance\n", reveal = true)
+}
+
+@(private)
+level_prefab_author_release :: proc() {
+	if LEVEL.prefab_author_active || len(LEVEL.prefab_author.name) > 0 ||
+	   LEVEL.prefab_author.nodes != nil {
+		prefab_destroy(&LEVEL.prefab_author)
+	}
+	LEVEL.prefab_author = {}
+	LEVEL.prefab_author_active = false
+	if len(LEVEL.prefab_author_path) > 0 {
+		delete(LEVEL.prefab_author_path, EXT.allocator)
+		LEVEL.prefab_author_path = ""
+	}
+}
+
+@(private)
+level_prefab_author_ensure_draft :: proc() -> bool {
+	if LEVEL.prefab_author_active do return true
+	buf: [96]u8
+	name := level_get_text(LEVEL.prefab_author_name_box, buf[:])
+	LEVEL.prefab_author = prefab_author_create(name, EXT.allocator)
+	LEVEL.prefab_author_active = true
+	if len(name) == 0 do level_set_text(LEVEL.prefab_author_name_box, "Prefab")
+	return true
+}
+
+@(private)
+level_prefab_author_kind :: proc() -> PREFAB_NODE_KIND {
+	index := int(level_get_selected(LEVEL.prefab_author_node_kind))
+	switch index {
+	case 1: return .Mesh
+	case 2: return .Light
+	case 3: return .Prefab_Ref
+	}
+	return .Node
+}
+
+@(private)
+level_prefab_author_new_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	buf: [96]u8
+	name := level_get_text(LEVEL.prefab_author_name_box, buf[:])
+	if len(name) == 0 do name = "Prefab"
+	level_prefab_author_release()
+	LEVEL.prefab_author = prefab_author_create(name, EXT.allocator)
+	LEVEL.prefab_author_active = true
+	level_set_text(LEVEL.prefab_author_name_box, name)
+	level_log(fmt.tprintf("prefab author: new draft '%s'\n", name))
+}
+
+@(private)
+level_prefab_author_load_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_dialog_request(
+		LEVEL_DIALOG_PREFAB_LOAD, LEVEL_PREFAB_FILTERS[:],
+		level_dialog_location("assets/prefabs"), "prefab author: ",
+	)
+}
+
+@(private)
+level_prefab_author_load_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	abs := string(path[:path_len])
+	loaded, ok := prefab_load(abs, EXT.allocator)
+	if !ok {
+		level_log(fmt.tprintf("prefab author: could not load %s\n", abs), reveal = true)
+		return
+	}
+	level_prefab_author_release()
+	LEVEL.prefab_author = loaded
+	LEVEL.prefab_author_active = true
+	level_string_own(&LEVEL.prefab_author_path, abs, EXT.allocator)
+	level_set_text(LEVEL.prefab_author_name_box, loaded.name)
+	level_log(fmt.tprintf("prefab author: loaded %s (%d nodes)\n", abs, len(loaded.nodes)))
+}
+
+@(private)
+level_prefab_author_save_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_prefab_author_ensure_draft() do return
+	buf: [96]u8
+	name := level_get_text(LEVEL.prefab_author_name_box, buf[:])
+	if len(name) > 0 {
+		level_string_own(&LEVEL.prefab_author.name, name, LEVEL.prefab_author.allocator)
+	}
+	level_dialog_request(
+		LEVEL_DIALOG_PREFAB_SAVE, LEVEL_PREFAB_FILTERS[:],
+		level_dialog_location("assets/prefabs"), "prefab author: ",
+		kind = .Save,
+	)
+}
+
+@(private)
+level_prefab_author_save_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	if !LEVEL.prefab_author_active do return
+	abs := string(path[:path_len])
+	save_path := abs
+	if !strings.equal_fold(filepath.ext(abs), ".bprefab") {
+		save_path = fmt.tprintf("%s.bprefab", abs)
+	}
+	if !prefab_save(&LEVEL.prefab_author, save_path) {
+		level_log(fmt.tprintf("prefab author: could not save %s\n", save_path), reveal = true)
+		return
+	}
+	level_string_own(&LEVEL.prefab_author_path, save_path, EXT.allocator)
+	level_log(fmt.tprintf("prefab author: saved %s (%d nodes)\n", save_path, len(LEVEL.prefab_author.nodes)))
+}
+
+@(private)
+level_prefab_author_pick_source_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	switch level_prefab_author_kind() {
+	case .Mesh:
+		level_dialog_request(
+			LEVEL_DIALOG_PREFAB_SOURCE, LEVEL_PREFAB_MESH_FILTERS[:],
+			level_dialog_location("assets"), "prefab source: ",
+		)
+	case .Prefab_Ref:
+		level_dialog_request(
+			LEVEL_DIALOG_PREFAB_SOURCE, LEVEL_PREFAB_FILTERS[:],
+			level_dialog_location("assets/prefabs"), "prefab source: ",
+		)
+	case .Node, .Light:
+		level_log("prefab author: Node and Light nodes take no source\n")
+	}
+}
+
+@(private)
+level_prefab_author_source_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	level_set_text(LEVEL.prefab_author_node_source, string(path[:path_len]))
+}
+
+@(private)
+level_prefab_author_add_node_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_prefab_author_ensure_draft() do return
+	kind := level_prefab_author_kind()
+
+	name_buf: [96]u8
+	node_name := level_get_text(LEVEL.prefab_author_node_name, name_buf[:])
+	parent_buf: [24]u8
+	parent_text := level_get_text(LEVEL.prefab_author_node_parent, parent_buf[:])
+	parent_index := -1
+	if len(parent_text) > 0 {
+		if parsed, parse_ok := strconv.parse_int(parent_text); parse_ok {
+			parent_index = parsed
+		}
+	}
+	source_buf: [512]u8
+	source := level_get_text(LEVEL.prefab_author_node_source, source_buf[:])
+	source_to_add := source
+	delete_source := false
+	switch kind {
+	case .Mesh:
+		if len(source) > 0 {
+			source_to_add = level_pcg_asset_source(source)
+			delete_source = true
+		}
+	case .Prefab_Ref:
+		if len(source) > 0 && len(LEVEL.prefab_author_path) > 0 && filepath.is_abs(source) {
+			if rel, rel_err := filepath.rel(
+				filepath.dir(LEVEL.prefab_author_path), source, context.temp_allocator,
+			); rel_err == nil && !strings.has_prefix(rel, "..") {
+				source_to_add = rel
+			}
+		}
+	case .Node, .Light:
+		source_to_add = ""
+	}
+	defer if delete_source && len(source_to_add) > 0 {
+		delete(source_to_add, EXT.allocator)
+	}
+
+	index, ok := prefab_author_add_node(
+		&LEVEL.prefab_author, kind, node_name, parent_index, source_to_add,
+	)
+	if !ok {
+		level_log("prefab author: could not add node\n", reveal = true)
+		return
+	}
+	level_log(fmt.tprintf("prefab author: added node #%d\n", index))
+}
+
+@(private)
+level_prefab_author_unpack_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !LEVEL.prefab_author_active {
+		level_log("prefab author: create or load a draft first\n", reveal = true)
+		return
+	}
+	if !level_doc_open() {
+		level_log("prefab author: open a level first\n", reveal = true)
+		return
+	}
+	entities, _, err := prefab_unpack(
+		&LEVEL.prefab_author, LEVEL.prefab_author_path, 0, false,
+		PREFAB_SPAWN_VIA_MAPDB, nil, EXT.allocator,
+	)
+	if err != .None {
+		level_log(fmt.tprintf("prefab author: unpack failed (%v)\n", err), reveal = true)
+		return
+	}
+	level_log(fmt.tprintf("prefab author: unpacked %d entities\n", len(entities)))
+	delete(entities, EXT.allocator)
 }
 
 @(private)
@@ -4005,6 +4352,23 @@ level_sync_prefab_status :: proc() {
 	if LEVEL.prefab_status == 0 do return
 	level_prefab_track_cursor()
 	level_sync_prefab_fields()
+	if LEVEL.prefab_author_status != 0 {
+		if LEVEL.prefab_author_active {
+			path := LEVEL.prefab_author_path
+			if len(path) == 0 do path = "unsaved"
+			level_set_text(
+				LEVEL.prefab_author_status,
+				fmt.tprintf(
+					"Authoring: %s (%d nodes, %s)",
+					LEVEL.prefab_author.name, len(LEVEL.prefab_author.nodes), path,
+				),
+			)
+		} else {
+			level_set_text(LEVEL.prefab_author_status, "Authoring: no draft")
+		}
+		level_set_enabled(LEVEL.prefab_author_save, LEVEL.prefab_author_active)
+		level_set_enabled(LEVEL.prefab_author_unpack, LEVEL.prefab_author_active && level_doc_open())
+	}
 
 	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
 	has_selected := index >= 0
@@ -4069,6 +4433,7 @@ level_step :: proc(_: rawptr) {
 	level_splat_step()
 	level_sculpt_step()
 	level_sync_overlay()
+	level_decals_sync()
 
 	visible := level_visible()
 	if visible != LEVEL.visible {
@@ -7093,6 +7458,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
 	LEVEL.mesh_signature = signature
 	LEVEL.mesh_active = published > 0
+	level_decals_invalidate()
 }
 
 // level_sync_terrain_collider publishes the authored base+delta surface to the
@@ -7346,7 +7712,10 @@ level_overlay_terrain_grid :: proc(count: ^int, terrain: ^LEVEL_TERRAIN) {
 
 @(private)
 level_overlay_brush_ring :: proc(count: ^int, terrain: ^LEVEL_TERRAIN) {
-	radius := level_get_slider(LEVEL.sculpt_radius.slider)
+	radius := level_get_slider(LEVEL.decal_radius.slider)
+	if !LEVEL.decal_track_mode {
+		radius = level_get_slider(LEVEL.sculpt_radius.slider)
+	}
 	if !(radius > 0) do return
 	level_overlay_brush_ring_at(count, terrain, LEVEL.sculpt_point, radius, {2.4, 1.4, 0.35, 1.0})
 }
@@ -7415,13 +7784,18 @@ level_stroke_dt :: proc(stroking: ^bool, last_tick: ^time.Tick) -> f32 {
 @(private)
 level_sculpt_step :: proc() {
 	LEVEL.sculpt_hit = false
+	if LEVEL.decal_track != 0 {
+		LEVEL.decal_track_mode = level_get_checked(LEVEL.decal_track)
+	}
 	if LEVEL_MODES.active != .Sculpt {
+		level_decal_track_finish()
 		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
 		return
 	}
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.cells == 0 || terrain.heights == nil {
+		level_decal_track_finish()
 		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
 		return
@@ -7429,12 +7803,21 @@ level_sculpt_step :: proc() {
 
 	hit, ptr, picked := level_pick_terrain(terrain)
 	if !picked {
+		level_decal_track_finish()
 		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
 		LEVEL.sculpt_stroking = false
 		return
 	}
 	LEVEL.sculpt_point = hit
 	LEVEL.sculpt_hit = true
+
+	if LEVEL.decal_track_mode {
+		if LEVEL.sculpt_stroking || LEVEL.sculpt_undo_before != nil do level_undo_end_terrain_stroke()
+		LEVEL.sculpt_stroking = false
+		level_decal_track_step(terrain, hit, ptr)
+		return
+	}
+	level_decal_track_finish()
 
 	if !ptr.down {
 		was_stroking := LEVEL.sculpt_stroking
@@ -7490,6 +7873,17 @@ level_sculpt_step :: proc() {
 	level_terrain_sculpt_settings(terrain, hit, radius, amount, falloff, tool, settings)
 }
 
+// level_decal_normal_at samples the terrain normal at a world point for the
+// footprint's shading perturbation.
+@(private)
+level_decal_normal_at :: proc(terrain: ^LEVEL_TERRAIN, point: [3]f32) -> [3]f32 {
+	fx := (point.x - terrain.origin.x) / terrain.cell_size
+	fz := (point.z - terrain.origin.z) / terrain.cell_size
+	cx := int(clamp(math.floor(fx + 0.5), 0, f32(terrain.cells)))
+	cz := int(clamp(math.floor(fz + 0.5), 0, f32(terrain.cells)))
+	return level_terrain_normal(terrain, cx, cz)
+}
+
 // level_decal_stamp_pressed paints one normal-depth footprint at the current
 // sculpt hit. The terrain normal becomes the decal's shading perturbation so the
 // mark follows the slope, while the height field and collider stay untouched.
@@ -7501,19 +7895,15 @@ level_decal_stamp_pressed :: proc "c" (user: rawptr, widget: u64) {
 	terrain := &LEVEL_DOC_VALUE.terrain
 	if terrain.cells == 0 || !LEVEL.sculpt_hit do return
 
-	radius := max(level_get_slider(LEVEL.sculpt_radius.slider) * 0.5, 0.05)
-	fx := (LEVEL.sculpt_point.x - terrain.origin.x) / terrain.cell_size
-	fz := (LEVEL.sculpt_point.z - terrain.origin.z) / terrain.cell_size
-	cx := int(clamp(math.floor(fx + 0.5), 0, f32(terrain.cells)))
-	cz := int(clamp(math.floor(fz + 0.5), 0, f32(terrain.cells)))
-	normal := level_terrain_normal(terrain, cx, cz)
-
-	ok := level_terrain_decal(Terrain_Decal_Desc {
+	radius := max(level_get_slider(LEVEL.decal_radius.slider), 0.05)
+	normal := level_decal_normal_at(terrain, LEVEL.sculpt_point)
+	ok := level_decal_record_add_undo(Terrain_Decal_Desc {
 		position = LEVEL.sculpt_point,
 		radius   = radius,
 		normal   = {normal.x, normal.z},
-		depth    = 0.25,
-		strength = 1,
+		depth    = clamp(level_get_slider(LEVEL.decal_depth.slider), 0, 1),
+		strength = clamp(level_get_slider(LEVEL.decal_strength.slider), 0, 1),
+		shoulder = clamp(level_get_slider(LEVEL.decal_shoulder.slider), 0, 1),
 	})
 	if ok do level_log("terrain: footprint decal placed\n")
 }
@@ -7523,8 +7913,27 @@ level_decal_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = user
 	_ = widget
 	context = runtime.default_context()
-	level_terrain_decal_clear()
-	level_log("terrain: decals cleared\n")
+	if level_decals_clear_undo() {
+		level_log("terrain: decals cleared\n")
+	}
+}
+
+// level_decal_track_step extends or finishes the active Track Drag decal stroke.
+@(private)
+level_decal_track_step :: proc(terrain: ^LEVEL_TERRAIN, hit: [3]f32, ptr: CoreUI.UI_Pointer_State) {
+	if !ptr.down {
+		level_decal_track_finish()
+		return
+	}
+	radius := max(level_get_slider(LEVEL.decal_radius.slider), 0.05)
+	depth := clamp(level_get_slider(LEVEL.decal_depth.slider), 0, 1)
+	strength := clamp(level_get_slider(LEVEL.decal_strength.slider), 0, 1)
+	shoulder := clamp(level_get_slider(LEVEL.decal_shoulder.slider), 0, 1)
+	if !LEVEL_DECALS.track_active {
+		_ = level_decal_track_begin()
+	}
+	normal := level_decal_normal_at(terrain, hit)
+	_ = level_decal_track_add_point(hit, normal, radius, depth, strength, shoulder)
 }
 
 // level_splat_step paints the active layer while the left button is held in the
@@ -8725,6 +9134,7 @@ level_dialog_request :: proc(
 	filters: []CoreEditor.File_Dialog_Filter,
 	location: cstring,
 	prefix: string = "level: ",
+	kind: CoreEditor.File_Dialog_Kind = .Open,
 ) {
 	svc := EXT.dialogs
 	if svc == nil {
@@ -8732,7 +9142,7 @@ level_dialog_request :: proc(
 		return
 	}
 	req := CoreEditor.File_Dialog_Request {
-		kind             = .Open,
+		kind             = kind,
 		completion       = completion,
 		filters          = &filters[0],
 		filter_count     = u32(len(filters)),
