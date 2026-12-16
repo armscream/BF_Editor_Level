@@ -1,0 +1,159 @@
+// Extra level-editor hotkeys (terrain brush size/strength/tool cycling) and the
+// Escape cancel handler that rolls back in-progress sculpt/splat strokes and
+// authoring-object gizmo drags without recording an undo step.
+package BF_Editor_Level
+
+import "base:runtime"
+
+LEVEL_SHORTCUT_ACTION :: enum u8 {
+	Brush_Radius_Down,
+	Brush_Radius_Up,
+	Brush_Strength_Down,
+	Brush_Strength_Up,
+	Brush_Tool_Next,
+	Brush_Tool_Prev,
+}
+
+@(private)
+LEVEL_EXTRA_HOTKEYS := [?]struct {
+	key, label, default_spec: string,
+	action:                   LEVEL_SHORTCUT_ACTION,
+} {
+	{
+		"level_brush_radius_down", "Level: Terrain brush radius -", "[",
+		.Brush_Radius_Down,
+	},
+	{
+		"level_brush_radius_up", "Level: Terrain brush radius +", "]",
+		.Brush_Radius_Up,
+	},
+	{
+		"level_brush_strength_down", "Level: Terrain brush strength -", "Shift+[",
+		.Brush_Strength_Down,
+	},
+	{
+		"level_brush_strength_up", "Level: Terrain brush strength +", "Shift+]",
+		.Brush_Strength_Up,
+	},
+	{
+		"level_brush_tool_next", "Level: Terrain brush next", "B",
+		.Brush_Tool_Next,
+	},
+	{
+		"level_brush_tool_prev", "Level: Terrain brush previous", "Shift+B",
+		.Brush_Tool_Prev,
+	},
+}
+
+@(private)
+level_register_cancel_handler :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 18 || ep.set_cancel_handler == nil do return
+	_ = ep.set_cancel_handler(ep.instance, rawptr(&EXT), level_cancel_action)
+}
+
+@(private)
+level_clear_cancel_handler :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 18 || ep.set_cancel_handler == nil do return
+	_ = ep.set_cancel_handler(ep.instance, nil, nil)
+}
+
+@(private)
+level_shortcut_action :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = widget
+	if !EXT.built do return
+	action := LEVEL_SHORTCUT_ACTION(uintptr(user))
+	switch action {
+	case .Brush_Radius_Down, .Brush_Radius_Up:
+		if LEVEL.sculpt_radius.slider == 0 do return
+		old := level_get_slider(LEVEL.sculpt_radius.slider)
+		step := max(0.5, old * 0.1)
+		delta := action == .Brush_Radius_Up ? step : -step
+		level_set_slider(LEVEL.sculpt_radius.slider, clamp(old + delta, 1, 64))
+	case .Brush_Strength_Down, .Brush_Strength_Up:
+		if LEVEL.sculpt_strength.slider == 0 do return
+		old := level_get_slider(LEVEL.sculpt_strength.slider)
+		delta := action == .Brush_Strength_Up ? f32(0.05) : f32(-0.05)
+		level_set_slider(LEVEL.sculpt_strength.slider, clamp(old + delta, 0.05, 1))
+	case .Brush_Tool_Next, .Brush_Tool_Prev:
+		if LEVEL.sculpt_tool == 0 do return
+		index := int(level_get_selected(LEVEL.sculpt_tool))
+		if index < 0 || index >= LEVEL_SCULPT_TOOL_COUNT do index = 0
+		step := action == .Brush_Tool_Next ? 1 : LEVEL_SCULPT_TOOL_COUNT - 1
+		index = (index + step) % LEVEL_SCULPT_TOOL_COUNT
+		level_set_selected(LEVEL.sculpt_tool, i32(index))
+	}
+}
+
+// level_cancel_action is registered with the editor extension point. Escape
+// restores any active terrain/splat stroke snapshot and the pre-drag brush or
+// spline state, discarding the captured undo snapshot.
+@(private)
+level_cancel_action :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	if !EXT.built do return
+
+	if LEVEL.sculpt_undo_before != nil {
+		terrain := &LEVEL_DOC_VALUE.terrain
+		if terrain.heights != nil && len(terrain.heights) == len(LEVEL.sculpt_undo_before) {
+			copy(terrain.heights, LEVEL.sculpt_undo_before)
+			terrain.revision += 1
+			level_touch_authoring()
+		}
+		delete(LEVEL.sculpt_undo_before, EXT.allocator)
+		LEVEL.sculpt_undo_before = nil
+		LEVEL.sculpt_stroking = false
+		level_log("sculpt: stroke cancelled\n")
+	}
+
+	if LEVEL.splat_undo_before != nil {
+		terrain := &LEVEL_DOC_VALUE.terrain
+		if terrain.splat.texels != nil &&
+		   len(terrain.splat.texels) == len(LEVEL.splat_undo_before) {
+			copy(terrain.splat.texels, LEVEL.splat_undo_before)
+			terrain.splat.revision += 1
+			level_touch_authoring()
+		}
+		delete(LEVEL.splat_undo_before, EXT.allocator)
+		LEVEL.splat_undo_before = nil
+		LEVEL.splat_stroking = false
+		level_log("splat: stroke cancelled\n")
+	}
+
+	if LEVEL.brush_gizmo_dragging || len(LEVEL.brush_gizmo_start_states) > 0 {
+		restored := false
+		for state in LEVEL.brush_gizmo_start_states {
+			index := level_brush_index_by_id(state.id)
+			if index < 0 do continue
+			level_brush_state_apply(&LEVEL_DOC_VALUE.surface.brushes[index], state, EXT.allocator)
+			restored = true
+		}
+		LEVEL.brush_gizmo_dragging = false
+		for &state in LEVEL.brush_gizmo_start_states {
+			level_brush_state_free(&state, EXT.allocator)
+		}
+		clear(&LEVEL.brush_gizmo_start_states)
+		if restored do level_touch_authoring()
+	}
+
+	if LEVEL.spline_gizmo_dragging || LEVEL.spline_gizmo_before_valid {
+		if LEVEL.spline_gizmo_before_valid {
+			index := level_spline_index_by_id(LEVEL.spline_gizmo_before.id)
+			if index >= 0 {
+				level_spline_free(&LEVEL_DOC_VALUE.splines[index], EXT.allocator)
+				LEVEL_DOC_VALUE.splines[index] = level_spline_clone(
+					&LEVEL.spline_gizmo_before, EXT.allocator,
+				)
+				level_touch_authoring()
+			}
+			level_spline_free(&LEVEL.spline_gizmo_before, EXT.allocator)
+			LEVEL.spline_gizmo_before = {}
+			LEVEL.spline_gizmo_before_valid = false
+		}
+		LEVEL.spline_gizmo_dragging = false
+		clear(&LEVEL.spline_gizmo_point_indices)
+	}
+}

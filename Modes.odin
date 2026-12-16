@@ -169,9 +169,9 @@ LEVEL_MODE_HOTKEYS := [LEVEL_MODE_COUNT]struct {
 	{"level_mode_geometry", "Level: Geometry mode", "5", .Geometry},
 }
 
-// level_register_hotkeys adds the Blender-style 1..5 mode shortcuts to the
-// editor's configurable table. They appear in Editor Settings like any other
-// binding and are persisted in editor.toml.
+// level_register_hotkeys adds the Blender-style 1..5 mode shortcuts and the
+// terrain brush controls to the editor's configurable table. They appear in
+// Editor Settings like any other binding and are persisted in editor.toml.
 @(private)
 level_register_hotkeys :: proc() {
 	ep := EXT.ep
@@ -186,6 +186,16 @@ level_register_hotkeys :: proc() {
 			rawptr(uintptr(entry.mode)),
 		)
 	}
+	for entry in LEVEL_EXTRA_HOTKEYS {
+		_ = ep.add_hotkey(
+			ep.instance,
+			editor_string(entry.key),
+			editor_string(entry.label),
+			editor_string(entry.default_spec),
+			level_shortcut_action,
+			rawptr(uintptr(entry.action)),
+		)
+	}
 }
 
 // level_remove_hotkeys drops the mode shortcuts before unload so no callback
@@ -195,6 +205,9 @@ level_remove_hotkeys :: proc() {
 	ep := EXT.ep
 	if ep == nil || ep.api_version < 13 || ep.remove_hotkey == nil do return
 	for entry in LEVEL_MODE_HOTKEYS {
+		ep.remove_hotkey(ep.instance, editor_string(entry.key))
+	}
+	for entry in LEVEL_EXTRA_HOTKEYS {
 		ep.remove_hotkey(ep.instance, editor_string(entry.key))
 	}
 }
