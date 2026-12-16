@@ -275,7 +275,7 @@ level_prefab_selection_clear :: proc() {
 
 @(private)
 level_prefab_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_prefab_instance_index_by_id(id) < 0 {
+	if level_prefab_instance_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
 		level_prefab_selection_clear()
 		return false
 	}
@@ -286,7 +286,8 @@ level_prefab_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 @(private)
 level_prefab_selection_prune :: proc() {
 	if LEVEL.selected_prefab_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return
-	if level_prefab_instance_index_by_id(LEVEL.selected_prefab_id) < 0 {
+	if level_prefab_instance_index_by_id(LEVEL.selected_prefab_id) < 0 ||
+	   !level_layer_object_selectable(LEVEL.selected_prefab_id) {
 		level_prefab_selection_clear()
 	}
 }

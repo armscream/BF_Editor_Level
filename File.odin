@@ -61,6 +61,13 @@ LEVEL_FILE_SECTION_DECALS :: u32(16)
 // Additive PCG manual override records keyed by stable point ID, aligned with
 // the PCG_GENERATORS order.
 LEVEL_FILE_SECTION_PCG_OVERRIDES :: u32(17)
+// Owned `.slayer` asset paths for the active region and each additional region
+// in REGIONS order. Legends are no longer embedded in the splat section.
+LEVEL_FILE_SECTION_SPLAT_LAYERS :: u32(18)
+// Authored named socket frames and their connection rules.
+LEVEL_FILE_SECTION_SOCKETS :: u32(19)
+// Editor-only layers (visibility/lock flags and authoring-object membership).
+LEVEL_FILE_SECTION_LAYERS :: u32(20)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -78,6 +85,9 @@ LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
 LEVEL_FILE_MAX_BRUSH_FACES :: u32(1 << 10)
 LEVEL_FILE_MAX_BRUSH_FACE_VERTICES :: u32(1 << 20)
 LEVEL_FILE_MAX_DECALS :: u32(1 << 16)
+LEVEL_FILE_MAX_SOCKETS :: u32(1 << 12)
+LEVEL_FILE_MAX_LAYERS :: u32(1 << 10)
+LEVEL_FILE_MAX_LAYER_MEMBERS :: u32(1 << 16)
 LEVEL_FILE_MAX_STRING :: u32(1 << 20)
 
 @(private)
@@ -883,9 +893,6 @@ level_file_write_splat :: proc(w: ^LEVEL_WRITER, splat: ^LEVEL_SPLAT) {
 	level_writer_u32(w, splat.layer_count)
 	level_writer_u32(w, u32(len(splat.texels)))
 	for texel in splat.texels do level_writer_u8(w, texel)
-	for i in 0 ..< splat.layer_count {
-		level_writer_string(w, level_splat_layer_name(splat, i))
-	}
 }
 
 @(private)
@@ -1446,8 +1453,177 @@ level_file_read_brush_faces :: proc(
 }
 
 @(private)
+level_file_write_sockets :: proc(w: ^LEVEL_WRITER, sockets: []LEVEL_SOCKET) {
+	level_writer_u32(w, u32(len(sockets)))
+	for &socket in sockets {
+		level_writer_u64(w, u64(socket.id))
+		level_writer_u64(w, u64(socket.id >> 64))
+		level_writer_u64(w, u64(socket.owner))
+		level_writer_u64(w, u64(socket.owner >> 64))
+		level_writer_string(w, socket.name)
+		for v in socket.position do level_writer_f32(w, v)
+		for v in ([4]f32{socket.rotation.x, socket.rotation.y, socket.rotation.z, socket.rotation.w}) {
+			level_writer_f32(w, v)
+		}
+		for v in socket.scale do level_writer_f32(w, v)
+		level_writer_string(w, socket.category)
+		level_writer_string(w, socket.tags)
+		level_writer_string(w, socket.accept_tags)
+		level_writer_string(w, socket.reject_tags)
+		level_writer_u32(w, socket.max_connections)
+		level_writer_f32(w, socket.angle_limit_deg)
+		level_writer_f32(w, socket.scale_min)
+		level_writer_f32(w, socket.scale_max)
+	}
+}
+
+@(private)
+level_file_read_sockets :: proc(
+	r: ^LEVEL_READER,
+	allocator := context.allocator,
+) -> (sockets: [dynamic]LEVEL_SOCKET, ok: bool) {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || count > LEVEL_FILE_MAX_SOCKETS do return nil, false
+	if count == 0 do return nil, true
+	result := make([dynamic]LEVEL_SOCKET, 0, int(count), allocator)
+	success := false
+	defer if !success do level_socket_clear(&result, allocator)
+
+	for _ in 0 ..< int(count) {
+		id_low, id_low_ok := level_reader_u64(r)
+		id_high, id_high_ok := level_reader_u64(r)
+		owner_low, owner_low_ok := level_reader_u64(r)
+		owner_high, owner_high_ok := level_reader_u64(r)
+		if !id_low_ok || !id_high_ok || !owner_low_ok || !owner_high_ok do return nil, false
+		name, name_ok := level_reader_string(r, allocator)
+		if !name_ok do return nil, false
+
+		socket := LEVEL_SOCKET {
+			id    = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+			owner = CoreEditor.Level_Object_ID((u128(owner_high) << 64) | u128(owner_low)),
+			name  = name,
+		}
+		valid := true
+		for &v in socket.position {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do valid = false
+			v = value
+		}
+		rotation: [4]f32
+		for &v in rotation {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do valid = false
+			v = value
+		}
+		socket.rotation = quaternion(x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3])
+		for &v in socket.scale {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do valid = false
+			v = value
+		}
+		category, category_ok := level_reader_string(r, allocator)
+		tags, tags_ok := level_reader_string(r, allocator)
+		accept_tags, accept_ok := level_reader_string(r, allocator)
+		reject_tags, reject_ok := level_reader_string(r, allocator)
+		max_connections, max_ok := level_reader_u32(r)
+		angle_limit, angle_ok := level_reader_f32(r)
+		scale_min, scale_min_ok := level_reader_f32(r)
+		scale_max, scale_max_ok := level_reader_f32(r)
+		if valid && category_ok && tags_ok && accept_ok && reject_ok && max_ok && angle_ok &&
+		   scale_min_ok && scale_max_ok {
+			socket.category = category
+			socket.tags = tags
+			socket.accept_tags = accept_tags
+			socket.reject_tags = reject_tags
+			socket.max_connections = max_connections
+			socket.angle_limit_deg = angle_limit
+			socket.scale_min = scale_min
+			socket.scale_max = scale_max
+			append(&result, socket)
+			continue
+		}
+
+		level_socket_free(&socket, allocator)
+		if category_ok && len(category) > 0 do delete(category, allocator)
+		if tags_ok && len(tags) > 0 do delete(tags, allocator)
+		if accept_ok && len(accept_tags) > 0 do delete(accept_tags, allocator)
+		if reject_ok && len(reject_tags) > 0 do delete(reject_tags, allocator)
+		return nil, false
+	}
+	success = true
+	return result, true
+}
+
+@(private)
+level_file_write_layers :: proc(w: ^LEVEL_WRITER, layers: []LEVEL_LAYER) {
+	level_writer_u32(w, u32(len(layers)))
+	for &layer in layers {
+		level_writer_u64(w, u64(layer.id))
+		level_writer_u64(w, u64(layer.id >> 64))
+		flags := u8(0)
+		if layer.visible do flags |= 1
+		if layer.locked do flags |= 2
+		level_writer_u8(w, flags)
+		level_writer_string(w, layer.name)
+		level_writer_u32(w, u32(len(layer.members)))
+		for member in layer.members {
+			level_writer_u64(w, u64(member))
+			level_writer_u64(w, u64(member >> 64))
+		}
+	}
+}
+
+@(private)
+level_file_read_layers :: proc(
+	r: ^LEVEL_READER,
+	allocator := context.allocator,
+) -> (layers: [dynamic]LEVEL_LAYER, ok: bool) {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || count > LEVEL_FILE_MAX_LAYERS do return nil, false
+	if count == 0 do return nil, true
+	result := make([dynamic]LEVEL_LAYER, 0, int(count), allocator)
+	success := false
+	defer if !success do level_layers_clear(&result, allocator)
+
+	for _ in 0 ..< int(count) {
+		id_low, id_low_ok := level_reader_u64(r)
+		id_high, id_high_ok := level_reader_u64(r)
+		flags, flags_ok := level_reader_u8(r)
+		name, name_ok := level_reader_string(r, allocator)
+		member_count, member_ok := level_reader_u32(r)
+		if !id_low_ok || !id_high_ok || !flags_ok || !name_ok || !member_ok ||
+		   member_count > LEVEL_FILE_MAX_LAYER_MEMBERS {
+			if name_ok && len(name) > 0 do delete(name, allocator)
+			return nil, false
+		}
+		layer := LEVEL_LAYER {
+			id      = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+			name    = name,
+			visible = (flags & 1) != 0,
+			locked  = (flags & 2) != 0,
+		}
+		if member_count > 0 {
+			layer.members = make([dynamic]CoreEditor.Level_Object_ID, 0, int(member_count), allocator)
+			for _ in 0 ..< int(member_count) {
+				low, low_ok := level_reader_u64(r)
+				high, high_ok := level_reader_u64(r)
+				if !low_ok || !high_ok {
+					level_layer_free(&layer, allocator)
+					return nil, false
+				}
+				append(&layer.members, CoreEditor.Level_Object_ID((u128(high) << 64) | u128(low)))
+			}
+		}
+		append(&result, layer)
+	}
+	success = true
+	return result, true
+}
+
+@(private)
 level_file_save :: proc(path: string) -> bool {
 	if len(path) == 0 do return false
+	if !level_splat_layers_prepare_save(path, EXT.allocator) do return false
 	data, ok := level_file_encode()
 	if !ok do return false
 	defer delete(data, EXT.allocator)
@@ -1485,6 +1661,25 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		splat_writer: LEVEL_WRITER
 		level_file_write_splat(&splat_writer, &LEVEL_DOC_VALUE.terrain.splat)
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLAT, &splat_writer)
+	}
+
+	has_any_splat := LEVEL_DOC_VALUE.terrain.splat.texels != nil
+	if !has_any_splat {
+		for &region in LEVEL_DOC_VALUE.other_terrains {
+			if region.splat.texels != nil {
+				has_any_splat = true
+				break
+			}
+		}
+	}
+	if has_any_splat {
+		slayer_writer: LEVEL_WRITER
+		level_writer_string(&slayer_writer, LEVEL_DOC_VALUE.terrain.splat_layer_asset)
+		level_writer_u32(&slayer_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
+		for &region in LEVEL_DOC_VALUE.other_terrains {
+			level_writer_string(&slayer_writer, region.splat_layer_asset)
+		}
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLAT_LAYERS, &slayer_writer)
 	}
 
 	// A paged tiled region has no heights, so the TERRAIN section above was
@@ -1580,6 +1775,17 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_DECALS, &decals_writer)
 	}
 
+	if len(LEVEL_DOC_VALUE.sockets) > 0 {
+		sockets_writer: LEVEL_WRITER
+		level_file_write_sockets(&sockets_writer, LEVEL_DOC_VALUE.sockets[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_SOCKETS, &sockets_writer)
+	}
+	if len(LEVEL_DOC_VALUE.layers) > 0 {
+		layers_writer: LEVEL_WRITER
+		level_file_write_layers(&layers_writer, LEVEL_DOC_VALUE.layers[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_LAYERS, &layers_writer)
+	}
+
 	any_region_name := len(LEVEL_DOC_VALUE.terrain.name) > 0
 	if !any_region_name {
 		for &region in LEVEL_DOC_VALUE.other_terrains {
@@ -1632,11 +1838,11 @@ level_file_load :: proc(path: string) -> bool {
 	data, err := os.read_entire_file(path, EXT.allocator)
 	if err != nil do return false
 	defer delete(data, EXT.allocator)
-	return level_file_decode(data)
+	return level_file_decode(data, path)
 }
 
 @(private)
-level_file_decode :: proc(data: []u8) -> bool {
+level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	if len(data) == 0 || !LEVEL_DOC_VALUE.open do return false
 	container, parsed := formats.container_parse(data, LEVEL_FILE_MAGIC, EXT.allocator)
 	if !parsed do return false
@@ -1658,6 +1864,8 @@ level_file_decode :: proc(data: []u8) -> bool {
 	splines: [dynamic]LEVEL_SPLINE
 	generators: [dynamic]LEVEL_PCG_GENERATOR
 	prefabs: [dynamic]LEVEL_PREFAB_INSTANCE
+	sockets: [dynamic]LEVEL_SOCKET
+	layers: [dynamic]LEVEL_LAYER
 	decals: [dynamic]Terrain_Decal_Desc
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
@@ -1670,6 +1878,8 @@ level_file_decode :: proc(data: []u8) -> bool {
 			level_spline_clear(&splines, EXT.allocator)
 			level_pcg_generators_clear(&generators, EXT.allocator)
 			level_prefab_instances_clear(&prefabs, EXT.allocator)
+			level_socket_clear(&sockets, EXT.allocator)
+			level_layers_clear(&layers, EXT.allocator)
 			if decals != nil do delete(decals)
 			for &region in regions do level_terrain_free(&region, EXT.allocator)
 			delete(regions)
@@ -1743,6 +1953,18 @@ level_file_decode :: proc(data: []u8) -> bool {
 		if !ok do return false
 		decals = value
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SOCKETS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_sockets(&reader, EXT.allocator)
+		if !ok do return false
+		sockets = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_LAYERS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_layers(&reader, EXT.allocator)
+		if !ok do return false
+		layers = value
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		count, count_ok := level_reader_u32(&reader)
@@ -1752,6 +1974,19 @@ level_file_decode :: proc(data: []u8) -> bool {
 			region, ok := level_file_read_region(&reader, EXT.allocator)
 			if !ok do return false
 			append(&regions, region)
+		}
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SPLAT_LAYERS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		path, path_ok := level_reader_string(&reader, EXT.allocator)
+		if !path_ok do return false
+		terrain.splat_layer_asset = path
+		count, count_ok := level_reader_u32(&reader)
+		if !count_ok || int(count) != len(regions) do return false
+		for &region in regions {
+			region_path, region_ok := level_reader_string(&reader, EXT.allocator)
+			if !region_ok do return false
+			region.splat_layer_asset = region_path
 		}
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_TERRAIN_EXTRA); bytes != nil {
@@ -1778,12 +2013,18 @@ level_file_decode :: proc(data: []u8) -> bool {
 		has_post = true
 	}
 
+	level_splat_layers_prepare_loaded(&terrain, base_blevel_path, EXT.allocator)
+	for &region in regions {
+		level_splat_layers_prepare_loaded(&region, base_blevel_path, EXT.allocator)
+	}
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
 	LEVEL_DOC_VALUE.splines = splines
 	LEVEL_DOC_VALUE.generators = generators
 	LEVEL_DOC_VALUE.prefabs = prefabs
+	LEVEL_DOC_VALUE.sockets = sockets
+	LEVEL_DOC_VALUE.layers = layers
 	LEVEL_DOC_VALUE.decals = decals
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_DOC_VALUE.post = post

@@ -26,6 +26,8 @@ LEVEL_DOC :: struct {
 	splines:        [dynamic]LEVEL_SPLINE,
 	generators:     [dynamic]LEVEL_PCG_GENERATOR,
 	prefabs:        [dynamic]LEVEL_PREFAB_INSTANCE,
+	sockets:        [dynamic]LEVEL_SOCKET,
+	layers:         [dynamic]LEVEL_LAYER,
 	decals:         [dynamic]Terrain_Decal_Desc,
 	// post is the level's per-level post-processing/effects override, mirroring
 	// the .bmap POST section. has_post is false when the level uses project
@@ -140,6 +142,11 @@ level_doc_reset_layers :: proc() {
 	level_prefab_gizmo_release()
 	level_prefab_selection_clear()
 	level_prefab_instances_clear(&LEVEL_DOC_VALUE.prefabs, EXT.allocator)
+	level_socket_edit_release()
+	level_socket_selection_clear()
+	level_socket_clear(&LEVEL_DOC_VALUE.sockets, EXT.allocator)
+	level_layer_selection_clear()
+	level_layers_clear(&LEVEL_DOC_VALUE.layers, EXT.allocator)
 	level_decals_free()
 	LEVEL_NEXT_OBJECT_ID = 0
 	LEVEL_DOC_VALUE.post = {}
@@ -282,6 +289,9 @@ LEVEL_TERRAIN :: struct {
 	// splat holds the greyscale layer-id map. It travels in the `.blevel`
 	// authoring sidecar and is what the material graph's Splat Map node reads.
 	splat:        LEVEL_SPLAT,
+	// splat_layer_asset is the owned `.slayer` asset that names this map's layer
+	// slots. Empty until the level is saved or the asset is bound explicitly.
+	splat_layer_asset: string,
 	// entity is the MapDB node that carries this terrain's world transform, so
 	// the shared gizmo, undo and Inspector drive it exactly like any other
 	// object. `has_entity` is false until a map is open (the layer still renders
@@ -347,6 +357,9 @@ level_terrain_reserve :: proc(
 	// A fresh terrain starts on the reserved base layer (no splat).
 	splat_res := level_splat_target_res(cells, cell_size)
 	_ = level_splat_reserve(&terrain.splat, splat_res, splat_res, allocator)
+	if level_splat_layers_ensure_default_path(terrain, allocator) {
+		level_splat_apply_slayer_path(terrain, "", allocator)
+	}
 	level_terrain_entity_ensure(terrain)
 	return true
 }
@@ -687,6 +700,7 @@ level_terrain_free :: proc(terrain: ^LEVEL_TERRAIN, allocator := context.allocat
 	if len(terrain.material) > 0 do delete(terrain.material, allocator)
 	if len(terrain.material_graph) > 0 do delete(terrain.material_graph, allocator)
 	if len(terrain.name) > 0 do delete(terrain.name, allocator)
+	if len(terrain.splat_layer_asset) > 0 do delete(terrain.splat_layer_asset, allocator)
 	level_splat_clear(&terrain.splat, allocator)
 	terrain^ = {}
 }
@@ -744,6 +758,7 @@ level_terrain_clone :: proc(
 	copy(dst.base, src.base)
 	copy(dst.deltas, src.deltas)
 	dst.splat = level_splat_copy(&src.splat, allocator)
+	dst.splat_layer_asset = len(src.splat_layer_asset) > 0 ? strings.clone(src.splat_layer_asset, allocator) : ""
 	dst.source = len(src.source) > 0 ? strings.clone(src.source, allocator) : ""
 	dst.material = len(src.material) > 0 ? strings.clone(src.material, allocator) : ""
 	dst.material_graph = len(src.material_graph) > 0 ? strings.clone(src.material_graph, allocator) : ""
@@ -966,6 +981,13 @@ level_terrain_region_add :: proc(allocator := context.allocator) -> u64 {
 		region.lod_distance = source.lod_distance
 		region.height_curve = source.height_curve
 		region.base_color = source.base_color
+		if source.splat.texels != nil {
+			if len(source.splat_layer_asset) > 0 {
+				level_string_own(&region.splat_layer_asset, source.splat_layer_asset, allocator)
+			}
+			region.splat.layer_count = source.splat.layer_count
+			region.splat.names = source.splat.names
+		}
 	}
 	region.region_id = u64(level_id_next())
 

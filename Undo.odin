@@ -167,6 +167,30 @@ LEVEL_UNDO_DECALS :: struct {
 }
 
 @(private)
+LEVEL_UNDO_SOCKET_ADD :: struct {
+	index:  int,
+	socket: LEVEL_SOCKET,
+}
+
+@(private)
+LEVEL_UNDO_SOCKET_REMOVE :: struct {
+	index:  int,
+	socket: LEVEL_SOCKET,
+}
+
+@(private)
+LEVEL_UNDO_SOCKET_EDIT :: struct {
+	before: LEVEL_SOCKET,
+	after:  LEVEL_SOCKET,
+}
+
+@(private)
+LEVEL_UNDO_LAYERS :: struct {
+	before: []LEVEL_LAYER,
+	after:  []LEVEL_LAYER,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_SPLAT,
@@ -189,6 +213,10 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_PREFAB_REMOVE,
 	LEVEL_UNDO_PREFAB_EDIT,
 	LEVEL_UNDO_DECALS,
+	LEVEL_UNDO_SOCKET_ADD,
+	LEVEL_UNDO_SOCKET_REMOVE,
+	LEVEL_UNDO_SOCKET_EDIT,
+	LEVEL_UNDO_LAYERS,
 }
 
 @(private)
@@ -314,6 +342,16 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_DECALS:
 		if c.before != nil do delete(c.before, EXT.allocator)
 		if c.after != nil do delete(c.after, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_ADD:
+		level_socket_free(&c.socket, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_REMOVE:
+		level_socket_free(&c.socket, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_EDIT:
+		level_socket_free(&c.before, EXT.allocator)
+		level_socket_free(&c.after, EXT.allocator)
+	case LEVEL_UNDO_LAYERS:
+		level_layers_free_list(c.before, EXT.allocator)
+		level_layers_free_list(c.after, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -347,6 +385,52 @@ level_undo_push_decals :: proc(
 ) -> bool {
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_DECALS{before = before, after = after}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_push_socket_add :: proc(index: int) -> bool {
+	sockets := &LEVEL_DOC_VALUE.sockets
+	if index < 0 || index >= len(sockets^) do return false
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SOCKET_ADD {
+		index  = index,
+		socket = level_socket_clone(&sockets^[index], EXT.allocator),
+	}
+	return level_undo_push(command, "Add socket")
+}
+
+@(private)
+level_undo_push_socket_remove :: proc(index: int, socket: LEVEL_SOCKET) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SOCKET_REMOVE{index = index, socket = socket}
+	return level_undo_push(command, "Delete socket")
+}
+
+@(private)
+level_undo_push_socket_edit :: proc(
+	before, after: LEVEL_SOCKET,
+	label := "Edit socket",
+) -> bool {
+	if before.id == CoreEditor.LEVEL_OBJECT_ID_INVALID || before.id != after.id {
+		before_local := before
+		after_local := after
+		level_socket_free(&before_local, EXT.allocator)
+		level_socket_free(&after_local, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_SOCKET_EDIT{before = before, after = after}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_push_layers :: proc(
+	before, after: []LEVEL_LAYER,
+	label := "Edit layers",
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_LAYERS{before = before, after = after}
 	return level_undo_push(command, label)
 }
 
@@ -985,6 +1069,15 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 	case LEVEL_UNDO_DECALS:
 		level_decals_replace(c.after)
 		return true
+	case LEVEL_UNDO_SOCKET_ADD:
+		return level_socket_insert_copy(&LEVEL_DOC_VALUE.sockets, c.index, &c.socket, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_REMOVE:
+		index := level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, c.socket.id)
+		return level_socket_remove_at(&LEVEL_DOC_VALUE.sockets, index, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_EDIT:
+		return level_socket_replace_with_clone(c.before.id, &c.after)
+	case LEVEL_UNDO_LAYERS:
+		return level_layers_replace_all(c.after)
 	}
 	return false
 }
@@ -1108,6 +1201,15 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 	case LEVEL_UNDO_DECALS:
 		level_decals_replace(c.before)
 		return true
+	case LEVEL_UNDO_SOCKET_ADD:
+		index := level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, c.socket.id)
+		return level_socket_remove_at(&LEVEL_DOC_VALUE.sockets, index, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_REMOVE:
+		return level_socket_insert_copy(&LEVEL_DOC_VALUE.sockets, c.index, &c.socket, EXT.allocator)
+	case LEVEL_UNDO_SOCKET_EDIT:
+		return level_socket_replace_with_clone(c.before.id, &c.before)
+	case LEVEL_UNDO_LAYERS:
+		return level_layers_replace_all(c.before)
 	}
 	return false
 }

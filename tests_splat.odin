@@ -6,6 +6,48 @@
 package BF_Editor_Level
 
 import "core:testing"
+import formats "../../Shared/Asset_Formats"
+
+@(test)
+test_splat_layers_roundtrip_through_slayer :: proc(t: ^testing.T) {
+	splat: LEVEL_SPLAT
+	defer level_splat_clear(&splat, context.allocator)
+	testing.expect(t, level_splat_reserve(&splat, 4, 4, context.allocator))
+	testing.expect(t, level_splat_fill(&splat, 2))
+	testing.expect(t, level_splat_set_layer_name(&splat, 1, "Grass"))
+	testing.expect(t, level_splat_set_layer_name(&splat, 2, "Rock"))
+
+	data, encoded := level_slayer_encode(&splat, context.allocator)
+	defer if data != nil do delete(data, context.allocator)
+	testing.expect(t, encoded, "slayer encodes")
+	layers, decoded := level_slayer_decode(data, context.allocator)
+	testing.expect(t, decoded, "slayer decodes")
+	testing.expect_value(t, layers.layer_count, u32(3))
+	slot, found := level_slayer_find_layer(&layers, "Rock")
+	testing.expect(t, found)
+	testing.expect_value(t, slot, u8(2))
+	_, missing := level_slayer_find_layer(&layers, "Sand")
+	testing.expect(t, !missing, "unknown layer name is rejected")
+}
+
+@(test)
+test_splat_layers_reject_duplicate_slots :: proc(t: ^testing.T) {
+	// Hand-build a malformed payload with two entries for slot 0.
+	payload: [dynamic]u8
+	defer delete(payload)
+	append(&payload, 2, 0, 0, 0) // count = 2
+	append(&payload, 0, 1, 0, 0, 0, 'A') // slot 0, name "A"
+	append(&payload, 0, 1, 0, 0, 0, 'B') // duplicate slot 0, name "B"
+	section := formats.Container_Section_Data{id = SLAYER_SECTION_LAYERS, data = payload[:]}
+	data, encoded := formats.container_encode(
+		SLAYER_FILE_MAGIC, SLAYER_FILE_VERSION, 0,
+		[]formats.Container_Section_Data{section}, context.allocator,
+	)
+	defer if data != nil do delete(data, context.allocator)
+	testing.expect(t, encoded, "malformed slayer encodes")
+	_, decoded := level_slayer_decode(data, context.allocator)
+	testing.expect(t, !decoded, "duplicate slots are rejected")
+}
 
 @(test)
 test_splat_invert_layer_swaps_with_base :: proc(t: ^testing.T) {

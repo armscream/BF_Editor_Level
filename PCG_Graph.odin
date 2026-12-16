@@ -25,6 +25,7 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	built:     bool,
 	fitted:    bool,
 	path:      string, // owned absolute path of the edited graph
+	slayer_node: NG.Graph_Node_ID,
 }
 
 @(private)
@@ -33,6 +34,13 @@ LEVEL_PCG_GRAPH := LEVEL_PCG_GRAPH_UI{}
 @(private)
 LEVEL_PCG_GRAPH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("PCG graphs"), pattern = cstring("bgraph")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+LEVEL_DIALOG_PCG_SLAYER :: u64(0x4C45_5645_4C10)
+
+@(private)
+LEVEL_PCG_SLAYER_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("Splat layer assets"), pattern = cstring("slayer")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
@@ -125,9 +133,77 @@ level_pcg_graph_node_double_click :: proc(
 	graph: CGUI.Widget_ID,
 	node: NG.Graph_Node_ID,
 ) {
-	_ = graph
-	_ = node
+	context = runtime.default_context()
+	if model := NG.node_graph_model(g, graph); model != nil {
+		if target := NG.Node_Graph_Node_Of(model, node); target != nil &&
+		   target.type_name == "Splat Filter" {
+			LEVEL_PCG_GRAPH.slayer_node = node
+			location := level_dialog_location("assets")
+			if value, found := NG.Graph_Get_Config_Value(
+				model, node, LEVEL_PCG_SPLAT_LAYER_KEY,
+			); found {
+				if source, ok := value.(string); ok && len(source) > 0 && filepath.is_abs(source) {
+					dir := filepath.dir(source)
+					if len(dir) > 0 && os.is_directory(dir) {
+						location = strings.clone_to_cstring(dir, context.temp_allocator)
+					}
+				}
+			}
+			level_dialog_request(
+				LEVEL_DIALOG_PCG_SLAYER, LEVEL_PCG_SLAYER_FILTERS[:], location,
+				"splat layer asset: ",
+			)
+			return
+		}
+	}
 	level_graph_double_click(g, LEVEL_PCG_GRAPH.inspector)
+}
+
+@(private)
+level_pcg_slayer_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	gui := LEVEL_PCG_GRAPH.gui
+	if gui == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return
+	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	if model == nil do return
+	node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.slayer_node)
+	if node == nil || node.type_name != "Splat Filter" do return
+	node_id := node.id
+	file := string(path[:path_len])
+	source := level_pcg_project_relative(file)
+	defer delete(source, EXT.allocator)
+	NG.node_graph_set_config_value(
+		gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_LAYER_KEY,
+		NG.Graph_Value(source),
+	)
+	if layers, loaded := level_slayer_load(file, EXT.allocator); loaded {
+		if node = NG.Node_Graph_Node_Of(model, node_id); node != nil {
+			current, has_current := level_pcg_config_text(model, node, "Layer")
+			valid := false
+			if has_current {
+				_, found := level_slayer_find_layer(&layers, current)
+				valid = found
+			}
+			if !valid {
+				for i in 1 ..< int(layers.layer_count) {
+					entry := &layers.names[i]
+					n := min(int(entry.len), LEVEL_SPLAT_NAME_CAP)
+					if n == 0 do continue
+					NG.node_graph_set_config_value(
+						gui, LEVEL_PCG_GRAPH.graph, node_id, "Layer",
+						NG.Graph_Value(string(entry.buf[:n])),
+					)
+					break
+				}
+			}
+		}
+	}
+	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	level_pcg_graph_set_status(
+		fmt.tprintf("Splat layer asset: %s", filepath.base(source)),
+	)
 }
 
 @(private)

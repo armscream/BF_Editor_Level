@@ -232,7 +232,7 @@ level_pcg_selection_has :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 
 @(private)
 level_pcg_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_pcg_generator_index_by_id(id) < 0 {
+	if level_pcg_generator_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
 		level_pcg_selection_clear()
 		return false
 	}
@@ -245,7 +245,7 @@ level_pcg_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 
 @(private)
 level_pcg_selection_add :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_pcg_generator_index_by_id(id) < 0 do return false
+	if level_pcg_generator_index_by_id(id) < 0 || !level_layer_object_selectable(id) do return false
 	level_pcg_selection_ensure()
 	if !level_pcg_selection_has(id) do append(&LEVEL.selected_generator_ids, id)
 	LEVEL.selected_generator_id = id
@@ -272,12 +272,14 @@ level_pcg_selection_toggle :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 @(private)
 level_pcg_selection_prune :: proc() {
 	for i := len(LEVEL.selected_generator_ids) - 1; i >= 0; i -= 1 {
-		if level_pcg_generator_index_by_id(LEVEL.selected_generator_ids[i]) < 0 {
+		id := LEVEL.selected_generator_ids[i]
+		if level_pcg_generator_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
 			ordered_remove(&LEVEL.selected_generator_ids, i)
 		}
 	}
 	if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-	   level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 {
+	   (level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 ||
+	    !level_layer_object_selectable(LEVEL.selected_generator_id)) {
 		LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	}
 	if LEVEL.selected_generator_id == CoreEditor.LEVEL_OBJECT_ID_INVALID &&
@@ -825,6 +827,7 @@ level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	mesh_count := 0
 	mesh_points := 0
 	for &preview in LEVEL_PCG_STATE_VALUE.previews {
+		if !level_layer_object_visible(preview.id) do continue
 		if len(preview.points) == 0 && !preview.have_bounds do continue
 		selected := preview.id == LEVEL.selected_generator_id || level_pcg_selection_has(preview.id)
 		point_color := selected ? [4]f32{2.2, 1.4, 0.35, 1} : [4]f32{0.35, 0.9, 0.55, 1}

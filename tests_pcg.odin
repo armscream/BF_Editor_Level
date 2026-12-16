@@ -225,6 +225,62 @@ test_pcg_splat_filter_uses_snapshot_layers :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_pcg_splat_filter_uses_slayer_layer_name :: proc(t: ^testing.T) {
+	graph := pcg_test_model()
+	defer NG.Graph_Free_Storage(&graph)
+	snapshot := pcg_test_terrain_snapshot(false)
+	snapshot.splat_width = 1
+	snapshot.splat_height = 1
+	snapshot.splat_texels = make([]u8, 1, context.allocator)
+	snapshot.splat_texels[0] = 2
+	defer level_pcg_terrain_snapshot_free(&snapshot, context.allocator)
+
+	splat: LEVEL_SPLAT
+	defer level_splat_clear(&splat, context.allocator)
+	testing.expect(t, level_splat_reserve(&splat, 4, 4, context.allocator))
+	testing.expect(t, level_splat_fill(&splat, 2))
+	testing.expect(t, level_splat_set_layer_name(&splat, 1, "Grass"))
+	testing.expect(t, level_splat_set_layer_name(&splat, 2, "Rock"))
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	path, join_err := filepath.join(
+		{dir, "bf_editor_level_filter.slayer"}, context.allocator,
+	)
+	if join_err != nil do testing.fail_now(t, "could not build a temp path")
+	defer {
+		_ = os.remove(path)
+		delete(path, context.allocator)
+	}
+	testing.expect(t, level_slayer_save(path, &splat, context.allocator), "slayer saves")
+
+	grid := NG.Graph_Add_Typed_Node(&graph, "Terrain Grid", {0, 0})
+	filter := NG.Graph_Add_Typed_Node(&graph, "Splat Filter", {200, 0})
+	output := NG.Graph_Add_Typed_Node(&graph, LEVEL_PCG_OUTPUT_TYPE, {400, 0})
+	NG.Graph_Set_Config_Value(&graph, grid, "Spacing", NG.Graph_Value(f32(2)))
+	testing.expect(t, pcg_test_wire(t, &graph, grid, "Points", filter, "Points").index != 0)
+	testing.expect(t, pcg_test_wire(t, &graph, filter, "Points", output, "Points").index != 0)
+	NG.Graph_Set_Config_Value(
+		&graph, filter, LEVEL_PCG_SPLAT_LAYER_KEY, NG.Graph_Value(path),
+	)
+	NG.Graph_Set_Config_Value(&graph, filter, "Layer", NG.Graph_Value("Rock"))
+	input := LEVEL_PCG_EVAL_INPUT {
+		generator_id = 9,
+		bounds = mth.AABB{min = {0, 0, 0}, max = {2, 0, 2}},
+		have_bounds = true,
+		terrain = &snapshot,
+	}
+	matched := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&matched, context.allocator)
+	testing.expect(t, matched.ok && len(matched.points) > 0, "named layer keeps points")
+
+	NG.Graph_Set_Config_Value(&graph, filter, "Layer", NG.Graph_Value("Grass"))
+	missed := level_pcg_evaluate_graph(&graph, input, context.allocator)
+	defer level_pcg_eval_result_free(&missed, context.allocator)
+	testing.expect(t, missed.ok && len(missed.points) == 0, "other named layer drops points")
+}
+
+@(test)
 test_pcg_spline_points_call_spline_sampling :: proc(t: ^testing.T) {
 	graph := pcg_test_model()
 	defer NG.Graph_Free_Storage(&graph)

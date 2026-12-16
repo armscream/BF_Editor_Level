@@ -36,6 +36,7 @@ LEVEL_DIALOG_TERRAIN_GRAPH :: u64(0x4C45_5645_4C0B)
 LEVEL_DIALOG_PREFAB_LOAD   :: u64(0x4C45_5645_4C0C)
 LEVEL_DIALOG_PREFAB_SAVE   :: u64(0x4C45_5645_4C0D)
 LEVEL_DIALOG_PREFAB_SOURCE :: u64(0x4C45_5645_4C0E)
+LEVEL_DIALOG_SLAYER        :: u64(0x4C45_5645_4C0F)
 
 @(private)
 LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
@@ -167,9 +168,11 @@ LEVEL_SECTION :: enum u8 {
 	Splines,
 	PCG,
 	Prefabs,
+	Layers,
+	Sockets,
 	Validation,
 }
-LEVEL_SECTION_COUNT :: 11
+LEVEL_SECTION_COUNT :: 13
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -183,6 +186,8 @@ LEVEL_HIERARCHY_KIND :: enum u8 {
 	SplinePoint,
 	Generator,
 	PrefabInstance,
+	Socket,
+	Layer,
 }
 
 LEVEL_SECTION_STATE :: struct {
@@ -437,6 +442,25 @@ LEVEL_UI :: struct {
 
 	// Prefab instance authoring section.
 	hierarchy_prefab_signature: u64,
+	hierarchy_socket_signature: u64,
+	hierarchy_layer_signature:  u64,
+	selected_socket_id:         CoreEditor.Level_Object_ID,
+	selected_layer_id:          CoreEditor.Level_Object_ID,
+	socket_status:              u64,
+	socket_add:                 u64,
+	socket_delete:              u64,
+	socket_show_check:          u64,
+	socket_fields:              LEVEL_SOCKET_FIELDS,
+	layer_status:               u64,
+	layer_add:                  u64,
+	layer_remove:               u64,
+	layer_combo:                u64,
+	layer_name_box:             u64,
+	layer_visible_check:        u64,
+	layer_locked_check:         u64,
+	layer_assign:               u64,
+	layer_clear_assign:         u64,
+	layer_fields:               LEVEL_LAYER_FIELDS,
 	selected_prefab_id:         CoreEditor.Level_Object_ID,
 	prefab_status:              u64,
 	prefab_place:               u64,
@@ -579,6 +603,8 @@ LEVEL_UI :: struct {
 
 	// Splat painting: the layer selector, brush controls and the last hit.
 	splat_layer:        u64,
+	splat_layer_asset_box: u64,
+	splat_layer_pick:   u64,
 	splat_add_layer:    u64,
 	splat_delete:       u64,
 	splat_reset_layer:  u64,
@@ -609,7 +635,7 @@ LEVEL_UI :: struct {
 	splat_sent_origin:   [2]f32,
 	splat_sent_span:     f32,
 	splat_sent_valid:    bool,
-	splat_tools:        [14]u64,
+	splat_tools:        [16]u64,
 	splat_point:        [3]f32,
 	splat_hit:          bool,
 	splat_stroking:     bool,
@@ -1408,6 +1434,8 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Splines:     return "Splines"
 	case .PCG:         return "PCG"
 	case .Prefabs:     return "Prefabs"
+	case .Layers:      return "Layers"
+	case .Sockets:     return "Sockets"
 	case .Validation:  return "Validation"
 	}
 	return ""
@@ -1436,6 +1464,10 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Procedural content generators. Create a generator, edit its PCG graph, and evaluate deterministic preview points on overlay layer 2."
 	case .Prefabs:
 		return "Place .bprefab assets as persisted instances. Instances unpack ordinary MapDB entities and edit their placement transform."
+	case .Sockets:
+		return "Author named socket frames, categories/tags, connection rules and limits. Sockets persist in .blevel and draw on line layer 4."
+	case .Layers:
+		return "Author editor-only layers with visibility and lock. Assign the selected authoring object and pick layers in Scene Hierarchy."
 	case .Validation:
 		return "Check the level for missing assets, graph files, stale mappings and invalid terrain or spline data. Reports to the terminal."
 	}
@@ -2032,6 +2064,8 @@ level_build_panel :: proc "c" (
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_generator_signature = ~u64(0)
 	LEVEL.hierarchy_prefab_signature = ~u64(0)
+	LEVEL.hierarchy_socket_signature = ~u64(0)
+	LEVEL.hierarchy_layer_signature = ~u64(0)
 	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	level_pcg_state_ensure()
@@ -2079,6 +2113,8 @@ level_build_panel :: proc "c" (
 	level_build_splines(LEVEL.column)
 	level_build_pcg(LEVEL.column)
 	level_build_prefabs(LEVEL.column)
+	level_sockets_build(LEVEL.column)
+	level_layers_build(LEVEL.column)
 	level_build_validation(LEVEL.column)
 	level_modes_gate()
 	LEVEL.terrain_status_key = ~u64(0)
@@ -2799,6 +2835,20 @@ level_build_splat :: proc(parent: u64) {
 	LEVEL.splat_name_layers = 0
 
 	level_label_tip(
+		body, "level.splat.asset.label", "Splat layer asset", &LEVEL_LABEL_STYLE,
+		"The .slayer asset that defines this splat map's named layer slots. A shared asset can be bound by several levels.",
+	)
+	LEVEL.splat_layer_asset_box = level_text_box_tip(
+		body, "level.splat.asset", "", &LEVEL_CONTROL_STYLE, 512,
+		"Path of the .slayer bound to this terrain. A default .slayer is created beside the .blevel on save.",
+	)
+	LEVEL.splat_layer_pick = level_button_tip(
+		body, "level.splat.asset.bind", "Bind .slayer...", &LEVEL_BUTTON_STYLE,
+		level_splat_layer_pick_pressed, nil,
+		"Binds an existing .slayer to this terrain, preserving the splat map's painted texels.",
+	)
+
+	level_label_tip(
 		body, "level.splat.layer.label", "Layer", &LEVEL_LABEL_STYLE,
 		"The material layer being painted. Value 0 is the reserved base (no splat).",
 	)
@@ -2880,6 +2930,8 @@ level_build_splat :: proc(parent: u64) {
 
 	LEVEL.splat_tools = {
 		LEVEL.splat_layer,
+		LEVEL.splat_layer_asset_box,
+		LEVEL.splat_layer_pick,
 		LEVEL.splat_add_layer,
 		LEVEL.splat_delete,
 		LEVEL.splat_name_box,
@@ -4834,6 +4886,8 @@ level_step :: proc(_: rawptr) {
 	level_sync_spline_fields()
 	level_sync_pcg_status()
 	level_sync_prefab_status()
+	level_sockets_sync()
+	level_layers_sync()
 	level_sync_sculpt()
 	level_sync_splat_status()
 	level_sync_terrain_method()
@@ -7992,6 +8046,7 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 		LEVEL.brush_mesh_active = false
 	}
 	level_pcg_clear_overlay(renderer)
+	level_socket_clear_overlay(renderer)
 }
 
 @(private)
@@ -8031,7 +8086,7 @@ level_rebuild_brush_wire :: proc() {
 	LEVEL_BRUSH_MESH_COUNT = 0
 	brush_color := [4]f32{0.85, 0.58, 0.22, 1.0}
 	for &brush in LEVEL_DOC_VALUE.surface.brushes {
-		if brush.hidden do continue
+		if brush.hidden || !level_layer_object_visible(brush.id) do continue
 		topology, error := level_brush_topology(&brush, EXT.allocator)
 		if error != .None {
 			level_brush_topology_free(&topology)
@@ -8164,6 +8219,7 @@ level_sync_overlay :: proc() {
 	level_apply_scene_clip(renderer)
 	level_sync_spline_overlay(renderer)
 	level_pcg_sync_overlay(renderer)
+	level_sockets_sync_overlay(renderer)
 
 	debug_view: Core.Debug_View = .Off
 	if renderer.get_debug_view != nil do debug_view = renderer.get_debug_view()
@@ -8919,6 +8975,14 @@ level_sync_splat_status :: proc() {
 	level_slider_readout(LEVEL.splat_strength, "%.2f")
 	level_slider_readout(LEVEL.splat_falloff, "%.2f")
 	terrain := &LEVEL_DOC_VALUE.terrain
+	if LEVEL.splat_layer_asset_box != 0 {
+		path := terrain.splat_layer_asset
+		text := len(path) > 0 ? path : "(default .slayer created on save)"
+		buf: [512]u8
+		if level_get_text(LEVEL.splat_layer_asset_box, buf[:]) != text {
+			level_set_text(LEVEL.splat_layer_asset_box, text)
+		}
+	}
 	if LEVEL.splat_res_box != 0 {
 		if terrain.splat.width == 0 {
 			if LEVEL.splat_res_last != 0 {
@@ -8983,7 +9047,73 @@ level_sync_splat_name :: proc(layer: i32) {
 	if text == name do return
 	if level_splat_set_layer_name(&terrain.splat, u32(layer), text) {
 		level_splat_setup_layers(layer)
+		level_splat_persist_layers()
 	}
+}
+
+@(private)
+level_splat_persist_layers :: proc() {
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	if !level_terrain_save_splat_layers(terrain, EXT.allocator) &&
+	   len(terrain.splat_layer_asset) > 0 {
+		level_log(fmt.tprintf("splat: could not save %s\n", terrain.splat_layer_asset))
+	}
+}
+
+@(private)
+LEVEL_SLAYER_FILTERS := [?]CoreEditor.File_Dialog_Filter {
+	{name = cstring("Splat layer assets"), pattern = cstring("slayer")},
+	{name = cstring("All files"), pattern = cstring("*")},
+}
+
+@(private)
+level_splat_layer_pick_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if LEVEL_DOC_VALUE.terrain.splat.texels == nil {
+		level_log("splat: generate a terrain before binding a splat layer asset\n", reveal = true)
+		return
+	}
+	location := level_dialog_location("assets")
+	if len(LEVEL_DOC_VALUE.terrain.splat_layer_asset) > 0 {
+		resolved := level_slayer_resolve_path(
+			LEVEL_DOC_VALUE.terrain.splat_layer_asset, EXT.allocator,
+		)
+		defer delete(resolved, EXT.allocator)
+		if len(resolved) > 0 {
+			dir := filepath.dir(resolved)
+			if len(dir) > 0 && os.is_directory(dir) {
+				location = strings.clone_to_cstring(dir, context.temp_allocator)
+			}
+		}
+	}
+	level_dialog_request(
+		LEVEL_DIALOG_SLAYER, LEVEL_SLAYER_FILTERS[:], location, "splat layer asset: ",
+	)
+}
+
+@(private)
+level_splat_layer_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.splat.texels == nil do return
+	file := string(path[:path_len])
+	if !level_terrain_bind_splat_layer_asset(terrain, file, EXT.allocator) {
+		level_log(fmt.tprintf("splat: could not load %s\n", filepath.base(file)), reveal = true)
+		return
+	}
+	LEVEL.splat_status_key = ~u64(0)
+	LEVEL.splat_status_layer = -2
+	LEVEL.splat_layers_last = -1
+	LEVEL.splat_name_layer = -2
+	LEVEL.splat_name_doc = ~u64(0)
+	level_log(
+		fmt.tprintf("splat: bound layer asset %s\n", terrain.splat_layer_asset), reveal = true,
+	)
 }
 
 @(private)
@@ -8994,6 +9124,7 @@ level_splat_add_layer_pressed :: proc "c" (user: rawptr, widget: u64) {
 	layer, ok := level_splat_add_layer(&terrain.splat)
 	if !ok do return
 	level_splat_setup_layers(i32(layer))
+	level_splat_persist_layers()
 	level_log(fmt.tprintf("splat: added layer value %d\n", layer))
 }
 
@@ -9008,6 +9139,7 @@ level_splat_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	next := min(layer, i32(terrain.splat.layer_count) - 1)
 	if next < 0 do next = 0
 	level_splat_setup_layers(next)
+	level_splat_persist_layers()
 	level_log(fmt.tprintf("splat: deleted layer value %d\n", layer))
 }
 
@@ -9020,6 +9152,7 @@ level_splat_fill_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if layer <= i32(LEVEL_SPLAT_BASE_LAYER) do return
 	if u32(layer) >= terrain.splat.layer_count do return
 	if !level_splat_fill(&terrain.splat, u8(layer)) do return
+	level_splat_persist_layers()
 	level_log(fmt.tprintf("splat: layer value %d filled\n", layer))
 }
 
@@ -9041,6 +9174,7 @@ level_splat_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if terrain.splat.texels == nil do return
 	if level_splat_fill(&terrain.splat, 1) {
 		level_splat_setup_layers(1)
+		level_splat_persist_layers()
 		level_log("splat: reset to layer 1\n")
 	}
 }
@@ -9297,6 +9431,7 @@ level_sync_spline_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 
 	count := 0
 	for &spline in LEVEL_DOC_VALUE.splines {
+		if !level_layer_object_visible(spline.id) do continue
 		selected_spline := spline.id == LEVEL.selected_spline_id
 		curve_color := selected_spline ? [4]f32{2.2, 1.4, 0.35, 1} : [4]f32{0.8, 0.9, 1.8, 1}
 		handle_color := [4]f32{0.75, 0.55, 0.35, 1}
@@ -10462,11 +10597,16 @@ level_terrain_start :: proc(
 ) -> (terrain: ^LEVEL_TERRAIN, ok: bool) {
 	level_ensure_map()
 	terrain = &LEVEL_DOC_VALUE.terrain
+	old_splat_layers := strings.clone(terrain.splat_layer_asset, EXT.allocator)
+	defer delete(old_splat_layers, EXT.allocator)
 	span := f32(cells) * cell_size
 	origin := [3]f32{-span * 0.5, 0, -span * 0.5}
 	if !level_terrain_reserve(terrain, cells, cell_size, height_scale, origin, EXT.allocator) {
 		level_log("terrain: could not allocate the heightfield\n", reveal = true)
 		return terrain, false
+	}
+	if len(old_splat_layers) > 0 {
+		_ = level_splat_layers_adopt_path(terrain, old_splat_layers, EXT.allocator, false)
 	}
 	return terrain, true
 }

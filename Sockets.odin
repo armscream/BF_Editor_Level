@@ -1,0 +1,518 @@
+// Socket authoring data model. A socket is an editor-owned named frame attached
+// to an authoring object (brush, spline, generator or prefab instance, or the
+// world when owner is invalid). Connection rules are GUI-free so validation,
+// tests and future PCG assembly share one compatibility check.
+package BF_Editor_Level
+
+import "core:fmt"
+import "core:math"
+import "core:strings"
+import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
+
+LEVEL_SOCKET_OVERLAY_CAP :: 4096
+
+LEVEL_SOCKET :: struct {
+	id:               CoreEditor.Level_Object_ID,
+	owner:            CoreEditor.Level_Object_ID, // authoring object id; invalid = world
+	name:             string, // owned
+	position:         [3]f32,
+	rotation:         quaternion128,
+	scale:            [3]f32,
+	category:         string, // owned single category token
+	tags:             string, // owned comma/semicolon/space separated tags
+	accept_tags:      string, // owned accepted categories/tags; empty accepts any
+	reject_tags:      string, // owned rejected categories/tags
+	max_connections:  u32, // 0 = unlimited
+	angle_limit_deg:  f32, // 0 = unlimited; forward axes must oppose within this angle
+	scale_min:        f32, // <= 0 disables the lower bound
+	scale_max:        f32, // <= 0 disables the upper bound
+}
+
+LEVEL_SOCKET_CONNECTION :: enum u8 {
+	Ok,
+	Same_Socket,
+	Self_Owner,
+	Connection_Limit,
+	Rule_Rejected,
+	Rule_Not_Accepted,
+	Orientation_Limit,
+	Scale_Limit,
+}
+
+LEVEL_SOCKET_RUNTIME :: struct {
+	show_frames:    bool,
+	overlay_active: bool,
+}
+
+LEVEL_SOCKET_STATE_VALUE: LEVEL_SOCKET_RUNTIME
+
+@(private)
+LEVEL_SOCKET_OVERLAY_VERTS: [LEVEL_SOCKET_OVERLAY_CAP]Core.Overlay_Line_Vertex
+
+@(private)
+level_socket_state_ensure :: proc() {
+	if LEVEL_SOCKET_STATE_VALUE == {} {
+		LEVEL_SOCKET_STATE_VALUE.show_frames = true
+	}
+}
+
+level_socket_default :: proc(
+	id: CoreEditor.Level_Object_ID,
+	owner: CoreEditor.Level_Object_ID,
+	name: string,
+	position: [3]f32,
+	allocator := context.allocator,
+) -> LEVEL_SOCKET {
+	out := LEVEL_SOCKET {
+		id       = id,
+		owner    = owner,
+		position = position,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		scale    = {1, 1, 1},
+		scale_min = 0.01,
+		scale_max = 1000,
+	}
+	if len(name) > 0 do out.name = strings.clone(name, allocator)
+	return out
+}
+
+@(private)
+level_socket_free :: proc(socket: ^LEVEL_SOCKET, allocator := context.allocator) {
+	if socket == nil do return
+	if len(socket.name) > 0 do delete(socket.name, allocator)
+	if len(socket.category) > 0 do delete(socket.category, allocator)
+	if len(socket.tags) > 0 do delete(socket.tags, allocator)
+	if len(socket.accept_tags) > 0 do delete(socket.accept_tags, allocator)
+	if len(socket.reject_tags) > 0 do delete(socket.reject_tags, allocator)
+	socket^ = {}
+}
+
+@(private)
+level_socket_clone :: proc(src: ^LEVEL_SOCKET, allocator := context.allocator) -> LEVEL_SOCKET {
+	out := src^
+	out.name = ""
+	out.category = ""
+	out.tags = ""
+	out.accept_tags = ""
+	out.reject_tags = ""
+	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
+	if len(src.category) > 0 do out.category = strings.clone(src.category, allocator)
+	if len(src.tags) > 0 do out.tags = strings.clone(src.tags, allocator)
+	if len(src.accept_tags) > 0 do out.accept_tags = strings.clone(src.accept_tags, allocator)
+	if len(src.reject_tags) > 0 do out.reject_tags = strings.clone(src.reject_tags, allocator)
+	return out
+}
+
+@(private)
+level_socket_clear :: proc(sockets: ^[dynamic]LEVEL_SOCKET, allocator := context.allocator) {
+	if sockets == nil do return
+	for &socket in sockets^ do level_socket_free(&socket, allocator)
+	if sockets^ != nil do delete(sockets^)
+	sockets^ = nil
+}
+
+@(private)
+level_socket_index_by_id :: proc(
+	sockets: ^[dynamic]LEVEL_SOCKET,
+	id: CoreEditor.Level_Object_ID,
+) -> int {
+	if sockets == nil || id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
+	for &socket, i in sockets^ {
+		if socket.id == id do return i
+	}
+	return -1
+}
+
+level_socket_find :: proc(id: CoreEditor.Level_Object_ID) -> ^LEVEL_SOCKET {
+	index := level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, id)
+	if index < 0 do return nil
+	return &LEVEL_DOC_VALUE.sockets[index]
+}
+
+level_socket_count :: proc() -> int {
+	return len(LEVEL_DOC_VALUE.sockets)
+}
+
+@(private)
+level_socket_add_default :: proc(
+	owner: CoreEditor.Level_Object_ID,
+	name: string,
+	position: [3]f32,
+	allocator := EXT.allocator,
+) -> int {
+	sockets := &LEVEL_DOC_VALUE.sockets
+	if sockets^ == nil do sockets^ = make([dynamic]LEVEL_SOCKET, 0, 4, allocator)
+	id := level_id_next()
+	append(sockets, level_socket_default(id, owner, name, position, allocator))
+	level_touch_authoring()
+	return len(sockets^) - 1
+}
+
+@(private)
+level_socket_insert_copy :: proc(
+	sockets: ^[dynamic]LEVEL_SOCKET,
+	index: int,
+	src: ^LEVEL_SOCKET,
+	allocator := context.allocator,
+) -> bool {
+	if sockets == nil || src == nil || index < 0 do return false
+	if sockets^ == nil do sockets^ = make([dynamic]LEVEL_SOCKET, 0, 4, allocator)
+	insert_index := min(index, len(sockets^))
+	append(sockets, LEVEL_SOCKET{})
+	for i := len(sockets^) - 1; i > insert_index; i -= 1 {
+		sockets^[i] = sockets^[i - 1]
+	}
+	sockets^[insert_index] = level_socket_clone(src, allocator)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_socket_remove_at :: proc(
+	sockets: ^[dynamic]LEVEL_SOCKET,
+	index: int,
+	allocator := context.allocator,
+) -> bool {
+	if sockets == nil || index < 0 || index >= len(sockets^) do return false
+	level_socket_free(&sockets^[index], allocator)
+	ordered_remove(sockets, index)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_socket_replace_with_clone :: proc(
+	id: CoreEditor.Level_Object_ID,
+	source: ^LEVEL_SOCKET,
+) -> bool {
+	index := level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, id)
+	if index < 0 do return false
+	level_socket_free(&LEVEL_DOC_VALUE.sockets[index], EXT.allocator)
+	LEVEL_DOC_VALUE.sockets[index] = level_socket_clone(source, EXT.allocator)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_socket_signature :: proc() -> u64 {
+	sig := u64(len(LEVEL_DOC_VALUE.sockets))
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		sig = sig * 0x100_0000_01B3 ~ u64(socket.id)
+		sig = sig * 0x100_0000_01B3 ~ u64(socket.owner)
+	}
+	return sig
+}
+
+@(private)
+level_socket_selection_clear :: proc() {
+	LEVEL.selected_socket_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+}
+
+@(private)
+level_socket_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	if level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, id) < 0 ||
+	   !level_layer_object_selectable(id) {
+		level_socket_selection_clear()
+		return false
+	}
+	LEVEL.selected_socket_id = id
+	return true
+}
+
+@(private)
+level_socket_selection_prune :: proc() {
+	if LEVEL.selected_socket_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return
+	if level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, LEVEL.selected_socket_id) < 0 ||
+	   !level_layer_object_selectable(LEVEL.selected_socket_id) {
+		level_socket_selection_clear()
+	}
+}
+
+// level_socket_owner_exists reports whether `owner` names a live authoring
+// object. The invalid id means a world socket and is always valid.
+level_socket_owner_exists :: proc(owner: CoreEditor.Level_Object_ID) -> bool {
+	if owner == CoreEditor.LEVEL_OBJECT_ID_INVALID do return true
+	if level_brush_index_by_id(owner) >= 0 do return true
+	if level_spline_index_by_id(owner) >= 0 do return true
+	if level_pcg_generator_index_by_id(owner) >= 0 do return true
+	if level_prefab_instance_index_by_id(owner) >= 0 do return true
+	return false
+}
+
+@(private)
+level_socket_owner_transform :: proc(owner: CoreEditor.Level_Object_ID) -> (mth.Mat4, bool) {
+	if owner == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		return mth.MAT4_IDENTITY, true
+	}
+	if index := level_brush_index_by_id(owner); index >= 0 {
+		brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+		return mth.mat4_from_trs(brush.position, brush.rotation, {1, 1, 1}), true
+	}
+	if index := level_spline_index_by_id(owner); index >= 0 {
+		spline := &LEVEL_DOC_VALUE.splines[index]
+		return mth.mat4_from_trs(spline.position, spline.rotation, {1, 1, 1}), true
+	}
+	if index := level_pcg_generator_index_by_id(owner); index >= 0 {
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		position: [3]f32
+		if generator.have_bounds {
+			extent := mth.vec3_sub(generator.bounds.max, generator.bounds.min)
+			position = {
+				generator.bounds.min.x + extent[0] * 0.5,
+				generator.bounds.min.y + extent[1] * 0.5,
+				generator.bounds.min.z + extent[2] * 0.5,
+			}
+		}
+		return mth.mat4_from_trs(position, quaternion(w = 1, x = 0, y = 0, z = 0), {1, 1, 1}), true
+	}
+	if index := level_prefab_instance_index_by_id(owner); index >= 0 {
+		transform := LEVEL_DOC_VALUE.prefabs[index].transform
+		return mth.mat4_from_trs(transform.position, transform.rotation, transform.scale), true
+	}
+	return mth.MAT4_IDENTITY, false
+}
+
+// level_socket_world_transform composes the socket's local transform with its
+// owner's world transform. World/unowned sockets use the local transform.
+level_socket_world_transform :: proc(socket: ^LEVEL_SOCKET) -> (world: mth.Mat4, ok: bool) {
+	if socket == nil do return mth.MAT4_IDENTITY, false
+	owner_world, owner_ok := level_socket_owner_transform(socket.owner)
+	if !owner_ok do return mth.MAT4_IDENTITY, false
+	local := mth.mat4_from_trs(socket.position, socket.rotation, socket.scale)
+	return mth.mat4_mul(owner_world, local), true
+}
+
+level_socket_world_position :: proc(socket: ^LEVEL_SOCKET) -> ([3]f32, bool) {
+	world, ok := level_socket_world_transform(socket)
+	if !ok do return {}, false
+	return {world[12], world[13], world[14]}, true
+}
+
+// level_socket_world_axis returns the socket's normalized local X/Y/Z axis
+// (axis 0/1/2) transformed into world space.
+level_socket_world_axis :: proc(socket: ^LEVEL_SOCKET, axis: int) -> ([3]f32, bool) {
+	world, ok := level_socket_world_transform(socket)
+	if !ok || axis < 0 || axis > 2 do return {}, false
+	offset := axis * 4
+	vec := mth.vec3_norm({world[offset], world[offset + 1], world[offset + 2]})
+	return vec, true
+}
+
+@(private)
+level_socket_tokens_foreach :: proc(
+	text: string,
+	user: rawptr,
+	visit: proc(user: rawptr, token: string) -> bool,
+) -> bool {
+	start := -1
+	for i := 0; i <= len(text); i += 1 {
+		delimiter := i == len(text)
+		if !delimiter {
+			c := text[i]
+			delimiter = c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+		}
+		if delimiter {
+			if start >= 0 {
+				token := strings.trim_space(text[start:i])
+				if len(token) > 0 && !visit(user, token) do return false
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	return true
+}
+
+@(private)
+LEVEL_SOCKET_TOKEN_MATCH :: struct {
+	token: string,
+	found: bool,
+}
+
+@(private)
+level_socket_token_matches_rule :: proc(user: rawptr, token: string) -> bool {
+	ctx := cast(^LEVEL_SOCKET_TOKEN_MATCH)user
+	if strings.equal_fold(token, ctx.token) {
+		ctx.found = true
+		return false
+	}
+	return true
+}
+
+@(private)
+level_socket_rule_has_token :: proc(rule, token: string) -> bool {
+	ctx := LEVEL_SOCKET_TOKEN_MATCH{token = token}
+	_ = level_socket_tokens_foreach(rule, &ctx, level_socket_token_matches_rule)
+	return ctx.found
+}
+
+@(private)
+LEVEL_SOCKET_RULE_CHECK :: struct {
+	rule:  string,
+	match: bool,
+}
+
+@(private)
+level_socket_rule_check_token :: proc(user: rawptr, token: string) -> bool {
+	ctx := cast(^LEVEL_SOCKET_RULE_CHECK)user
+	if len(token) > 0 && level_socket_rule_has_token(ctx.rule, token) {
+		ctx.match = true
+		return false
+	}
+	return true
+}
+
+// level_socket_rule_matches reports whether `rule` names the other socket's
+// category or any of its tags.
+@(private)
+level_socket_rule_matches :: proc(rule: string, other: ^LEVEL_SOCKET) -> bool {
+	if len(rule) == 0 || other == nil do return false
+	ctx := LEVEL_SOCKET_RULE_CHECK{rule = rule}
+	if len(other.category) > 0 && level_socket_rule_has_token(rule, other.category) {
+		return true
+	}
+	_ = level_socket_tokens_foreach(other.tags, &ctx, level_socket_rule_check_token)
+	return ctx.match
+}
+
+level_socket_self_valid :: proc(socket: ^LEVEL_SOCKET) -> bool {
+	if socket == nil do return false
+	for axis in 0 ..< 3 {
+		s := socket.scale[axis]
+		if s != s || abs(s) <= 1e-6 do return false
+		if socket.scale_min > 0 && s < socket.scale_min do return false
+		if socket.scale_max > 0 && s > socket.scale_max do return false
+	}
+	if socket.angle_limit_deg != socket.angle_limit_deg || socket.angle_limit_deg < 0 {
+		return false
+	}
+	return true
+}
+
+// level_socket_connection_check evaluates compatibility and connection limits.
+// count_a/count_b are the caller's current connection counts for the limits.
+level_socket_connection_check :: proc(
+	a, b: ^LEVEL_SOCKET,
+	count_a := u32(0),
+	count_b := u32(0),
+) -> LEVEL_SOCKET_CONNECTION {
+	if a == nil || b == nil do return .Rule_Not_Accepted
+	if a.id == b.id do return .Same_Socket
+	if a.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID && a.owner == b.owner do return .Self_Owner
+	if a.max_connections > 0 && count_a >= a.max_connections do return .Connection_Limit
+	if b.max_connections > 0 && count_b >= b.max_connections do return .Connection_Limit
+	if level_socket_rule_matches(a.reject_tags, b) ||
+	   level_socket_rule_matches(b.reject_tags, a) {
+		return .Rule_Rejected
+	}
+	if len(a.accept_tags) > 0 && !level_socket_rule_matches(a.accept_tags, b) {
+		return .Rule_Not_Accepted
+	}
+	if len(b.accept_tags) > 0 && !level_socket_rule_matches(b.accept_tags, a) {
+		return .Rule_Not_Accepted
+	}
+	if !level_socket_self_valid(a) || !level_socket_self_valid(b) do return .Scale_Limit
+
+	limit := a.angle_limit_deg
+	if limit <= 0 {
+		limit = b.angle_limit_deg
+	} else if b.angle_limit_deg > 0 && b.angle_limit_deg < limit {
+		limit = b.angle_limit_deg
+	}
+	if limit > 0 {
+		axis_a, ok_a := level_socket_world_axis(a, 2)
+		axis_b, ok_b := level_socket_world_axis(b, 2)
+		if ok_a && ok_b {
+			dot := clamp(-(axis_a[0] * axis_b[0] + axis_a[1] * axis_b[1] + axis_a[2] * axis_b[2]), -1, 1)
+			angle := f32(math.acos(f64(dot))) * 180 / f32(math.PI)
+			if angle > limit do return .Orientation_Limit
+		}
+	}
+	return .Ok
+}
+
+level_socket_connection_reason :: proc(result: LEVEL_SOCKET_CONNECTION) -> string {
+	switch result {
+	case .Ok:                return "compatible"
+	case .Same_Socket:       return "cannot connect a socket to itself"
+	case .Self_Owner:        return "cannot connect two sockets on the same owner"
+	case .Connection_Limit:  return "connection limit reached"
+	case .Rule_Rejected:     return "rejected by socket connection rules"
+	case .Rule_Not_Accepted: return "category/tags not accepted by socket rules"
+	case .Orientation_Limit: return "forward axes exceed the socket angle limit"
+	case .Scale_Limit:       return "socket scale is outside the allowed range"
+	}
+	return "incompatible"
+}
+
+@(private)
+level_socket_overlay_line :: proc(a, b: [3]f32, color: [4]f32, count: ^int) {
+	if count^ + 2 > LEVEL_SOCKET_OVERLAY_CAP do return
+	LEVEL_SOCKET_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = a, color = color}
+	count^ += 1
+	LEVEL_SOCKET_OVERLAY_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
+	count^ += 1
+}
+
+@(private)
+level_socket_world_axes :: proc(socket: ^LEVEL_SOCKET) -> (origin, x, y, z: [3]f32, ok: bool) {
+	world, world_ok := level_socket_world_transform(socket)
+	if !world_ok do return {}, {}, {}, {}, false
+	origin = {world[12], world[13], world[14]}
+	x = mth.vec3_norm({world[0], world[1], world[2]})
+	y = mth.vec3_norm({world[4], world[5], world[6]})
+	z = mth.vec3_norm({world[8], world[9], world[10]})
+	return origin, x, y, z, true
+}
+
+@(private)
+level_socket_clear_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if renderer == nil do return
+	if LEVEL_SOCKET_STATE_VALUE.overlay_active && renderer.overlay_layer_lines_clear != nil {
+		renderer.overlay_layer_lines_clear(4)
+		LEVEL_SOCKET_STATE_VALUE.overlay_active = false
+	}
+}
+
+// level_sockets_sync_overlay draws authored socket frames on overlay line layer 4.
+@(private)
+level_sockets_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
+	if renderer == nil do return
+	level_socket_state_ensure()
+	if !LEVEL_SOCKET_STATE_VALUE.show_frames || len(LEVEL_DOC_VALUE.sockets) == 0 ||
+	   renderer.overlay_layer_lines_set == nil {
+		level_socket_clear_overlay(renderer)
+		return
+	}
+	count := 0
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		if !level_layer_object_visible(socket.id) do continue
+		origin, x, y, z, ok := level_socket_world_axes(&socket)
+		if !ok do continue
+		selected := socket.id == LEVEL.selected_socket_id
+		length := f32(0.4) * (selected ? 1.35 : 1.0)
+		level_socket_overlay_line(origin, origin + x * length, {1.8, 0.3, 0.3, 1}, &count)
+		level_socket_overlay_line(origin, origin + y * length, {0.35, 1.6, 0.35, 1}, &count)
+		level_socket_overlay_line(origin, origin + z * length, {0.35, 0.65, 1.9, 1}, &count)
+		half := f32(0.06)
+		level_socket_overlay_line(origin - x * half, origin + x * half, {2.2, 1.6, 0.35, 1}, &count)
+		level_socket_overlay_line(origin - y * half, origin + y * half, {2.2, 1.6, 0.35, 1}, &count)
+		level_socket_overlay_line(origin - z * half, origin + z * half, {2.2, 1.6, 0.35, 1}, &count)
+	}
+	if count > 0 {
+		if renderer.overlay_layer_lines_set(4, &LEVEL_SOCKET_OVERLAY_VERTS[0], u32(count)) {
+			LEVEL_SOCKET_STATE_VALUE.overlay_active = true
+		}
+	} else {
+		level_socket_clear_overlay(renderer)
+	}
+}
+
+level_socket_label :: proc(socket: ^LEVEL_SOCKET, allocator := context.temp_allocator) -> string {
+	if socket == nil do return ""
+	if len(socket.name) > 0 do return strings.clone(socket.name, allocator)
+	return fmt.aprintf("Socket #%v", u64(socket.id), allocator = allocator)
+}

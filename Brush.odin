@@ -1110,7 +1110,7 @@ level_brush_surface_raycast :: proc(
 	index = -1
 	best := limit
 	for &brush, i in surface.brushes {
-		if brush.hidden && !include_hidden do continue
+		if (brush.hidden || !level_layer_object_visible(brush.id)) && !include_hidden do continue
 		t, hit := level_brush_ray_intersect(&brush, origin, direction, best, allocator)
 		if !hit || t > best do continue
 		best = t
@@ -1156,7 +1156,7 @@ level_brush_vertex_snap_adjust :: proc(
 	defer delete(targets)
 
 	for &brush in surface.brushes {
-		if brush.hidden do continue
+		if brush.hidden || !level_layer_object_visible(brush.id) do continue
 		topology, topology_error := level_brush_topology(&brush, allocator)
 		if topology_error != .None {
 			level_brush_topology_free(&topology)

@@ -24,6 +24,8 @@ LEVEL_PCG_GRAPH_KIND :: "PCG"
 LEVEL_PCG_OUTPUT_TYPE :: "PCG Output"
 LEVEL_PCG_GRAPH_FILE :: "pcg.bgraph"
 LEVEL_PCG_GRAPH_DEFAULT_PATH :: "assets/graphs/pcg/pcg.bgraph"
+LEVEL_PCG_SPLAT_LAYER_KEY :: "Splat Layer"
+LEVEL_PCG_SPLAT_LAYER_NONE :: "(none)"
 
 LEVEL_PCG_TYPE_POINTS :: "point_set"
 LEVEL_PCG_COLOUR_POINTS :: CGUI.Colour{0.42, 0.82, 0.55, 1}
@@ -477,6 +479,18 @@ level_pcg_config_int :: proc(
 }
 
 @(private)
+level_pcg_config_text :: proc(
+	graph: ^NG.Node_Graph,
+	node: ^NG.Graph_Node,
+	key: string,
+) -> (string, bool) {
+	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+		if text, ok := value.(string); ok do return text, true
+	}
+	return "", false
+}
+
+@(private)
 level_pcg_input_port :: proc(node: ^NG.Graph_Node, name: string) -> ^NG.Graph_Port {
 	for &port in node.ports {
 		if !port.alive || port.name != name do continue
@@ -790,9 +804,36 @@ level_pcg_eval_splat_filter :: proc(
 		level_pcg_eval_diag(env, node, "Splat Filter needs terrain splat data")
 		return -1
 	}
-	layer := u8(clamp(level_pcg_config_int(env.graph, node, "Layer", 1), 0, 255))
+	layer_slot: u8
+	layer_source, source_ok := level_pcg_config_text(env.graph, node, LEVEL_PCG_SPLAT_LAYER_KEY)
+	if source_ok && len(layer_source) > 0 && layer_source != LEVEL_PCG_SPLAT_LAYER_NONE {
+		layer_name, name_ok := level_pcg_config_text(env.graph, node, "Layer")
+		if !name_ok || len(layer_name) == 0 || layer_name == LEVEL_PCG_SPLAT_LAYER_NONE {
+			level_pcg_eval_diag(env, node, "Splat Filter needs a layer name from %s", layer_source)
+			return -1
+		}
+		resolved := level_slayer_resolve_path(layer_source, env.allocator)
+		defer delete(resolved, env.allocator)
+		layers, loaded := level_slayer_load(resolved, env.allocator)
+		if !loaded {
+			level_pcg_eval_diag(
+				env, node, "Splat Filter could not load splat layer asset '%s'", layer_source,
+			)
+			return -1
+		}
+		slot, found := level_slayer_find_layer(&layers, layer_name)
+		if !found {
+			level_pcg_eval_diag(
+				env, node, "Splat Filter layer '%s' is missing from %s", layer_name, layer_source,
+			)
+			return -1
+		}
+		layer_slot = slot
+	} else {
+		layer_slot = u8(clamp(level_pcg_config_int(env.graph, node, "Layer", 1), 0, 255))
+	}
 	Filter :: struct { snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT, layer: u8 }
-	filter := Filter{snapshot, layer}
+	filter := Filter{snapshot, layer_slot}
 	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
 		f := cast(^Filter)user
 		value, ok := level_pcg_snapshot_splat_layer(f.snapshot, point.position.x, point.position.z)
@@ -1215,11 +1256,16 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 		},
 	))
 	NG.Graph_Register_Type(model, lg_type("Splat Filter", "Filter",
-		"Keeps points inside one terrain splat layer",
+		"Keeps points inside one splat layer named by a .slayer asset",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
 		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
 		[]NG.Graph_Config_Entry{
-			{key = "Layer", value = NG.Graph_Value(i32(1))},
+			{
+				key = LEVEL_PCG_SPLAT_LAYER_KEY,
+				value = NG.Graph_Value(LEVEL_PCG_SPLAT_LAYER_NONE),
+				hidden_in_body = true,
+			},
+			{key = "Layer", value = NG.Graph_Value("Layer 1")},
 		},
 	))
 	NG.Graph_Register_Type(model, lg_type("Random Transform", "Transform",

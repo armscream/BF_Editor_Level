@@ -195,6 +195,21 @@ level_validation_check_terrain :: proc(
 				)
 			}
 		}
+		if len(region.splat_layer_asset) > 0 {
+			resolved := level_slayer_resolve_path(region.splat_layer_asset, allocator)
+			missing := !os.exists(resolved)
+			delete(resolved, allocator)
+			if missing {
+				level_validation_push(
+					result, .Warning, "terrain_slayer_missing",
+					fmt.tprintf(
+						"terrain %s splat layer asset is missing: %s",
+						label, region.splat_layer_asset,
+					),
+					allocator,
+				)
+			}
+		}
 	}
 }
 
@@ -466,6 +481,148 @@ level_validation_check_prefabs :: proc(
 }
 
 @(private)
+level_validation_check_sockets :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	for &socket, index in LEVEL_DOC_VALUE.sockets {
+		label := level_socket_label(&socket, context.temp_allocator)
+		if socket.id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			level_validation_push(
+				result, .Error, "socket_id_invalid",
+				fmt.tprintf("socket %s has an invalid id", label),
+				allocator,
+			)
+		}
+		for earlier in 0 ..< index {
+			if LEVEL_DOC_VALUE.sockets[earlier].id == socket.id {
+				level_validation_push(
+					result, .Error, "socket_id_duplicate",
+					fmt.tprintf("socket %s duplicates id #%v", label, u64(socket.id)),
+					allocator,
+				)
+				break
+			}
+		}
+		if !level_socket_owner_exists(socket.owner) {
+			level_validation_push(
+				result, .Warning, "socket_owner_missing",
+				fmt.tprintf(
+					"socket %s owner #%v is not a brush, spline, generator or prefab instance",
+					label, u64(socket.owner),
+				),
+				allocator,
+			)
+		}
+		if !level_socket_self_valid(&socket) {
+			level_validation_push(
+				result, .Warning, "socket_scale_invalid",
+				fmt.tprintf("socket %s has invalid scale or scale limits", label),
+				allocator,
+			)
+		}
+		if socket.angle_limit_deg != socket.angle_limit_deg || socket.angle_limit_deg < 0 {
+			level_validation_push(
+				result, .Error, "socket_angle_invalid",
+				fmt.tprintf(
+					"socket %s has invalid angle limit %v", label, socket.angle_limit_deg,
+				),
+				allocator,
+			)
+		}
+		if socket.scale_min > 0 && socket.scale_max > 0 && socket.scale_min > socket.scale_max {
+			level_validation_push(
+				result, .Error, "socket_scale_bounds_invalid",
+				fmt.tprintf(
+					"socket %s scale min %v exceeds max %v",
+					label, socket.scale_min, socket.scale_max,
+				),
+				allocator,
+			)
+		}
+		conflict :: proc(a, b: string) -> bool {
+			if len(a) == 0 || len(b) == 0 do return false
+			ctx := LEVEL_SOCKET_RULE_CHECK{rule = b}
+			_ = level_socket_tokens_foreach(a, &ctx, level_socket_rule_check_token)
+			return ctx.match
+		}
+		if conflict(socket.accept_tags, socket.reject_tags) {
+			level_validation_push(
+				result, .Warning, "socket_rules_conflict",
+				fmt.tprintf("socket %s accepts and rejects the same category/tag", label),
+				allocator,
+			)
+		}
+	}
+}
+
+@(private)
+level_validation_check_layers :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	for &layer, index in LEVEL_DOC_VALUE.layers {
+		label := level_layer_label(&layer, context.temp_allocator)
+		if layer.id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			level_validation_push(
+				result, .Error, "layer_id_invalid",
+				fmt.tprintf("layer %s has an invalid id", label),
+				allocator,
+			)
+		}
+		for earlier in 0 ..< index {
+			if LEVEL_DOC_VALUE.layers[earlier].id == layer.id {
+				level_validation_push(
+					result, .Error, "layer_id_duplicate",
+					fmt.tprintf("layer %s duplicates id #%v", label, u64(layer.id)),
+					allocator,
+				)
+				break
+			}
+		}
+		for member, member_index in layer.members {
+			if !level_layer_object_exists(member) {
+				level_validation_push(
+					result, .Warning, "layer_member_missing",
+					fmt.tprintf(
+						"layer %s references missing authoring object #%v", label, u64(member),
+					),
+					allocator,
+				)
+			}
+			for earlier in 0 ..< member_index {
+				if layer.members[earlier] == member {
+					level_validation_push(
+						result, .Warning, "layer_member_duplicate",
+						fmt.tprintf(
+							"layer %s lists authoring object #%v more than once", label, u64(member),
+						),
+						allocator,
+					)
+					break
+				}
+			}
+			for other_layer, other_index in LEVEL_DOC_VALUE.layers {
+				if other_index <= index do continue
+				for other_member in other_layer.members {
+					if other_member == member {
+						level_validation_push(
+							result, .Warning, "layer_member_multiple",
+							fmt.tprintf(
+								"authoring object #%v is assigned to multiple layers",
+								u64(member),
+							),
+							allocator,
+						)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private)
 level_validation_check_mapdb :: proc(
 	result: ^LEVEL_VALIDATION_RESULT,
 	allocator: mem.Allocator,
@@ -579,6 +736,8 @@ level_validate_document :: proc(
 	level_validation_check_splines(&result, allocator)
 	level_validation_check_generators(&result, allocator)
 	level_validation_check_prefabs(&result, allocator)
+	level_validation_check_sockets(&result, allocator)
+	level_validation_check_layers(&result, allocator)
 	level_validation_check_mapdb(&result, allocator)
 	return result
 }

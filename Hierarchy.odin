@@ -193,16 +193,22 @@ level_hierarchy_step :: proc() {
 	spline_signature := level_spline_signature()
 	generator_signature := level_pcg_generator_signature()
 	prefab_signature := level_prefab_instance_signature()
+	socket_signature := level_socket_signature()
+	layer_signature := level_layer_signature()
 	if revision != LEVEL.hierarchy_revision ||
 	   brush_signature != LEVEL.hierarchy_brush_signature ||
 	   spline_signature != LEVEL.hierarchy_spline_signature ||
 	   generator_signature != LEVEL.hierarchy_generator_signature ||
-	   prefab_signature != LEVEL.hierarchy_prefab_signature {
+	   prefab_signature != LEVEL.hierarchy_prefab_signature ||
+	   socket_signature != LEVEL.hierarchy_socket_signature ||
+	   layer_signature != LEVEL.hierarchy_layer_signature {
 		LEVEL.hierarchy_revision = revision
 		LEVEL.hierarchy_brush_signature = brush_signature
 		LEVEL.hierarchy_spline_signature = spline_signature
 		LEVEL.hierarchy_generator_signature = generator_signature
 		LEVEL.hierarchy_prefab_signature = prefab_signature
+		LEVEL.hierarchy_socket_signature = socket_signature
+		LEVEL.hierarchy_layer_signature = layer_signature
 		level_hierarchy_save_expansion()
 		level_hierarchy_rebuild()
 	}
@@ -224,6 +230,7 @@ level_hierarchy_step :: proc() {
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
+				level_socket_selection_clear()
 				if ep != nil && ep.select_entity != nil {
 					_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[index])
 				}
@@ -233,6 +240,7 @@ level_hierarchy_step :: proc() {
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
+				level_socket_selection_clear()
 				if ep != nil {
 					if ep.select_entity != nil {
 						_ = ep.select_entity(ep.instance, owner)
@@ -264,6 +272,7 @@ level_hierarchy_step :: proc() {
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
+				level_socket_selection_clear()
 				if (mods & CoreUI.UI_MOD_CTRL) != 0 {
 					_ = level_brush_selection_toggle(id)
 				} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
@@ -283,6 +292,7 @@ level_hierarchy_step :: proc() {
 				level_brush_selection_clear()
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
+				level_socket_selection_clear()
 				matched := false
 				if LEVEL.hierarchy_kinds[index] == .SplinePoint {
 					point := LEVEL.hierarchy_point_indices[index]
@@ -310,6 +320,7 @@ level_hierarchy_step :: proc() {
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_prefab_selection_clear()
+				level_socket_selection_clear()
 				matched := false
 				if (mods & CoreUI.UI_MOD_CTRL) != 0 {
 					matched = level_pcg_selection_toggle(id)
@@ -330,7 +341,35 @@ level_hierarchy_step :: proc() {
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
+				level_socket_selection_clear()
 				if !level_prefab_selection_set(id) {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+				}
+				if ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
+			case .Socket:
+				id := LEVEL.hierarchy_object_ids[index]
+				level_brush_selection_clear()
+				level_spline_selection_clear()
+				level_pcg_selection_clear()
+				level_prefab_selection_clear()
+				if !level_socket_selection_set(id) {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+				}
+				if ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
+			case .Layer:
+				id := LEVEL.hierarchy_object_ids[index]
+				level_brush_selection_clear()
+				level_spline_selection_clear()
+				level_pcg_selection_clear()
+				level_prefab_selection_clear()
+				level_socket_selection_clear()
+				if !level_layer_selection_set(id) {
 					LEVEL.hierarchy_selected = -1
 					level_tree_set_selected(tree, -1)
 				}
@@ -342,6 +381,7 @@ level_hierarchy_step :: proc() {
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
+				level_socket_selection_clear()
 				if ep != nil && ep.clear_selection != nil {
 					ep.clear_selection(ep.instance)
 				}
@@ -356,6 +396,7 @@ level_hierarchy_step :: proc() {
 		if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_spline_selection_clear()
 		if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_pcg_selection_clear()
 		if LEVEL.selected_prefab_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_prefab_selection_clear()
+		if LEVEL.selected_socket_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_socket_selection_clear()
 		keep_row := false
 		if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
 			index := int(LEVEL.hierarchy_selected)
@@ -571,6 +612,8 @@ level_hierarchy_find_row :: proc(
 		if (kind == .Spline || kind == .SplinePoint) && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if kind == .Generator && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if kind == .PrefabInstance && LEVEL.hierarchy_object_ids[i] != object_id do continue
+		if kind == .Socket && LEVEL.hierarchy_object_ids[i] != object_id do continue
+		if kind == .Layer && LEVEL.hierarchy_object_ids[i] != object_id do continue
 		if kind == .SplinePoint && LEVEL.hierarchy_point_indices[i] != point_index do continue
 		if kind != .Component && kind != .System do return i
 		if LEVEL.hierarchy_keys[i] == key && LEVEL.hierarchy_instances[i] == instance do return i
@@ -598,7 +641,8 @@ level_hierarchy_rebuild :: proc() {
 		saved_kind = LEVEL.hierarchy_kinds[sel]
 		saved_entity = LEVEL.hierarchy_entities[sel]
 		if saved_kind == .Brush || saved_kind == .Spline || saved_kind == .SplinePoint ||
-		   saved_kind == .Generator || saved_kind == .PrefabInstance {
+		   saved_kind == .Generator || saved_kind == .PrefabInstance || saved_kind == .Socket ||
+		   saved_kind == .Layer {
 			saved_object_id = LEVEL.hierarchy_object_ids[sel]
 		}
 		if saved_kind == .SplinePoint do saved_point_index = LEVEL.hierarchy_point_indices[sel]
@@ -616,10 +660,37 @@ level_hierarchy_rebuild :: proc() {
 	level_hierarchy_clear_names()
 	LEVEL.hierarchy_selected = -1
 
-	// Authoring objects are merged above the MapDB entities under a synthetic
-	// group, so brushes are browsable without a backing entity.
+	// Authoring objects are merged above the MapDB entities under synthetic
+	// groups, so brushes are browsable without a backing entity.
+	if len(LEVEL_DOC_VALUE.layers) > 0 {
+		group_label := "Layers"
+		group := level_tree_add(tree, group_label, -1)
+		if group >= 0 {
+			level_hierarchy_record(
+				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+			)
+			for &layer in LEVEL_DOC_VALUE.layers {
+				label := level_layer_label(&layer, EXT.allocator)
+				row := level_tree_add(tree, label, group)
+				if row < 0 {
+					delete(label, EXT.allocator)
+					continue
+				}
+				level_hierarchy_record(
+					label, u32(0), LEVEL_HIERARCHY_KIND.Layer,
+					layer.id, -1, "", "", false,
+				)
+			}
+		}
+	}
+
 	surface := &LEVEL_DOC_VALUE.surface
-	if len(surface.brushes) > 0 {
+	visible_brushes := 0
+	for brush in surface.brushes {
+		if level_layer_object_visible(brush.id) do visible_brushes += 1
+	}
+	if visible_brushes > 0 {
 		group_label := "Brushes"
 		group := level_tree_add(tree, group_label, -1)
 		if group >= 0 {
@@ -628,6 +699,7 @@ level_hierarchy_rebuild :: proc() {
 				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 			)
 			for brush in surface.brushes {
+				if !level_layer_object_visible(brush.id) do continue
 				label := fmt.aprintf(
 					"%s #%v", level_brush_kind_name(brush.kind), u64(brush.id),
 					allocator = EXT.allocator,
@@ -645,47 +717,56 @@ level_hierarchy_rebuild :: proc() {
 		}
 	}
 
-if len(LEVEL_DOC_VALUE.splines) > 0 {
-	group_label := "Splines"
-	group := level_tree_add(tree, group_label, -1)
-	if group >= 0 {
-		level_hierarchy_record(
-			strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-			CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
-		)
-		for spline in LEVEL_DOC_VALUE.splines {
-			label := len(spline.label) > 0 ? strings.clone(spline.label, EXT.allocator) : fmt.aprintf(
-				"Spline #%v", u64(spline.id), allocator = EXT.allocator,
-			)
-			row := level_tree_add(tree, label, group)
-			if row < 0 {
-				delete(label, EXT.allocator)
-				continue
-			}
-			has_points := len(spline.points) > 0
+	visible_splines := 0
+	for spline in LEVEL_DOC_VALUE.splines {
+		if level_layer_object_visible(spline.id) do visible_splines += 1
+	}
+	if visible_splines > 0 {
+		group_label := "Splines"
+		group := level_tree_add(tree, group_label, -1)
+		if group >= 0 {
 			level_hierarchy_record(
-				label, u32(0), LEVEL_HIERARCHY_KIND.Spline,
-				spline.id, -1, "", "", has_points,
+				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 			)
-			for _, point_index in spline.points {
-				point_label := fmt.aprintf(
-					"Point %d", point_index, allocator = EXT.allocator,
+			for spline in LEVEL_DOC_VALUE.splines {
+				if !level_layer_object_visible(spline.id) do continue
+				label := len(spline.label) > 0 ? strings.clone(spline.label, EXT.allocator) : fmt.aprintf(
+					"Spline #%v", u64(spline.id), allocator = EXT.allocator,
 				)
-				point_row := level_tree_add(tree, point_label, row)
-				if point_row < 0 {
-					delete(point_label, EXT.allocator)
+				row := level_tree_add(tree, label, group)
+				if row < 0 {
+					delete(label, EXT.allocator)
 					continue
 				}
+				has_points := len(spline.points) > 0
 				level_hierarchy_record(
-					point_label, u32(0), LEVEL_HIERARCHY_KIND.SplinePoint,
-					spline.id, point_index, "", "", false,
+					label, u32(0), LEVEL_HIERARCHY_KIND.Spline,
+					spline.id, -1, "", "", has_points,
 				)
+				for _, point_index in spline.points {
+					point_label := fmt.aprintf(
+						"Point %d", point_index, allocator = EXT.allocator,
+					)
+					point_row := level_tree_add(tree, point_label, row)
+					if point_row < 0 {
+						delete(point_label, EXT.allocator)
+						continue
+					}
+					level_hierarchy_record(
+						point_label, u32(0), LEVEL_HIERARCHY_KIND.SplinePoint,
+						spline.id, point_index, "", "", false,
+					)
+				}
 			}
 		}
 	}
-}
 
-if len(LEVEL_DOC_VALUE.generators) > 0 {
+	visible_generators := 0
+	for generator in LEVEL_DOC_VALUE.generators {
+		if level_layer_object_visible(generator.id) do visible_generators += 1
+	}
+	if visible_generators > 0 {
 		group_label := "Generators"
 		group := level_tree_add(tree, group_label, -1)
 		if group >= 0 {
@@ -694,6 +775,7 @@ if len(LEVEL_DOC_VALUE.generators) > 0 {
 				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 			)
 			for generator in LEVEL_DOC_VALUE.generators {
+				if !level_layer_object_visible(generator.id) do continue
 				label := len(generator.name) > 0 ? strings.clone(generator.name, EXT.allocator) : fmt.aprintf(
 					"Generator #%v", u64(generator.id), allocator = EXT.allocator,
 				)
@@ -710,7 +792,11 @@ if len(LEVEL_DOC_VALUE.generators) > 0 {
 		}
 	}
 
-	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
+	visible_prefabs := 0
+	for instance in LEVEL_DOC_VALUE.prefabs {
+		if level_layer_object_visible(instance.id) do visible_prefabs += 1
+	}
+	if visible_prefabs > 0 {
 		group_label := "Prefabs"
 		group := level_tree_add(tree, group_label, -1)
 		if group >= 0 {
@@ -719,6 +805,7 @@ if len(LEVEL_DOC_VALUE.generators) > 0 {
 				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 			)
 			for &instance in LEVEL_DOC_VALUE.prefabs {
+				if !level_layer_object_visible(instance.id) do continue
 				label := level_prefab_instance_label(&instance, EXT.allocator)
 				row := level_tree_add(tree, label, group)
 				if row < 0 {
@@ -728,6 +815,34 @@ if len(LEVEL_DOC_VALUE.generators) > 0 {
 				level_hierarchy_record(
 					label, u32(0), LEVEL_HIERARCHY_KIND.PrefabInstance,
 					instance.id, -1, "", "", false,
+				)
+			}
+		}
+	}
+
+	visible_sockets := 0
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		if level_layer_object_visible(socket.id) do visible_sockets += 1
+	}
+	if visible_sockets > 0 {
+		group_label := "Sockets"
+		group := level_tree_add(tree, group_label, -1)
+		if group >= 0 {
+			level_hierarchy_record(
+				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+			)
+			for &socket in LEVEL_DOC_VALUE.sockets {
+				if !level_layer_object_visible(socket.id) do continue
+				label := level_socket_label(&socket, EXT.allocator)
+				row := level_tree_add(tree, label, group)
+				if row < 0 {
+					delete(label, EXT.allocator)
+					continue
+				}
+				level_hierarchy_record(
+					label, u32(0), LEVEL_HIERARCHY_KIND.Socket,
+					socket.id, -1, "", "", false,
 				)
 			}
 		}
@@ -984,7 +1099,7 @@ level_spline_signature :: proc() -> u64 {
 @(private)
 level_hierarchy_kind_is_authoring :: proc(kind: LEVEL_HIERARCHY_KIND) -> bool {
 	#partial switch kind {
-	case .Brush, .Group, .Spline, .SplinePoint, .Generator, .PrefabInstance:
+	case .Brush, .Group, .Spline, .SplinePoint, .Generator, .PrefabInstance, .Socket, .Layer:
 		return true
 	}
 	return false
@@ -1044,7 +1159,7 @@ level_spline_selection_set :: proc(
 	point_index: int = -1,
 ) -> bool {
 	index := level_spline_index_by_id(id)
-	if index < 0 do return false
+	if index < 0 || !level_layer_object_selectable(id) do return false
 	spline := &LEVEL_DOC_VALUE.splines[index]
 	resolved_point := point_index
 	if resolved_point >= len(spline.points) || resolved_point < -1 do resolved_point = -1
@@ -1063,7 +1178,7 @@ level_spline_selection_add_point :: proc(
 	point_index: int,
 ) -> bool {
 	index := level_spline_index_by_id(id)
-	if index < 0 do return false
+	if index < 0 || !level_layer_object_selectable(id) do return false
 	spline := &LEVEL_DOC_VALUE.splines[index]
 	if point_index < 0 || point_index >= len(spline.points) do return false
 	level_spline_points_ensure()
@@ -1085,7 +1200,7 @@ level_spline_selection_toggle_point :: proc(
 	point_index: int,
 ) -> bool {
 	index := level_spline_index_by_id(id)
-	if index < 0 do return false
+	if index < 0 || !level_layer_object_selectable(id) do return false
 	spline := &LEVEL_DOC_VALUE.splines[index]
 	if point_index < 0 || point_index >= len(spline.points) do return false
 	level_spline_points_ensure()
@@ -1119,7 +1234,7 @@ level_spline_selection_prune :: proc() {
 		return
 	}
 	index := level_spline_index_by_id(LEVEL.selected_spline_id)
-	if index < 0 {
+	if index < 0 || !level_layer_object_selectable(LEVEL.selected_spline_id) {
 		level_spline_selection_clear()
 		return
 	}
@@ -1210,6 +1325,7 @@ level_brush_selection_set :: proc(id: CoreEditor.Level_Object_ID) {
 level_brush_selection_add :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
 	if level_brush_index_by_id(id) < 0 do return false
+	if !level_layer_object_selectable(id) do return false
 	level_brush_selection_ensure()
 	if !level_brush_selection_has(id) do append(&LEVEL.selected_brush_ids, id)
 	LEVEL.selected_brush_id = id
@@ -1236,12 +1352,14 @@ level_brush_selection_toggle :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 @(private)
 level_brush_selection_prune :: proc() {
 	for i := len(LEVEL.selected_brush_ids) - 1; i >= 0; i -= 1 {
-		if level_brush_index_by_id(LEVEL.selected_brush_ids[i]) < 0 {
+		id := LEVEL.selected_brush_ids[i]
+		if level_brush_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
 			ordered_remove(&LEVEL.selected_brush_ids, i)
 		}
 	}
 	if LEVEL.selected_brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-	   level_brush_index_by_id(LEVEL.selected_brush_id) < 0 {
+	   (level_brush_index_by_id(LEVEL.selected_brush_id) < 0 ||
+	    !level_layer_object_selectable(LEVEL.selected_brush_id)) {
 		LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	}
 	if LEVEL.selected_brush_id == CoreEditor.LEVEL_OBJECT_ID_INVALID &&
@@ -1262,6 +1380,8 @@ level_hierarchy_free :: proc() {
 	LEVEL.brush_viewport_start_states = nil
 	level_spline_gizmo_release()
 	level_spline_edit_release()
+	level_socket_edit_release()
+	level_layer_edit_release()
 	level_pcg_gizmo_release()
 	delete(LEVEL.brush_gizmo_start_states)
 	LEVEL.brush_gizmo_start_states = nil
