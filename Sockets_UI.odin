@@ -175,6 +175,15 @@ level_sockets_build :: proc(parent: u64) {
 		body, "level.socket.show_frames", "Show socket frames", &LEVEL_CHECK_STYLE,
 		true, "Draws socket frame axes on overlay line layer 4.",
 	)
+	LEVEL.socket_snap_check = level_check_tip(
+		body, "level.socket.snap.gizmo", "Snap gizmo drags to sockets", &LEVEL_CHECK_STYLE,
+		false,
+		"Snaps spline points, prefab instances and PCG generator bounds to the nearest visible socket world position while dragging with the shared gizmo.",
+	)
+	LEVEL.socket_snap_radius = level_labeled_field(
+		body, "level.socket.snap.radius", "Gizmo snap radius (m)", "0.25",
+		"Maximum distance in metres from a dragged object's pivot to a visible socket for gizmo snapping.", 8,
+	)
 
 	f := &LEVEL.socket_fields
 	f.name_label = level_label_tip(
@@ -526,6 +535,20 @@ level_sync_socket_fields :: proc() {
 		socket.scale_max = scale_max
 		level_touch_authoring()
 	}
+}
+
+@(private)
+level_socket_gizmo_snap_settings :: proc() -> (enabled: bool, radius: f32) {
+	radius = 0.25
+	if LEVEL.socket_snap_check != 0 do enabled = level_get_checked(LEVEL.socket_snap_check)
+	if LEVEL.socket_snap_radius != 0 {
+		buf: [24]u8
+		text := strings.trim_space(level_get_text(LEVEL.socket_snap_radius, buf[:]))
+		if parsed, ok := strconv.parse_f32(text); ok && parsed > 0 {
+			radius = parsed
+		}
+	}
+	return
 }
 
 @(private)

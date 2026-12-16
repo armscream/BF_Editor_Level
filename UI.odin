@@ -480,6 +480,8 @@ LEVEL_UI :: struct {
 	socket_add:                 u64,
 	socket_delete:              u64,
 	socket_show_check:          u64,
+	socket_snap_check:          u64,
+	socket_snap_radius:         u64,
 	socket_fields:              LEVEL_SOCKET_FIELDS,
 	layer_status:               u64,
 	layer_add:                  u64,
@@ -559,6 +561,10 @@ LEVEL_UI :: struct {
 	spline_terrain_offset: u64,
 	spline_paint_splat:    u64,
 	spline_splat_layer:    u64,
+	spline_offset_label:   u64,
+	spline_offset_row:     u64,
+	spline_offset:         [3]u64,
+	spline_offset_apply:   u64,
 	spline_fields:         LEVEL_SPLINE_FIELDS,
 	spline_overlay_active: bool,
 
@@ -1960,6 +1966,14 @@ level_prefab_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_S
 	next := level_prefab_instance_gizmo_transform(
 		LEVEL.prefab_gizmo_start_transform, start_pivot, delta, rotation, scale,
 	)
+	if level_gizmo_translate_only(rotation, scale) {
+		if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
+			exclude := [1]CoreEditor.Level_Object_ID{instance.id}
+			if adjust, _, snapped := level_socket_snap_point_adjust(next.position, exclude[:], radius); snapped {
+				for axis in 0 ..< 3 do next.position[axis] += adjust[axis]
+			}
+		}
+	}
 	_ = level_prefab_instance_set_transform(instance, next, nil)
 }
 
@@ -3714,6 +3728,23 @@ level_build_splines :: proc(parent: u64) {
 		body, "level.spline.delete", "Delete Spline", &LEVEL_BUTTON_STYLE,
 		level_spline_delete_pressed, nil,
 		"Deletes the selected spline from the level.",
+	)
+	LEVEL.spline_offset_label = level_label_tip(
+		body, "level.spline.offset.label", "Offset spline (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Translation in spline space applied to every control point by Offset Spline.",
+	)
+	LEVEL.spline_offset_row = level_hbox(body, "level.spline.offset.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		LEVEL.spline_offset[i] = level_text_box_tip(
+			LEVEL.spline_offset_row, fmt.tprintf("level.spline.offset.%d", i), "0",
+			&LEVEL_FIELD_STYLE, 24,
+			"Spline offset axis in metres.",
+		)
+	}
+	LEVEL.spline_offset_apply = level_button_tip(
+		body, "level.spline.offset.apply", "Offset Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_offset_pressed, nil,
+		"Translates every control point of the selected spline by the offset above under one undo command.",
 	)
 
 	f := &LEVEL.spline_fields
@@ -5716,6 +5747,16 @@ level_spline_gizmo_begin :: proc "c" (user: rawptr) {
 }
 
 @(private)
+level_gizmo_translate_only :: proc(rotation: quaternion128, scale: [3]f32) -> bool {
+	q := level_brush_quat_normalize(rotation)
+	if abs(abs(q.w) - 1) > 1e-4 do return false
+	for axis in 0 ..< 3 {
+		if abs(scale[axis] - 1) > 1e-4 do return false
+	}
+	return true
+}
+
+@(private)
 level_spline_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_State) {
 	context = runtime.default_context()
 	_ = user
@@ -5744,6 +5785,25 @@ level_spline_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_S
 		spline, LEVEL.spline_gizmo_before, start_pivot, delta, rotation, scale,
 		LEVEL.spline_gizmo_point_index, LEVEL.spline_gizmo_point_indices[:],
 	)
+
+	single_index := -1
+	if len(LEVEL.spline_gizmo_point_indices) == 1 {
+		single_index = LEVEL.spline_gizmo_point_indices[0]
+	} else if len(LEVEL.spline_gizmo_point_indices) == 0 && LEVEL.spline_gizmo_point_index >= 0 {
+		single_index = LEVEL.spline_gizmo_point_index
+	}
+	if single_index >= 0 && single_index < len(spline.points) &&
+	   level_gizmo_translate_only(rotation, scale) {
+		if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
+			point := &spline.points[single_index]
+			world := level_spline_point_world(spline, point^)
+			exclude := [1]CoreEditor.Level_Object_ID{spline.id}
+			if adjust, _, snapped := level_socket_snap_point_adjust(world, exclude[:], radius); snapped {
+				point.position = level_spline_position_to_space(spline, world + adjust)
+				level_touch_authoring()
+			}
+		}
+	}
 }
 
 @(private)
@@ -5868,6 +5928,25 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 		generator.bounds = level_pcg_generator_bounds_transform(
 			start.bounds, start_pivot, delta, rotation, scale,
 		)
+		if len(LEVEL.pcg_gizmo_start_generators) == 1 &&
+		   len(LEVEL.selected_generator_ids) == 1 &&
+		   level_gizmo_translate_only(rotation, scale) {
+			if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
+				centre := [3]f32 {
+					(generator.bounds.min[0] + generator.bounds.max[0]) * 0.5,
+					(generator.bounds.min[1] + generator.bounds.max[1]) * 0.5,
+					(generator.bounds.min[2] + generator.bounds.max[2]) * 0.5,
+				}
+				if adjust, _, snapped := level_socket_snap_point_adjust(
+					centre, LEVEL.selected_generator_ids[:], radius,
+				); snapped {
+					for axis in 0 ..< 3 {
+						generator.bounds.min[axis] += adjust[axis]
+						generator.bounds.max[axis] += adjust[axis]
+					}
+				}
+			}
+		}
 		generator.have_bounds = true
 		changed = true
 	}
@@ -8317,6 +8396,34 @@ level_spline_duplicate_selected :: proc() -> int {
 		ep.clear_selection(ep.instance)
 	}
 	return new_index
+}
+
+@(private)
+level_spline_offset_selected :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	offset := [3]f32 {
+		level_spline_field_f32(LEVEL.spline_offset[0], 0),
+		level_spline_field_f32(LEVEL.spline_offset[1], 0),
+		level_spline_field_f32(LEVEL.spline_offset[2], 0),
+	}
+	if abs(offset[0]) <= 1e-6 && abs(offset[1]) <= 1e-6 && abs(offset[2]) <= 1e-6 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	before := level_spline_clone(spline, EXT.allocator)
+	level_spline_offset(spline, offset)
+	level_spline_push_difference(before, spline, "Offset spline")
+	return true
+}
+
+@(private)
+level_spline_offset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_offset_selected() {
+		level_log("splines: select a spline and enter a nonzero offset\n", true)
+	}
 }
 
 @(private)

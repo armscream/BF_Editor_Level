@@ -339,6 +339,47 @@ level_socket_snap_adjust :: proc(
 	return
 }
 
+// level_socket_snap_point_adjust aligns one world point with the nearest visible
+// socket position within radius, skipping sockets owned by excluded objects.
+@(private)
+level_socket_id_in_list :: proc(
+	ids: []CoreEditor.Level_Object_ID,
+	id: CoreEditor.Level_Object_ID,
+) -> bool {
+	for candidate in ids {
+		if candidate == id do return true
+	}
+	return false
+}
+
+level_socket_snap_point_adjust :: proc(
+	point: [3]f32,
+	exclude_owners: []CoreEditor.Level_Object_ID,
+	radius: f32,
+) -> (adjust: [3]f32, socket_id: CoreEditor.Level_Object_ID, ok: bool) {
+	if !(radius > 0) do return {}, 0, false
+	best := radius * radius
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		if !level_layer_object_visible(socket.id) do continue
+		if socket.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			if level_socket_id_in_list(exclude_owners, socket.owner) do continue
+			if !level_layer_object_visible(socket.owner) do continue
+		}
+		position, position_ok := level_socket_world_position(&socket)
+		if !position_ok do continue
+		dx := position[0] - point[0]
+		dy := position[1] - point[1]
+		dz := position[2] - point[2]
+		dist_sq := dx * dx + dy * dy + dz * dz
+		if dist_sq > best do continue
+		best = dist_sq
+		adjust = {dx, dy, dz}
+		socket_id = socket.id
+		ok = true
+	}
+	return
+}
+
 // level_socket_world_axis returns the socket's normalized local X/Y/Z axis
 // (axis 0/1/2) transformed into world space.
 level_socket_world_axis :: proc(socket: ^LEVEL_SOCKET, axis: int) -> ([3]f32, bool) {

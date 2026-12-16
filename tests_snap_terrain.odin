@@ -75,6 +75,50 @@ test_placement_snap_helpers_match_surface_and_socket :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_socket_snap_point_adjust_aligns_non_brush_objects :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_surface_clear(&LEVEL_DOC_VALUE.surface, context.allocator)
+		level_socket_clear(&LEVEL_DOC_VALUE.sockets, EXT.allocator)
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	brush_index := level_brush_add_primitive(
+		&LEVEL_DOC_VALUE.surface, .Box, {0, 0, 0},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	testing.expect(t, brush_index >= 0)
+	owner := LEVEL_DOC_VALUE.surface.brushes[brush_index].id
+	socket_index := level_socket_add_default(owner, "Snap", {1, 1.3, 1}, EXT.allocator)
+	testing.expect(t, socket_index >= 0)
+	socket_id := LEVEL_DOC_VALUE.sockets[socket_index].id
+
+	adjust, snapped_id, snapped := level_socket_snap_point_adjust({1, 1, 1}, nil, 0.5)
+	testing.expect(t, snapped)
+	testing.expect_value(t, snapped_id, socket_id)
+	testing.expectf(t, abs(adjust[0]) < 1e-4, "snap x %v", adjust[0])
+	testing.expectf(t, abs(adjust[1] - 0.3) < 1e-4, "snap y %v", adjust[1])
+	testing.expectf(t, abs(adjust[2]) < 1e-4, "snap z %v", adjust[2])
+
+	_, _, too_far := level_socket_snap_point_adjust({1, 1, 1}, nil, 0.1)
+	testing.expect(t, !too_far)
+
+	exclude := [1]CoreEditor.Level_Object_ID{owner}
+	_, _, excluded := level_socket_snap_point_adjust({1, 1, 1}, exclude[:], 0.5)
+	testing.expect(t, !excluded)
+}
+
+@(test)
 test_spline_flatten_terrain_blends_corridor_without_touching_outside :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
