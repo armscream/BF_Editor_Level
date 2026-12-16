@@ -68,6 +68,8 @@ LEVEL_FILE_SECTION_SPLAT_LAYERS :: u32(18)
 LEVEL_FILE_SECTION_SOCKETS :: u32(19)
 // Editor-only layers (visibility/lock flags and authoring-object membership).
 LEVEL_FILE_SECTION_LAYERS :: u32(20)
+// Additive per-instance sparse prefab overrides, aligned with PREFABS order.
+LEVEL_FILE_SECTION_PREFAB_OVERRIDES :: u32(21)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -82,6 +84,7 @@ LEVEL_FILE_MAX_PCG_COMMITTED :: u32(4096)
 LEVEL_FILE_MAX_PCG_OVERRIDES :: u32(4096)
 LEVEL_FILE_MAX_PREFAB_INSTANCES :: u32(1 << 10)
 LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
+LEVEL_FILE_MAX_PREFAB_OVERRIDES :: u32(1 << 16)
 LEVEL_FILE_MAX_BRUSH_FACES :: u32(1 << 10)
 LEVEL_FILE_MAX_BRUSH_FACE_VERTICES :: u32(1 << 20)
 LEVEL_FILE_MAX_DECALS :: u32(1 << 16)
@@ -718,6 +721,45 @@ level_file_read_prefab_instances :: proc(
 	}
 	success = true
 	return instances, true
+}
+
+@(private)
+level_file_write_prefab_overrides :: proc(w: ^LEVEL_WRITER, instances: []LEVEL_PREFAB_INSTANCE) {
+	level_writer_u32(w, u32(len(instances)))
+	for &instance in instances {
+		level_writer_u32(w, u32(len(instance.overrides)))
+		for &override in instance.overrides {
+			prefab_write_override(w, &override)
+		}
+	}
+}
+
+@(private)
+level_file_read_prefab_overrides :: proc(
+	r: ^LEVEL_READER,
+	instances: ^[dynamic]LEVEL_PREFAB_INSTANCE,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(instances^) do return false
+	for &instance in instances^ {
+		override_count, override_count_ok := level_reader_u32(r)
+		if !override_count_ok || override_count > LEVEL_FILE_MAX_PREFAB_OVERRIDES {
+			return false
+		}
+		if override_count == 0 do continue
+		if instance.overrides == nil {
+			instance.overrides = make(
+				[dynamic]PREFAB_OVERRIDE, 0, int(override_count), allocator,
+			)
+		}
+		for _ in 0 ..< int(override_count) {
+			override, override_ok := prefab_read_override(r, allocator)
+			if !override_ok do return false
+			append(&instance.overrides, override)
+		}
+	}
+	return true
 }
 
 @(private)
@@ -1767,6 +1809,20 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		prefabs_writer: LEVEL_WRITER
 		level_file_write_prefab_instances(&prefabs_writer, LEVEL_DOC_VALUE.prefabs[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_PREFABS, &prefabs_writer)
+		any_overrides := false
+		for &instance in LEVEL_DOC_VALUE.prefabs {
+			if len(instance.overrides) > 0 {
+				any_overrides = true
+				break
+			}
+		}
+		if any_overrides {
+			overrides_writer: LEVEL_WRITER
+			level_file_write_prefab_overrides(&overrides_writer, LEVEL_DOC_VALUE.prefabs[:])
+			level_file_push_section(
+				&sections, LEVEL_FILE_SECTION_PREFAB_OVERRIDES, &overrides_writer,
+			)
+		}
 	}
 
 	if len(LEVEL_DOC_VALUE.decals) > 0 {
@@ -1946,6 +2002,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		value, ok := level_file_read_prefab_instances(&reader, EXT.allocator)
 		if !ok do return false
 		prefabs = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PREFAB_OVERRIDES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_prefab_overrides(&reader, &prefabs, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_DECALS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

@@ -22,6 +22,7 @@ LEVEL_PREFAB_INSTANCE :: struct {
 	name:      string, // owned; empty derives a label from the source
 	source:    string, // owned; relative to the project root or absolute
 	transform: Core.Map_DB_Transform,
+	overrides: [dynamic]PREFAB_OVERRIDE, // owned instance-local sparse overrides
 	entities:  [dynamic]LEVEL_PREFAB_INSTANCE_ENTITY,
 }
 
@@ -226,6 +227,10 @@ level_prefab_instance_free :: proc(instance: ^LEVEL_PREFAB_INSTANCE, allocator :
 	if instance == nil do return
 	if len(instance.name) > 0 do delete(instance.name, allocator)
 	if len(instance.source) > 0 do delete(instance.source, allocator)
+	for &override in instance.overrides {
+		prefab_override_free(&override, allocator)
+	}
+	if instance.overrides != nil do delete(instance.overrides)
 	if instance.entities != nil do delete(instance.entities)
 	instance^ = {}
 }
@@ -238,14 +243,86 @@ level_prefab_instance_clone :: proc(
 	out := src^
 	out.name = ""
 	out.source = ""
+	out.overrides = nil
 	out.entities = nil
 	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
 	if len(src.source) > 0 do out.source = strings.clone(src.source, allocator)
+	if len(src.overrides) > 0 {
+		out.overrides = make([dynamic]PREFAB_OVERRIDE, 0, len(src.overrides), allocator)
+		for &override in src.overrides {
+			append(&out.overrides, prefab_override_clone(&override, allocator))
+		}
+	}
 	if len(src.entities) > 0 {
 		out.entities = make([dynamic]LEVEL_PREFAB_INSTANCE_ENTITY, 0, len(src.entities), allocator)
 		for entry in src.entities do append(&out.entities, entry)
 	}
 	return out
+}
+
+@(private)
+level_prefab_instance_override_index :: proc(
+	instance: ^LEVEL_PREFAB_INSTANCE,
+	node_id: u128,
+	kind: PREFAB_OVERRIDE_KIND,
+) -> int {
+	if instance == nil do return -1
+	for &override, index in instance.overrides {
+		if override.node_id == node_id && override.kind == kind do return index
+	}
+	return -1
+}
+
+@(private)
+level_prefab_instance_overrides_equal :: proc(a, b: ^LEVEL_PREFAB_INSTANCE) -> bool {
+	if a == nil || b == nil do return false
+	if len(a.overrides) != len(b.overrides) do return false
+	for i in 0 ..< len(a.overrides) {
+		if !prefab_override_equal(&a.overrides[i], &b.overrides[i]) do return false
+	}
+	return true
+}
+
+@(private)
+level_prefab_instance_editable_equal :: proc(a, b: ^LEVEL_PREFAB_INSTANCE) -> bool {
+	if a == nil || b == nil do return false
+	if a.id != b.id || a.name != b.name || a.source != b.source do return false
+	if !level_prefab_transform_equal(a.transform, b.transform) do return false
+	return level_prefab_instance_overrides_equal(a, b)
+}
+
+@(private)
+level_prefab_instance_set_override :: proc(
+	instance: ^LEVEL_PREFAB_INSTANCE,
+	override: PREFAB_OVERRIDE,
+	allocator := context.allocator,
+) -> bool {
+	if instance == nil do return false
+	local := override
+	index := level_prefab_instance_override_index(
+		instance, local.node_id, local.kind,
+	)
+	if index >= 0 {
+		prefab_override_assign(&instance.overrides[index], &local, allocator)
+		return true
+	}
+	if len(instance.overrides) >= int(PREFAB_MAX_OVERRIDES) do return false
+	append(&instance.overrides, prefab_override_clone(&local, allocator))
+	return true
+}
+
+@(private)
+level_prefab_instance_clear_override :: proc(
+	instance: ^LEVEL_PREFAB_INSTANCE,
+	node_id: u128,
+	kind: PREFAB_OVERRIDE_KIND,
+	allocator := context.allocator,
+) -> bool {
+	index := level_prefab_instance_override_index(instance, node_id, kind)
+	if index < 0 do return false
+	prefab_override_free(&instance.overrides[index], allocator)
+	ordered_remove(&instance.overrides, index)
+	return true
 }
 
 @(private)
@@ -412,6 +489,10 @@ level_prefab_instance_spawn :: proc(
 	if !loaded do return .Bad_File
 	defer prefab_destroy(&prefab)
 
+	for &override in instance.overrides {
+		if !prefab_apply_override(&prefab, &override) do return .Bad_File
+	}
+
 	reuse := make([]LEVEL_PREFAB_INSTANCE_ENTITY, len(instance.entities), EXT.allocator)
 	defer delete(reuse, EXT.allocator)
 	copy(reuse, instance.entities[:])
@@ -440,6 +521,21 @@ level_prefab_instance_spawn :: proc(
 	instance.entities = ctx.entities
 	level_touch_authoring()
 	return .None
+}
+
+// level_prefab_instance_rebuild removes the spawned entities and respawns the
+// instance with its current placement and overrides.
+@(private)
+level_prefab_instance_rebuild :: proc(
+	instance: ^LEVEL_PREFAB_INSTANCE,
+	hooks_arg: ^LEVEL_PREFAB_INSTANCE_HOOKS = nil,
+) -> PREFAB_ERROR {
+	if instance == nil do return .Invalid_Argument
+	hooks := level_prefab_instance_resolve_hooks(hooks_arg)
+	_ = level_prefab_instance_remove_mapping_entities(instance.entities[:], instance.id, hooks)
+	if instance.entities != nil do delete(instance.entities)
+	instance.entities = nil
+	return level_prefab_instance_spawn(instance, &hooks)
 }
 
 @(private)

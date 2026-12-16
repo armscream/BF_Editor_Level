@@ -290,6 +290,55 @@ level_socket_world_position :: proc(socket: ^LEVEL_SOCKET) -> ([3]f32, bool) {
 	return {world[12], world[13], world[14]}, true
 }
 
+// level_socket_snap_adjust aligns the nearest moved brush vertex with a visible
+// socket world position within `radius`, skipping sockets owned by the selection.
+level_socket_snap_adjust :: proc(
+	surface: ^LEVEL_SURFACE,
+	selected_ids: []CoreEditor.Level_Object_ID,
+	radius: f32,
+	allocator := context.allocator,
+) -> (adjust: [3]f32, socket_id: CoreEditor.Level_Object_ID, ok: bool) {
+	if surface == nil || len(selected_ids) == 0 || !(radius > 0) do return {}, 0, false
+
+	moved := make([dynamic][3]f32, 0, 32, allocator)
+	defer delete(moved)
+	for &brush in surface.brushes {
+		if brush.hidden || !level_layer_object_visible(brush.id) do continue
+		if !level_brush_id_selected(selected_ids, brush.id) do continue
+		topology, topology_error := level_brush_topology(&brush, allocator)
+		if topology_error != .None {
+			level_brush_topology_free(&topology)
+			continue
+		}
+		for vertex in topology.vertices do append(&moved, vertex)
+		level_brush_topology_free(&topology)
+	}
+	if len(moved) == 0 do return {}, 0, false
+
+	best := radius * radius
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		if !level_layer_object_visible(socket.id) do continue
+		if socket.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			if level_brush_id_selected(selected_ids, socket.owner) do continue
+			if !level_layer_object_visible(socket.owner) do continue
+		}
+		position, position_ok := level_socket_world_position(&socket)
+		if !position_ok do continue
+		for vertex in moved {
+			dx := position[0] - vertex[0]
+			dy := position[1] - vertex[1]
+			dz := position[2] - vertex[2]
+			dist_sq := dx * dx + dy * dy + dz * dz
+			if dist_sq > best do continue
+			best = dist_sq
+			adjust = {dx, dy, dz}
+			socket_id = socket.id
+			ok = true
+		}
+	}
+	return
+}
+
 // level_socket_world_axis returns the socket's normalized local X/Y/Z axis
 // (axis 0/1/2) transformed into world space.
 level_socket_world_axis :: proc(socket: ^LEVEL_SOCKET, axis: int) -> ([3]f32, bool) {

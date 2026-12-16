@@ -1,0 +1,132 @@
+// Brush surface snapping, socket snapping, spline terrain flattening and
+// hierarchy filtering tests.
+package BF_Editor_Level
+
+import "core:sync"
+import "core:testing"
+import CoreEditor "../../Core/Editor"
+
+@(test)
+test_placement_snap_helpers_match_surface_and_socket :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_surface_clear(&LEVEL_DOC_VALUE.surface, context.allocator)
+		level_socket_clear(&LEVEL_DOC_VALUE.sockets, EXT.allocator)
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	surface := &LEVEL_DOC_VALUE.surface
+	index := level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	testing.expect(t, index >= 0)
+	closest, distance, hit_index, hit := level_brush_surface_closest_point(
+		surface, {0.5, 4, 0.25}, 0, false, context.allocator,
+	)
+	testing.expect(t, hit)
+	testing.expect_value(t, hit_index, 0)
+	testing.expectf(t, abs(closest[1] - 1) < 1e-3, "top face y %v", closest[1])
+	testing.expectf(t, abs(distance - 3) < 1e-3, "distance %v", distance)
+
+	spline := LEVEL_SPLINE {
+		id = level_id_next(),
+		space = .World,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		points = make([dynamic]LEVEL_SPLINE_POINT, 0, 2, context.allocator),
+	}
+	defer level_spline_free(&spline, context.allocator)
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {0.5, 4, 0.25}, width = 1})
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {0.5, 4, 4}, width = 1})
+	testing.expect(t, level_spline_snap_point_to_mesh(
+		&spline, 0, surface, 10, context.allocator,
+	))
+	testing.expectf(t, abs(spline.points[0].position[1] - 1) < 1e-3, "snapped y %v", spline.points[0].position[1])
+	testing.expectf(t, abs(spline.points[0].position[0] - 0.5) < 1e-3, "snapped x %v", spline.points[0].position[0])
+
+	brush_id := surface.brushes[0].id
+	socket_out := level_socket_add_default(
+		CoreEditor.LEVEL_OBJECT_ID_INVALID, "Snap", {1.0, 1.3, 1.0}, EXT.allocator,
+	)
+	testing.expect(t, socket_out >= 0)
+	socket_id := LEVEL_DOC_VALUE.sockets[socket_out].id
+	ids := [1]CoreEditor.Level_Object_ID{brush_id}
+	adjust, snapped_socket, snapped := level_socket_snap_adjust(
+		surface, ids[:], 0.5, context.allocator,
+	)
+	testing.expect(t, snapped)
+	testing.expect_value(t, snapped_socket, socket_id)
+	testing.expectf(t, abs(adjust[0] - 0.0) < 1e-3, "socket snap x %v", adjust[0])
+	testing.expectf(t, abs(adjust[1] - 0.3) < 1e-3, "socket snap y %v", adjust[1])
+	testing.expectf(t, abs(adjust[2] - 0.0) < 1e-3, "socket snap z %v", adjust[2])
+
+	_, _, too_far := level_socket_snap_adjust(surface, ids[:], 0.1, context.allocator)
+	testing.expect(t, !too_far)
+}
+
+@(test)
+test_spline_flatten_terrain_blends_corridor_without_touching_outside :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_terrain_free(&LEVEL_DOC_VALUE.terrain, context.allocator)
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	terrain := &LEVEL_DOC_VALUE.terrain
+	testing.expect(t, level_terrain_reserve(terrain, 8, 1.0, 1.0, {0, 0, 0}, context.allocator))
+	terrain.surface_rules = LEVEL_TERRAIN_SURFACE_RULES_DEFAULT
+
+	spline := LEVEL_SPLINE {
+		id = level_id_next(),
+		space = .World,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		points = make([dynamic]LEVEL_SPLINE_POINT, 0, 2, context.allocator),
+	}
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {2, 3, 4}, width = 4})
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {6, 3, 4}, width = 4})
+
+	changed, ok := level_spline_flatten_terrain(
+		terrain, &spline, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, changed > 0)
+
+	stride := int(terrain.cells + 1)
+	center_index := 4 * stride + 4
+	testing.expectf(t, abs(terrain.heights[center_index] - 3) < 1e-3, "corridor centre %v", terrain.heights[center_index])
+	outside_index := 0
+	testing.expectf(t, abs(terrain.heights[outside_index]) < 1e-5, "outside unchanged %v", terrain.heights[outside_index])
+	for i in 0 ..< len(terrain.heights) {
+		testing.expect(t, abs(terrain.heights[i] - (terrain.base[i] + terrain.deltas[i])) < 1e-4)
+	}
+	level_spline_free(&spline, context.allocator)
+}
+
+@(test)
+test_hierarchy_filter_matches_case_insensitive_substrings :: proc(t: ^testing.T) {
+	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", ""))
+	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", "lantern"))
+	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", "ORANGE"))
+	testing.expect(t, !level_hierarchy_filter_matches("Orange Lantern", "violet"))
+	testing.expect(t, !level_hierarchy_filter_matches("Box", "Boxes"))
+}

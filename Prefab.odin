@@ -157,15 +157,79 @@ prefab_node_destroy :: proc(node: ^PREFAB_NODE, allocator: runtime.Allocator) {
 	node^ = {}
 }
 
+@(private)
+prefab_override_free :: proc(override: ^PREFAB_OVERRIDE, allocator: runtime.Allocator) {
+	if override == nil do return
+	if len(override.name) > 0 do delete(override.name, allocator)
+	if len(override.asset_source) > 0 do delete(override.asset_source, allocator)
+	override^ = {}
+}
+
+@(private)
+prefab_override_clone :: proc(src: ^PREFAB_OVERRIDE, allocator: runtime.Allocator) -> PREFAB_OVERRIDE {
+	out := src^
+	out.name = ""
+	out.asset_source = ""
+	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
+	if len(src.asset_source) > 0 do out.asset_source = strings.clone(src.asset_source, allocator)
+	return out
+}
+
+@(private)
+prefab_override_assign :: proc(
+	dst: ^PREFAB_OVERRIDE,
+	src: ^PREFAB_OVERRIDE,
+	allocator: runtime.Allocator,
+) {
+	prefab_override_free(dst, allocator)
+	dst^ = prefab_override_clone(src, allocator)
+}
+
+@(private)
+prefab_override_equal :: proc(a, b: ^PREFAB_OVERRIDE) -> bool {
+	if a == nil || b == nil do return a == b
+	if a.node_id != b.node_id || a.kind != b.kind do return false
+	if a.name != b.name || a.asset_source != b.asset_source do return false
+	if a.has_transform != b.has_transform || a.has_asset != b.has_asset ||
+	   a.has_bounds != b.has_bounds || a.has_light != b.has_light {
+		return false
+	}
+	if a.has_transform {
+		if !level_prefab_transform_equal(a.transform, b.transform) do return false
+	}
+	if a.has_asset {
+		if a.asset_id != b.asset_id || a.asset_source != b.asset_source do return false
+	}
+	if a.has_bounds {
+		if a.bounds != b.bounds do return false
+	}
+	if a.has_light {
+		if a.light != b.light do return false
+	}
+	return true
+}
+
+@(private)
+prefab_apply_override :: proc(prefab: ^PREFAB, src: ^PREFAB_OVERRIDE) -> bool {
+	if prefab == nil || src == nil do return false
+	for &override in prefab.overrides {
+		if override.node_id == src.node_id && override.kind == src.kind {
+			prefab_override_assign(&override, src, prefab.allocator)
+			return true
+		}
+	}
+	if len(prefab.overrides) >= int(PREFAB_MAX_OVERRIDES) do return false
+	append(&prefab.overrides, prefab_override_clone(src, prefab.allocator))
+	return true
+}
+
+@(private)
 prefab_destroy :: proc(prefab: ^PREFAB) {
 	if prefab == nil do return
 	allocator := prefab.allocator
 	if len(prefab.name) > 0 do delete(prefab.name, allocator)
 	for &node in prefab.nodes do prefab_node_destroy(&node, allocator)
-	for &override in prefab.overrides {
-		if len(override.name) > 0 do delete(override.name, allocator)
-		if len(override.asset_source) > 0 do delete(override.asset_source, allocator)
-	}
+	for &override in prefab.overrides do prefab_override_free(&override, allocator)
 	delete(prefab.nodes)
 	delete(prefab.overrides)
 	prefab^ = {}

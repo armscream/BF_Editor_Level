@@ -237,7 +237,7 @@ level_brush_handle_step :: proc() {
 	// Reapply from the start snapshot every frame so rejected intermediate
 	// positions cannot poison the next frame's solve.
 	level_brush_state_apply(brush, LEVEL.brush_handle_start_state, EXT.allocator)
-	grid_snap, grid_step, _, _ := level_brush_viewport_snap_settings()
+	grid_snap, grid_step, _, _, _, _ := level_brush_viewport_snap_settings()
 	local_delta := brush_quat_inverse_rotate(LEVEL.brush_handle_start_state.rotation, delta_world)
 	moved := false
 	if LEVEL.brush_handle_kind == .Vertex {
@@ -327,9 +327,12 @@ level_brush_viewport_snap_settings :: proc() -> (
 	grid_step: f32,
 	vertex_snap: bool,
 	vertex_radius: f32,
+	socket_snap: bool,
+	socket_radius: f32,
 ) {
 	grid_step = 0.25
 	vertex_radius = 0.25
+	socket_radius = 0.25
 	if LEVEL.brush_snap_grid_check != 0 {
 		grid_snap = level_get_checked(LEVEL.brush_snap_grid_check)
 	}
@@ -348,6 +351,16 @@ level_brush_viewport_snap_settings :: proc() -> (
 		text := level_get_text(LEVEL.brush_snap_vertex_radius, buf[:])
 		if parsed, ok := strconv.parse_f32(text); ok && parsed > 0 {
 			vertex_radius = parsed
+		}
+	}
+	if LEVEL.brush_snap_socket_check != 0 {
+		socket_snap = level_get_checked(LEVEL.brush_snap_socket_check)
+	}
+	if LEVEL.brush_snap_socket_radius != 0 {
+		buf: [24]u8
+		text := level_get_text(LEVEL.brush_snap_socket_radius, buf[:])
+		if parsed, ok := strconv.parse_f32(text); ok && parsed > 0 {
+			socket_radius = parsed
 		}
 	}
 	return
@@ -552,16 +565,29 @@ level_brush_viewport_step :: proc() {
 		hit[1] - LEVEL.brush_viewport_start_hit[1],
 		hit[2] - LEVEL.brush_viewport_start_hit[2],
 	}
-	grid_snap, grid_step, vertex_snap, vertex_radius := level_brush_viewport_snap_settings()
+	grid_snap, grid_step, vertex_snap, vertex_radius, socket_snap, socket_radius :=
+		level_brush_viewport_snap_settings()
 	delta := raw_delta
 	if grid_snap do delta = level_brush_grid_snap_delta(delta, grid_step)
 	level_brush_viewport_apply_delta(delta)
+	snapped := false
 	if vertex_snap {
-		adjust, snapped := level_brush_vertex_snap_adjust(
+		adjust, vertex_snapped := level_brush_vertex_snap_adjust(
 			&LEVEL_DOC_VALUE.surface, LEVEL.selected_brush_ids[:], vertex_radius,
 			context.temp_allocator,
 		)
-		if snapped {
+		if vertex_snapped {
+			for axis in 0 ..< 3 do delta[axis] += adjust[axis]
+			level_brush_viewport_apply_delta(delta)
+			snapped = true
+		}
+	}
+	if socket_snap && !snapped {
+		adjust, _, socket_snapped := level_socket_snap_adjust(
+			&LEVEL_DOC_VALUE.surface, LEVEL.selected_brush_ids[:], socket_radius,
+			context.temp_allocator,
+		)
+		if socket_snapped {
 			for axis in 0 ..< 3 do delta[axis] += adjust[axis]
 			level_brush_viewport_apply_delta(delta)
 		}

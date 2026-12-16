@@ -458,6 +458,57 @@ level_validation_check_prefabs :: proc(
 				break
 			}
 		}
+		for override, override_index in instance.overrides {
+			if override.node_id == 0 {
+				level_validation_push(
+					result, .Error, "prefab_override_id_invalid",
+					fmt.tprintf("prefab instance %s has an override with an invalid node id", label),
+					allocator,
+				)
+			}
+			for earlier in 0 ..< override_index {
+				other := instance.overrides[earlier]
+				if other.node_id == override.node_id && other.kind == override.kind {
+					level_validation_push(
+						result, .Error, "prefab_override_duplicate",
+						fmt.tprintf(
+							"prefab instance %s has duplicate %v overrides for node #%v",
+							label, override.kind, u64(override.node_id),
+						),
+						allocator,
+					)
+					break
+				}
+			}
+		}
+		if len(instance.overrides) > 0 && len(instance.source) > 0 {
+			resolved := level_prefab_source_resolve(instance.source, context.temp_allocator)
+			if len(resolved) > 0 && os.exists(resolved) {
+				prefab, loaded := prefab_load(resolved, allocator)
+				if loaded {
+					defer prefab_destroy(&prefab)
+					for override in instance.overrides {
+						found := false
+						for node in prefab.nodes {
+							if node.id == override.node_id {
+								found = true
+								break
+							}
+						}
+						if !found {
+							level_validation_push(
+								result, .Error, "prefab_override_node_missing",
+								fmt.tprintf(
+									"prefab instance %s override references missing node #%v",
+									label, u64(override.node_id),
+								),
+								allocator,
+							)
+						}
+					}
+				}
+			}
+		}
 		for entry in instance.entities {
 			if entry.stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
 				level_validation_push(

@@ -64,9 +64,21 @@ LEVEL_HIER_MENU_ROWS :: f32(2)
 @(private)
 LEVEL_HIER_MENU_PAD :: f32(2)
 
-// LEVEL_HIER_TREE_TOP leaves a row for the Add button above the tree.
+// LEVEL_HIER_TREE_TOP leaves rows for the Add button and the search field above
+// the tree.
 @(private)
-LEVEL_HIER_TREE_TOP :: LEVEL_PAD + LEVEL_HIER_ADD_H + 6
+LEVEL_HIER_SEARCH_TOP :: LEVEL_PAD + LEVEL_HIER_ADD_H + 2
+@(private)
+LEVEL_HIER_SEARCH_H :: f32(20)
+@(private)
+LEVEL_HIER_TREE_TOP :: LEVEL_HIER_SEARCH_TOP + LEVEL_HIER_SEARCH_H + 4
+
+@(private)
+LEVEL_HIER_SEARCH_STYLE := CoreUI.UI_Widget_Style {
+	has_anchors = true,
+	anchors     = {0, 0, 0, 0},
+	text        = {size = 11},
+}
 
 @(private)
 LEVEL_TAB_STYLE := CoreUI.UI_Widget_Style {
@@ -114,6 +126,12 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		&LEVEL_TREE_STYLE,
 	)
 	level_tip(LEVEL.hierarchy_tree, "The loaded map's entities plus authored brushes. A press selects the object in the editor.")
+	LEVEL.hierarchy_search = level_search_field(
+		parent, "level.hierarchy.search", "", "Filter hierarchy...",
+		{LEVEL_PAD, LEVEL_HIER_SEARCH_TOP, -LEVEL_PAD, LEVEL_HIER_SEARCH_TOP + LEVEL_HIER_SEARCH_H},
+		&LEVEL_HIER_SEARCH_STYLE,
+	)
+	level_tip(LEVEL.hierarchy_search, "Filters Scene Hierarchy rows by name; matching subtrees keep their ancestors visible.")
 
 	// Created after the tree so they draw above it.
 	LEVEL.hierarchy_add = level_button(
@@ -179,6 +197,33 @@ level_hierarchy_layout_menu :: proc(menu, first, second: u64) {
 	})
 }
 
+@(private)
+level_hierarchy_filter_text :: proc() -> string {
+	return string(LEVEL.hierarchy_filter_buf[:LEVEL.hierarchy_filter_len])
+}
+
+// level_hierarchy_filter_matches does an ASCII case-insensitive substring match
+// for the Scene Hierarchy search field. An empty filter matches everything.
+level_hierarchy_filter_matches :: proc(text, filter: string) -> bool {
+	if len(filter) == 0 do return true
+	if len(text) < len(filter) do return false
+	for start in 0 ..= len(text) - len(filter) {
+		matched := true
+		for i in 0 ..< len(filter) {
+			a := text[start + i]
+			b := filter[i]
+			if a >= 'A' && a <= 'Z' do a += 32
+			if b >= 'A' && b <= 'Z' do b += 32
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched do return true
+	}
+	return false
+}
+
 // level_hierarchy_step rebuilds the rows on structural document changes and
 // keeps the tree selection and the editor selection in sync. It runs even when
 // another tab covers the panel so a viewport pick is already reflected when the
@@ -187,6 +232,18 @@ level_hierarchy_layout_menu :: proc(menu, first, second: u64) {
 level_hierarchy_step :: proc() {
 	tree := LEVEL.hierarchy_tree
 	if tree == 0 do return
+
+	if LEVEL.hierarchy_search != 0 {
+		buf: [96]u8
+		text := level_get_text(LEVEL.hierarchy_search, buf[:])
+		current := level_hierarchy_filter_text()
+		if text != current {
+			n := min(len(text), len(LEVEL.hierarchy_filter_buf))
+			copy(LEVEL.hierarchy_filter_buf[:n], text[:n])
+			LEVEL.hierarchy_filter_len = n
+			LEVEL.hierarchy_revision = ~u64(0)
+		}
+	}
 
 	revision := Core.engine_mapdb_revision()
 	brush_signature := level_surface_signature()
@@ -659,95 +716,127 @@ level_hierarchy_rebuild :: proc() {
 	level_tree_clear(tree)
 	level_hierarchy_clear_names()
 	LEVEL.hierarchy_selected = -1
+	filter := level_hierarchy_filter_text()
 
 	// Authoring objects are merged above the MapDB entities under synthetic
 	// groups, so brushes are browsable without a backing entity.
 	if len(LEVEL_DOC_VALUE.layers) > 0 {
-		group_label := "Layers"
-		group := level_tree_add(tree, group_label, -1)
-		if group >= 0 {
-			level_hierarchy_record(
-				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
-			)
-			for &layer in LEVEL_DOC_VALUE.layers {
-				label := level_layer_label(&layer, EXT.allocator)
-				row := level_tree_add(tree, label, group)
-				if row < 0 {
+		group := i32(-1)
+		for &layer in LEVEL_DOC_VALUE.layers {
+			label := level_layer_label(&layer, EXT.allocator)
+			if !level_hierarchy_filter_matches(label, filter) {
+				delete(label, EXT.allocator)
+				continue
+			}
+			if group < 0 {
+				group_label := "Layers"
+				group = level_tree_add(tree, group_label, -1)
+				if group < 0 {
 					delete(label, EXT.allocator)
 					continue
 				}
 				level_hierarchy_record(
-					label, u32(0), LEVEL_HIERARCHY_KIND.Layer,
-					layer.id, -1, "", "", false,
+					strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+					CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 				)
 			}
+			row := level_tree_add(tree, label, group)
+			if row < 0 {
+				delete(label, EXT.allocator)
+				continue
+			}
+			level_hierarchy_record(
+				label, u32(0), LEVEL_HIERARCHY_KIND.Layer,
+				layer.id, -1, "", "", false,
+			)
 		}
 	}
 
 	surface := &LEVEL_DOC_VALUE.surface
-	visible_brushes := 0
-	for brush in surface.brushes {
-		if level_layer_object_visible(brush.id) do visible_brushes += 1
-	}
-	if visible_brushes > 0 {
-		group_label := "Brushes"
-		group := level_tree_add(tree, group_label, -1)
-		if group >= 0 {
-			level_hierarchy_record(
-				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+	{
+		group := i32(-1)
+		for brush in surface.brushes {
+			if !level_layer_object_visible(brush.id) do continue
+			label := fmt.aprintf(
+				"%s #%v", level_brush_kind_name(brush.kind), u64(brush.id),
+				allocator = EXT.allocator,
 			)
-			for brush in surface.brushes {
-				if !level_layer_object_visible(brush.id) do continue
-				label := fmt.aprintf(
-					"%s #%v", level_brush_kind_name(brush.kind), u64(brush.id),
-					allocator = EXT.allocator,
-				)
-				row := level_tree_add(tree, label, group)
-				if row < 0 {
+			if !level_hierarchy_filter_matches(label, filter) {
+				delete(label, EXT.allocator)
+				continue
+			}
+			if group < 0 {
+				group_label := "Brushes"
+				group = level_tree_add(tree, group_label, -1)
+				if group < 0 {
 					delete(label, EXT.allocator)
 					continue
 				}
 				level_hierarchy_record(
-					label, u32(0), LEVEL_HIERARCHY_KIND.Brush,
-					brush.id, -1, "", "", false,
+					strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+					CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 				)
 			}
+			row := level_tree_add(tree, label, group)
+			if row < 0 {
+				delete(label, EXT.allocator)
+				continue
+			}
+			level_hierarchy_record(
+				label, u32(0), LEVEL_HIERARCHY_KIND.Brush,
+				brush.id, -1, "", "", false,
+			)
 		}
 	}
 
-	visible_splines := 0
-	for spline in LEVEL_DOC_VALUE.splines {
-		if level_layer_object_visible(spline.id) do visible_splines += 1
-	}
-	if visible_splines > 0 {
-		group_label := "Splines"
-		group := level_tree_add(tree, group_label, -1)
-		if group >= 0 {
-			level_hierarchy_record(
-				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+	{
+		group := i32(-1)
+		for spline in LEVEL_DOC_VALUE.splines {
+			if !level_layer_object_visible(spline.id) do continue
+			label := len(spline.label) > 0 ? strings.clone(spline.label, EXT.allocator) : fmt.aprintf(
+				"Spline #%v", u64(spline.id), allocator = EXT.allocator,
 			)
-			for spline in LEVEL_DOC_VALUE.splines {
-				if !level_layer_object_visible(spline.id) do continue
-				label := len(spline.label) > 0 ? strings.clone(spline.label, EXT.allocator) : fmt.aprintf(
-					"Spline #%v", u64(spline.id), allocator = EXT.allocator,
-				)
-				row := level_tree_add(tree, label, group)
-				if row < 0 {
+			spline_matches := level_hierarchy_filter_matches(label, filter)
+			any_point_matches := false
+			if len(filter) > 0 && !spline_matches {
+				for _, point_index in spline.points {
+					point_label := fmt.aprintf("Point %d", point_index, allocator = context.temp_allocator)
+					if level_hierarchy_filter_matches(point_label, filter) {
+						any_point_matches = true
+						break
+					}
+				}
+			}
+			if !spline_matches && !any_point_matches {
+				delete(label, EXT.allocator)
+				continue
+			}
+			if group < 0 {
+				group_label := "Splines"
+				group = level_tree_add(tree, group_label, -1)
+				if group < 0 {
 					delete(label, EXT.allocator)
 					continue
 				}
+				level_hierarchy_record(
+					strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+					CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+				)
+			}
+			row := level_tree_add(tree, label, group)
+			if row < 0 {
+				delete(label, EXT.allocator)
+				continue
+			}
+			point_visible := spline_matches || len(filter) == 0
+			if point_visible {
 				has_points := len(spline.points) > 0
 				level_hierarchy_record(
 					label, u32(0), LEVEL_HIERARCHY_KIND.Spline,
 					spline.id, -1, "", "", has_points,
 				)
 				for _, point_index in spline.points {
-					point_label := fmt.aprintf(
-						"Point %d", point_index, allocator = EXT.allocator,
-					)
+					point_label := fmt.aprintf("Point %d", point_index, allocator = EXT.allocator)
 					point_row := level_tree_add(tree, point_label, row)
 					if point_row < 0 {
 						delete(point_label, EXT.allocator)
@@ -758,104 +847,145 @@ level_hierarchy_rebuild :: proc() {
 						spline.id, point_index, "", "", false,
 					)
 				}
+			} else {
+				added := 0
+				level_hierarchy_record(
+					label, u32(0), LEVEL_HIERARCHY_KIND.Spline,
+					spline.id, -1, "", "", false,
+				)
+				for _, point_index in spline.points {
+					point_label := fmt.aprintf("Point %d", point_index, allocator = EXT.allocator)
+					if !level_hierarchy_filter_matches(point_label, filter) {
+						delete(point_label, EXT.allocator)
+						continue
+					}
+					point_row := level_tree_add(tree, point_label, row)
+					if point_row < 0 {
+						delete(point_label, EXT.allocator)
+						continue
+					}
+					added += 1
+					level_hierarchy_record(
+						point_label, u32(0), LEVEL_HIERARCHY_KIND.SplinePoint,
+						spline.id, point_index, "", "", false,
+					)
+				}
+				if added > 0 && int(row) < len(LEVEL.hierarchy_has_children) {
+					LEVEL.hierarchy_has_children[int(row)] = true
+				}
 			}
 		}
 	}
 
-	visible_generators := 0
-	for generator in LEVEL_DOC_VALUE.generators {
-		if level_layer_object_visible(generator.id) do visible_generators += 1
-	}
-	if visible_generators > 0 {
-		group_label := "Generators"
-		group := level_tree_add(tree, group_label, -1)
-		if group >= 0 {
-			level_hierarchy_record(
-				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
+	{
+		group := i32(-1)
+		for generator in LEVEL_DOC_VALUE.generators {
+			if !level_layer_object_visible(generator.id) do continue
+			label := len(generator.name) > 0 ? strings.clone(generator.name, EXT.allocator) : fmt.aprintf(
+				"Generator #%v", u64(generator.id), allocator = EXT.allocator,
 			)
-			for generator in LEVEL_DOC_VALUE.generators {
-				if !level_layer_object_visible(generator.id) do continue
-				label := len(generator.name) > 0 ? strings.clone(generator.name, EXT.allocator) : fmt.aprintf(
-					"Generator #%v", u64(generator.id), allocator = EXT.allocator,
-				)
-				row := level_tree_add(tree, label, group)
-				if row < 0 {
+			if !level_hierarchy_filter_matches(label, filter) {
+				delete(label, EXT.allocator)
+				continue
+			}
+			if group < 0 {
+				group_label := "Generators"
+				group = level_tree_add(tree, group_label, -1)
+				if group < 0 {
 					delete(label, EXT.allocator)
 					continue
 				}
 				level_hierarchy_record(
-					label, u32(0), LEVEL_HIERARCHY_KIND.Generator,
-					generator.id, -1, "", "", false,
+					strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+					CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 				)
 			}
+			row := level_tree_add(tree, label, group)
+			if row < 0 {
+				delete(label, EXT.allocator)
+				continue
+			}
+			level_hierarchy_record(
+				label, u32(0), LEVEL_HIERARCHY_KIND.Generator,
+				generator.id, -1, "", "", false,
+			)
 		}
 	}
 
-	visible_prefabs := 0
-	for instance in LEVEL_DOC_VALUE.prefabs {
-		if level_layer_object_visible(instance.id) do visible_prefabs += 1
-	}
-	if visible_prefabs > 0 {
-		group_label := "Prefabs"
-		group := level_tree_add(tree, group_label, -1)
-		if group >= 0 {
-			level_hierarchy_record(
-				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
-			)
-			for &instance in LEVEL_DOC_VALUE.prefabs {
-				if !level_layer_object_visible(instance.id) do continue
-				label := level_prefab_instance_label(&instance, EXT.allocator)
-				row := level_tree_add(tree, label, group)
-				if row < 0 {
+	{
+		group := i32(-1)
+		for &instance in LEVEL_DOC_VALUE.prefabs {
+			if !level_layer_object_visible(instance.id) do continue
+			label := level_prefab_instance_label(&instance, EXT.allocator)
+			if !level_hierarchy_filter_matches(label, filter) {
+				delete(label, EXT.allocator)
+				continue
+			}
+			if group < 0 {
+				group_label := "Prefabs"
+				group = level_tree_add(tree, group_label, -1)
+				if group < 0 {
 					delete(label, EXT.allocator)
 					continue
 				}
 				level_hierarchy_record(
-					label, u32(0), LEVEL_HIERARCHY_KIND.PrefabInstance,
-					instance.id, -1, "", "", false,
+					strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+					CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 				)
 			}
+			row := level_tree_add(tree, label, group)
+			if row < 0 {
+				delete(label, EXT.allocator)
+				continue
+			}
+			level_hierarchy_record(
+				label, u32(0), LEVEL_HIERARCHY_KIND.PrefabInstance,
+				instance.id, -1, "", "", false,
+			)
 		}
 	}
 
-	visible_sockets := 0
-	for &socket in LEVEL_DOC_VALUE.sockets {
-		if level_layer_object_visible(socket.id) do visible_sockets += 1
-	}
-	if visible_sockets > 0 {
-		group_label := "Sockets"
-		group := level_tree_add(tree, group_label, -1)
-		if group >= 0 {
-			level_hierarchy_record(
-				strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
-				CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
-			)
-			for &socket in LEVEL_DOC_VALUE.sockets {
-				if !level_layer_object_visible(socket.id) do continue
-				label := level_socket_label(&socket, EXT.allocator)
-				row := level_tree_add(tree, label, group)
-				if row < 0 {
+	{
+		group := i32(-1)
+		for &socket in LEVEL_DOC_VALUE.sockets {
+			if !level_layer_object_visible(socket.id) do continue
+			label := level_socket_label(&socket, EXT.allocator)
+			if !level_hierarchy_filter_matches(label, filter) {
+				delete(label, EXT.allocator)
+				continue
+			}
+			if group < 0 {
+				group_label := "Sockets"
+				group = level_tree_add(tree, group_label, -1)
+				if group < 0 {
 					delete(label, EXT.allocator)
 					continue
 				}
 				level_hierarchy_record(
-					label, u32(0), LEVEL_HIERARCHY_KIND.Socket,
-					socket.id, -1, "", "", false,
+					strings.clone(group_label, EXT.allocator), u32(0), LEVEL_HIERARCHY_KIND.Group,
+					CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", true,
 				)
 			}
+			row := level_tree_add(tree, label, group)
+			if row < 0 {
+				delete(label, EXT.allocator)
+				continue
+			}
+			level_hierarchy_record(
+				label, u32(0), LEVEL_HIERARCHY_KIND.Socket,
+				socket.id, -1, "", "", false,
+			)
 		}
 	}
 
-root_count := Core.engine_mapdb_roots(nil, 0)
+	root_count := Core.engine_mapdb_roots(nil, 0)
 	if root_count > 0 {
 		roots := make([]u32, int(root_count), EXT.allocator)
 		defer delete(roots, EXT.allocator)
 		count := Core.engine_mapdb_roots(raw_data(roots), u32(len(roots)))
 		if count < u32(len(roots)) do roots = roots[:count]
 		for root in roots {
-			level_hierarchy_add(root, -1, 0)
+			level_hierarchy_add(root, -1, 0, false, filter)
 		}
 	}
 
@@ -872,23 +1002,99 @@ root_count := Core.engine_mapdb_roots(nil, 0)
 	}
 }
 
+// level_hierarchy_entity_descendant_matches reports whether any component,
+// system or descendant row matches `filter`.
+@(private)
+level_hierarchy_entity_descendant_matches :: proc(
+	entity_index: u32,
+	depth: int,
+	filter: string,
+) -> bool {
+	if depth > LEVEL_HIERARCHY_MAX_DEPTH do return false
+
+	component_count := Core.engine_mapdb_component_count(entity_index)
+	for i in 0 ..< component_count {
+		info: Core.Map_DB_Component_Info
+		if Core.engine_mapdb_component_at(entity_index, i, &info).error != .None do continue
+		label := level_component_row_label(
+			EXT.schemas, string(info.type_key[:info.type_key_length]),
+			string(info.name[:info.name_length]),
+		)
+		matched := level_hierarchy_filter_matches(label, filter)
+		delete(label, EXT.allocator)
+		if matched do return true
+	}
+
+	system_count := Core.engine_mapdb_system_count(entity_index)
+	for i in 0 ..< system_count {
+		info: Core.Map_DB_System_Info
+		if Core.engine_mapdb_system_at(entity_index, i, &info).error != .None do continue
+		label := level_system_row_label(
+			EXT.schemas, string(info.type_key[:info.type_key_length]), info.enabled,
+		)
+		matched := level_hierarchy_filter_matches(label, filter)
+		delete(label, EXT.allocator)
+		if matched do return true
+	}
+
+	children: [64]u32
+	count := Core.engine_mapdb_children(entity_index, &children[0], u32(len(children)))
+	if count <= u32(len(children)) {
+		for i in 0 ..< count {
+			if level_hierarchy_entity_matches(children[i], depth + 1, filter) do return true
+		}
+		return false
+	}
+	wide := make([]u32, int(count), EXT.allocator)
+	defer delete(wide, EXT.allocator)
+	n := Core.engine_mapdb_children(entity_index, raw_data(wide), u32(len(wide)))
+	if n > u32(len(wide)) do n = u32(len(wide))
+	for i in 0 ..< n {
+		if level_hierarchy_entity_matches(wide[i], depth + 1, filter) do return true
+	}
+	return false
+}
+
+@(private)
+level_hierarchy_entity_matches :: proc(entity_index: u32, depth: int, filter: string) -> bool {
+	if depth > LEVEL_HIERARCHY_MAX_DEPTH do return false
+	label := level_hierarchy_label(entity_index)
+	matched := level_hierarchy_filter_matches(label, filter)
+	delete(label, EXT.allocator)
+	if matched do return true
+	return level_hierarchy_entity_descendant_matches(entity_index, depth, filter)
+}
+
 // level_hierarchy_add appends `entity` and its descendants in document order.
 // `tree_add_item` borrows the label, so the clone lives in hierarchy_names
-// until the next rebuild.
+// until the next rebuild. Returns true when a row was added.
 @(private)
-level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
-	if depth > LEVEL_HIERARCHY_MAX_DEPTH do return
+level_hierarchy_add :: proc(
+	entity_index: u32,
+	parent: i32,
+	depth: int,
+	ancestor_match: bool,
+	filter: string,
+) -> bool {
+	if depth > LEVEL_HIERARCHY_MAX_DEPTH do return false
 
 	label := level_hierarchy_label(entity_index)
+	self_match := level_hierarchy_filter_matches(label, filter)
+	if len(filter) > 0 && !ancestor_match && !self_match &&
+	   !level_hierarchy_entity_descendant_matches(entity_index, depth, filter) {
+		delete(label, EXT.allocator)
+		return false
+	}
 	index := level_tree_add(LEVEL.hierarchy_tree, label, parent)
 	if index < 0 {
 		delete(label, EXT.allocator)
-		return
+		return false
 	}
 	level_hierarchy_record(
 		label, entity_index, LEVEL_HIERARCHY_KIND.Entity,
 		CoreEditor.LEVEL_OBJECT_ID_INVALID, -1, "", "", false,
 	)
+	propagate := ancestor_match || self_match
 	has_children := false
 
 	component_count := Core.engine_mapdb_component_count(entity_index)
@@ -898,6 +1104,11 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 		type_key := string(info.type_key[:info.type_key_length])
 		instance := string(info.name[:info.name_length])
 		row_label := level_component_row_label(EXT.schemas, type_key, instance)
+		if len(filter) > 0 && !propagate &&
+		   !level_hierarchy_filter_matches(row_label, filter) {
+			delete(row_label, EXT.allocator)
+			continue
+		}
 		row := level_tree_add(LEVEL.hierarchy_tree, row_label, index)
 		if row < 0 {
 			delete(row_label, EXT.allocator)
@@ -916,6 +1127,11 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 		if Core.engine_mapdb_system_at(entity_index, i, &info).error != .None do continue
 		system_key := string(info.type_key[:info.type_key_length])
 		row_label := level_system_row_label(EXT.schemas, system_key, info.enabled)
+		if len(filter) > 0 && !propagate &&
+		   !level_hierarchy_filter_matches(row_label, filter) {
+			delete(row_label, EXT.allocator)
+			continue
+		}
 		row := level_tree_add(LEVEL.hierarchy_tree, row_label, index)
 		if row < 0 {
 			delete(row_label, EXT.allocator)
@@ -934,8 +1150,9 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 	count := Core.engine_mapdb_children(entity_index, &children[0], u32(len(children)))
 	if count <= u32(len(children)) {
 		for i in 0 ..< count {
-			level_hierarchy_add(children[i], index, depth + 1)
-			has_children = true
+			if level_hierarchy_add(children[i], index, depth + 1, propagate, filter) {
+				has_children = true
+			}
 		}
 	} else {
 		wide := make([]u32, int(count), EXT.allocator)
@@ -943,8 +1160,9 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 		n := Core.engine_mapdb_children(entity_index, raw_data(wide), u32(len(wide)))
 		if n > u32(len(wide)) do n = u32(len(wide))
 		for i in 0 ..< n {
-			level_hierarchy_add(wide[i], index, depth + 1)
-			has_children = true
+			if level_hierarchy_add(wide[i], index, depth + 1, propagate, filter) {
+				has_children = true
+			}
 		}
 	}
 	LEVEL.hierarchy_has_children[index] = has_children
@@ -953,6 +1171,7 @@ level_hierarchy_add :: proc(entity_index: u32, parent: i32, depth: int) {
 			level_tree_set_expanded(LEVEL.hierarchy_tree, index, false)
 		}
 	}
+	return true
 }
 
 level_component_row_label :: proc(
@@ -1415,6 +1634,8 @@ level_hierarchy_free :: proc() {
 	LEVEL.hierarchy_has_children = nil
 	LEVEL.hierarchy_collapsed = nil
 	LEVEL.hierarchy_tree = 0
+	LEVEL.hierarchy_search = 0
+	LEVEL.hierarchy_filter_len = 0
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_brush_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1

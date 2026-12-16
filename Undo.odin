@@ -858,6 +858,17 @@ level_prefab_instance_apply_edit :: proc(
 	index := level_prefab_instance_index_by_id(command_instance.id)
 	if index < 0 do return false
 	live := &LEVEL_DOC_VALUE.prefabs[index]
+	if !level_prefab_instance_overrides_equal(live, command_instance) {
+		hooks_local := hooks
+		_ = level_prefab_instance_remove_mapping_entities(
+			live.entities[:], command_instance.id, hooks_local,
+		)
+		next := level_prefab_instance_clone(command_instance, EXT.allocator)
+		level_prefab_instance_free(live, EXT.allocator)
+		live^ = next
+		spawn_hooks := hooks
+		return level_prefab_instance_spawn(live, &spawn_hooks) == .None
+	}
 	view := live^
 	hooks_local := hooks
 	_ = level_prefab_instance_apply_transform_delta(&view, old_transform, new_transform, &hooks_local)

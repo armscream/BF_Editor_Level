@@ -358,6 +358,34 @@ LEVEL_PREFAB_FIELDS :: struct {
 }
 
 @(private)
+LEVEL_PREFAB_OVERRIDE_FIELDS :: struct {
+	status:       u64,
+	node_label:   u64,
+	node_combo:   u64,
+	node_last:    i32,
+	name_label:   u64,
+	name_box:     u64,
+	set_name:     u64,
+	asset_label:  u64,
+	asset_box:    u64,
+	set_asset:    u64,
+	pos_label:    u64,
+	pos_row:      u64,
+	pos:          [3]u64,
+	rot_label:    u64,
+	rot_row:      u64,
+	rot:          [4]u64,
+	scale_label:  u64,
+	scale_row:    u64,
+	scale:        [3]u64,
+	set_transform: u64,
+	clear:        u64,
+	prefab:       PREFAB,
+	prefab_valid: bool,
+	prefab_key:   u64,
+}
+
+@(private)
 LEVEL_UI :: struct {
 	scroll: u64,
 	column: u64,
@@ -386,6 +414,8 @@ LEVEL_UI :: struct {
 	brush_snap_grid_step:     u64,
 	brush_snap_vertex_check:  u64,
 	brush_snap_vertex_radius: u64,
+	brush_snap_socket_check:  u64,
+	brush_snap_socket_radius: u64,
 	brush_viewport_pending:      bool,
 	brush_viewport_dragging:     bool,
 	brush_viewport_start_pointer: [2]f32,
@@ -466,6 +496,7 @@ LEVEL_UI :: struct {
 	prefab_place:               u64,
 	prefab_delete:              u64,
 	prefab_fields:              LEVEL_PREFAB_FIELDS,
+	prefab_override_fields:     LEVEL_PREFAB_OVERRIDE_FIELDS,
 	prefab_place_point:         [3]f32,
 	prefab_place_have:          bool,
 	prefab_author:              PREFAB,
@@ -519,6 +550,12 @@ LEVEL_UI :: struct {
 	spline_split:          u64,
 	spline_join:           u64,
 	spline_snap:           u64,
+	spline_snap_mesh:      u64,
+	spline_mesh_radius:    u64,
+	spline_apply_terrain:  u64,
+	spline_terrain_width:  u64,
+	spline_terrain_strength: u64,
+	spline_terrain_offset: u64,
 	spline_fields:         LEVEL_SPLINE_FIELDS,
 	spline_overlay_active: bool,
 
@@ -794,6 +831,9 @@ LEVEL_UI :: struct {
 	hierarchy_instances: [dynamic]string,
 	hierarchy_has_children: [dynamic]bool,
 	hierarchy_collapsed: map[u32]bool,
+	hierarchy_search: u64,
+	hierarchy_filter_buf: [96]u8,
+	hierarchy_filter_len: int,
 	hierarchy_revision: u64,
 	hierarchy_brush_signature: u64,
 	hierarchy_spline_signature: u64,
@@ -1149,6 +1189,22 @@ level_check :: proc(parent: u64, name, text: string, style: ^CoreUI.UI_Widget_St
 		raw_data(name), u32(len(name)),
 		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
 		style, on,
+	)
+}
+
+@(private)
+level_search_field :: proc(
+	parent: u64, name, text, placeholder: string, offsets: [4]f32,
+	style: ^CoreUI.UI_Widget_Style,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_search_field == nil do return 0
+	return w.make_search_field(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		offsets, raw_data(text), u32(len(text)),
+		raw_data(placeholder), u32(len(placeholder)),
+		style, 0, nil, nil,
 	)
 }
 
@@ -1816,7 +1872,7 @@ level_prefab_edit_finish :: proc() {
 		return
 	}
 	live := &LEVEL_DOC_VALUE.prefabs[index]
-	if level_prefab_transform_equal(before.transform, live.transform) {
+	if level_prefab_instance_editable_equal(&before, live) {
 		level_prefab_instance_free(&before, EXT.allocator)
 		return
 	}
@@ -2059,6 +2115,7 @@ level_build_panel :: proc "c" (
 	level_hierarchy_free()
 	level_free_brush_wire()
 	level_prefab_author_release()
+	level_prefab_override_release()
 	LEVEL = {}
 	LEVEL.terrain_collider_enabled = true
 	LEVEL.hierarchy_revision = ~u64(0)
@@ -3171,6 +3228,14 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.brush.snap.radius", "Vertex snap radius (m)", "0.25",
 		"Maximum vertex-to-vertex snap distance in metres for direct viewport brush drags.", 8,
 	)
+	LEVEL.brush_snap_socket_check = level_check_tip(
+		body, "level.brush.snap.socket", "Snap drags to sockets", &LEVEL_CHECK_STYLE, false,
+		"Aligns the nearest moved brush vertex with a visible socket world position inside the socket snap radius.",
+	)
+	LEVEL.brush_snap_socket_radius = level_labeled_field(
+		body, "level.brush.snap.socket_radius", "Socket snap radius (m)", "0.25",
+		"Maximum vertex-to-socket snap distance in metres for direct viewport brush drags.", 8,
+	)
 
 	// Clip and subtract authoring operations (convex kernel; Stairs unsupported).
 	LEVEL.brush_clip_axis_label = level_label_tip(
@@ -3591,6 +3656,32 @@ level_build_splines :: proc(parent: u64) {
 		level_spline_snap_pressed, nil,
 		"Moves the selected point's Y to the active terrain height at its XZ position.",
 	)
+	LEVEL.spline_snap_mesh = level_button_tip(
+		body, "level.spline.snap_mesh", "Snap Point to Brush Mesh", &LEVEL_BUTTON_STYLE,
+		level_spline_snap_mesh_pressed, nil,
+		"Moves selected points onto the nearest visible brush surface within the mesh snap radius.",
+	)
+	LEVEL.spline_mesh_radius = level_labeled_field(
+		body, "level.spline.mesh_radius", "Mesh snap radius (m)", "1.0",
+		"Maximum distance in metres from a selected spline point to a visible brush surface for mesh snapping.", 8,
+	)
+	LEVEL.spline_apply_terrain = level_button_tip(
+		body, "level.spline.apply_terrain", "Flatten Terrain to Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_apply_terrain_pressed, nil,
+		"Blends the active terrain toward the selected spline's height along its width, writing deformation deltas and one undo command.",
+	)
+	LEVEL.spline_terrain_width = level_labeled_field(
+		body, "level.spline.terrain_width", "Terrain width scale", "1.0",
+		"Multiplier on each spline point's width (full corridor width in metres).", 8,
+	)
+	LEVEL.spline_terrain_strength = level_labeled_field(
+		body, "level.spline.terrain_strength", "Terrain strength (0..1)", "1.0",
+		"Blend strength applied to terrain heights under the spline corridor.", 8,
+	)
+	LEVEL.spline_terrain_offset = level_labeled_field(
+		body, "level.spline.terrain_offset", "Terrain height offset (m)", "0",
+		"Vertical offset added to the spline profile height before blending.", 8,
+	)
 	LEVEL.spline_duplicate = level_button_tip(
 		body, "level.spline.duplicate", "Duplicate Spline", &LEVEL_BUTTON_STYLE,
 		level_spline_duplicate_pressed, nil,
@@ -3881,6 +3972,97 @@ level_build_prefabs :: proc(parent: u64) {
 		)
 	}
 	level_set_prefab_fields_visible(false)
+
+	of := &LEVEL.prefab_override_fields
+	of.status = level_label(
+		body, "level.prefab.override.status", "Overrides: select a prefab instance", &LEVEL_NOTE_STYLE,
+	)
+	level_label_tip(
+		body, "level.prefab.override.note", "Instance overrides", &LEVEL_LABEL_STYLE,
+		"Sparse per-node overrides stored with this prefab instance beyond its placement transform.",
+	)
+	of.node_label = level_label_tip(
+		body, "level.prefab.override.node.label", "Override node", &LEVEL_LABEL_STYLE,
+		"Prefab node to override for the selected instance.",
+	)
+	empty_override_items := [1]CoreUI.UI_Widget_String{{}}
+	of.node_combo = level_combo(
+		body, "level.prefab.override.node", &LEVEL_CONTROL_STYLE, empty_override_items[:], -1,
+	)
+	level_tip(of.node_combo, "Prefab node to override for the selected instance.")
+	of.node_last = -1
+	of.name_label = level_label_tip(
+		body, "level.prefab.override.name.label", "Name override", &LEVEL_LABEL_STYLE,
+		"Replaces the node's entity name when this instance is unpacked.",
+	)
+	of.name_box = level_text_box_tip(
+		body, "level.prefab.override.name", "", &LEVEL_FIELD_STYLE, 96,
+		"Replaces the node's entity name when this instance is unpacked.",
+	)
+	of.set_name = level_button_tip(
+		body, "level.prefab.override.name.set", "Set Name Override", &LEVEL_BUTTON_STYLE,
+		level_prefab_override_name_pressed, nil,
+		"Stores a Name override for the selected node and rebuilds the instance entities.",
+	)
+	of.asset_label = level_label_tip(
+		body, "level.prefab.override.asset.label", "Asset source override", &LEVEL_LABEL_STYLE,
+		"Replaces the node's model asset source when this instance is unpacked.",
+	)
+	of.asset_box = level_text_box_tip(
+		body, "level.prefab.override.asset", "", &LEVEL_FIELD_STYLE, 256,
+		"Replaces the node's model asset source when this instance is unpacked.",
+	)
+	of.set_asset = level_button_tip(
+		body, "level.prefab.override.asset.set", "Set Asset Override", &LEVEL_BUTTON_STYLE,
+		level_prefab_override_asset_pressed, nil,
+		"Stores an Asset override for the selected node and rebuilds the instance entities.",
+	)
+	of.pos_label = level_label_tip(
+		body, "level.prefab.override.pos.label", "Transform override position (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Local node position in metres for the Transform override.",
+	)
+	of.pos_row = level_hbox(body, "level.prefab.override.pos.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		of.pos[i] = level_text_box_tip(
+			of.pos_row, fmt.tprintf("level.prefab.override.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Transform override position axis in metres.",
+		)
+	}
+	of.rot_label = level_label_tip(
+		body, "level.prefab.override.rot.label", "Transform override rotation (x, y, z, w)", &LEVEL_LABEL_STYLE,
+		"Transform override rotation quaternion.",
+	)
+	of.rot_row = level_hbox(body, "level.prefab.override.rot.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 4 {
+		of.rot[i] = level_text_box_tip(
+			of.rot_row, fmt.tprintf("level.prefab.override.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Transform override quaternion component (XYZW).",
+		)
+	}
+	of.scale_label = level_label_tip(
+		body, "level.prefab.override.scale.label", "Transform override scale (x, y, z)", &LEVEL_LABEL_STYLE,
+		"Transform override scale factors.",
+	)
+	of.scale_row = level_hbox(body, "level.prefab.override.scale.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		of.scale[i] = level_text_box_tip(
+			of.scale_row, fmt.tprintf("level.prefab.override.scale.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Transform override scale factor along this axis.",
+		)
+	}
+	of.set_transform = level_button_tip(
+		body, "level.prefab.override.transform.set", "Set Transform Override", &LEVEL_BUTTON_STYLE,
+		level_prefab_override_transform_pressed, nil,
+		"Stores a Transform override for the selected node and rebuilds the instance entities.",
+	)
+	of.clear = level_button_tip(
+		body, "level.prefab.override.clear", "Clear Node Overrides", &LEVEL_BUTTON_STYLE,
+		level_prefab_override_clear_pressed, nil,
+		"Removes Name, Asset and Transform overrides for the selected node and rebuilds the instance entities.",
+	)
+	of.prefab = {}
+	of.prefab_valid = false
+	of.prefab_key = ~u64(0)
 
 	// Prefab authoring draft: build a .bprefab in the panel, then save or unpack.
 	level_label_tip(
@@ -4750,6 +4932,253 @@ level_sync_prefab_fields :: proc() {
 }
 
 @(private)
+level_prefab_override_release :: proc() {
+	of := &LEVEL.prefab_override_fields
+	if of.prefab_valid do prefab_destroy(&of.prefab)
+	of.prefab = {}
+	of.prefab_valid = false
+	of.prefab_key = ~u64(0)
+	of.node_last = -1
+}
+
+@(private)
+level_prefab_override_source_key :: proc(instance: ^LEVEL_PREFAB_INSTANCE) -> u64 {
+	if instance == nil do return 0
+	key: u64 = 14695981039346656037
+	key = key * 1099511628211 ~ u64(instance.id)
+	for c in instance.source do key = (key ~ u64(c)) * 1099511628211
+	return key
+}
+
+@(private)
+level_prefab_override_load :: proc(instance: ^LEVEL_PREFAB_INSTANCE) -> bool {
+	of := &LEVEL.prefab_override_fields
+	key := level_prefab_override_source_key(instance)
+	if of.prefab_valid && of.prefab_key == key do return true
+	level_prefab_override_release()
+	if instance == nil || len(instance.source) == 0 do return false
+	path := level_prefab_source_resolve(instance.source, EXT.allocator)
+	if len(path) == 0 do return false
+	defer delete(path, EXT.allocator)
+	prefab, loaded := prefab_load(path, EXT.allocator)
+	if !loaded do return false
+	of.prefab = prefab
+	of.prefab_valid = true
+	of.prefab_key = key
+	of.node_last = -1
+	if of.node_combo != 0 {
+		names := make([dynamic]string, 0, len(prefab.nodes), context.temp_allocator)
+		for node in prefab.nodes {
+			append(&names, fmt.tprintf("%v: %s", u64(node.id), node.name))
+		}
+		level_set_combo_items(of.node_combo, names[:])
+		level_set_selected(of.node_combo, len(names) > 0 ? 0 : -1)
+	}
+	return true
+}
+
+@(private)
+level_prefab_override_populate :: proc(
+	instance: ^LEVEL_PREFAB_INSTANCE,
+	node: ^PREFAB_NODE,
+) {
+	of := &LEVEL.prefab_override_fields
+	if instance == nil || node == nil do return
+	name_text := ""
+	asset_text := ""
+	transform := node.has_transform ? node.transform : level_prefab_transform_identity()
+	if index := level_prefab_instance_override_index(instance, node.id, .Name); index >= 0 {
+		name_text = instance.overrides[index].name
+	}
+	if index := level_prefab_instance_override_index(instance, node.id, .Asset); index >= 0 {
+		asset_text = instance.overrides[index].asset_source
+	}
+	if index := level_prefab_instance_override_index(instance, node.id, .Transform); index >= 0 {
+		if instance.overrides[index].has_transform {
+			transform = instance.overrides[index].transform
+		}
+	}
+	level_set_text(of.name_box, name_text)
+	level_set_text(of.asset_box, asset_text)
+	for i in 0 ..< 3 {
+		level_set_text(of.pos[i], fmt.tprintf("%.3g", transform.position[i]))
+		level_set_text(of.scale[i], fmt.tprintf("%.3g", transform.scale[i]))
+	}
+	rot := [4]f32{transform.rotation.x, transform.rotation.y, transform.rotation.z, transform.rotation.w}
+	for i in 0 ..< 4 {
+		level_set_text(of.rot[i], fmt.tprintf("%.4g", rot[i]))
+	}
+}
+
+@(private)
+level_prefab_override_selected_node :: proc(
+	instance: ^LEVEL_PREFAB_INSTANCE,
+) -> (node: ^PREFAB_NODE, node_index: int, ok: bool) {
+	of := &LEVEL.prefab_override_fields
+	if instance == nil || !of.prefab_valid || of.node_combo == 0 do return nil, -1, false
+	node_index = int(level_get_selected(of.node_combo))
+	if node_index < 0 || node_index >= len(of.prefab.nodes) do return nil, -1, false
+	return &of.prefab.nodes[node_index], node_index, true
+}
+
+@(private)
+level_sync_prefab_overrides :: proc(instance: ^LEVEL_PREFAB_INSTANCE) {
+	of := &LEVEL.prefab_override_fields
+	if of.status == 0 do return
+	if instance == nil {
+		level_prefab_override_release()
+		level_set_text(of.status, "Overrides: select a prefab instance")
+		for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
+			if widget != 0 do level_set_enabled(widget, false)
+		}
+		return
+	}
+	if !level_prefab_override_load(instance) || len(of.prefab.nodes) == 0 {
+		level_set_text(of.status, "Overrides: prefab source unavailable")
+		for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
+			if widget != 0 do level_set_enabled(widget, false)
+		}
+		return
+	}
+	node, node_index, ok := level_prefab_override_selected_node(instance)
+	if !ok {
+		level_set_text(of.status, fmt.tprintf("Overrides: %d", len(instance.overrides)))
+		for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
+			if widget != 0 do level_set_enabled(widget, false)
+		}
+		return
+	}
+	if of.node_last != i32(node_index) {
+		of.node_last = i32(node_index)
+		level_prefab_override_populate(instance, node)
+	}
+	level_set_text(
+		of.status,
+		fmt.tprintf(
+			"Overrides: %d (%d node(s)) on %s", len(instance.overrides), len(of.prefab.nodes),
+			level_prefab_instance_label(instance, context.temp_allocator),
+		),
+	)
+	for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
+		if widget != 0 do level_set_enabled(widget, true)
+	}
+}
+
+@(private)
+level_prefab_override_commit :: proc(instance: ^LEVEL_PREFAB_INSTANCE, label: string) -> bool {
+	before := level_prefab_instance_clone(instance, EXT.allocator)
+	if level_prefab_instance_rebuild(instance, nil) != .None {
+		level_prefab_instance_free(&before, EXT.allocator)
+		level_log(fmt.tprintf("prefab: %s failed to respawn the instance\n", label), reveal = true)
+		return false
+	}
+	after := level_prefab_instance_clone(instance, EXT.allocator)
+	_ = level_undo_push_prefab_edit(before, after, nil, label)
+	level_touch_authoring()
+	LEVEL.prefab_override_fields.node_last = -1
+	return true
+}
+
+@(private)
+level_prefab_override_name_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	node, _, ok := level_prefab_override_selected_node(instance)
+	if !ok do return
+	buf: [128]u8
+	name := level_get_text(LEVEL.prefab_override_fields.name_box, buf[:])
+	override := PREFAB_OVERRIDE{node_id = node.id, kind = .Name, name = name}
+	if level_prefab_instance_set_override(instance, override, EXT.allocator) {
+		_ = level_prefab_override_commit(instance, "Override prefab node name")
+	}
+}
+
+@(private)
+level_prefab_override_asset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	node, _, ok := level_prefab_override_selected_node(instance)
+	if !ok do return
+	buf: [512]u8
+	source := strings.trim_space(level_get_text(LEVEL.prefab_override_fields.asset_box, buf[:]))
+	override := PREFAB_OVERRIDE{
+		node_id = node.id,
+		kind = .Asset,
+		has_asset = true,
+		asset_id = Core.ASSET_INVALID,
+		asset_source = source,
+	}
+	if level_prefab_instance_set_override(instance, override, EXT.allocator) {
+		_ = level_prefab_override_commit(instance, "Override prefab node asset")
+	}
+}
+
+@(private)
+level_prefab_override_transform_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	node, _, ok := level_prefab_override_selected_node(instance)
+	if !ok do return
+	of := &LEVEL.prefab_override_fields
+	transform := level_prefab_transform_identity()
+	for i in 0 ..< 3 {
+		transform.position[i] = level_spline_field_f32(of.pos[i], transform.position[i])
+		transform.scale[i] = level_spline_field_f32(of.scale[i], transform.scale[i])
+	}
+	rot := [4]f32 {
+		level_spline_field_f32(of.rot[0], 0),
+		level_spline_field_f32(of.rot[1], 0),
+		level_spline_field_f32(of.rot[2], 0),
+		level_spline_field_f32(of.rot[3], 1),
+	}
+	transform.rotation = level_brush_quat_normalize(
+		quaternion(x = rot[0], y = rot[1], z = rot[2], w = rot[3]),
+	)
+	override := PREFAB_OVERRIDE{
+		node_id = node.id,
+		kind = .Transform,
+		has_transform = true,
+		transform = transform,
+	}
+	if level_prefab_instance_set_override(instance, override, EXT.allocator) {
+		_ = level_prefab_override_commit(instance, "Override prefab node transform")
+	}
+}
+
+@(private)
+level_prefab_override_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	node, _, ok := level_prefab_override_selected_node(instance)
+	if !ok do return
+	changed := false
+	for kind in ([3]PREFAB_OVERRIDE_KIND{.Name, .Asset, .Transform}) {
+		if level_prefab_instance_clear_override(instance, node.id, kind, EXT.allocator) {
+			changed = true
+		}
+	}
+	if changed {
+		_ = level_prefab_override_commit(instance, "Clear prefab node overrides")
+	}
+}
+
+@(private)
 level_prefab_track_cursor :: proc() {
 	hit, _, ok := level_pick_terrain(&LEVEL_DOC_VALUE.terrain)
 	if !ok do return
@@ -4785,6 +5214,8 @@ level_sync_prefab_status :: proc() {
 	level_set_enabled(LEVEL.prefab_place, level_doc_open())
 	level_set_enabled(LEVEL.prefab_delete, has_selected)
 	if !has_selected {
+		level_prefab_override_release()
+		level_sync_prefab_overrides(nil)
 		count := len(LEVEL_DOC_VALUE.prefabs)
 		if count == 0 {
 			level_set_text(LEVEL.prefab_status, "Prefabs: none")
@@ -4805,6 +5236,7 @@ level_sync_prefab_status :: proc() {
 			label, len(instance.entities), filepath.base(instance.source),
 		),
 	)
+	level_sync_prefab_overrides(instance)
 }
 
 level_step :: proc(_: rawptr) {
@@ -5732,6 +6164,13 @@ level_sync_spline_status :: proc() {
 	}
 	if LEVEL.spline_delete_point != 0 do level_set_enabled(LEVEL.spline_delete_point, has_point)
 	if LEVEL.spline_snap != 0 do level_set_enabled(LEVEL.spline_snap, has_point)
+	if LEVEL.spline_snap_mesh != 0 do level_set_enabled(LEVEL.spline_snap_mesh, has_point)
+	if LEVEL.spline_apply_terrain != 0 {
+		terrain := &LEVEL_DOC_VALUE.terrain
+		can_apply := has_spline && terrain.cells > 0 && terrain.heights != nil &&
+			!terrain.source_tiled
+		level_set_enabled(LEVEL.spline_apply_terrain, can_apply)
+	}
 
 	if !has_spline {
 		count := len(LEVEL_DOC_VALUE.splines)
@@ -7900,6 +8339,79 @@ level_spline_snap_selected_point :: proc() -> bool {
 }
 
 @(private)
+level_spline_field_f32 :: proc(widget: u64, fallback: f32) -> f32 {
+	if widget == 0 do return fallback
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(widget, buf[:]))
+	if len(text) == 0 do return fallback
+	if parsed, ok := strconv.parse_f32(text); ok do return parsed
+	return fallback
+}
+
+@(private)
+level_spline_snap_selected_point_to_mesh :: proc() -> bool {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	if level_spline_point_selection_count() <= 0 do return false
+	radius := level_spline_field_f32(LEVEL.spline_mesh_radius, 1.0)
+	if !(radius > 0) do radius = 1.0
+	before := level_spline_clone(spline, EXT.allocator)
+	snapped := 0
+	for i in 0 ..< len(spline.points) {
+		if !level_spline_point_selected(i) do continue
+		if level_spline_snap_point_to_mesh(
+			spline, i, &LEVEL_DOC_VALUE.surface, radius, EXT.allocator,
+		) {
+			snapped += 1
+		}
+	}
+	if snapped == 0 {
+		level_spline_free(&before, EXT.allocator)
+		return false
+	}
+	label := snapped > 1 ? "Snap spline points to brush mesh" : "Snap spline point to brush mesh"
+	level_spline_push_difference(before, spline, label)
+	return true
+}
+
+@(private)
+level_spline_flatten_terrain_selected :: proc() -> (changed: int, ok: bool) {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return 0, false
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.heights == nil || terrain.source_tiled {
+		return 0, false
+	}
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	width_scale := level_spline_field_f32(LEVEL.spline_terrain_width, 1.0)
+	strength := level_spline_field_f32(LEVEL.spline_terrain_strength, 1.0)
+	height_offset := level_spline_field_f32(LEVEL.spline_terrain_offset, 0)
+	if !(width_scale > 0) do width_scale = 1.0
+	if !(strength > 0) do strength = 1.0
+
+	record := len(terrain.heights) <= LEVEL_UNDO_TERRAIN_MAX_SAMPLES
+	before: []f32
+	if record do before = level_undo_copy_f32(terrain.heights, EXT.allocator)
+	changed_count, applied := level_spline_flatten_terrain(
+		terrain, spline, width_scale, strength, height_offset, EXT.allocator,
+	)
+	if !applied || changed_count == 0 {
+		if before != nil do delete(before, EXT.allocator)
+		return 0, applied
+	}
+	if record {
+		after := level_undo_copy_f32(terrain.heights, EXT.allocator)
+		_ = level_undo_push_terrain(before, after, "Flatten terrain to spline")
+	}
+	_ = level_terrain_save_delta_sidecar(terrain, EXT.allocator)
+	LEVEL.terrain_status_key = ~u64(0)
+	return changed_count, true
+}
+
+@(private)
 level_spline_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
@@ -7971,6 +8483,33 @@ level_spline_snap_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if !level_spline_snap_selected_point() {
 		level_log("splines: select a point over the active terrain\n", true)
 	}
+}
+
+@(private)
+level_spline_snap_mesh_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_snap_selected_point_to_mesh() {
+		level_log("splines: select a point near a visible brush surface\n", true)
+	}
+}
+
+@(private)
+level_spline_apply_terrain_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	changed, ok := level_spline_flatten_terrain_selected()
+	if !ok {
+		level_log("splines: select a spline over materialized terrain\n", true)
+		return
+	}
+	if changed == 0 {
+		level_log("splines: terrain already matches the spline corridor\n", true)
+		return
+	}
+	level_log(fmt.tprintf("splines: blended %d terrain sample(s) to the spline\n", changed), true)
 }
 
 @(private)
