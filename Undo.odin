@@ -424,14 +424,17 @@ level_undo_push_brush_remove_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> 
 }
 
 @(private)
-level_undo_push_brush_add_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> bool {
+level_undo_push_brush_add_many :: proc(
+	entries: []LEVEL_UNDO_BRUSH_ENTRY,
+	label := "Duplicate brushes",
+) -> bool {
 	if len(entries) == 0 {
 		if entries != nil do delete(entries, EXT.allocator)
 		return false
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_BRUSH_ADD_MANY{entries = entries}
-	return level_undo_push(command, "Duplicate brushes")
+	return level_undo_push(command, label)
 }
 
 @(private)

@@ -24,6 +24,7 @@ PREFAB_TEST_RECORD :: struct {
 	has_transform: bool,
 	transform:     Core.Map_DB_Transform,
 	has_bounds:    bool,
+	bounds:        mth.AABB,
 	has_light:     bool,
 	light:         Core.Map_DB_Light,
 }
@@ -53,6 +54,7 @@ prefab_test_spawn :: proc(
 		has_transform = desc.has_transform,
 		transform = desc.transform,
 		has_bounds = desc.has_bounds,
+		bounds = desc.bounds,
 		has_light = desc.has_light,
 		light = desc.light,
 	})
@@ -175,6 +177,91 @@ test_prefab_round_trip :: proc(t: ^testing.T) {
 	name_override, name_found := prefab_find_override(&loaded, loaded.nodes[1].id, .Name)
 	testing.expect(t, name_found, "name override survives")
 	if name_found do testing.expect_value(t, name_override.name, "BodyOverride")
+}
+
+@(test)
+test_prefab_component_overrides_round_trip_and_unpack :: proc(t: ^testing.T) {
+	old_id := LEVEL_NEXT_OBJECT_ID
+	defer LEVEL_NEXT_OBJECT_ID = old_id
+
+	path := prefab_test_path("component_overrides")
+	defer delete(path, context.allocator)
+	defer { _ = os.remove(path) }
+
+	prefab := prefab_test_build("Overrides")
+	body_id := prefab.nodes[1].id
+	lamp_id := prefab.nodes[2].id
+
+	// Updating an existing override kind must not append a duplicate record.
+	testing.expect(t, prefab_set_override_name(&prefab, body_id, "RenamedBody"))
+	testing.expect(t, prefab_set_override_name(&prefab, body_id, "FinalBody"))
+	asset_override := Core.Asset_ID(19)
+	testing.expect(t, prefab_set_override_asset(&prefab, body_id, asset_override, "models/override.bmodel"))
+	bounds_override := mth.AABB{min = {-4, -2, -1}, max = {4, 2, 1}}
+	testing.expect(t, prefab_set_override_bounds(&prefab, body_id, bounds_override))
+	light_override := Core.Map_DB_Light {
+		kind        = .Spot,
+		color       = {0.2, 0.4, 0.9},
+		intensity   = 42,
+		range       = 17,
+		inner_cone  = 12,
+		outer_cone  = 34,
+		casts_shadow = true,
+	}
+	testing.expect(t, prefab_set_override_light(&prefab, lamp_id, light_override))
+
+	testing.expect(t, prefab_save(&prefab, path), "save succeeds")
+	prefab_destroy(&prefab)
+
+	loaded, ok := prefab_load(path, context.allocator)
+	testing.expect(t, ok, "load succeeds")
+	if !ok do return
+	defer prefab_destroy(&loaded)
+	testing.expect_value(t, len(loaded.overrides), 5)
+
+	asset, asset_found := prefab_find_override(&loaded, body_id, .Asset)
+	testing.expect(t, asset_found, "asset override survives")
+	if asset_found {
+		testing.expect(t, asset.has_asset)
+		testing.expect_value(t, asset.asset_id, asset_override)
+		testing.expect_value(t, asset.asset_source, "models/override.bmodel")
+	}
+	bounds, bounds_found := prefab_find_override(&loaded, body_id, .Bounds)
+	testing.expect(t, bounds_found, "bounds override survives")
+	if bounds_found {
+		testing.expect(t, bounds.has_bounds)
+		testing.expect_value(t, bounds.bounds.min, bounds_override.min)
+		testing.expect_value(t, bounds.bounds.max, bounds_override.max)
+	}
+	light, light_found := prefab_find_override(&loaded, lamp_id, .Light)
+	testing.expect(t, light_found, "light override survives")
+	if light_found {
+		testing.expect(t, light.has_light)
+		testing.expect_value(t, light.light.kind, Core.Map_DB_Light_Kind.Spot)
+		testing.expect_value(t, light.light.intensity, f32(42))
+		testing.expect_value(t, light.light.range, f32(17))
+		testing.expect_value(t, light.light.inner_cone, f32(12))
+		testing.expect_value(t, light.light.outer_cone, f32(34))
+		testing.expect(t, light.light.casts_shadow)
+	}
+
+	state := PREFAB_TEST_SPAWN{fail_at = -1}
+	defer prefab_test_free_spawn(&state)
+	entities, _, error := prefab_unpack_file(path, 0, false, prefab_test_spawn, &state, context.allocator)
+	defer delete(entities, context.allocator)
+	testing.expect_value(t, error, PREFAB_ERROR.None)
+	testing.expect_value(t, len(state.records), 3)
+	testing.expect_value(t, state.records[1].name, "FinalBody")
+	testing.expect_value(t, state.records[1].source, "models/override.bmodel")
+	testing.expect_value(t, state.records[1].asset_source, "models/override.bmodel")
+	testing.expect_value(t, state.records[1].asset_id, asset_override)
+	testing.expect(t, state.records[1].has_bounds)
+	testing.expect_value(t, state.records[1].bounds.min, bounds_override.min)
+	testing.expect_value(t, state.records[1].bounds.max, bounds_override.max)
+	testing.expect(t, state.records[2].has_light)
+	testing.expect_value(t, state.records[2].light.kind, Core.Map_DB_Light_Kind.Spot)
+	testing.expect_value(t, state.records[2].light.intensity, f32(42))
+	testing.expect(t, state.records[2].light.casts_shadow)
 }
 
 @(test)

@@ -59,6 +59,9 @@ PREFAB_NODE :: struct {
 PREFAB_OVERRIDE_KIND :: enum u8 {
 	Transform,
 	Name,
+	Asset,
+	Bounds,
+	Light,
 }
 
 PREFAB_OVERRIDE :: struct {
@@ -67,6 +70,13 @@ PREFAB_OVERRIDE :: struct {
 	has_transform: bool,
 	transform:     Core.Map_DB_Transform,
 	name:          string, // owned
+	has_asset:     bool,
+	asset_id:      Core.Asset_ID,
+	asset_source:  string, // owned
+	has_bounds:    bool,
+	bounds:        mth.AABB,
+	has_light:     bool,
+	light:         Core.Map_DB_Light,
 }
 
 PREFAB :: struct {
@@ -154,6 +164,7 @@ prefab_destroy :: proc(prefab: ^PREFAB) {
 	for &node in prefab.nodes do prefab_node_destroy(&node, allocator)
 	for &override in prefab.overrides {
 		if len(override.name) > 0 do delete(override.name, allocator)
+		if len(override.asset_source) > 0 do delete(override.asset_source, allocator)
 	}
 	delete(prefab.nodes)
 	delete(prefab.overrides)
@@ -207,6 +218,77 @@ prefab_find_override :: proc(
 		if override.node_id == node_id && override.kind == kind do return &override, true
 	}
 	return nil, false
+}
+
+@(private)
+prefab_ensure_override :: proc(
+	prefab: ^PREFAB,
+	node_id: u128,
+	kind: PREFAB_OVERRIDE_KIND,
+) -> (^PREFAB_OVERRIDE, bool) {
+	if existing, found := prefab_find_override(prefab, node_id, kind); found {
+		return existing, true
+	}
+	index, ok := prefab_add_override(prefab, node_id, kind)
+	if !ok do return nil, false
+	return &prefab.overrides[index], true
+}
+
+// prefab_set_override_* write sparse per-node component/property overrides.
+// Each setter keeps the prefab's owned strings consistent with the new value.
+prefab_set_override_transform :: proc(
+	prefab: ^PREFAB,
+	node_id: u128,
+	transform: Core.Map_DB_Transform,
+) -> bool {
+	override, ok := prefab_ensure_override(prefab, node_id, .Transform)
+	if !ok do return false
+	override.has_transform = true
+	override.transform = transform
+	return true
+}
+
+prefab_set_override_name :: proc(prefab: ^PREFAB, node_id: u128, name: string) -> bool {
+	override, ok := prefab_ensure_override(prefab, node_id, .Name)
+	if !ok do return false
+	if len(override.name) > 0 do delete(override.name, prefab.allocator)
+	override.name = len(name) > 0 ? strings.clone(name, prefab.allocator) : ""
+	return true
+}
+
+prefab_set_override_asset :: proc(
+	prefab: ^PREFAB,
+	node_id: u128,
+	asset_id: Core.Asset_ID,
+	asset_source: string,
+) -> bool {
+	override, ok := prefab_ensure_override(prefab, node_id, .Asset)
+	if !ok do return false
+	if len(override.asset_source) > 0 do delete(override.asset_source, prefab.allocator)
+	override.has_asset = true
+	override.asset_id = asset_id
+	override.asset_source = len(asset_source) > 0 ? strings.clone(asset_source, prefab.allocator) : ""
+	return true
+}
+
+prefab_set_override_bounds :: proc(prefab: ^PREFAB, node_id: u128, bounds: mth.AABB) -> bool {
+	override, ok := prefab_ensure_override(prefab, node_id, .Bounds)
+	if !ok do return false
+	override.has_bounds = true
+	override.bounds = bounds
+	return true
+}
+
+prefab_set_override_light :: proc(
+	prefab: ^PREFAB,
+	node_id: u128,
+	light: Core.Map_DB_Light,
+) -> bool {
+	override, ok := prefab_ensure_override(prefab, node_id, .Light)
+	if !ok do return false
+	override.has_light = true
+	override.light = light
+	return true
 }
 
 // prefab_save writes the prefab with the shared container envelope.
@@ -450,6 +532,12 @@ prefab_flatten :: proc(
 		name := node.name
 		transform := node.transform
 		has_transform := node.has_transform
+		asset_id := node.asset_id
+		asset_source := node.asset_source
+		has_bounds := node.has_bounds
+		bounds := node.bounds
+		has_light := node.has_light
+		light := node.light
 		if override, found := prefab_find_override(prefab, node.id, .Name); found {
 			if len(override.name) > 0 do name = override.name
 		}
@@ -457,6 +545,24 @@ prefab_flatten :: proc(
 			if override.has_transform {
 				transform = override.transform
 				has_transform = true
+			}
+		}
+		if override, found := prefab_find_override(prefab, node.id, .Asset); found {
+			if override.has_asset {
+				asset_id = override.asset_id
+				asset_source = override.asset_source
+			}
+		}
+		if override, found := prefab_find_override(prefab, node.id, .Bounds); found {
+			if override.has_bounds {
+				bounds = override.bounds
+				has_bounds = true
+			}
+		}
+		if override, found := prefab_find_override(prefab, node.id, .Light); found {
+			if override.has_light {
+				light = override.light
+				has_light = true
 			}
 		}
 
@@ -508,12 +614,12 @@ prefab_flatten :: proc(
 			kind = node.kind,
 			has_transform = has_transform,
 			transform = transform,
-			asset_id = node.asset_id,
-			asset_source = node.asset_source,
-			has_bounds = node.has_bounds,
-			bounds = node.bounds,
-			has_light = node.has_light,
-			light = node.light,
+			asset_id = asset_id,
+			asset_source = asset_source,
+			has_bounds = has_bounds,
+			bounds = bounds,
+			has_light = has_light,
+			light = light,
 		})
 	}
 	return .None
@@ -539,21 +645,27 @@ prefab_write_node :: proc(w: ^LEVEL_WRITER, node: ^PREFAB_NODE) {
 	level_writer_u32(w, u32(node.asset_id))
 	level_writer_string(w, node.asset_source)
 	level_writer_u8(w, node.has_bounds ? 1 : 0)
-	if node.has_bounds {
-		for v in node.bounds.min do level_writer_f32(w, v)
-		for v in node.bounds.max do level_writer_f32(w, v)
-	}
+	if node.has_bounds do prefab_write_bounds(w, node.bounds)
 	level_writer_string(w, node.prefab_source)
 	level_writer_u8(w, node.has_light ? 1 : 0)
-	if node.has_light {
-		level_writer_u8(w, u8(node.light.kind))
-		for v in node.light.color do level_writer_f32(w, v)
-		level_writer_f32(w, node.light.intensity)
-		level_writer_f32(w, node.light.range)
-		level_writer_f32(w, node.light.inner_cone)
-		level_writer_f32(w, node.light.outer_cone)
-		level_writer_u8(w, node.light.casts_shadow ? 1 : 0)
-	}
+	if node.has_light do prefab_write_light(w, node.light)
+}
+
+@(private)
+prefab_write_bounds :: proc(w: ^LEVEL_WRITER, bounds: mth.AABB) {
+	for v in bounds.min do level_writer_f32(w, v)
+	for v in bounds.max do level_writer_f32(w, v)
+}
+
+@(private)
+prefab_write_light :: proc(w: ^LEVEL_WRITER, light: Core.Map_DB_Light) {
+	level_writer_u8(w, u8(light.kind))
+	for v in light.color do level_writer_f32(w, v)
+	level_writer_f32(w, light.intensity)
+	level_writer_f32(w, light.range)
+	level_writer_f32(w, light.inner_cone)
+	level_writer_f32(w, light.outer_cone)
+	level_writer_u8(w, light.casts_shadow ? 1 : 0)
 }
 
 @(private)
@@ -567,6 +679,18 @@ prefab_write_override :: proc(w: ^LEVEL_WRITER, override: ^PREFAB_OVERRIDE) {
 		if override.has_transform do prefab_write_transform(w, override.transform)
 	case .Name:
 		level_writer_string(w, override.name)
+	case .Asset:
+		level_writer_u8(w, override.has_asset ? 1 : 0)
+		if override.has_asset {
+			level_writer_u32(w, u32(override.asset_id))
+			level_writer_string(w, override.asset_source)
+		}
+	case .Bounds:
+		level_writer_u8(w, override.has_bounds ? 1 : 0)
+		if override.has_bounds do prefab_write_bounds(w, override.bounds)
+	case .Light:
+		level_writer_u8(w, override.has_light ? 1 : 0)
+		if override.has_light do prefab_write_light(w, override.light)
 	}
 }
 
@@ -622,16 +746,9 @@ prefab_read_node :: proc(
 	if !bounds_ok do return {}, false
 	node.has_bounds = has_bounds != 0
 	if node.has_bounds {
-		for &v in node.bounds.min {
-			value, value_ok := level_reader_f32(r)
-			if !value_ok do return {}, false
-			v = value
-		}
-		for &v in node.bounds.max {
-			value, value_ok := level_reader_f32(r)
-			if !value_ok do return {}, false
-			v = value
-		}
+		bounds, bounds_read := prefab_read_bounds(r)
+		if !bounds_read do return {}, false
+		node.bounds = bounds
 	}
 
 	prefab_source, prefab_ok := level_reader_string(r, allocator)
@@ -645,31 +762,54 @@ prefab_read_node :: proc(
 	if !light_ok do return {}, false
 	node.has_light = has_light != 0
 	if node.has_light {
-		kind_value, kind_value_ok := level_reader_u8(r)
-		if !kind_value_ok do return {}, false
-		node.light.kind = Core.Map_DB_Light_Kind(kind_value)
-		for &v in node.light.color {
-			value, value_ok := level_reader_f32(r)
-			if !value_ok do return {}, false
-			v = value
-		}
-		intensity, intensity_ok := level_reader_f32(r)
-		range_value, range_ok := level_reader_f32(r)
-		inner, inner_ok := level_reader_f32(r)
-		outer, outer_ok := level_reader_f32(r)
-		casts, casts_ok := level_reader_u8(r)
-		if !intensity_ok || !range_ok || !inner_ok || !outer_ok || !casts_ok {
-			return {}, false
-		}
-		node.light.intensity = intensity
-		node.light.range = range_value
-		node.light.inner_cone = inner
-		node.light.outer_cone = outer
-		node.light.casts_shadow = casts != 0
+		light, light_read := prefab_read_light(r)
+		if !light_read do return {}, false
+		node.light = light
 	}
 
 	success = true
 	return node, true
+}
+
+@(private)
+prefab_read_bounds :: proc(r: ^LEVEL_READER) -> (bounds: mth.AABB, ok: bool) {
+	for &v in bounds.min {
+		value, value_ok := level_reader_f32(r)
+		if !value_ok do return {}, false
+		v = value
+	}
+	for &v in bounds.max {
+		value, value_ok := level_reader_f32(r)
+		if !value_ok do return {}, false
+		v = value
+	}
+	return bounds, true
+}
+
+@(private)
+prefab_read_light :: proc(r: ^LEVEL_READER) -> (light: Core.Map_DB_Light, ok: bool) {
+	kind_value, kind_value_ok := level_reader_u8(r)
+	if !kind_value_ok do return {}, false
+	light.kind = Core.Map_DB_Light_Kind(kind_value)
+	for &v in light.color {
+		value, value_ok := level_reader_f32(r)
+		if !value_ok do return {}, false
+		v = value
+	}
+	intensity, intensity_ok := level_reader_f32(r)
+	range_value, range_ok := level_reader_f32(r)
+	inner, inner_ok := level_reader_f32(r)
+	outer, outer_ok := level_reader_f32(r)
+	casts, casts_ok := level_reader_u8(r)
+	if !intensity_ok || !range_ok || !inner_ok || !outer_ok || !casts_ok {
+		return {}, false
+	}
+	light.intensity = intensity
+	light.range = range_value
+	light.inner_cone = inner
+	light.outer_cone = outer
+	light.casts_shadow = casts != 0
+	return light, true
 }
 
 @(private)
@@ -680,7 +820,7 @@ prefab_read_override :: proc(
 	id_low, low_ok := level_reader_u64(r)
 	id_high, high_ok := level_reader_u64(r)
 	kind, kind_ok := level_reader_u8(r)
-	if !low_ok || !high_ok || !kind_ok || kind > u8(PREFAB_OVERRIDE_KIND.Name) {
+	if !low_ok || !high_ok || !kind_ok || kind > u8(PREFAB_OVERRIDE_KIND.Light) {
 		return {}, false
 	}
 	override.node_id = (u128(id_high) << 64) | u128(id_low)
@@ -699,6 +839,38 @@ prefab_read_override :: proc(
 		name, name_ok := level_reader_string(r, allocator)
 		if !name_ok do return {}, false
 		override.name = name
+	case .Asset:
+		has_asset, asset_ok := level_reader_u8(r)
+		if !asset_ok do return {}, false
+		override.has_asset = has_asset != 0
+		if override.has_asset {
+			asset_id, id_ok := level_reader_u32(r)
+			asset_source, source_ok := level_reader_string(r, allocator)
+			if !id_ok || !source_ok {
+				if len(asset_source) > 0 do delete(asset_source, allocator)
+				return {}, false
+			}
+			override.asset_id = Core.Asset_ID(asset_id)
+			override.asset_source = asset_source
+		}
+	case .Bounds:
+		has_bounds, bounds_ok := level_reader_u8(r)
+		if !bounds_ok do return {}, false
+		override.has_bounds = has_bounds != 0
+		if override.has_bounds {
+			bounds, bounds_read := prefab_read_bounds(r)
+			if !bounds_read do return {}, false
+			override.bounds = bounds
+		}
+	case .Light:
+		has_light, light_ok := level_reader_u8(r)
+		if !light_ok do return {}, false
+		override.has_light = has_light != 0
+		if override.has_light {
+			light, light_read := prefab_read_light(r)
+			if !light_read do return {}, false
+			override.light = light
+		}
 	}
 	return override, true
 }

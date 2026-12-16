@@ -411,6 +411,18 @@ LEVEL_UI :: struct {
 	brush_hollow_label:      u64,
 	brush_hollow_thickness:  u64,
 	brush_hollow:            u64,
+	brush_mirror_axis_label: u64,
+	brush_mirror_axis:       u64,
+	brush_mirror_offset_label: u64,
+	brush_mirror_offset:     u64,
+	brush_mirror:            u64,
+	brush_array_axis_label:  u64,
+	brush_array_axis:        u64,
+	brush_array_spacing_label: u64,
+	brush_array_spacing:     u64,
+	brush_array_count_label: u64,
+	brush_array_count:       u64,
+	brush_array:             u64,
 	brush_visibility:        u64,
 
 	// PCG authoring section.
@@ -1618,7 +1630,7 @@ level_set_brush_edit_fields_visible :: proc(visible: bool) {
 
 @(private)
 level_set_brush_ops_visible :: proc(visible: bool) {
-	for widget in ([13]u64{
+	for widget in ([23]u64{
 		LEVEL.brush_clip_axis_label,
 		LEVEL.brush_clip_axis,
 		LEVEL.brush_clip_offset_label,
@@ -1632,9 +1644,21 @@ level_set_brush_ops_visible :: proc(visible: bool) {
 		LEVEL.brush_hollow_label,
 		LEVEL.brush_hollow_thickness,
 		LEVEL.brush_hollow,
+		LEVEL.brush_mirror_axis_label,
+		LEVEL.brush_mirror_axis,
+		LEVEL.brush_mirror_offset_label,
+		LEVEL.brush_mirror_offset,
+		LEVEL.brush_mirror,
+		LEVEL.brush_array_axis_label,
+		LEVEL.brush_array_axis,
+		LEVEL.brush_array_spacing_label,
+		LEVEL.brush_array_spacing,
+		LEVEL.brush_array_count_label,
 	}) {
 		level_set_visible(widget, visible)
 	}
+	level_set_visible(LEVEL.brush_array_count, visible)
+	level_set_visible(LEVEL.brush_array, visible)
 	level_set_visible(LEVEL.brush_visibility, visible)
 }
 
@@ -3156,6 +3180,64 @@ level_build_geometry :: proc(parent: u64) {
 		level_brush_hollow_pressed, nil,
 		"Replaces every selected convex brush with convex wall pieces inset by the wall thickness. Stairs brushes are unsupported.",
 	)
+	LEVEL.brush_mirror_axis_label = level_label_tip(
+		body, "level.brush.mirror_axis.label", "Mirror axis", &LEVEL_LABEL_STYLE,
+		"World axis of the mirror plane. Copies are reflected across axis = offset.",
+	)
+	mirror_axis_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("X", 0, mirror_axis_items[:])
+	level_combo_item("Y", 1, mirror_axis_items[:])
+	level_combo_item("Z", 2, mirror_axis_items[:])
+	LEVEL.brush_mirror_axis = level_combo(
+		body, "level.brush.mirror_axis", &LEVEL_CONTROL_STYLE, mirror_axis_items[:], 0,
+	)
+	level_tip(LEVEL.brush_mirror_axis, "World axis of the mirror plane.")
+	LEVEL.brush_mirror_offset_label = level_label_tip(
+		body, "level.brush.mirror_offset.label", "Mirror offset (m)", &LEVEL_LABEL_STYLE,
+		"World-space plane offset along the mirror axis.",
+	)
+	LEVEL.brush_mirror_offset = level_text_box_tip(
+		body, "level.brush.mirror_offset", "0", &LEVEL_FIELD_STYLE, 32,
+		"World-space plane offset along the mirror axis.",
+	)
+	LEVEL.brush_mirror = level_button_tip(
+		body, "level.brush.mirror", "Mirror Brushes", &LEVEL_BUTTON_STYLE,
+		level_brush_mirror_pressed, nil,
+		"Adds mirrored copies of every selected brush across the world axis plane; the originals stay in place.",
+	)
+	LEVEL.brush_array_axis_label = level_label_tip(
+		body, "level.brush.array_axis.label", "Array axis", &LEVEL_LABEL_STYLE,
+		"World axis along which array copies are spaced.",
+	)
+	array_axis_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("X", 0, array_axis_items[:])
+	level_combo_item("Y", 1, array_axis_items[:])
+	level_combo_item("Z", 2, array_axis_items[:])
+	LEVEL.brush_array_axis = level_combo(
+		body, "level.brush.array_axis", &LEVEL_CONTROL_STYLE, array_axis_items[:], 0,
+	)
+	level_tip(LEVEL.brush_array_axis, "World axis along which array copies are spaced.")
+	LEVEL.brush_array_spacing_label = level_label_tip(
+		body, "level.brush.array_spacing.label", "Array spacing (m)", &LEVEL_LABEL_STYLE,
+		"Distance in metres between consecutive array copies.",
+	)
+	LEVEL.brush_array_spacing = level_text_box_tip(
+		body, "level.brush.array_spacing", "2", &LEVEL_FIELD_STYLE, 32,
+		"Distance in metres between consecutive array copies.",
+	)
+	LEVEL.brush_array_count_label = level_label_tip(
+		body, "level.brush.array_count.label", "Array copies", &LEVEL_LABEL_STYLE,
+		"Number of additional copies per selected brush (1-32).",
+	)
+	LEVEL.brush_array_count = level_text_box_tip(
+		body, "level.brush.array_count", "1", &LEVEL_FIELD_STYLE, 16,
+		"Number of additional copies per selected brush (1-32).",
+	)
+	LEVEL.brush_array = level_button_tip(
+		body, "level.brush.array", "Array Brushes", &LEVEL_BUTTON_STYLE,
+		level_brush_array_pressed, nil,
+		"Adds linear array copies of every selected brush along the world axis; the originals stay in place.",
+	)
 	level_set_visible(LEVEL.brush_detail_status, false)
 	level_set_visible(LEVEL.brush_duplicate, false)
 	level_set_visible(LEVEL.brush_delete, false)
@@ -3627,20 +3709,20 @@ level_build_pcg :: proc(parent: u64) {
 	policy_items: [3]CoreUI.UI_Widget_String
 	level_combo_item("Preview only", 0, policy_items[:])
 	level_combo_item("Commit entities", 1, policy_items[:])
-	level_combo_item("Bake assets (planned)", 2, policy_items[:])
+	level_combo_item("Bake assets", 2, policy_items[:])
 	LEVEL.pcg_policy = level_combo(
 		body, "level.pcg.policy", &LEVEL_CONTROL_STYLE, policy_items[:], 0,
 	)
 	level_tip(
 		LEVEL.pcg_policy,
-		"Output policy: Preview only never touches the map; Commit entities creates bounded MapDB entities reconciled by stable point ID; Bake assets is planned.",
+		"Output policy: Preview only never touches the map; Commit entities creates bounded MapDB entities reconciled by stable point ID; Bake assets writes a cooked .bmesh/.bmodel under pcg/.",
 	)
 	LEVEL.pcg_policy_last = -1
 	LEVEL.pcg_policy_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.pcg_commit = level_button_tip(
 		body, "level.pcg.commit", "Commit Generator", &LEVEL_BUTTON_STYLE,
 		level_pcg_commit_pressed, nil,
-		"Evaluates and commits the selected generator to MapDB entities, preserving existing entities and removing stale ones.",
+		"Runs the selected generator's output policy: commits bounded MapDB entities or bakes a cooked .bmesh/.bmodel under pcg/.",
 	)
 	LEVEL.pcg_clear_overrides = level_button_tip(
 		body, "level.pcg.clear_overrides", "Clear Overrides", &LEVEL_BUTTON_STYLE,
@@ -4366,6 +4448,15 @@ level_pcg_commit_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
 	id := generator.id
+	bake := generator.output_policy == .Bake_Assets
+	if bake {
+		if level_pcg_bake_generator(id) {
+			level_log(fmt.tprintf("pcg: %s\n", generator.status_message), reveal = true)
+		} else {
+			level_log(fmt.tprintf("pcg: bake failed: %s\n", generator.status_message), reveal = true)
+		}
+		return
+	}
 	if level_pcg_commit_generator(id) {
 		level_log(fmt.tprintf("pcg: %s\n", generator.status_message), reveal = true)
 	} else {
@@ -4481,7 +4572,8 @@ level_sync_pcg_status :: proc() {
 	}
 	level_set_enabled(
 		LEVEL.pcg_commit,
-		generator.output_policy == .Commit_Entities && len(generator.assets) > 0,
+		(generator.output_policy == .Commit_Entities ||
+		generator.output_policy == .Bake_Assets) && len(generator.assets) > 0,
 	)
 	graph_path := len(generator.graph_path) > 0 ? generator.graph_path : "none"
 	level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s", graph_path))
@@ -6492,6 +6584,149 @@ level_brush_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
 	level_log(
 		fmt.tprintf(
 			"geometry: duplicated %d brush(es) (%d brushes)\n",
+			count, len(LEVEL_DOC_VALUE.surface.brushes),
+		),
+		true,
+	)
+}
+
+@(private)
+level_brush_mirror_selected :: proc(axis: int, offset: f32) -> int {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return 0
+	surface := &LEVEL_DOC_VALUE.surface
+	original := len(surface.brushes)
+	if original == 0 do return 0
+
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_ENTRY, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	added_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
+	defer delete(added_ids)
+
+	for i in 0 ..< original {
+		brush := &surface.brushes[i]
+		if !level_brush_selection_has(brush.id) do continue
+		mirrored, ok := level_brush_mirror_axis(brush, axis, offset, EXT.allocator)
+		if !ok do continue
+		mirrored.id = level_id_next()
+		append(&entries, LEVEL_UNDO_BRUSH_ENTRY {
+			index = len(surface.brushes),
+			brush = level_brush_clone(&mirrored, EXT.allocator),
+		})
+		append(&surface.brushes, mirrored)
+		append(&added_ids, mirrored.id)
+	}
+	if len(entries) == 0 {
+		delete(entries)
+		return 0
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_add_many(entries[:], "Mirror brushes")
+	level_brush_selection_clear()
+	for id in added_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	return len(added_ids)
+}
+
+@(private)
+level_brush_mirror_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	axis := int(level_get_selected(LEVEL.brush_mirror_axis))
+	if axis < 0 || axis > 2 do axis = 0
+	offset := f32(0)
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(LEVEL.brush_mirror_offset, buf[:]))
+	if len(text) > 0 {
+		if parsed, ok := strconv.parse_f32(text); ok do offset = parsed
+	}
+	count := level_brush_mirror_selected(axis, offset)
+	if count == 0 {
+		level_log("geometry: select a brush to mirror\n", true)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: mirrored %d brush(es) (%d brushes)\n",
+			count, len(LEVEL_DOC_VALUE.surface.brushes),
+		),
+		true,
+	)
+}
+
+@(private)
+level_brush_array_selected :: proc(axis: int, spacing: f32, copies: int) -> int {
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) == 0 do return 0
+	copy_count := copies
+	if copy_count < 1 do copy_count = 1
+	if copy_count > LEVEL_BRUSH_ARRAY_MAX_COPIES do copy_count = LEVEL_BRUSH_ARRAY_MAX_COPIES
+	surface := &LEVEL_DOC_VALUE.surface
+	original := len(surface.brushes)
+	if original == 0 do return 0
+
+	entries := make([dynamic]LEVEL_UNDO_BRUSH_ENTRY, 0, len(LEVEL.selected_brush_ids) * copy_count, EXT.allocator)
+	added_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(LEVEL.selected_brush_ids) * copy_count, EXT.allocator)
+	defer delete(added_ids)
+
+	for i in 0 ..< original {
+		brush := &surface.brushes[i]
+		if !level_brush_selection_has(brush.id) do continue
+		for step in 1 ..= copy_count {
+			copy, ok := level_brush_array_copy(brush, axis, spacing, step, EXT.allocator)
+			if !ok do continue
+			copy.id = level_id_next()
+			append(&entries, LEVEL_UNDO_BRUSH_ENTRY {
+				index = len(surface.brushes),
+				brush = level_brush_clone(&copy, EXT.allocator),
+			})
+			append(&surface.brushes, copy)
+			append(&added_ids, copy.id)
+		}
+	}
+	if len(entries) == 0 {
+		delete(entries)
+		return 0
+	}
+
+	level_touch_authoring()
+	_ = level_undo_push_brush_add_many(entries[:], "Array brushes")
+	level_brush_selection_clear()
+	for id in added_ids do _ = level_brush_selection_add(id)
+	LEVEL.geometry_status_key = -1
+	return len(added_ids)
+}
+
+@(private)
+level_brush_array_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	axis := int(level_get_selected(LEVEL.brush_array_axis))
+	if axis < 0 || axis > 2 do axis = 0
+	spacing := f32(2)
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(LEVEL.brush_array_spacing, buf[:]))
+	if len(text) > 0 {
+		if parsed, ok := strconv.parse_f32(text); ok do spacing = parsed
+	}
+	copies := 1
+	count_buf: [16]u8
+	count_text := strings.trim_space(level_get_text(LEVEL.brush_array_count, count_buf[:]))
+	if len(count_text) > 0 {
+		if parsed, ok := strconv.parse_int(count_text); ok do copies = parsed
+	}
+	if copies < 1 do copies = 1
+	if copies > LEVEL_BRUSH_ARRAY_MAX_COPIES do copies = LEVEL_BRUSH_ARRAY_MAX_COPIES
+	count := level_brush_array_selected(axis, spacing, copies)
+	if count == 0 {
+		level_log("geometry: select a brush to array\n", true)
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"geometry: arrayed %d brush copy(ies) (%d brushes)\n",
 			count, len(LEVEL_DOC_VALUE.surface.brushes),
 		),
 		true,

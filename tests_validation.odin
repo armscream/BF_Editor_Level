@@ -255,7 +255,7 @@ test_validation_reports_generator_and_prefab_issues :: proc(t: ^testing.T) {
 	testing.expect(t, level_validation_has_code(&result, "pcg_graph_missing"), "missing PCG graph")
 	testing.expect(t, level_validation_has_code(&result, "pcg_graph_version"), "unsupported PCG graph version")
 	testing.expect(t, level_validation_has_code(&result, "pcg_spline_input_missing"), "missing spline input")
-	testing.expect(t, level_validation_has_code(&result, "pcg_output_policy_unsupported"), "bake assets warning")
+	testing.expect(t, !level_validation_has_code(&result, "pcg_output_policy_unsupported"), "bake assets is supported")
 	testing.expect(t, level_validation_has_code(&result, "pcg_committed_entity_stale"), "stale committed entity")
 	testing.expect(t, level_validation_has_code(&result, "pcg_committed_id_invalid"), "invalid committed ID")
 	testing.expect(t, level_validation_has_code(&result, "pcg_override_orphan"), "orphan override")

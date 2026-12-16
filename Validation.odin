@@ -350,11 +350,11 @@ level_validation_check_generators :: proc(
 				)
 			}
 		}
-		if generator.output_policy == .Bake_Assets {
+		if generator.output_policy == .Bake_Assets && len(generator.assets) == 0 {
 			level_validation_push(
-				result, .Warning, "pcg_output_policy_unsupported",
+				result, .Warning, "pcg_bake_no_assets",
 				fmt.tprintf(
-					"generator %s uses Bake_Assets, which has no baked output pipeline yet",
+					"generator %s uses Bake_Assets but has no model assets to bake",
 					label,
 				),
 				allocator,
