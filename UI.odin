@@ -167,8 +167,9 @@ LEVEL_SECTION :: enum u8 {
 	Splines,
 	PCG,
 	Prefabs,
+	Validation,
 }
-LEVEL_SECTION_COUNT :: 10
+LEVEL_SECTION_COUNT :: 11
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -441,6 +442,8 @@ LEVEL_UI :: struct {
 	prefab_author_load:         u64,
 	prefab_author_save:         u64,
 	prefab_author_unpack:       u64,
+	validation_status:          u64,
+	validation_run:             u64,
 	last_spline_id:        CoreEditor.Level_Object_ID,
 	pcg_status:            u64,
 	pcg_add:               u64,
@@ -1388,6 +1391,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Splines:     return "Splines"
 	case .PCG:         return "PCG"
 	case .Prefabs:     return "Prefabs"
+	case .Validation:  return "Validation"
 	}
 	return ""
 }
@@ -1415,6 +1419,8 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Procedural content generators. Create a generator, edit its PCG graph, and evaluate deterministic preview points on overlay layer 2."
 	case .Prefabs:
 		return "Place .bprefab assets as persisted instances. Instances unpack ordinary MapDB entities and edit their placement transform."
+	case .Validation:
+		return "Check the level for missing assets, graph files, stale mappings and invalid terrain or spline data. Reports to the terminal."
 	}
 	return ""
 }
@@ -2043,6 +2049,7 @@ level_build_panel :: proc "c" (
 	level_build_splines(LEVEL.column)
 	level_build_pcg(LEVEL.column)
 	level_build_prefabs(LEVEL.column)
+	level_build_validation(LEVEL.column)
 	level_modes_gate()
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.geometry_status_key = -1
@@ -3998,6 +4005,41 @@ level_prefab_author_source_dialog :: proc "c" (user: rawptr, path: [^]u8, path_l
 	_ = user
 	if path_len == 0 do return
 	level_set_text(LEVEL.prefab_author_node_source, string(path[:path_len]))
+}
+
+@(private)
+level_build_validation :: proc(parent: u64) {
+	body := level_section(parent, .Validation, false)
+	LEVEL.validation_status = level_label(
+		body, "level.validation.status", "Validation: not run", &LEVEL_NOTE_STYLE,
+	)
+	level_label_tip(
+		body, "level.validation.note",
+		"Checks missing/failed asset references, graph files, terrain dimensions, degenerate spline segments, generator inputs/mappings and prefab sources. The full report goes to the terminal.",
+		&LEVEL_NOTE_STYLE,
+		"Validation reports issues; there is no level build pipeline yet.",
+	)
+	LEVEL.validation_run = level_button_tip(
+		body, "level.validation.run", "Validate Level", &LEVEL_BUTTON_STYLE,
+		level_validation_pressed, nil,
+		"Runs level validation and logs every issue to the terminal.",
+	)
+}
+
+@(private)
+level_validation_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_doc_open() {
+		level_log("validation: open a level first\n", reveal = true)
+		return
+	}
+	result := level_validate_document(EXT.allocator)
+	defer level_validation_result_free(&result, EXT.allocator)
+	report := level_validation_report(&result, context.temp_allocator)
+	level_log(report, reveal = len(result.issues) > 0)
+	level_set_text(LEVEL.validation_status, level_validation_summary(&result, context.temp_allocator))
 }
 
 @(private)

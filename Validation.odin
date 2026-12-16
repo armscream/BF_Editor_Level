@@ -1,0 +1,611 @@
+// Level validation checks for the authoring document. The checks stay
+// GUI-free and report issues as owned records so the panel and tests can use
+// the same list. There is no build pipeline yet: validation is the first step.
+package BF_Editor_Level
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import Core "../../Core"
+import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
+
+LEVEL_VALIDATION_MAX_ISSUES :: 256
+
+LEVEL_VALIDATION_SEVERITY :: enum u8 {
+	Info,
+	Warning,
+	Error,
+}
+
+LEVEL_VALIDATION_ISSUE :: struct {
+	severity: LEVEL_VALIDATION_SEVERITY,
+	code:     string, // owned
+	message:  string, // owned
+}
+
+LEVEL_VALIDATION_RESULT :: struct {
+	issues:        [dynamic]LEVEL_VALIDATION_ISSUE,
+	error_count:   int,
+	warning_count: int,
+	info_count:    int,
+}
+
+level_validation_result_free :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator := context.allocator,
+) {
+	if result == nil do return
+	for &issue in result.issues {
+		if len(issue.code) > 0 do delete(issue.code, allocator)
+		if len(issue.message) > 0 do delete(issue.message, allocator)
+	}
+	delete(result.issues)
+	result^ = {}
+}
+
+@(private)
+level_validation_push :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	severity: LEVEL_VALIDATION_SEVERITY,
+	code: string,
+	message: string,
+	allocator: mem.Allocator,
+) {
+	if result == nil || len(result.issues) >= LEVEL_VALIDATION_MAX_ISSUES do return
+	append(&result.issues, LEVEL_VALIDATION_ISSUE {
+		severity = severity,
+		code     = strings.clone(code, allocator),
+		message  = strings.clone(message, allocator),
+	})
+	switch severity {
+	case .Error:   result.error_count += 1
+	case .Warning: result.warning_count += 1
+	case .Info:    result.info_count += 1
+	}
+}
+
+level_validation_has_code :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	code: string,
+) -> bool {
+	if result == nil do return false
+	for issue in result.issues {
+		if issue.code == code do return true
+	}
+	return false
+}
+
+level_validation_summary :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator := context.temp_allocator,
+) -> string {
+	if result == nil do return "Validation: not run"
+	if len(result.issues) == 0 do return "Validation: OK (no issues)"
+	return fmt.aprintf(
+		"Validation: %d error(s), %d warning(s), %d info",
+		result.error_count, result.warning_count, result.info_count,
+		allocator = allocator,
+	)
+}
+
+@(private)
+level_validation_entity_exists :: proc(entity_index: u32) -> bool {
+	svc := EXT.mapdb
+	if svc == nil || svc.get_entity == nil do return true
+	if svc.has_map != nil && !svc.has_map() do return true
+	info: Core.Map_DB_Entity_Info
+	return svc.get_entity(entity_index, &info).error == .None
+}
+
+@(private)
+level_validation_asset_path_exists :: proc(source: string) -> bool {
+	if len(source) == 0 do return false
+	if filepath.is_abs(source) do return os.exists(source)
+	ps := EXT.settings
+	if ps == nil || len(ps.asset_root_absolute) == 0 do return true
+	joined, err := filepath.join({ps.asset_root_absolute, source}, context.temp_allocator)
+	if err != nil do return true
+	return os.exists(joined)
+}
+
+@(private)
+level_validation_graph_exists :: proc(
+	graph_path: string,
+	allocator: mem.Allocator,
+) -> (exists: bool, resolved: string) {
+	if len(graph_path) == 0 do return false, ""
+	resolved = level_pcg_resolve_graph_path(graph_path, allocator)
+	if len(resolved) == 0 do return false, ""
+	return os.exists(resolved), resolved
+}
+
+@(private)
+level_validation_check_terrain :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	for region_index in 0 ..< level_terrain_region_count() {
+		region := level_terrain_region_at(region_index)
+		if region == nil do continue
+		label := level_terrain_region_display_name(region)
+		if region.cells == 0 {
+			if region.source_tiled || len(region.source) > 0 || len(region.material) > 0 ||
+			   len(region.material_graph) > 0 {
+				level_validation_push(
+					result, .Warning, "terrain_empty",
+					fmt.tprintf("terrain %s has settings but no cells", label),
+					allocator,
+				)
+			}
+			continue
+		}
+		if !(region.cell_size > 0) || region.cell_size != region.cell_size {
+			level_validation_push(
+				result, .Error, "terrain_cell_size",
+				fmt.tprintf("terrain %s has invalid cell size %v", label, region.cell_size),
+				allocator,
+			)
+		}
+		expected := u64(region.cells + 1) * u64(region.cells + 1)
+		if !region.source_tiled {
+			if len(region.heights) != int(expected) ||
+			   len(region.base) != int(expected) ||
+			   len(region.deltas) != int(expected) {
+				level_validation_push(
+					result, .Error, "terrain_dimensions",
+					fmt.tprintf(
+						"terrain %s sample layers do not match %d cells (heights %d, base %d, deltas %d)",
+						label, region.cells, len(region.heights), len(region.base), len(region.deltas),
+					),
+					allocator,
+				)
+			}
+			bad_sample := -1
+			for height, i in region.heights {
+				if height != height || abs(height) > 1e30 {
+					bad_sample = i
+					break
+				}
+			}
+			if bad_sample >= 0 {
+				level_validation_push(
+					result, .Error, "terrain_heights",
+					fmt.tprintf(
+						"terrain %s sample %d is not a finite height", label, bad_sample,
+					),
+					allocator,
+				)
+			}
+		}
+		if len(region.material_graph) > 0 {
+			exists, _ := level_validation_graph_exists(
+				region.material_graph, context.temp_allocator,
+			)
+			if !exists {
+				level_validation_push(
+					result, .Warning, "terrain_graph_missing",
+					fmt.tprintf(
+						"terrain %s material graph is missing: %s",
+						label, region.material_graph,
+					),
+					allocator,
+				)
+			}
+		}
+	}
+}
+
+@(private)
+level_validation_check_splines :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	for &spline in LEVEL_DOC_VALUE.splines {
+		label := spline.label
+		if len(label) == 0 {
+			label = fmt.tprintf("Spline #%v", u64(spline.id))
+		}
+		count := len(spline.points)
+		if count < 2 || (spline.closed && count < 3) {
+			level_validation_push(
+				result, .Error, "spline_too_few_points",
+				fmt.tprintf("spline %s has %d point(s)", label, count),
+				allocator,
+			)
+			if count < 2 do continue
+		}
+		spans := level_spline_span_count(&spline)
+		for span in 0 ..< spans {
+			p0, c0, c1, p1, a, b, ok := level_spline_span_controls(&spline, span)
+			if !ok do continue
+			eps := f32(1e-5)
+			degenerate :=
+				mth.vec3_len(p1 - p0) <= eps &&
+				mth.vec3_len(c0 - p0) <= eps &&
+				mth.vec3_len(c1 - p1) <= eps
+			if !degenerate do continue
+			level_validation_push(
+				result, .Warning, "spline_degenerate_segment",
+				fmt.tprintf(
+					"spline %s segment %d (points %d-%d) is degenerate",
+					label, span, a, b,
+				),
+				allocator,
+			)
+		}
+	}
+}
+
+@(private)
+level_validation_check_generator_assets :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	generator: ^LEVEL_PCG_GENERATOR,
+	label: string,
+	allocator: mem.Allocator,
+) {
+	db := Core.engine_asset_db()
+	db_valid := Core.asset_db_is_valid(db)
+	for asset in generator.assets {
+		if len(asset.source) == 0 {
+			level_validation_push(
+				result, .Error, "pcg_asset_source_empty",
+				fmt.tprintf("generator %s has a model asset with no source", label),
+				allocator,
+			)
+		} else {
+			if !level_validation_asset_path_exists(asset.source) {
+				level_validation_push(
+					result, .Warning, "pcg_asset_source_missing",
+					fmt.tprintf(
+						"generator %s asset source is missing: %s", label, asset.source,
+					),
+					allocator,
+				)
+			}
+			if !(asset.weight > 0) || asset.weight != asset.weight {
+				level_validation_push(
+					result, .Warning, "pcg_asset_weight",
+					fmt.tprintf(
+						"generator %s asset %s has invalid weight %v",
+						label, asset.source, asset.weight,
+					),
+					allocator,
+				)
+			}
+		}
+		if asset.asset_id != Core.ASSET_INVALID && db_valid {
+			record := Core.asset_get(db, asset.asset_id)
+			if record == nil {
+				level_validation_push(
+					result, .Warning, "pcg_asset_id_stale",
+					fmt.tprintf(
+						"generator %s asset %s points at stale Asset_ID %v",
+						label, asset.source, u32(asset.asset_id),
+					),
+					allocator,
+				)
+			} else if record.state == .Failed {
+				level_validation_push(
+					result, .Error, "pcg_asset_failed",
+					fmt.tprintf(
+						"generator %s asset %s failed to load: %s",
+						label, asset.source, record.error,
+					),
+					allocator,
+				)
+			}
+		}
+	}
+}
+
+@(private)
+level_validation_check_generators :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	for &generator in LEVEL_DOC_VALUE.generators {
+		label := level_pcg_generator_label(&generator, context.temp_allocator)
+		exists, resolved := level_validation_graph_exists(
+			generator.graph_path, context.temp_allocator,
+		)
+		if len(generator.graph_path) == 0 {
+			level_validation_push(
+				result, .Error, "pcg_graph_path_empty",
+				fmt.tprintf("generator %s has no graph path", label),
+				allocator,
+			)
+		} else if !exists {
+			level_validation_push(
+				result, .Error, "pcg_graph_missing",
+				fmt.tprintf(
+					"generator %s graph file is missing: %s (%s)",
+					label, generator.graph_path,
+					len(resolved) > 0 ? resolved : "unresolved",
+				),
+				allocator,
+			)
+		}
+		if generator.graph_version == 0 || generator.graph_version > 1 {
+			level_validation_push(
+				result, .Warning, "pcg_graph_version",
+				fmt.tprintf(
+					"generator %s uses unsupported graph version %d",
+					label, generator.graph_version,
+				),
+				allocator,
+			)
+		}
+		for ref in generator.input_refs {
+			if ref.kind != .Spline do continue
+			if level_spline_index_by_id(ref.object_id) < 0 {
+				level_validation_push(
+					result, .Error, "pcg_spline_input_missing",
+					fmt.tprintf(
+						"generator %s references missing spline #%v", label, u64(ref.object_id),
+					),
+					allocator,
+				)
+			}
+		}
+		if generator.output_policy == .Bake_Assets {
+			level_validation_push(
+				result, .Warning, "pcg_output_policy_unsupported",
+				fmt.tprintf(
+					"generator %s uses Bake_Assets, which has no baked output pipeline yet",
+					label,
+				),
+				allocator,
+			)
+		}
+		for committed in generator.committed {
+			if committed.stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+				level_validation_push(
+					result, .Error, "pcg_committed_id_invalid",
+					fmt.tprintf("generator %s has a committed entity with no stable ID", label),
+					allocator,
+				)
+			}
+			if !level_validation_entity_exists(committed.entity_index) {
+				level_validation_push(
+					result, .Error, "pcg_committed_entity_stale",
+					fmt.tprintf(
+						"generator %s committed mapping points at missing/recycled entity %d",
+						label, committed.entity_index,
+					),
+					allocator,
+				)
+			}
+		}
+		for override in generator.overrides {
+			matched := false
+			for committed in generator.committed {
+				if committed.stable_id == override.stable_id {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				level_validation_push(
+					result, .Warning, "pcg_override_orphan",
+					fmt.tprintf(
+						"generator %s has a manual override for uncommitted point #%v",
+						label, u64(override.stable_id),
+					),
+					allocator,
+				)
+			}
+		}
+		level_validation_check_generator_assets(result, &generator, label, allocator)
+	}
+}
+
+@(private)
+level_validation_check_prefabs :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	for &instance in LEVEL_DOC_VALUE.prefabs {
+		label := level_prefab_instance_label(&instance, context.temp_allocator)
+		if len(instance.source) == 0 {
+			level_validation_push(
+				result, .Error, "prefab_source_empty",
+				fmt.tprintf("prefab instance %s has no source path", label),
+				allocator,
+			)
+		} else {
+			resolved := level_prefab_source_resolve(
+				instance.source, context.temp_allocator,
+			)
+			if len(resolved) == 0 || !os.exists(resolved) {
+				level_validation_push(
+					result, .Error, "prefab_source_missing",
+					fmt.tprintf(
+						"prefab instance %s source file is missing: %s",
+						label, instance.source,
+					),
+					allocator,
+				)
+			}
+		}
+		for axis in 0 ..< 3 {
+			scale := instance.transform.scale[axis]
+			if !(abs(scale) > 1e-5) || scale != scale {
+				level_validation_push(
+					result, .Warning, "prefab_scale_zero",
+					fmt.tprintf(
+						"prefab instance %s has a zero/invalid scale component", label,
+					),
+					allocator,
+				)
+				break
+			}
+		}
+		for entry in instance.entities {
+			if entry.stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+				level_validation_push(
+					result, .Error, "prefab_entity_id_invalid",
+					fmt.tprintf("prefab instance %s has a mapping with no stable ID", label),
+					allocator,
+				)
+			}
+			if !level_validation_entity_exists(entry.entity_index) {
+				level_validation_push(
+					result, .Error, "prefab_entity_stale",
+					fmt.tprintf(
+						"prefab instance %s mapping points at missing/recycled entity %d",
+						label, entry.entity_index,
+					),
+					allocator,
+				)
+			}
+		}
+	}
+}
+
+@(private)
+level_validation_check_mapdb :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	svc := EXT.mapdb
+	if svc == nil || svc.roots == nil || svc.children == nil || svc.get_entity == nil do return
+	if svc.has_map != nil && !svc.has_map() do return
+
+	root_count := svc.roots(nil, 0)
+	if root_count == 0 do return
+	roots := make([]u32, root_count, context.temp_allocator)
+	defer delete(roots, context.temp_allocator)
+	filled := svc.roots(raw_data(roots), u32(len(roots)))
+	if filled < u32(len(roots)) do roots = roots[:filled]
+
+	db := Core.engine_asset_db()
+	db_valid := Core.asset_db_is_valid(db)
+
+	stack := make([dynamic]u32, 0, 64, context.temp_allocator)
+	defer delete(stack)
+	visited := 0
+	append(&stack, ..roots)
+	for len(stack) > 0 && visited < 8192 {
+		entity := pop(&stack)
+		visited += 1
+		info: Core.Map_DB_Entity_Info
+		if svc.get_entity(entity, &info).error != .None do continue
+
+		name := "entity"
+		if info.name_length > 0 && info.name != nil {
+			name = string(info.name[:info.name_length])
+		}
+		source := ""
+		if info.asset_source_length > 0 && info.asset_source != nil {
+			source = string(info.asset_source[:info.asset_source_length])
+		}
+		if len(source) == 0 && info.has_render_model && info.model_length > 0 {
+			level_validation_push(
+				result, .Warning, "mapdb_asset_source_missing",
+				fmt.tprintf(
+					"entity %s (%d) has a render model but no persistent asset source",
+					name, entity,
+				),
+				allocator,
+			)
+		}
+		if db_valid {
+			if len(source) > 0 && info.asset_id == Core.ASSET_INVALID {
+				level_validation_push(
+					result, .Warning, "mapdb_asset_id_missing",
+					fmt.tprintf(
+						"entity %s (%d) asset source %s has no Asset_ID",
+						name, entity, source,
+					),
+					allocator,
+				)
+			}
+			if info.asset_id != Core.ASSET_INVALID {
+				record := Core.asset_get(db, info.asset_id)
+				if record == nil {
+					level_validation_push(
+						result, .Warning, "mapdb_asset_id_stale",
+						fmt.tprintf(
+							"entity %s (%d) references stale Asset_ID %v",
+							name, entity, u32(info.asset_id),
+						),
+						allocator,
+					)
+				} else if record.state == .Failed {
+					level_validation_push(
+						result, .Error, "mapdb_asset_failed",
+						fmt.tprintf(
+							"entity %s (%d) asset %s failed to load: %s",
+							name, entity, record.source, record.error,
+						),
+						allocator,
+					)
+				}
+			}
+		}
+		if len(source) > 0 && !level_validation_asset_path_exists(source) {
+			level_validation_push(
+				result, .Warning, "mapdb_asset_source_file_missing",
+				fmt.tprintf(
+					"entity %s (%d) asset source file is missing: %s",
+					name, entity, source,
+				),
+				allocator,
+			)
+		}
+
+		child_count := svc.children(entity, nil, 0)
+		if child_count == 0 do continue
+		children := make([]u32, min(child_count, u32(1024)), context.temp_allocator)
+		filled_children := svc.children(entity, raw_data(children), u32(len(children)))
+		if filled_children < u32(len(children)) do children = children[:filled_children]
+		append(&stack, ..children)
+	}
+}
+
+// level_validate_document checks the open authoring document and MapDB
+// references. Assets, graph files and prefab sources are verified on disk when
+// their roots are known, and committed mappings are checked against MapDB.
+level_validate_document :: proc(
+	allocator := context.allocator,
+) -> LEVEL_VALIDATION_RESULT {
+	result := LEVEL_VALIDATION_RESULT {
+		issues = make([dynamic]LEVEL_VALIDATION_ISSUE, 0, 8, allocator),
+	}
+	level_validation_check_terrain(&result, allocator)
+	level_validation_check_splines(&result, allocator)
+	level_validation_check_generators(&result, allocator)
+	level_validation_check_prefabs(&result, allocator)
+	level_validation_check_mapdb(&result, allocator)
+	return result
+}
+
+// level_validation_report formats every issue one per line for the terminal.
+level_validation_report :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator := context.temp_allocator,
+) -> string {
+	builder: strings.Builder
+	strings.builder_init(&builder, 0, max(len(result.issues), 1) * 64, allocator)
+	if len(result.issues) == 0 {
+		strings.write_string(&builder, "validation: OK (no issues)\n")
+		return strings.to_string(builder)
+	}
+	fmt.sbprintfln(
+		&builder, "validation: %d error(s), %d warning(s), %d info",
+		result.error_count, result.warning_count, result.info_count,
+	)
+	for issue in result.issues {
+		prefix := "INFO"
+		switch issue.severity {
+		case .Error:   prefix = "ERROR"
+		case .Warning: prefix = "WARN"
+		case .Info:    prefix = "INFO"
+		}
+		fmt.sbprintfln(&builder, "  [%s] %s: %s", prefix, issue.code, issue.message)
+	}
+	return strings.to_string(builder)
+}
