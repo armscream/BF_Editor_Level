@@ -136,6 +136,7 @@ level_doc_reset_layers :: proc() {
 	level_pcg_state_reset_document()
 	level_pcg_generators_clear(&LEVEL_DOC_VALUE.generators, EXT.allocator)
 	level_prefab_edit_release()
+	level_prefab_gizmo_release()
 	level_prefab_selection_clear()
 	level_prefab_instances_clear(&LEVEL_DOC_VALUE.prefabs, EXT.allocator)
 	level_decals_free()

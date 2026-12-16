@@ -142,6 +142,41 @@ level_prefab_transform_inverse :: proc(t: Core.Map_DB_Transform) -> (Core.Map_DB
 	}, true
 }
 
+// level_prefab_instance_gizmo_transform applies a shared gizmo delta around
+// `pivot` to an instance placement transform.
+@(private)
+level_prefab_instance_gizmo_transform :: proc(
+	start: Core.Map_DB_Transform,
+	pivot, delta: [3]f32,
+	rotation: quaternion128,
+	scale: [3]f32,
+) -> Core.Map_DB_Transform {
+	factor := [3]f32 {
+		max(scale[0], 1e-4),
+		max(scale[1], 1e-4),
+		max(scale[2], 1e-4),
+	}
+	offset := [3]f32 {
+		(start.position[0] - pivot[0]) * factor[0],
+		(start.position[1] - pivot[1]) * factor[1],
+		(start.position[2] - pivot[2]) * factor[2],
+	}
+	rotated := brush_quat_rotate(rotation, offset)
+	return Core.Map_DB_Transform {
+		position = {
+			pivot[0] + rotated[0] + delta[0],
+			pivot[1] + rotated[1] + delta[1],
+			pivot[2] + rotated[2] + delta[2],
+		},
+		rotation = level_brush_quat_normalize(mth.quat_mul(rotation, start.rotation)),
+		scale = {
+			start.scale[0] * factor[0],
+			start.scale[1] * factor[1],
+			start.scale[2] * factor[2],
+		},
+	}
+}
+
 @(private)
 level_prefab_transform_delta :: proc(
 	old_transform, new_transform: Core.Map_DB_Transform,

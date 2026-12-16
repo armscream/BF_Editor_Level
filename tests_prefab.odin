@@ -401,6 +401,22 @@ prefab_test_instance_file :: proc(t: ^testing.T) -> string {
 }
 
 @(test)
+test_prefab_instance_gizmo_transform :: proc(t: ^testing.T) {
+	start := Core.Map_DB_Transform {
+		position = {2, 0, 0},
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		scale    = {1, 1, 1},
+	}
+	scaled := level_prefab_instance_gizmo_transform(
+		start, {0, 0, 0}, {1, 0, 0},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2},
+	)
+	testing.expect(t, abs(scaled.position.x - 5) < 1e-4)
+	testing.expect(t, abs(scaled.position.y) < 1e-4)
+	testing.expect_value(t, scaled.scale, [3]f32{2, 2, 2})
+}
+
+@(test)
 test_prefab_instance_transform_math :: proc(t: ^testing.T) {
 	identity := level_prefab_transform_identity()
 	parent := Core.Map_DB_Transform {

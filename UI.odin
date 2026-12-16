@@ -764,6 +764,19 @@ LEVEL_UI :: struct {
 	spline_gizmo_before_valid:   bool,
 	spline_gizmo_point_index:    int,
 	spline_gizmo_point_indices:  [dynamic]int,
+
+	// Shared gizmo published for the selected prefab instance placement.
+	prefab_gizmo_published:      bool,
+	prefab_gizmo_dragging:       bool,
+	prefab_gizmo_pivot:          [3]f32,
+	prefab_gizmo_rotation:       quaternion128,
+	prefab_gizmo_scale:          [3]f32,
+	prefab_gizmo_start_pivot:    [3]f32,
+	prefab_gizmo_start_rotation: quaternion128,
+	prefab_gizmo_start_scale:    [3]f32,
+	prefab_gizmo_start_transform: Core.Map_DB_Transform,
+	prefab_gizmo_before:         LEVEL_PREFAB_INSTANCE,
+	prefab_gizmo_before_valid:   bool,
 }
 
 @(private)
@@ -1714,6 +1727,98 @@ level_prefab_edit_release :: proc() {
 		f.edit_active = false
 		f.edit_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	}
+}
+
+@(private)
+level_prefab_gizmo_release :: proc() {
+	ep := EXT.ep
+	if LEVEL.prefab_gizmo_published && ep != nil && ep.clear_gizmo_object != nil {
+		ep.clear_gizmo_object(ep.instance)
+	}
+	LEVEL.prefab_gizmo_published = false
+	LEVEL.prefab_gizmo_dragging = false
+	if LEVEL.prefab_gizmo_before_valid {
+		level_prefab_instance_free(&LEVEL.prefab_gizmo_before, EXT.allocator)
+		LEVEL.prefab_gizmo_before = {}
+		LEVEL.prefab_gizmo_before_valid = false
+	}
+}
+
+@(private)
+level_prefab_gizmo_begin :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	LEVEL.prefab_gizmo_dragging = true
+	LEVEL.prefab_gizmo_start_pivot = LEVEL.prefab_gizmo_pivot
+	LEVEL.prefab_gizmo_start_rotation = LEVEL.prefab_gizmo_rotation
+	LEVEL.prefab_gizmo_start_scale = LEVEL.prefab_gizmo_scale
+	for axis in 0 ..< 3 {
+		if abs(LEVEL.prefab_gizmo_start_scale[axis]) <= 1e-4 {
+			LEVEL.prefab_gizmo_start_scale[axis] = 1
+		}
+	}
+	LEVEL.prefab_gizmo_start_transform = instance.transform
+	if LEVEL.prefab_gizmo_before_valid {
+		level_prefab_instance_free(&LEVEL.prefab_gizmo_before, EXT.allocator)
+	}
+	LEVEL.prefab_gizmo_before = level_prefab_instance_clone(instance, EXT.allocator)
+	LEVEL.prefab_gizmo_before_valid = true
+}
+
+@(private)
+level_prefab_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_State) {
+	context = runtime.default_context()
+	_ = user
+	if state == nil || !LEVEL.prefab_gizmo_before_valid do return
+	index := level_prefab_instance_index_by_id(LEVEL.prefab_gizmo_before.id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+
+	start_pivot := LEVEL.prefab_gizmo_start_pivot
+	delta: [3]f32
+	for axis in 0 ..< 3 do delta[axis] = state.position[axis] - start_pivot[axis]
+	rotation := level_brush_quat_normalize(
+		mth.quat_mul(state.rotation, mth.quat_conjugate(LEVEL.prefab_gizmo_start_rotation)),
+	)
+	scale := [3]f32{1, 1, 1}
+	for axis in 0 ..< 3 {
+		base := LEVEL.prefab_gizmo_start_scale[axis]
+		if abs(base) <= 1e-4 do base = 1
+		factor := state.scale[axis] / base
+		if !(factor > 0) || factor != factor do factor = 1
+		if abs(factor - 1) < 1e-6 do factor = 1
+		scale[axis] = factor
+	}
+	next := level_prefab_instance_gizmo_transform(
+		LEVEL.prefab_gizmo_start_transform, start_pivot, delta, rotation, scale,
+	)
+	_ = level_prefab_instance_set_transform(instance, next, nil)
+}
+
+@(private)
+level_prefab_gizmo_end :: proc "c" (user: rawptr) {
+	context = runtime.default_context()
+	_ = user
+	LEVEL.prefab_gizmo_dragging = false
+	if !LEVEL.prefab_gizmo_before_valid do return
+	before := LEVEL.prefab_gizmo_before
+	LEVEL.prefab_gizmo_before = {}
+	LEVEL.prefab_gizmo_before_valid = false
+	index := level_prefab_instance_index_by_id(before.id)
+	if index < 0 {
+		level_prefab_instance_free(&before, EXT.allocator)
+		return
+	}
+	after := level_prefab_instance_clone(&LEVEL_DOC_VALUE.prefabs[index], EXT.allocator)
+	if level_prefab_transform_equal(before.transform, after.transform) {
+		level_prefab_instance_free(&before, EXT.allocator)
+		level_prefab_instance_free(&after, EXT.allocator)
+		return
+	}
+	_ = level_undo_push_prefab_edit(before, after, nil, "Transform prefab instance")
 }
 
 @(private)
@@ -4901,6 +5006,39 @@ level_spline_gizmo_end :: proc "c" (user: rawptr) {
 }
 
 @(private)
+level_sync_prefab_gizmo :: proc() {
+	level_prefab_selection_prune()
+	ep := EXT.ep
+	if ep == nil do return
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 {
+		if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
+			level_prefab_gizmo_release()
+		}
+		return
+	}
+	if ep.set_gizmo_object == nil || LEVEL.prefab_gizmo_dragging do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	pivot := instance.transform.position
+	rotation := level_brush_quat_normalize(instance.transform.rotation)
+	state := CoreUI.UI_Gizmo3D_State {
+		position = pivot,
+		rotation = rotation,
+		scale    = {1, 1, 1},
+	}
+	if !ep.set_gizmo_object(
+		ep.instance, &state, rawptr(&EXT),
+		level_prefab_gizmo_begin, level_prefab_gizmo_update, level_prefab_gizmo_end,
+	) {
+		return
+	}
+	LEVEL.prefab_gizmo_published = true
+	LEVEL.prefab_gizmo_pivot = pivot
+	LEVEL.prefab_gizmo_rotation = rotation
+	LEVEL.prefab_gizmo_scale = {1, 1, 1}
+}
+
+@(private)
 level_sync_spline_gizmo :: proc() {
 	ep := EXT.ep
 	if ep == nil do return
@@ -4908,7 +5046,11 @@ level_sync_spline_gizmo :: proc() {
 		if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
 			level_spline_gizmo_release()
 		}
+		level_sync_prefab_gizmo()
 		return
+	}
+	if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
+		level_prefab_gizmo_release()
 	}
 	if ep.set_gizmo_object == nil || LEVEL.spline_gizmo_dragging do return
 	pivot, rotation, ok := level_spline_gizmo_pose()
@@ -4955,6 +5097,9 @@ level_sync_brush_gizmo :: proc() {
 			if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
 				level_spline_gizmo_release()
 			}
+			if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
+				level_prefab_gizmo_release()
+			}
 			return
 		}
 	}
@@ -4968,6 +5113,9 @@ level_sync_brush_gizmo :: proc() {
 	}
 	if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
 		level_spline_gizmo_release()
+	}
+	if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging {
+		level_prefab_gizmo_release()
 	}
 	if ep.set_gizmo_object == nil || LEVEL.brush_gizmo_dragging do return
 

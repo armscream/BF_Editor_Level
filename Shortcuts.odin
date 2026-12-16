@@ -12,6 +12,7 @@ LEVEL_SHORTCUT_ACTION :: enum u8 {
 	Brush_Strength_Up,
 	Brush_Tool_Next,
 	Brush_Tool_Prev,
+	Toggle_Grid,
 }
 
 @(private)
@@ -42,6 +43,10 @@ LEVEL_EXTRA_HOTKEYS := [?]struct {
 	{
 		"level_brush_tool_prev", "Level: Terrain brush previous", "Shift+B",
 		.Brush_Tool_Prev,
+	},
+	{
+		"level_terrain_grid_toggle", "Level: Toggle terrain grid", "`",
+		.Toggle_Grid,
 	},
 }
 
@@ -84,6 +89,9 @@ level_shortcut_action :: proc "c" (user: rawptr, widget: u64) {
 		step := action == .Brush_Tool_Next ? 1 : LEVEL_SCULPT_TOOL_COUNT - 1
 		index = (index + step) % LEVEL_SCULPT_TOOL_COUNT
 		level_set_selected(LEVEL.sculpt_tool, i32(index))
+	case .Toggle_Grid:
+		if LEVEL.terrain_grid == 0 do return
+		level_set_checked(LEVEL.terrain_grid, !level_get_checked(LEVEL.terrain_grid))
 	}
 }
 
@@ -160,5 +168,21 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		}
 		LEVEL.spline_gizmo_dragging = false
 		clear(&LEVEL.spline_gizmo_point_indices)
+	}
+
+	if LEVEL.prefab_gizmo_dragging || LEVEL.prefab_gizmo_before_valid {
+		if LEVEL.prefab_gizmo_before_valid {
+			before := LEVEL.prefab_gizmo_before
+			LEVEL.prefab_gizmo_before = {}
+			LEVEL.prefab_gizmo_before_valid = false
+			index := level_prefab_instance_index_by_id(before.id)
+			if index >= 0 {
+				_ = level_prefab_instance_set_transform(
+					&LEVEL_DOC_VALUE.prefabs[index], before.transform, nil,
+				)
+			}
+			level_prefab_instance_free(&before, EXT.allocator)
+		}
+		LEVEL.prefab_gizmo_dragging = false
 	}
 }
