@@ -77,6 +77,7 @@ LEVEL_PCG_ASSET_TYPE_VALUE :: struct {
 	filter:        string, // borrowed from graph config
 	rules:         LEVEL_PCG_VARIATION_RULES,
 	socket_rule:   LEVEL_PCG_SOCKET_RULE,
+	enforce_socket_rules: bool,
 }
 
 LEVEL_PCG_ASSET_SOCKET :: struct {
@@ -110,6 +111,29 @@ LEVEL_PCG_SOCKET_SNAPSHOT :: struct {
 	scale:            [3]f32,
 	max_connections:  u32,
 	angle_limit_deg:  f32,
+	scale_min:        f32,
+	scale_max:        f32,
+}
+
+LEVEL_PCG_SOCKET_RULE_RESULT :: enum u8 {
+	Ok,
+	Scale_Limit,
+	Rule_Rejected,
+	Rule_Not_Accepted,
+	Orientation_Limit,
+	Connection_Limit,
+}
+
+level_pcg_socket_rule_result_text :: proc(result: LEVEL_PCG_SOCKET_RULE_RESULT) -> string {
+	switch result {
+	case .Ok:                return "compatible"
+	case .Scale_Limit:       return "socket scale is outside the allowed range"
+	case .Rule_Rejected:     return "rejected by socket connection rules"
+	case .Rule_Not_Accepted: return "category/tags not accepted by socket rules"
+	case .Orientation_Limit: return "forward axes exceed the socket angle limit"
+	case .Connection_Limit:  return "connection limit reached"
+	}
+	return "incompatible"
 }
 
 @(private)
@@ -190,6 +214,7 @@ level_pcg_asset_type_value_from_node :: proc(
 ) -> (value: LEVEL_PCG_ASSET_TYPE_VALUE, ok: bool) {
 	value.input_node_id = node.id
 	value.rules = level_pcg_variation_rules_from_node(env.graph, node)
+	value.enforce_socket_rules = level_pcg_config_bool(env.graph, node, "Enforce Socket Rules", true)
 	if text, found := level_pcg_config_text(env.graph, node, "Anchor Socket"); found {
 		value.socket_rule.anchor = strings.trim_space(text)
 	}
@@ -213,7 +238,9 @@ level_pcg_eval_asset_type_input :: proc(
 	value, _ := level_pcg_asset_type_value_from_node(env, node)
 	value.variants = make([dynamic]int, 0, min(len(env.input.assets), 16), env.allocator)
 	for asset, index in env.input.assets {
-		if len(value.filter) > 0 && !level_pcg_contains_fold(asset.source, value.filter, env.allocator) {
+		if len(value.filter) > 0 &&
+		   !level_pcg_contains_fold(asset.source, value.filter, env.allocator) &&
+		   !level_pcg_contains_fold(asset.tags, value.filter, env.allocator) {
 			continue
 		}
 		append(&value.variants, index)
@@ -397,6 +424,8 @@ level_pcg_socket_snapshots_build :: proc(
 			scale           = scale,
 			max_connections = socket.max_connections,
 			angle_limit_deg = socket.angle_limit_deg,
+			scale_min       = socket.scale_min,
+			scale_max       = socket.scale_max,
 		}
 		if len(socket.name) > 0 do entry.name = strings.clone(socket.name, allocator)
 		if len(socket.category) > 0 do entry.category = strings.clone(socket.category, allocator)
@@ -410,6 +439,88 @@ level_pcg_socket_snapshots_build :: proc(
 		return nil
 	}
 	return snapshots[:]
+}
+
+// Socket rule helpers ---------------------------------------------------------------
+
+@(private)
+level_pcg_socket_snapshot_find :: proc(
+	snapshots: []LEVEL_PCG_SOCKET_SNAPSHOT,
+	id: CoreEditor.Level_Object_ID,
+) -> ^LEVEL_PCG_SOCKET_SNAPSHOT {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return nil
+	for &snapshot in snapshots {
+		if snapshot.id == id do return &snapshot
+	}
+	return nil
+}
+
+@(private)
+level_pcg_socket_rule_token_matches :: proc(rule: string, value: string) -> bool {
+	if len(rule) == 0 || len(value) == 0 do return false
+	start := -1
+	for i := 0; i <= len(rule); i += 1 {
+		delimiter := i == len(rule)
+		if !delimiter {
+			c := rule[i]
+			delimiter = c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+		}
+		if delimiter {
+			if start >= 0 {
+				token := strings.trim_space(rule[start:i])
+				if len(token) > 0 && strings.equal_fold(token, value) do return true
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	return false
+}
+
+// level_pcg_socket_rule_check mirrors the editor socket connection rules using
+// the worker-owned level socket snapshot and the chosen asset socket frame.
+level_pcg_socket_rule_check :: proc(
+	target: ^LEVEL_PCG_SOCKET_SNAPSHOT,
+	asset_socket: ^LEVEL_PCG_ASSET_SOCKET,
+	placed_rotation: quaternion128,
+	target_connections: u32,
+) -> LEVEL_PCG_SOCKET_RULE_RESULT {
+	if target == nil do return .Rule_Not_Accepted
+	if target.max_connections > 0 && target_connections >= target.max_connections {
+		return .Connection_Limit
+	}
+	socket_name := asset_socket != nil ? asset_socket.name : ""
+	if len(socket_name) > 0 {
+		if level_pcg_socket_rule_token_matches(target.reject_tags, socket_name) do return .Rule_Rejected
+		if len(target.accept_tags) > 0 &&
+		   !level_pcg_socket_rule_token_matches(target.accept_tags, socket_name) {
+			return .Rule_Not_Accepted
+		}
+	}
+	if asset_socket != nil {
+		for axis in 0 ..< 3 {
+			s := asset_socket.scale[axis]
+			if target.scale_min > 0 && s < target.scale_min do return .Scale_Limit
+			if target.scale_max > 0 && s > target.scale_max do return .Scale_Limit
+		}
+	}
+	if target.angle_limit_deg > 0 {
+		target_forward := level_pcg_ghost_rotate(
+			level_pcg_brush_quat_normalize(target.rotation), {0, 0, 1},
+		)
+		placed_forward := level_pcg_ghost_rotate(
+			level_pcg_brush_quat_normalize(placed_rotation), {0, 0, 1},
+		)
+		dot := clamp(
+			target_forward[0] * placed_forward[0] +
+			target_forward[1] * placed_forward[1] +
+			target_forward[2] * placed_forward[2], -1, 1,
+		)
+		angle := f32(math.acos(f64(dot))) * 180 / f32(math.PI)
+		if angle > target.angle_limit_deg do return .Orientation_Limit
+	}
+	return .Ok
 }
 
 // Placement and variation evaluation -------------------------------------------------
@@ -698,9 +809,10 @@ level_pcg_place_gather_candidates :: proc(
 			count = clamp(count, 1, LEVEL_PCG_MAX_POINTS)
 		}
 		level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
-			kind    = .Spline,
-			spacing = spacing,
-			count   = count,
+			kind      = .Spline,
+			spacing   = spacing,
+			count     = count,
+			id_stable = true,
 		})
 		for i in 0 ..< count {
 			if len(candidates^) >= LEVEL_PCG_MAX_POINTS do break
@@ -820,6 +932,7 @@ level_pcg_place_gather_candidates :: proc(
 			count       = int(min(requested, i64(LEVEL_PCG_MAX_POINTS))),
 			have_bounds = true,
 			bounds      = bounds,
+			id_stable   = true,
 		})
 		extent_x := bounds.max.x - bounds.min.x
 		extent_z := bounds.max.z - bounds.min.z
@@ -843,7 +956,7 @@ level_pcg_place_gather_candidates :: proc(
 			)
 			center_x := bounds.min.x + level_pcg_rng_unit(&cluster_rng) * extent_x
 			center_z := bounds.min.z + level_pcg_rng_unit(&cluster_rng) * extent_z
-			for _ in 0 ..< per_cluster {
+			for point_in_cluster in 0 ..< per_cluster {
 				if len(candidates^) >= LEVEL_PCG_MAX_POINTS do break
 				for _ in 0 ..< 16 {
 					angle := level_pcg_rng_unit(&cluster_rng) * 2 * f32(math.PI)
@@ -861,7 +974,7 @@ level_pcg_place_gather_candidates :: proc(
 					   !level_pcg_spacing_accepts(positions[:], head, next[:], position, min_spacing) {
 						continue
 					}
-					sample_index := u64(len(candidates^))
+					sample_index := u64(cluster * per_cluster + point_in_cluster)
 					seed := level_pcg_hash_combine(
 						base_seed,
 						level_pcg_hash_combine(u64(node.id.index), sample_index),
@@ -908,6 +1021,7 @@ level_pcg_place_gather_candidates :: proc(
 			count       = nx * nz,
 			have_bounds = true,
 			bounds      = bounds,
+			id_stable   = true,
 		})
 		for iz in 0 ..< nz {
 			for ix in 0 ..< nx {
@@ -949,6 +1063,7 @@ level_pcg_place_gather_candidates :: proc(
 		count       = count,
 		have_bounds = true,
 		bounds      = bounds,
+		id_stable   = true,
 	})
 	positions := make([dynamic][3]f32, 0, count, env.allocator)
 	defer delete(positions)
@@ -958,7 +1073,7 @@ level_pcg_place_gather_candidates :: proc(
 		delete(next)
 		if head != nil do delete(head)
 	}
-	for _ in 0 ..< count * 32 {
+	for attempt in 0 ..< count * 32 {
 		if len(candidates^) >= count do break
 		x := bounds.min.x + level_pcg_rng_unit(&rng) * extent_x
 		z := bounds.min.z + level_pcg_rng_unit(&rng) * extent_z
@@ -967,7 +1082,7 @@ level_pcg_place_gather_candidates :: proc(
 		if min_spacing > 0 && !level_pcg_spacing_accepts(positions[:], head, next[:], position, min_spacing) {
 			continue
 		}
-		sample_index := u64(len(candidates^))
+		sample_index := u64(attempt)
 		seed := level_pcg_hash_combine(base_seed, level_pcg_hash_combine(u64(node.id.index), sample_index))
 		append(&positions, position)
 		if min_spacing > 0 do level_pcg_spacing_insert(&head, &next, position, min_spacing, len(positions) - 1)
@@ -1035,6 +1150,8 @@ level_pcg_eval_place :: proc(
 	cos_limit := f32(math.cos(f64(max_slope_deg) * math.PI / 180.0))
 	project_terrain := level_pcg_config_bool(env.graph, node, "Project To Terrain", false)
 	pipeline := u16((int(value.input_node_id.index) & 0x7FFE) + 1)
+	socket_counts := make(map[CoreEditor.Level_Object_ID]u32, 16)
+	defer delete(socket_counts)
 
 	points := &env.sets[out].points
 	for candidate, candidate_index in candidates {
@@ -1078,8 +1195,33 @@ level_pcg_eval_place :: proc(
 			level_pcg_eval_record_rejected(env, point, .Socket)
 			continue
 		}
+		if len(anchor) > 0 {
+			if target := level_pcg_socket_snapshot_find(env.input.sockets, point.source);
+			   target != nil && value.enforce_socket_rules {
+				asset_socket: LEVEL_PCG_ASSET_SOCKET
+				has_asset_socket := false
+				if socket, found := level_pcg_asset_socket_find(env.input.asset_metas, variant, anchor); found {
+					asset_socket = socket
+					has_asset_socket = true
+				}
+				connections := socket_counts[target.id]
+				result := level_pcg_socket_rule_check(
+					target, has_asset_socket ? &asset_socket : nil, transformed.rotation, connections,
+				)
+				if result != .Ok {
+					level_pcg_eval_diag(
+						env, node, "%s target socket '%s' rejected: %s",
+						node.type_name, target.name, level_pcg_socket_rule_result_text(result),
+					)
+					level_pcg_eval_record_rejected(env, transformed, .Socket)
+					continue
+				}
+				socket_counts[target.id] = connections + 1
+			}
+		}
+		point_identity := point.seed != 0 ? point.seed : sample_index
 		transformed.id = level_pcg_make_point_id(
-			env.input.generator_id, node.id.index, point.source, sample_index,
+			env.input.generator_id, node.id.index, point.source, point_identity,
 		)
 		transformed.asset_slot = u32(variant)
 		transformed.pipeline = pipeline
@@ -1143,6 +1285,7 @@ level_pcg_register_asset_pipeline_nodes :: proc(model: ^NG.Node_Graph) {
 			{key = "Density Scale", value = NG.Graph_Value(f32(1))},
 			{key = "Use Foliage Seed Semantics", value = NG.Graph_Value(false)},
 			{key = "Anchor Socket", value = NG.Graph_Value("")},
+			{key = "Enforce Socket Rules", value = NG.Graph_Value(true)},
 		},
 	))
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_PLACE_NODE, "Object Pipeline",

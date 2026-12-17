@@ -761,6 +761,25 @@ level_pcg_bake_generator :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 	model_source := fmt.aprintf("pcg/models/%s.bmodel", model_file, allocator = EXT.allocator)
 	defer delete(model_source, EXT.allocator)
 	model_name := len(preview.output_label) > 0 ? preview.output_label : (len(generator.name) > 0 ? generator.name : "PCG Baked")
+	if generator.partition_cell_size > 0 {
+		partitioned := level_pcg_bake_partitioned(
+			points, generator.assets[:], root, models_dir, meshes_dir,
+			fmt.tprintf("pcg_%v", u64(generator.id)), model_name,
+			generator.partition_cell_size, EXT.allocator,
+		)
+		defer level_pcg_bake_partition_result_free(&partitioned, EXT.allocator)
+		if !partitioned.ok {
+			message := len(partitioned.message) > 0 ? partitioned.message : "partitioned bake failed"
+			level_pcg_generator_set_status(generator, .Error, message)
+			return false
+		}
+		level_pcg_generator_set_status(
+			generator, .Ok,
+			fmt.tprintf("%s (runtime policy: %s)", partitioned.message, level_pcg_runtime_policy_name(generator.runtime_policy)),
+		)
+		level_touch_authoring()
+		return true
+	}
 
 	result := level_pcg_bake_to_paths(
 		points, generator.assets[:], root, model_path, mesh_path, mesh_source, model_name,

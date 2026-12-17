@@ -693,6 +693,29 @@ LEVEL_UI :: struct {
 	pcg_commit:            u64,
 	pcg_clear_overrides:   u64,
 	pcg_committed_status:  u64,
+	pcg_handle_status:     u64,
+	pcg_handle_axis:       u64,
+	pcg_handle_delta:      u64,
+	pcg_handle_apply:      u64,
+	pcg_runtime_policy:    u64,
+	pcg_runtime_policy_last: i32,
+	pcg_runtime_policy_generator: CoreEditor.Level_Object_ID,
+	pcg_partition_cell:    u64,
+	pcg_partition_generator: CoreEditor.Level_Object_ID,
+	pcg_override_status:   u64,
+	pcg_override_picker:   u64,
+	pcg_override_picker_last: i32,
+	pcg_override_generator: CoreEditor.Level_Object_ID,
+	pcg_override_key:      u64,
+	pcg_override_move_box: u64,
+	pcg_override_move:     u64,
+	pcg_override_rotate_box: u64,
+	pcg_override_rotate:   u64,
+	pcg_override_scale_box: u64,
+	pcg_override_scale:    u64,
+	pcg_override_variant_box: u64,
+	pcg_override_variant:  u64,
+	pcg_override_delete:   u64,
 
 	// Spline authoring section.
 	spline_status:         u64,
@@ -4498,7 +4521,7 @@ level_build_pcg :: proc(parent: u64) {
 	LEVEL.pcg_add_asset = level_button_tip(
 		body, "level.pcg.add_asset", "Add Model Asset...", &LEVEL_BUTTON_STYLE,
 		level_pcg_add_asset_pressed, nil,
-		"Adds a cooked .bmodel asset the generator can select per point or commit as entities.",
+		"Adds a cooked .bmodel asset or expands a .bvar foliage variation-set manifest into variant model assets.",
 	)
 	LEVEL.pcg_clear_assets = level_button_tip(
 		body, "level.pcg.clear_assets", "Clear Assets", &LEVEL_BUTTON_STYLE,
@@ -4543,6 +4566,101 @@ level_build_pcg :: proc(parent: u64) {
 		body, "level.pcg.clear_spline", "Clear Spline Input", &LEVEL_BUTTON_STYLE,
 		level_pcg_clear_spline_pressed, nil,
 		"Clears the generator's spline input.",
+	)
+	LEVEL.pcg_handle_status = level_label(
+		body, "level.pcg.handle_status", "Bounds handle: none", &LEVEL_NOTE_STYLE,
+	)
+	handle_axis_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("X", 0, handle_axis_items[:])
+	level_combo_item("Y", 1, handle_axis_items[:])
+	level_combo_item("Z", 2, handle_axis_items[:])
+	LEVEL.pcg_handle_axis = level_combo(
+		body, "level.pcg.handle_axis", &LEVEL_CONTROL_STYLE, handle_axis_items[:], 0,
+	)
+	level_tip(
+		LEVEL.pcg_handle_axis,
+		"Shape handle axis: box extent, sphere radius, capsule radius/half-height, spline width/height or terrain inset.",
+	)
+	LEVEL.pcg_handle_delta = level_labeled_field(
+		body, "pcg.handle_delta", "Handle delta", "1.0",
+		"Signed amount added to the selected shape handle.", 24,
+	)
+	LEVEL.pcg_handle_apply = level_button_tip(
+		body, "level.pcg.handle_apply", "Adjust Handle", &LEVEL_BUTTON_STYLE,
+		level_pcg_handle_apply_pressed, nil,
+		"Adjusts the selected bounds shape handle (spline width/height, terrain inset, box/sphere/capsule extents).",
+	)
+	runtime_policy_items: [3]CoreUI.UI_Widget_String
+	level_combo_item("Editor only", 0, runtime_policy_items[:])
+	level_combo_item("Bake for runtime", 1, runtime_policy_items[:])
+	level_combo_item("Runtime opt-in", 2, runtime_policy_items[:])
+	LEVEL.pcg_runtime_policy = level_combo(
+		body, "level.pcg.runtime_policy", &LEVEL_CONTROL_STYLE, runtime_policy_items[:], 0,
+	)
+	level_tip(
+		LEVEL.pcg_runtime_policy,
+		"Runtime evaluation policy: editor-only records are never streamed; bake-for-runtime and runtime opt-in records mark partitioned bake output for runtime loading.",
+	)
+	LEVEL.pcg_runtime_policy_last = -1
+	LEVEL.pcg_runtime_policy_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.pcg_partition_cell = level_labeled_field(
+		body, "pcg.partition_cell", "Partition cell", "0",
+		"XZ cell size for partitioned runtime bake batches. 0 uses the merged single-mesh bake.", 24,
+	)
+	LEVEL.pcg_override_status = level_label(
+		body, "level.pcg.override_status", "Overrides: none", &LEVEL_NOTE_STYLE,
+	)
+	empty_override_items: [1]CoreUI.UI_Widget_String
+	LEVEL.pcg_override_picker = level_combo(
+		body, "level.pcg.override_picker", &LEVEL_CONTROL_STYLE, empty_override_items[:], -1,
+	)
+	level_tip(
+		LEVEL.pcg_override_picker,
+		"Selects a manual override record by stable point ID for transform/variant editing.",
+	)
+	LEVEL.pcg_override_picker_last = -1
+	LEVEL.pcg_override_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.pcg_override_key = 0
+	LEVEL.pcg_override_move_box = level_labeled_field(
+		body, "pcg.override_move", "Move delta", "0,0,0",
+		"World-space override translation as dx,dy,dz.", 64,
+	)
+	LEVEL.pcg_override_move = level_button_tip(
+		body, "level.pcg.override_move", "Move Override", &LEVEL_BUTTON_STYLE,
+		level_pcg_override_move_pressed, nil,
+		"Translates the selected manual override by the move delta.",
+	)
+	LEVEL.pcg_override_rotate_box = level_labeled_field(
+		body, "pcg.override_rotate", "Rotate degrees", "15",
+		"Y-axis rotation in degrees applied to the selected override.", 24,
+	)
+	LEVEL.pcg_override_rotate = level_button_tip(
+		body, "level.pcg.override_rotate", "Rotate Override", &LEVEL_BUTTON_STYLE,
+		level_pcg_override_rotate_pressed, nil,
+		"Rotates the selected manual override around world Y by the entered degrees.",
+	)
+	LEVEL.pcg_override_scale_box = level_labeled_field(
+		body, "pcg.override_scale", "Scale factor", "1.0",
+		"Uniform scale multiplier applied to the selected override.", 24,
+	)
+	LEVEL.pcg_override_scale = level_button_tip(
+		body, "level.pcg.override_scale", "Scale Override", &LEVEL_BUTTON_STYLE,
+		level_pcg_override_scale_pressed, nil,
+		"Scales the selected manual override by the entered uniform factor.",
+	)
+	LEVEL.pcg_override_variant_box = level_labeled_field(
+		body, "pcg.override_variant", "Variant slot", "0",
+		"Asset slot index assigned to the selected override's point.", 16,
+	)
+	LEVEL.pcg_override_variant = level_button_tip(
+		body, "level.pcg.override_variant", "Set Variant", &LEVEL_BUTTON_STYLE,
+		level_pcg_override_variant_pressed, nil,
+		"Replaces the selected override's variant with the given asset slot index.",
+	)
+	LEVEL.pcg_override_delete = level_button_tip(
+		body, "level.pcg.override_delete", "Delete Override", &LEVEL_BUTTON_STYLE,
+		level_pcg_override_delete_pressed, nil,
+		"Removes the selected manual override record.",
 	)
 }
 
@@ -5277,7 +5395,8 @@ level_pcg_push_edit :: proc(before: LEVEL_PCG_GENERATOR, generator: ^LEVEL_PCG_G
 		for asset, i in before.assets {
 			other := after.assets[i]
 			if asset.asset_id != other.asset_id || asset.weight != other.weight ||
-			   !strings.equal_fold(asset.source, other.source) {
+			   !strings.equal_fold(asset.source, other.source) ||
+			   !strings.equal_fold(asset.tags, other.tags) {
 				same_assets = false
 				break
 			}
@@ -5291,6 +5410,10 @@ level_pcg_push_edit :: proc(before: LEVEL_PCG_GENERATOR, generator: ^LEVEL_PCG_G
 	   before.graph_asset == after.graph_asset &&
 	   before.preview_flags == after.preview_flags &&
 	   before.output_policy == after.output_policy &&
+	   before.runtime_policy == after.runtime_policy &&
+	   before.partition_cell_size == after.partition_cell_size &&
+	   level_pcg_overrides_equal(before.overrides[:], after.overrides[:]) &&
+	   level_pcg_committed_equal(before.committed[:], after.committed[:]) &&
 	   level_pcg_bounds_record_equal(&before_copy, &after_copy) &&
 	   level_pcg_bounds_parameters_equal(&before_copy, &after_copy) {
 		before_local := before
@@ -5311,6 +5434,7 @@ LEVEL_PCG_GRAPH_PATH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 @(private)
 LEVEL_PCG_ASSET_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("Cooked models"), pattern = cstring("bmodel")},
+	{name = cstring("Foliage variation sets"), pattern = cstring("bvar")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
@@ -5600,6 +5724,182 @@ level_pcg_clear_spline_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 @(private)
+level_pcg_selected_generator_override :: proc() -> (generator: ^LEVEL_PCG_GENERATOR, override: ^LEVEL_PCG_OVERRIDE, ok: bool) {
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return nil, nil, false
+	generator = &LEVEL_DOC_VALUE.generators[index]
+	selected, selected_index := level_pcg_generator_selected_override(generator)
+	if selected_index < 0 do return generator, nil, false
+	return generator, selected, true
+}
+
+@(private)
+level_pcg_handle_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 {
+		level_log("pcg: select a bounds object first\n", reveal = true)
+		return
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	axis := int(level_get_selected(LEVEL.pcg_handle_axis))
+	if axis < 0 || axis > 2 do axis = 0
+	delta := level_spline_field_f32(LEVEL.pcg_handle_delta, 0)
+	if delta == 0 {
+		level_log("pcg: enter a non-zero handle delta\n", reveal = true)
+		return
+	}
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	if !level_pcg_bounds_adjust_shape_handle(generator, axis, delta) {
+		level_pcg_generator_free(&before, EXT.allocator)
+		level_log("pcg: handle unchanged\n", reveal = true)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Adjust PCG bounds handle")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+	level_log(fmt.tprintf("pcg: %s\n", level_pcg_bounds_handle_text(generator)), reveal = true)
+}
+
+@(private)
+level_pcg_override_move_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	generator, _, ok := level_pcg_selected_generator_override()
+	if !ok {
+		level_log("pcg: select a manual override first\n", reveal = true)
+		return
+	}
+	buf: [96]u8
+	text := strings.trim_space(level_get_text(LEVEL.pcg_override_move_box, buf[:]))
+	parts := strings.split(text, ",", context.temp_allocator)
+	defer delete(parts, context.temp_allocator)
+	if len(parts) != 3 {
+		level_log("pcg: move delta must be dx,dy,dz\n", reveal = true)
+		return
+	}
+	delta: [3]f32
+	for i in 0 ..< 3 {
+		parsed, parsed_ok := strconv.parse_f32(strings.trim_space(parts[i]))
+		if !parsed_ok {
+			level_log("pcg: move delta must be numeric\n", reveal = true)
+			return
+		}
+		delta[i] = parsed
+	}
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	if !level_pcg_override_translate_selected(generator, delta) {
+		level_pcg_generator_free(&before, EXT.allocator)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Move PCG override")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+}
+
+@(private)
+level_pcg_override_rotate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	generator, _, ok := level_pcg_selected_generator_override()
+	if !ok {
+		level_log("pcg: select a manual override first\n", reveal = true)
+		return
+	}
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(LEVEL.pcg_override_rotate_box, buf[:]))
+	degrees, parsed := strconv.parse_f32(text)
+	if !parsed {
+		level_log("pcg: rotate degrees must be numeric\n", reveal = true)
+		return
+	}
+	rotation := level_pcg_quat_from_axis_angle({0, 1, 0}, degrees * f32(math.PI / 180.0))
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	if !level_pcg_override_rotate_selected(generator, rotation) {
+		level_pcg_generator_free(&before, EXT.allocator)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Rotate PCG override")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+}
+
+@(private)
+level_pcg_override_scale_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	generator, _, ok := level_pcg_selected_generator_override()
+	if !ok {
+		level_log("pcg: select a manual override first\n", reveal = true)
+		return
+	}
+	buf: [32]u8
+	text := strings.trim_space(level_get_text(LEVEL.pcg_override_scale_box, buf[:]))
+	factor, parsed := strconv.parse_f32(text)
+	if !parsed || factor <= 0 {
+		level_log("pcg: scale factor must be a positive number\n", reveal = true)
+		return
+	}
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	if !level_pcg_override_scale_selected(generator, {factor, factor, factor}) {
+		level_pcg_generator_free(&before, EXT.allocator)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Scale PCG override")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+}
+
+@(private)
+level_pcg_override_variant_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	generator, _, ok := level_pcg_selected_generator_override()
+	if !ok {
+		level_log("pcg: select a manual override first\n", reveal = true)
+		return
+	}
+	buf: [16]u8
+	text := strings.trim_space(level_get_text(LEVEL.pcg_override_variant_box, buf[:]))
+	slot, parsed := strconv.parse_int(text)
+	if !parsed || slot < 0 {
+		level_log("pcg: variant slot must be a non-negative integer\n", reveal = true)
+		return
+	}
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	if !level_pcg_override_replace_selected_variant(generator, u32(slot), EXT.allocator) {
+		level_pcg_generator_free(&before, EXT.allocator)
+		level_log("pcg: variant slot is out of range\n", reveal = true)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Replace PCG override variant")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+}
+
+@(private)
+level_pcg_override_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	generator, _, ok := level_pcg_selected_generator_override()
+	if !ok {
+		level_log("pcg: select a manual override first\n", reveal = true)
+		return
+	}
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	if !level_pcg_override_delete_selected(generator) {
+		level_pcg_generator_free(&before, EXT.allocator)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Delete PCG override")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+}
+
+@(private)
 level_sync_pcg_status :: proc() {
 	if LEVEL.pcg_status == 0 do return
 	level_pcg_state_ensure()
@@ -5667,6 +5967,29 @@ level_sync_pcg_status :: proc() {
 		level_set_enabled(LEVEL.pcg_clear_assets, false)
 		level_set_enabled(LEVEL.pcg_clear_overrides, false)
 		level_set_enabled(LEVEL.pcg_commit, false)
+		level_set_enabled(LEVEL.pcg_handle_axis, false)
+		level_set_enabled(LEVEL.pcg_handle_delta, false)
+		level_set_enabled(LEVEL.pcg_handle_apply, false)
+		if LEVEL.pcg_handle_status != 0 do level_set_text(LEVEL.pcg_handle_status, "Bounds handle: none")
+		level_set_enabled(LEVEL.pcg_runtime_policy, false)
+		level_set_enabled(LEVEL.pcg_partition_cell, false)
+		LEVEL.pcg_runtime_policy_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		LEVEL.pcg_runtime_policy_last = -1
+		LEVEL.pcg_partition_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		if LEVEL.pcg_override_status != 0 do level_set_text(LEVEL.pcg_override_status, "Overrides: none")
+		level_set_enabled(LEVEL.pcg_override_picker, false)
+		level_set_enabled(LEVEL.pcg_override_move_box, false)
+		level_set_enabled(LEVEL.pcg_override_move, false)
+		level_set_enabled(LEVEL.pcg_override_rotate_box, false)
+		level_set_enabled(LEVEL.pcg_override_rotate, false)
+		level_set_enabled(LEVEL.pcg_override_scale_box, false)
+		level_set_enabled(LEVEL.pcg_override_scale, false)
+		level_set_enabled(LEVEL.pcg_override_variant_box, false)
+		level_set_enabled(LEVEL.pcg_override_variant, false)
+		level_set_enabled(LEVEL.pcg_override_delete, false)
+		LEVEL.pcg_override_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		LEVEL.pcg_override_picker_last = -1
+		LEVEL.pcg_override_key = 0
 		for widget in ([6]u64{
 			LEVEL.pcg_preview_bounds, LEVEL.pcg_preview_spacing, LEVEL.pcg_preview_applied,
 			LEVEL.pcg_preview_excluded, LEVEL.pcg_preview_density, LEVEL.pcg_preview_splat,
@@ -5926,10 +6249,11 @@ level_sync_pcg_status :: proc() {
 	if len(generator.assets) == 0 {
 		level_set_text(LEVEL.pcg_asset_status, "Assets: none")
 	} else {
-		last_source := generator.assets[len(generator.assets) - 1].source
+		last := &generator.assets[len(generator.assets) - 1]
+		tags_suffix := len(last.tags) > 0 ? fmt.tprintf(" [%s]", last.tags) : ""
 		level_set_text(
 			LEVEL.pcg_asset_status,
-			fmt.tprintf("Assets: %d (%s)", len(generator.assets), filepath.base(last_source)),
+			fmt.tprintf("Assets: %d (%s)%s", len(generator.assets), filepath.base(last.source), tags_suffix),
 		)
 	}
 	if len(generator.committed) == 0 {
@@ -5981,6 +6305,130 @@ level_sync_pcg_status :: proc() {
 			level_set_text(LEVEL.pcg_ghost_status, "Ghost: none")
 		}
 	}
+
+	// Dedicated bounds shape handle controls.
+	level_set_enabled(LEVEL.pcg_handle_axis, true)
+	level_set_enabled(LEVEL.pcg_handle_delta, true)
+	level_set_enabled(LEVEL.pcg_handle_apply, true)
+	if LEVEL.pcg_handle_status != 0 {
+		level_set_text(
+			LEVEL.pcg_handle_status,
+			fmt.tprintf("Bounds handle: %s", level_pcg_bounds_handle_text(generator)),
+		)
+	}
+
+	// Runtime evaluation policy and partitioned bake cell size.
+	level_set_enabled(LEVEL.pcg_runtime_policy, true)
+	level_set_enabled(LEVEL.pcg_partition_cell, true)
+	runtime_policy := i32(generator.runtime_policy)
+	if LEVEL.pcg_runtime_policy_generator != generator.id {
+		LEVEL.pcg_runtime_policy_generator = generator.id
+		LEVEL.pcg_runtime_policy_last = runtime_policy
+		level_set_selected(LEVEL.pcg_runtime_policy, runtime_policy)
+	} else {
+		selected := level_get_selected(LEVEL.pcg_runtime_policy)
+		if selected != LEVEL.pcg_runtime_policy_last && selected >= 0 &&
+		   selected <= i32(LEVEL_PCG_RUNTIME_POLICY.Runtime_Opt_In) {
+			LEVEL.pcg_runtime_policy_last = selected
+			if LEVEL_PCG_RUNTIME_POLICY(selected) != generator.runtime_policy {
+				before := level_pcg_generator_clone(generator, EXT.allocator)
+				generator.runtime_policy = LEVEL_PCG_RUNTIME_POLICY(selected)
+				level_touch_authoring()
+				level_pcg_push_edit(before, generator, "Set PCG runtime policy")
+				runtime_policy = selected
+			}
+		} else if selected != runtime_policy {
+			LEVEL.pcg_runtime_policy_last = runtime_policy
+			level_set_selected(LEVEL.pcg_runtime_policy, runtime_policy)
+		}
+	}
+	if LEVEL.pcg_partition_cell != 0 {
+		if LEVEL.pcg_partition_generator != generator.id {
+			LEVEL.pcg_partition_generator = generator.id
+			level_set_text(LEVEL.pcg_partition_cell, fmt.tprintf("%v", generator.partition_cell_size))
+		} else if level_focused() != LEVEL.pcg_partition_cell {
+			buf: [32]u8
+			text := strings.trim_space(level_get_text(LEVEL.pcg_partition_cell, buf[:]))
+			value: f32 = 0
+			if len(text) > 0 {
+				if parsed, parsed_ok := strconv.parse_f32(text); parsed_ok && parsed > 0 {
+					value = parsed
+				}
+			}
+			if abs(value - generator.partition_cell_size) > 1e-4 {
+				before := level_pcg_generator_clone(generator, EXT.allocator)
+				generator.partition_cell_size = value
+				level_touch_authoring()
+				level_pcg_push_edit(before, generator, "Set PCG partition cell size")
+			}
+			level_set_text(LEVEL.pcg_partition_cell, value > 0 ? fmt.tprintf("%v", value) : "0")
+		}
+	}
+
+	// Manual override selection and transform/variant operations.
+	override, override_index := level_pcg_generator_selected_override(generator)
+	if LEVEL.pcg_override_status != 0 {
+		if len(generator.overrides) == 0 {
+			level_set_text(LEVEL.pcg_override_status, "Overrides: none")
+		} else if override != nil {
+			level_set_text(
+				LEVEL.pcg_override_status,
+				fmt.tprintf(
+					"Overrides: %d | #%v pos %.2f,%.2f,%.2f scale %.2f,%.2f,%.2f%s",
+					len(generator.overrides), u64(override.stable_id),
+					override.position.x, override.position.y, override.position.z,
+					override.scale.x, override.scale.y, override.scale.z,
+					override.has_asset_slot ? fmt.tprintf(" slot %d", override.asset_slot) : "",
+				),
+			)
+		} else {
+			level_set_text(
+				LEVEL.pcg_override_status,
+				fmt.tprintf("Overrides: %d (select one)", len(generator.overrides)),
+			)
+		}
+	}
+	if LEVEL.pcg_override_picker != 0 {
+		override_key := level_pcg_hash_combine(u64(generator.id), u64(len(generator.overrides)))
+		for entry in generator.overrides {
+			override_key = level_pcg_hash_combine(override_key, u64(entry.stable_id))
+			override_key = level_pcg_hash_combine(override_key, u64(entry.stable_id >> 64))
+		}
+		if LEVEL.pcg_override_generator != generator.id || LEVEL.pcg_override_key != override_key {
+			LEVEL.pcg_override_generator = generator.id
+			LEVEL.pcg_override_key = override_key
+			names := make([dynamic]string, 0, len(generator.overrides), context.temp_allocator)
+			selected: i32 = -1
+			for entry, i in generator.overrides {
+				if entry.stable_id == LEVEL_PCG_STATE_VALUE.selected_override_id do selected = i32(i)
+				append(&names, fmt.tprintf("Override #%v", u64(entry.stable_id)))
+			}
+			level_set_combo_items(LEVEL.pcg_override_picker, names[:])
+			level_set_selected(LEVEL.pcg_override_picker, selected)
+			LEVEL.pcg_override_picker_last = selected
+		} else {
+			selected := level_get_selected(LEVEL.pcg_override_picker)
+			if selected != LEVEL.pcg_override_picker_last && selected >= 0 &&
+			   int(selected) < len(generator.overrides) {
+				LEVEL.pcg_override_picker_last = selected
+				_ = level_pcg_override_select(generator.overrides[selected].stable_id)
+			} else if selected != LEVEL.pcg_override_picker_last && selected < 0 {
+				LEVEL.pcg_override_picker_last = selected
+				_ = level_pcg_override_select(CoreEditor.LEVEL_OBJECT_ID_INVALID)
+			}
+		}
+	}
+	has_override := override_index >= 0
+	level_set_enabled(LEVEL.pcg_override_picker, len(generator.overrides) > 0)
+	level_set_enabled(LEVEL.pcg_override_move_box, has_override)
+	level_set_enabled(LEVEL.pcg_override_move, has_override)
+	level_set_enabled(LEVEL.pcg_override_rotate_box, has_override)
+	level_set_enabled(LEVEL.pcg_override_rotate, has_override)
+	level_set_enabled(LEVEL.pcg_override_scale_box, has_override)
+	level_set_enabled(LEVEL.pcg_override_scale, has_override)
+	level_set_enabled(LEVEL.pcg_override_variant_box, has_override)
+	level_set_enabled(LEVEL.pcg_override_variant, has_override)
+	level_set_enabled(LEVEL.pcg_override_delete, has_override)
 
 	spline_id := level_pcg_generator_input_spline_id(generator)
 	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
@@ -7104,6 +7552,8 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 		if index < 0 do continue
 		generator := &LEVEL_DOC_VALUE.generators[index]
 		if !start.have_bounds && !level_pcg_bounds_uses_transform(&start) do continue
+		old_transform := start.transform
+		old_bounds := start.bounds
 		if !level_pcg_bounds_gizmo_update(
 			&start, start_pivot, delta, rotation, scale,
 		) {
@@ -7141,6 +7591,18 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 					}
 				}
 			}
+		}
+		// Carry manual overrides with the bounds transform so their points stay
+		// attached to the same authored bounds while it moves/rotates/scales.
+		if level_pcg_bounds_uses_transform(generator) {
+			_ = level_pcg_bounds_rebase_overrides(generator, old_transform, generator.transform)
+		} else if len(generator.overrides) > 0 && !level_pcg_bounds_equal(old_bounds, generator.bounds) {
+			offset := [3]f32 {
+				generator.bounds.min.x - old_bounds.min.x,
+				generator.bounds.min.y - old_bounds.min.y,
+				generator.bounds.min.z - old_bounds.min.z,
+			}
+			for &override in generator.overrides do override.position += offset
 		}
 		generator.have_bounds = true
 		changed = true

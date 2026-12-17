@@ -54,6 +54,7 @@ LEVEL_PCG_ASSET :: struct {
 	asset_id: Core.Asset_ID,
 	source:   string, // owned; relative to the asset root or absolute
 	weight:   f32,
+	tags:     string, // owned; variant tags from a cooked `.bvar` manifest
 }
 
 LEVEL_PCG_COMMITTED_ENTITY :: struct {
@@ -116,6 +117,7 @@ LEVEL_PCG_STATUS :: enum u8 {
 
 LEVEL_PCG_INPUT_KIND :: enum u8 {
 	Spline,
+	Terrain_Region,
 }
 
 LEVEL_PCG_INPUT_REF :: struct {
@@ -168,6 +170,8 @@ LEVEL_PCG_GENERATOR :: struct {
 	have_bounds:      bool,
 	preview_flags:    bit_set[LEVEL_PCG_PREVIEW_FLAG; u8],
 	output_policy:    LEVEL_PCG_OUTPUT_POLICY,
+	runtime_policy:   LEVEL_PCG_RUNTIME_POLICY,
+	partition_cell_size: f32,
 	last_source_hash: u64,
 	last_graph_hash:  u64,
 	last_status:      LEVEL_PCG_STATUS,
@@ -227,6 +231,11 @@ LEVEL_PCG_SAMPLER_KIND :: enum u8 {
 	Discs,
 }
 
+// LEVEL_PCG_SAMPLER_HINT carries spacing hints and the stable-ID policy. Grid,
+// spline, socket, mesh and attempt-indexed scatter/cluster samplers preserve
+// point IDs when later filters or density change; samplers that renumber by
+// accepted output order must set id_stable=false and are documented as
+// density-dependent.
 LEVEL_PCG_SAMPLER_HINT :: struct {
 	kind:        LEVEL_PCG_SAMPLER_KIND,
 	node_index:  u32,
@@ -235,6 +244,7 @@ LEVEL_PCG_SAMPLER_HINT :: struct {
 	count:       int,
 	have_bounds: bool,
 	bounds:      mth.AABB,
+	id_stable:   bool,
 }
 
 LEVEL_PCG_REJECTED_CAP :: 4096
@@ -358,6 +368,7 @@ level_pcg_generator_free :: proc(generator: ^LEVEL_PCG_GENERATOR, allocator := c
 	if generator.input_refs != nil do delete(generator.input_refs)
 	for &asset in generator.assets {
 		if len(asset.source) > 0 do delete(asset.source, allocator)
+		if len(asset.tags) > 0 do delete(asset.tags, allocator)
 	}
 	if generator.assets != nil do delete(generator.assets)
 	if generator.committed != nil do delete(generator.committed)
@@ -395,6 +406,7 @@ level_pcg_generator_clone :: proc(
 		for asset in src.assets {
 			copy_asset := asset
 			if len(asset.source) > 0 do copy_asset.source = strings.clone(asset.source, allocator)
+			if len(asset.tags) > 0 do copy_asset.tags = strings.clone(asset.tags, allocator)
 			append(&out.assets, copy_asset)
 		}
 	}
@@ -861,6 +873,7 @@ level_pcg_eval_terrain_grid :: proc(
 		count       = nx * nz,
 		have_bounds = true,
 		bounds      = bounds,
+		id_stable   = true,
 	})
 	points := &env.sets[out].points
 	jitter = min(jitter, spacing * 0.49)
@@ -935,9 +948,10 @@ level_pcg_eval_spline_points :: proc(
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
 	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
-		kind    = .Spline,
-		spacing = spacing,
-		count   = count,
+		kind      = .Spline,
+		spacing   = spacing,
+		count     = count,
+		id_stable = true,
 	})
 	points := &env.sets[out].points
 	base_seed := env.input.seed ~ config_seed
@@ -1191,6 +1205,7 @@ level_pcg_eval_scatter :: proc(
 		count       = count,
 		have_bounds = true,
 		bounds      = bounds,
+		id_stable   = true,
 	})
 	points := &env.sets[out].points
 	positions := make([dynamic][3]f32, 0, count, env.allocator)
@@ -1202,7 +1217,7 @@ level_pcg_eval_scatter :: proc(
 		if head != nil do delete(head)
 	}
 	max_attempts := count * 32
-	for _ in 0 ..< max_attempts {
+	for attempt in 0 ..< max_attempts {
 		if len(points) >= count do break
 		x := bounds.min.x + level_pcg_rng_unit(&rng) * extent_x
 		z := bounds.min.z + level_pcg_rng_unit(&rng) * extent_z
@@ -1218,7 +1233,7 @@ level_pcg_eval_scatter :: proc(
 		if spacing > 0 && !level_pcg_spacing_accepts(positions[:], head, next[:], position, spacing) {
 			continue
 		}
-		sample_index := u64(len(points))
+		sample_index := u64(attempt)
 		point_seed := level_pcg_hash_combine(base_seed, level_pcg_hash_combine(u64(node.id.index), sample_index))
 		append(&positions, position)
 		if spacing > 0 do level_pcg_spacing_insert(&head, &next, position, spacing, len(positions) - 1)
@@ -1246,8 +1261,9 @@ level_pcg_eval_spacing_filter :: proc(
 	if source < 0 do return -1
 	spacing := max(level_pcg_config_f32(env.graph, node, "Min Distance", 1), 0)
 	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
-		kind    = .Discs,
-		spacing = spacing,
+		kind      = .Discs,
+		spacing   = spacing,
+		id_stable = true,
 	})
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1

@@ -19,6 +19,8 @@ LEVEL_PCG_GHOST_APPLIED_POINT_BUDGET :: 512
 LEVEL_PCG_GHOST_EXCLUDED_POINT_BUDGET :: 192
 LEVEL_PCG_GHOST_SPACING_ITEM_BUDGET :: 256
 LEVEL_PCG_GHOST_GRID_AXIS_LIMIT :: 64
+LEVEL_PCG_GHOST_DENSITY_AXIS :: 8
+LEVEL_PCG_GHOST_DENSITY_CELL_BUDGET :: 256
 
 LEVEL_PCG_GHOST_COUNT :: struct {
 	pipeline: u16,
@@ -41,6 +43,9 @@ LEVEL_PCG_GHOST_STATS :: struct {
 	spacing_total:    int,
 	spacing_shown:    int,
 	sampler_hints:    int,
+	density_cells:    int,
+	density_shown:    int,
+	density_max:      f32,
 	budget_truncated: bool,
 	counts:           [dynamic]LEVEL_PCG_GHOST_COUNT,   // owned
 	variants:         [dynamic]LEVEL_PCG_GHOST_VARIANT, // owned
@@ -50,6 +55,7 @@ LEVEL_PCG_GHOST :: struct {
 	bounds_id:     CoreEditor.Level_Object_ID,
 	bounds_lines:  [dynamic]Core.Overlay_Line_Vertex,
 	spacing_lines: [dynamic]Core.Overlay_Line_Vertex,
+	density_lines: [dynamic]Core.Overlay_Line_Vertex,
 	applied_lines: [dynamic]Core.Overlay_Line_Vertex,
 	applied_mesh:  [dynamic]Core.Overlay_Line_Vertex,
 	stats:         LEVEL_PCG_GHOST_STATS,
@@ -577,6 +583,89 @@ level_pcg_ghost_draw_cross :: proc(
 	return true
 }
 
+// level_pcg_ghost_density_colour maps normalized density 0..1 from cool blue
+// through green to hot red for the debug density heatmap.
+@(private)
+level_pcg_ghost_density_colour :: proc(t: f32) -> [4]f32 {
+	v := clamp(t, 0, 1)
+	if v < 0.5 {
+		u := v * 2
+		return {0.15 + 0.25 * u, 0.30 + 0.55 * u, 0.85 - 0.20 * u, 1}
+	}
+	u := (v - 0.5) * 2
+	return {0.40 + 0.55 * u, 0.85 - 0.65 * u, 0.65 - 0.50 * u, 1}
+}
+
+// level_pcg_ghost_build_density builds a bounded XZ heatmap of average point
+// density inside the bounds. It is a debug view separate from applied markers.
+@(private)
+level_pcg_ghost_build_density :: proc(
+	ghost: ^LEVEL_PCG_GHOST,
+	record: ^LEVEL_PCG_GENERATOR,
+	preview: ^LEVEL_PCG_PREVIEW,
+	flags: bit_set[LEVEL_PCG_PREVIEW_FLAG; u8],
+) {
+	if !(.Density in flags) || preview == nil || len(preview.points) == 0 do return
+	bounds := level_pcg_bounds_world_aabb(record)
+	if !level_pcg_bounds_local_valid(bounds) {
+		if !preview.have_bounds do return
+		bounds = preview.bounds
+	}
+	extent_x := bounds.max.x - bounds.min.x
+	extent_z := bounds.max.z - bounds.min.z
+	if !(extent_x > 0) || !(extent_z > 0) do return
+	axis := LEVEL_PCG_GHOST_DENSITY_AXIS
+	cell_x := extent_x / f32(axis)
+	cell_z := extent_z / f32(axis)
+	sums := make([]f32, axis * axis, context.temp_allocator)
+	counts := make([]int, axis * axis, context.temp_allocator)
+	max_avg := f32(0)
+	for point in preview.points {
+		if !level_pcg_ghost_point_in_bounds(record, point.position) do continue
+		ix := int((point.position.x - bounds.min.x) / cell_x)
+		iz := int((point.position.z - bounds.min.z) / cell_z)
+		ix = clamp(ix, 0, axis - 1)
+		iz = clamp(iz, 0, axis - 1)
+		index := iz * axis + ix
+		sums[index] += max(point.density, 0)
+		counts[index] += 1
+	}
+	for index in 0 ..< len(sums) {
+		if counts[index] <= 0 do continue
+		avg := sums[index] / f32(counts[index])
+		max_avg = max(max_avg, avg)
+		ghost.stats.density_cells += 1
+	}
+	ghost.stats.density_max = max_avg
+	if max_avg <= 0 do return
+	y := bounds.min.y + 0.05
+	shown := 0
+	for iz in 0 ..< axis {
+		for ix in 0 ..< axis {
+			index := iz * axis + ix
+			if counts[index] <= 0 do continue
+			if shown >= LEVEL_PCG_GHOST_DENSITY_CELL_BUDGET ||
+			   len(ghost.density_lines) + 8 > LEVEL_PCG_GHOST_LINE_CAP {
+				ghost.stats.budget_truncated = true
+				break
+			}
+			avg := sums[index] / f32(counts[index])
+			color := level_pcg_ghost_density_colour(avg / max_avg)
+			x0 := bounds.min.x + f32(ix) * cell_x
+			x1 := x0 + cell_x
+			z0 := bounds.min.z + f32(iz) * cell_z
+			z1 := z0 + cell_z
+			if !level_pcg_ghost_line(&ghost.density_lines, {x0, y, z0}, {x1, y, z0}, color, LEVEL_PCG_GHOST_LINE_CAP) do break
+			if !level_pcg_ghost_line(&ghost.density_lines, {x1, y, z0}, {x1, y, z1}, color, LEVEL_PCG_GHOST_LINE_CAP) do break
+			if !level_pcg_ghost_line(&ghost.density_lines, {x1, y, z1}, {x0, y, z1}, color, LEVEL_PCG_GHOST_LINE_CAP) do break
+			if !level_pcg_ghost_line(&ghost.density_lines, {x0, y, z1}, {x0, y, z0}, color, LEVEL_PCG_GHOST_LINE_CAP) do break
+			shown += 1
+		}
+	}
+	ghost.stats.density_shown = shown
+	if shown < ghost.stats.density_cells do ghost.stats.budget_truncated = true
+}
+
 @(private)
 level_pcg_ghost_build_applied :: proc(
 	ghost: ^LEVEL_PCG_GHOST,
@@ -702,6 +791,7 @@ level_pcg_ghost_reset :: proc(ghost: ^LEVEL_PCG_GHOST) {
 	if ghost == nil do return
 	clear(&ghost.bounds_lines)
 	clear(&ghost.spacing_lines)
+	clear(&ghost.density_lines)
 	clear(&ghost.applied_lines)
 	clear(&ghost.applied_mesh)
 	if ghost.stats.counts != nil do delete(ghost.stats.counts)
@@ -718,6 +808,7 @@ level_pcg_ghost_free :: proc(ghost: ^LEVEL_PCG_GHOST) {
 	if ghost == nil do return
 	if ghost.bounds_lines != nil do delete(ghost.bounds_lines)
 	if ghost.spacing_lines != nil do delete(ghost.spacing_lines)
+	if ghost.density_lines != nil do delete(ghost.density_lines)
 	if ghost.applied_lines != nil do delete(ghost.applied_lines)
 	if ghost.applied_mesh != nil do delete(ghost.applied_mesh)
 	if ghost.stats.counts != nil do delete(ghost.stats.counts)
@@ -792,6 +883,7 @@ level_pcg_ghost_rebuild :: proc(id: CoreEditor.Level_Object_ID) {
 	if .Spacing in flags {
 		level_pcg_ghost_build_spacing(ghost, record, preview)
 	}
+	level_pcg_ghost_build_density(ghost, record, preview, flags)
 	level_pcg_ghost_build_applied(ghost, record, preview, flags)
 }
 
@@ -897,6 +989,9 @@ level_pcg_ghost_stats_text :: proc(stats: ^LEVEL_PCG_GHOST_STATS) -> string {
 		stats.rejected_total, stats.spacing_shown,
 		stats.budget_truncated ? " (budget)" : "",
 	)
+	if stats.density_cells > 0 {
+		fmt.sbprintf(&b, " density:%d/%d cells max %.2f", stats.density_shown, stats.density_cells, stats.density_max)
+	}
 	if len(stats.counts) > 0 {
 		strings.write_string(&b, " [")
 		limit := min(len(stats.counts), 8)

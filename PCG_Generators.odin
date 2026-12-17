@@ -85,6 +85,7 @@ LEVEL_PCG_RUNTIME :: struct {
 	drag_bounds:    mth.AABB,
 	splat_revision_seen:  u64,
 	splat_revision_valid: bool,
+	selected_override_id: CoreEditor.Level_Object_ID,
 }
 
 LEVEL_PCG_STATE_VALUE: LEVEL_PCG_RUNTIME
@@ -208,6 +209,37 @@ level_pcg_generator_set_spline_input :: proc(
 			generator.input_refs = make([dynamic]LEVEL_PCG_INPUT_REF, 0, 2, allocator)
 		}
 		append(&generator.input_refs, LEVEL_PCG_INPUT_REF{kind = .Spline, object_id = spline_id})
+	}
+	level_touch_authoring()
+}
+
+level_pcg_generator_input_terrain_region_id :: proc(generator: ^LEVEL_PCG_GENERATOR) -> u64 {
+	if generator == nil do return 0
+	for ref in generator.input_refs {
+		if ref.kind == .Terrain_Region do return u64(ref.object_id)
+	}
+	return 0
+}
+
+level_pcg_generator_set_terrain_region_input :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	region_id: u64,
+	allocator := EXT.allocator,
+) {
+	if generator == nil do return
+	if generator.input_refs == nil {
+		generator.input_refs = make([dynamic]LEVEL_PCG_INPUT_REF, 0, 2, allocator)
+	}
+	for i := len(generator.input_refs) - 1; i >= 0; i -= 1 {
+		if generator.input_refs[i].kind == .Terrain_Region {
+			ordered_remove(&generator.input_refs, i)
+		}
+	}
+	if region_id != 0 {
+		append(&generator.input_refs, LEVEL_PCG_INPUT_REF {
+			kind = .Terrain_Region,
+			object_id = CoreEditor.Level_Object_ID(region_id),
+		})
 	}
 	level_touch_authoring()
 }
@@ -588,6 +620,7 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 	if request.have_spline do level_pcg_spline_snapshot_free(&request.spline, allocator)
 	for &asset in request.assets {
 		if len(asset.source) > 0 do delete(asset.source, allocator)
+		if len(asset.tags) > 0 do delete(asset.tags, allocator)
 	}
 	if request.assets != nil do delete(request.assets, allocator)
 	level_pcg_asset_metas_free(request.asset_metas, allocator)
@@ -941,6 +974,7 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		for asset, i in generator.assets {
 			copy_asset := asset
 			if len(asset.source) > 0 do copy_asset.source = strings.clone(asset.source, allocator)
+			if len(asset.tags) > 0 do copy_asset.tags = strings.clone(asset.tags, allocator)
 			request.assets[i] = copy_asset
 		}
 		request.asset_metas = level_pcg_asset_metas_build(generator.assets[:], allocator)
@@ -1141,6 +1175,11 @@ level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 		}
 		if !include_full do continue
 		for vertex in ghost.spacing_lines {
+			if line_count >= LEVEL_PCG_OVERLAY_CAP do break
+			LEVEL_PCG_OVERLAY_VERTS[line_count] = vertex
+			line_count += 1
+		}
+		for vertex in ghost.density_lines {
 			if line_count >= LEVEL_PCG_OVERLAY_CAP do break
 			LEVEL_PCG_OVERLAY_VERTS[line_count] = vertex
 			line_count += 1

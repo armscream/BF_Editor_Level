@@ -6,8 +6,10 @@
 package BF_Editor_Level
 
 import "core:fmt"
+import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
+import formats "../../Shared/Asset_Formats"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 
@@ -209,8 +211,134 @@ level_pcg_generator_set_override_asset_slot :: proc(
 level_pcg_generator_clear_overrides :: proc(generator: ^LEVEL_PCG_GENERATOR) -> bool {
 	if generator == nil || len(generator.overrides) == 0 do return false
 	clear(&generator.overrides)
+	LEVEL_PCG_STATE_VALUE.selected_override_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	level_touch_authoring()
 	return true
+}
+
+level_pcg_generator_override_find :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	stable_id: CoreEditor.Level_Object_ID,
+) -> int {
+	if generator == nil || stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
+	for override, index in generator.overrides {
+		if override.stable_id == stable_id do return index
+	}
+	return -1
+}
+
+level_pcg_generator_remove_override :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	stable_id: CoreEditor.Level_Object_ID,
+) -> bool {
+	index := level_pcg_generator_override_find(generator, stable_id)
+	if index < 0 do return false
+	ordered_remove(&generator.overrides, index)
+	if LEVEL_PCG_STATE_VALUE.selected_override_id == stable_id {
+		LEVEL_PCG_STATE_VALUE.selected_override_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	}
+	level_touch_authoring()
+	return true
+}
+
+// level_pcg_bounds_rebase_overrides carries world-space manual overrides with
+// the bounds when its transform moves/rotates/scales. Overrides stay in the
+// same bounds-local frame, so moving the bounds carries them along.
+level_pcg_bounds_rebase_overrides :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	old_transform, new_transform: Core.Map_DB_Transform,
+) -> int {
+	if generator == nil || len(generator.overrides) == 0 do return 0
+	old_m := mth.mat4_from_trs(old_transform.position, old_transform.rotation, old_transform.scale)
+	inv, inv_ok := mth.mat4_inverse(old_m)
+	if !inv_ok do return 0
+	new_m := mth.mat4_from_trs(new_transform.position, new_transform.rotation, new_transform.scale)
+	delta := mth.mat4_mul(new_m, inv)
+	rebased := 0
+	for &override in generator.overrides {
+		old_override := mth.mat4_from_trs(override.position, override.rotation, override.scale)
+		new_override := mth.mat4_mul(delta, old_override)
+		position, rotation, scale := mth.mat4_decompose_trs(new_override)
+		if !level_pcg_transform_equal(
+			override.position, override.rotation, override.scale, position, rotation, scale,
+		) {
+			override.position = position
+			override.rotation = rotation
+			override.scale = scale
+			rebased += 1
+		}
+	}
+	if rebased > 0 do level_touch_authoring()
+	return rebased
+}
+
+level_pcg_override_select :: proc(stable_id: CoreEditor.Level_Object_ID) -> bool {
+	LEVEL_PCG_STATE_VALUE.selected_override_id = stable_id
+	return stable_id != CoreEditor.LEVEL_OBJECT_ID_INVALID
+}
+
+level_pcg_generator_selected_override :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+) -> (override: ^LEVEL_PCG_OVERRIDE, index: int) {
+	index = level_pcg_generator_override_find(generator, LEVEL_PCG_STATE_VALUE.selected_override_id)
+	if index < 0 do return nil, -1
+	return &generator.overrides[index], index
+}
+
+level_pcg_override_translate_selected :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	delta: [3]f32,
+) -> bool {
+	override, index := level_pcg_generator_selected_override(generator)
+	if override == nil do return false
+	_ = index
+	override.position += delta
+	level_touch_authoring()
+	return true
+}
+
+level_pcg_override_rotate_selected :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	rotation: quaternion128,
+) -> bool {
+	override, index := level_pcg_generator_selected_override(generator)
+	if override == nil do return false
+	_ = index
+	override.rotation = level_pcg_brush_quat_normalize(mth.quat_mul(rotation, override.rotation))
+	level_touch_authoring()
+	return true
+}
+
+level_pcg_override_scale_selected :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	scale: [3]f32,
+) -> bool {
+	override, index := level_pcg_generator_selected_override(generator)
+	if override == nil do return false
+	_ = index
+	for axis in 0 ..< 3 {
+		if scale[axis] != 0 do override.scale[axis] *= scale[axis]
+	}
+	level_touch_authoring()
+	return true
+}
+
+level_pcg_override_replace_selected_variant :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	asset_slot: u32,
+	allocator := context.allocator,
+) -> bool {
+	override, index := level_pcg_generator_selected_override(generator)
+	if override == nil do return false
+	_ = index
+	if int(asset_slot) >= len(generator.assets) do return false
+	return level_pcg_generator_set_override_asset_slot(
+		generator, override.stable_id, asset_slot, allocator,
+	) >= 0
+}
+
+level_pcg_override_delete_selected :: proc(generator: ^LEVEL_PCG_GENERATOR) -> bool {
+	return level_pcg_generator_remove_override(generator, LEVEL_PCG_STATE_VALUE.selected_override_id)
 }
 
 @(private)
@@ -320,23 +448,13 @@ level_pcg_generator_add_asset :: proc(
 	allocator := context.allocator,
 ) -> int {
 	if generator == nil || len(source) == 0 do return -1
-	for i in 0 ..< len(generator.assets) {
-		if !strings.equal_fold(generator.assets[i].source, source) do continue
-		generator.assets[i].asset_id = asset_id
-		if weight > 0 do generator.assets[i].weight = weight
-		level_touch_authoring()
-		return i
+	if strings.equal_fold(filepath.ext(source), formats.FOLIAGE_VARIANTS_EXTENSION) {
+		added, ok := level_pcg_variation_manifest_expand(generator, source, weight, allocator)
+		if ok && added > 0 {
+			return len(generator.assets) - added
+		}
 	}
-	if generator.assets == nil {
-		generator.assets = make([dynamic]LEVEL_PCG_ASSET, 0, 4, allocator)
-	}
-	append(&generator.assets, LEVEL_PCG_ASSET {
-		asset_id = asset_id,
-		source   = strings.clone(source, allocator),
-		weight   = weight > 0 ? weight : f32(1),
-	})
-	level_touch_authoring()
-	return len(generator.assets) - 1
+	return level_pcg_generator_append_asset(generator, asset_id, source, weight, "", allocator)
 }
 
 @(private)
@@ -348,6 +466,9 @@ level_pcg_generator_remove_asset :: proc(
 	if generator == nil || index < 0 || index >= len(generator.assets) do return false
 	if len(generator.assets[index].source) > 0 {
 		delete(generator.assets[index].source, allocator)
+	}
+	if len(generator.assets[index].tags) > 0 {
+		delete(generator.assets[index].tags, allocator)
 	}
 	ordered_remove(&generator.assets, index)
 	level_touch_authoring()

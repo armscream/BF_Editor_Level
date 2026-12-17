@@ -137,6 +137,7 @@ level_pcg_eval_volume_grid :: proc(
 		count       = count,
 		have_bounds = true,
 		bounds      = bounds,
+		id_stable   = true,
 	})
 	points := &env.sets[out].points
 	jitter_xz := min(jitter, spacing_xz * 0.49)
@@ -579,6 +580,7 @@ level_pcg_eval_cluster_scatter :: proc(
 		count       = int(min(requested, i64(LEVEL_PCG_MAX_POINTS))),
 		have_bounds = true,
 		bounds      = bounds,
+		id_stable   = true,
 	})
 	points := &env.sets[out].points
 	positions := make([dynamic][3]f32, 0, min(int(requested), LEVEL_PCG_MAX_POINTS), env.allocator)
@@ -601,7 +603,7 @@ level_pcg_eval_cluster_scatter :: proc(
 		)
 		center_x := bounds.min.x + level_pcg_rng_unit(&cluster_rng) * extent_x
 		center_z := bounds.min.z + level_pcg_rng_unit(&cluster_rng) * extent_z
-		for _ in 0 ..< per_cluster {
+		for point_in_cluster in 0 ..< per_cluster {
 			if len(points) >= LEVEL_PCG_MAX_POINTS {
 				truncated = true
 				break
@@ -626,7 +628,7 @@ level_pcg_eval_cluster_scatter :: proc(
 				if min_spacing > 0 && !level_pcg_spacing_accepts(positions[:], head, next[:], position, min_spacing) {
 					continue
 				}
-				sample_index := u64(len(points))
+				sample_index := u64(cluster * per_cluster + point_in_cluster)
 				point_seed := level_pcg_hash_combine(
 					base_seed,
 					level_pcg_hash_combine(u64(node.id.index), sample_index),
@@ -957,8 +959,9 @@ level_pcg_eval_spacing_guide :: proc(
 	if source < 0 do return -1
 	spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 1), 0.01)
 	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
-		kind    = .Discs,
-		spacing = spacing,
+		kind      = .Discs,
+		spacing   = spacing,
+		id_stable = true,
 	})
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1

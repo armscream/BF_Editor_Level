@@ -201,13 +201,19 @@ level_pcg_bounds_spline_aabb :: proc(
 level_pcg_bounds_terrain_aabb :: proc(
 	record: ^LEVEL_PCG_GENERATOR,
 ) -> (bounds: mth.AABB, ok: bool) {
-	_ = record
 	terrain := &LEVEL_DOC_VALUE.terrain
+	if region_id := level_pcg_generator_input_terrain_region_id(record); region_id != 0 {
+		if selected := level_terrain_region_by_id(region_id); selected != nil {
+			terrain = selected
+		}
+	}
 	if terrain.cells == 0 || !(terrain.cell_size > 0) do return {}, false
 	span := f32(terrain.cells) * terrain.cell_size
+	margin := max(record.shape_params[2], 0)
+	if margin * 2 >= span do margin = span * 0.5 - 0.001
 	bounds = mth.AABB{
-		min = {terrain.origin.x, terrain.origin.y, terrain.origin.z},
-		max = {terrain.origin.x + span, terrain.origin.y, terrain.origin.z + span},
+		min = {terrain.origin.x + margin, terrain.origin.y, terrain.origin.z + margin},
+		max = {terrain.origin.x + span - margin, terrain.origin.y, terrain.origin.z + span - margin},
 	}
 	if len(terrain.heights) > 0 {
 		lo := terrain.heights[0]
@@ -248,6 +254,82 @@ level_pcg_generator_sync_bounds :: proc(record: ^LEVEL_PCG_GENERATOR) {
 	if !level_pcg_bounds_local_valid(bounds) do return
 	record.bounds = bounds
 	record.have_bounds = true
+}
+
+// level_pcg_bounds_adjust_shape_handle edits the dedicated shape handle for an
+// axis: box extents, sphere radius, capsule radius/half-height, spline
+// width/height or terrain-region inset margin. Returns true when a handle
+// changed.
+level_pcg_bounds_adjust_shape_handle :: proc(
+	record: ^LEVEL_PCG_GENERATOR,
+	axis: int,
+	delta: f32,
+) -> bool {
+	if record == nil || axis < 0 || axis > 2 do return false
+	switch record.shape {
+	case .Box:
+		if !level_pcg_bounds_local_valid(record.local_bounds) {
+			level_pcg_bounds_set_shape(record, .Box)
+		}
+		old := record.local_bounds.max[axis]
+		record.local_bounds.max[axis] = max(old + delta, record.local_bounds.min[axis] + 0.01)
+		if old == record.local_bounds.max[axis] do return false
+	case .Sphere:
+		old := record.shape_params[0]
+		record.shape_params[0] = max(old + delta, 0.01)
+		if old == record.shape_params[0] do return false
+	case .Capsule:
+		index := min(axis, 1)
+		old := record.shape_params[index]
+		record.shape_params[index] = max(old + delta, index == 0 ? f32(0.01) : f32(0.01))
+		if old == record.shape_params[index] do return false
+	case .Spline:
+		index := min(axis, 1)
+		old := record.shape_params[index]
+		record.shape_params[index] = max(old + delta, 0.01)
+		if old == record.shape_params[index] do return false
+	case .Terrain_Region:
+		if axis != 0 do return false
+		old := record.shape_params[2]
+		record.shape_params[2] = max(old + delta, 0)
+		if old == record.shape_params[2] do return false
+	}
+	level_pcg_generator_sync_bounds(record)
+	level_touch_authoring()
+	return true
+}
+
+level_pcg_bounds_handle_text :: proc(record: ^LEVEL_PCG_GENERATOR, allocator := context.temp_allocator) -> string {
+	if record == nil do return ""
+	switch record.shape {
+	case .Box:
+		return fmt.aprintf(
+			"size %.2f x %.2f x %.2f",
+			record.local_bounds.max.x - record.local_bounds.min.x,
+			record.local_bounds.max.y - record.local_bounds.min.y,
+			record.local_bounds.max.z - record.local_bounds.min.z,
+			allocator = allocator,
+		)
+	case .Sphere:
+		return fmt.aprintf("radius %.2f", record.shape_params[0], allocator = allocator)
+	case .Capsule:
+		return fmt.aprintf(
+			"radius %.2f half-height %.2f", record.shape_params[0], record.shape_params[1],
+			allocator = allocator,
+		)
+	case .Spline:
+		return fmt.aprintf(
+			"width %.2f height %.2f", record.shape_params[0], record.shape_params[1],
+			allocator = allocator,
+		)
+	case .Terrain_Region:
+		region_id := level_pcg_generator_input_terrain_region_id(record)
+		return fmt.aprintf(
+			"region %v inset %.2f", region_id != 0 ? region_id : u64(0), record.shape_params[2],
+			allocator = allocator,
+		)
+	}
+	return ""
 }
 
 level_pcg_bounds_shape_name :: proc(shape: LEVEL_PCG_BOUNDS_SHAPE) -> string {
@@ -464,6 +546,9 @@ level_pcg_bounds_parameter_hash :: proc(record: ^LEVEL_PCG_GENERATOR) -> u64 {
 	}
 	for asset in record.assets {
 		for c in asset.source {
+			h = level_pcg_hash_combine(h, u64(c))
+		}
+		for c in asset.tags {
 			h = level_pcg_hash_combine(h, u64(c))
 		}
 		h = level_pcg_hash_combine(h, u64(transmute(u32)asset.weight))

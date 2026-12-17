@@ -229,9 +229,10 @@ level_pcg_eval_surface_sampler :: proc(
 		average_spacing = f32(math.sqrt(f64(max(geometry.total_area, 1e-6) / f32(count))))
 	}
 	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
-		kind    = .Discs,
-		spacing = max(average_spacing, 0.01),
-		count   = count,
+		kind      = .Discs,
+		spacing   = max(average_spacing, 0.01),
+		count     = count,
+		id_stable = true,
 	})
 
 	points := &env.sets[out].points

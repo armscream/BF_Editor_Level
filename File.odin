@@ -86,6 +86,12 @@ LEVEL_FILE_SECTION_DECAL_EXTRAS :: u32(25)
 // Additive layer entity membership aligned with LAYERS: entity index and name
 // snapshot used to detect recycled entity indices.
 LEVEL_FILE_SECTION_LAYER_ENTITIES :: u32(26)
+// Additive PCG asset variant tags produced by `.bvar` manifest expansion,
+// aligned with the PCG_GENERATORS and GENERATOR_EXTRAS asset order.
+LEVEL_FILE_SECTION_PCG_ASSET_TAGS :: u32(29)
+// Additive PCG bounds runtime fields: editor/runtime evaluation policy and
+// partitioned bake cell size, aligned with PCG_GENERATORS order.
+LEVEL_FILE_SECTION_PCG_BOUNDS_EXTRA :: u32(30)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -573,6 +579,64 @@ level_file_read_pcg_overrides :: proc(
 }
 
 @(private)
+level_file_write_pcg_bounds_extra :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators {
+		level_writer_u8(w, u8(generator.runtime_policy))
+		level_writer_f32(w, generator.partition_cell_size)
+	}
+}
+
+@(private)
+level_file_read_pcg_bounds_extra :: proc(
+	r: ^LEVEL_READER,
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(generators^) do return false
+	for &generator in generators^ {
+		policy, policy_ok := level_reader_u8(r)
+		cells, cells_ok := level_reader_f32(r)
+		if !policy_ok || !cells_ok || int(policy) > int(LEVEL_PCG_RUNTIME_POLICY.Runtime_Opt_In) {
+			return false
+		}
+		generator.runtime_policy = LEVEL_PCG_RUNTIME_POLICY(policy)
+		generator.partition_cell_size = cells > 0 ? cells : 0
+	}
+	return true
+}
+
+@(private)
+level_file_write_pcg_asset_tags :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators {
+		level_writer_u32(w, u32(len(generator.assets)))
+		for &asset in generator.assets do level_writer_string(w, asset.tags)
+	}
+}
+
+@(private)
+level_file_read_pcg_asset_tags :: proc(
+	r: ^LEVEL_READER,
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(generators^) do return false
+	for &generator in generators^ {
+		asset_count, asset_ok := level_reader_u32(r)
+		if !asset_ok || int(asset_count) != len(generator.assets) do return false
+		for &asset in generator.assets {
+			tags, tags_ok := level_reader_string(r, allocator)
+			if !tags_ok do return false
+			if len(asset.tags) > 0 do delete(asset.tags, allocator)
+			asset.tags = tags
+		}
+	}
+	return true
+}
+
+@(private)
 level_file_write_pcg_override_slots :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
 	level_writer_u32(w, u32(len(generators)))
 	for &generator in generators {
@@ -803,7 +867,7 @@ level_file_read_pcg_generators :: proc(
 				kind, kind_ok := level_reader_u8(r)
 				ref_low, ref_low_ok := level_reader_u64(r)
 				ref_high, ref_high_ok := level_reader_u64(r)
-				if !kind_ok || !ref_low_ok || !ref_high_ok || int(kind) > int(LEVEL_PCG_INPUT_KIND.Spline) {
+				if !kind_ok || !ref_low_ok || !ref_high_ok || int(kind) > int(LEVEL_PCG_INPUT_KIND.Terrain_Region) {
 					delete(input_refs)
 					if len(name) > 0 do delete(name, allocator)
 					if len(graph_path) > 0 do delete(graph_path, allocator)
@@ -2120,6 +2184,33 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 			level_file_write_pcg_override_slots(&slots_writer, LEVEL_DOC_VALUE.generators[:])
 			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS, &slots_writer)
 		}
+		write_tags := false
+		for &generator in LEVEL_DOC_VALUE.generators {
+			for &asset in generator.assets {
+				if len(asset.tags) > 0 {
+					write_tags = true
+					break
+				}
+			}
+			if write_tags do break
+		}
+		if write_tags {
+			tags_writer: LEVEL_WRITER
+			level_file_write_pcg_asset_tags(&tags_writer, LEVEL_DOC_VALUE.generators[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_ASSET_TAGS, &tags_writer)
+		}
+		write_bounds_extra := false
+		for &generator in LEVEL_DOC_VALUE.generators {
+			if generator.runtime_policy != .Editor_Only || generator.partition_cell_size > 0 {
+				write_bounds_extra = true
+				break
+			}
+		}
+		if write_bounds_extra {
+			extra_writer: LEVEL_WRITER
+			level_file_write_pcg_bounds_extra(&extra_writer, LEVEL_DOC_VALUE.generators[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_BOUNDS_EXTRA, &extra_writer)
+		}
 	}
 
 	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
@@ -2365,6 +2456,14 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		if !level_file_read_pcg_override_slots(&reader, &generators) do return false
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_ASSET_TAGS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_pcg_asset_tags(&reader, &generators, EXT.allocator) do return false
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_BOUNDS_EXTRA); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_pcg_bounds_extra(&reader, &generators) do return false
 	}
 	for &generator in generators {
 		level_pcg_generator_migrate_legacy(&generator)
