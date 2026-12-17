@@ -28,13 +28,16 @@ level_spline_terrain_bounds :: proc(
 }
 
 // LEVEL_SPLINE_TERRAIN_MODE selects how a spline corridor edits the surface:
-// Flatten blends both ways, Raise only raises toward the spline and Carve only
-// lowers toward it.
+// Flatten blends both ways, Raise only raises toward the spline, Carve only
+// lowers toward it, Smooth averages the corridor toward its neighbours and
+// Restore removes deformation deltas toward the undeformed base.
 @(private)
 LEVEL_SPLINE_TERRAIN_MODE :: enum u8 {
 	Flatten,
 	Raise,
 	Carve,
+	Smooth,
+	Restore,
 }
 
 // level_spline_apply_terrain blends the active heightfield toward the spline's
@@ -122,6 +125,23 @@ level_spline_apply_terrain :: proc(
 	}
 
 	stride := int(terrain.cells + 1)
+	src_x0, src_z0, src_w, src_h: int
+	source: []f32
+	if mode == .Smooth {
+		src_x0 = max(x0 - 1, 0)
+		src_z0 = max(z0 - 1, 0)
+		src_x1 := min(x1 + 1, int(terrain.cells))
+		src_z1 := min(z1 + 1, int(terrain.cells))
+		src_w = src_x1 - src_x0 + 1
+		src_h = src_z1 - src_z0 + 1
+		source = make([]f32, src_w * src_h, allocator)
+		defer delete(source, allocator)
+		for sz in src_z0 ..= src_z1 {
+			for sx in src_x0 ..= src_x1 {
+				source[(sz - src_z0) * src_w + (sx - src_x0)] = terrain.heights[sz * stride + sx]
+			}
+		}
+	}
 	for z in z0 ..= z1 {
 		wz := terrain.origin.z + f32(z) * terrain.cell_size
 		for x in x0 ..= x1 {
@@ -141,6 +161,22 @@ level_spline_apply_terrain :: proc(
 				if target <= current do continue
 			case .Carve:
 				if target >= current do continue
+			case .Restore:
+				target = terrain.base[index]
+			case .Smooth:
+				sum: f32
+				count := 0
+				for oz in -1 ..= 1 {
+					nz := z + oz
+					if nz < 0 || nz > int(terrain.cells) do continue
+					for ox in -1 ..= 1 {
+						nx := x + ox
+						if nx < 0 || nx > int(terrain.cells) do continue
+						sum += source[(nz - src_z0) * src_w + (nx - src_x0)]
+						count += 1
+					}
+				}
+				if count > 0 do target = sum / f32(count)
 			}
 			next := mth.lerp(current, target, blend)
 			delta := next - current
@@ -178,12 +214,13 @@ level_spline_flatten_terrain :: proc(
 // the same smoothstep width falloff used by terrain flattening. Coverage is
 // dithered into the layer-id map deterministically, like the splat brush.
 @(private)
-level_spline_paint_splat :: proc(
+level_spline_splat_corridor :: proc(
 	terrain: ^LEVEL_TERRAIN,
 	spline: ^LEVEL_SPLINE,
 	layer: u8,
 	width_scale := f32(1),
 	strength := f32(1),
+	clear := false,
 	allocator := context.allocator,
 ) -> (changed: int, ok: bool) {
 	if terrain == nil || spline == nil do return 0, false
@@ -267,6 +304,12 @@ level_spline_paint_splat :: proc(
 			coverage := clamp(strength_clamped * weight, 0, 1)
 			if coverage <= LEVEL_SPLAT_BAYER4[(ty & 3) * 4 + (tx & 3)] do continue
 			index := ty * w + tx
+			if clear {
+				if splat.texels[index] != layer do continue
+				splat.texels[index] = LEVEL_SPLAT_BASE_LAYER
+				changed += 1
+				continue
+			}
 			if splat.texels[index] == layer do continue
 			splat.texels[index] = layer
 			changed += 1
@@ -274,8 +317,39 @@ level_spline_paint_splat :: proc(
 	}
 
 	if changed > 0 {
-		level_splat_ensure_layer(splat, layer)
+		if !clear do level_splat_ensure_layer(splat, layer)
 		level_splat_touch(splat)
 	}
 	return changed, true
+}
+
+// level_spline_paint_splat paints one splat layer along the spline corridor.
+@(private)
+level_spline_paint_splat :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	spline: ^LEVEL_SPLINE,
+	layer: u8,
+	width_scale := f32(1),
+	strength := f32(1),
+	allocator := context.allocator,
+) -> (changed: int, ok: bool) {
+	return level_spline_splat_corridor(
+		terrain, spline, layer, width_scale, strength, false, allocator,
+	)
+}
+
+// level_spline_clear_splat erases one splat layer back to the base along the
+// spline corridor with the same width falloff and dithering as painting.
+@(private)
+level_spline_clear_splat :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	spline: ^LEVEL_SPLINE,
+	layer: u8,
+	width_scale := f32(1),
+	strength := f32(1),
+	allocator := context.allocator,
+) -> (changed: int, ok: bool) {
+	return level_spline_splat_corridor(
+		terrain, spline, layer, width_scale, strength, true, allocator,
+	)
 }

@@ -251,6 +251,81 @@ test_spline_terrain_modes_raise_carve_and_splat_paint :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_spline_terrain_smooth_restore_and_clear_splat :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	LEVEL_DOC_VALUE = {}
+	LEVEL_DOC_VALUE.open = true
+	defer {
+		level_terrain_free(&LEVEL_DOC_VALUE.terrain, context.allocator)
+		level_doc_reset_layers()
+		LEVEL_DOC_VALUE = {}
+		EXT.allocator = old_allocator
+		LEVEL_AUTHORING_REVISION = 0
+		LEVEL_NEXT_OBJECT_ID = 0
+	}
+
+	terrain := &LEVEL_DOC_VALUE.terrain
+	testing.expect(t, level_terrain_reserve(terrain, 8, 1.0, 1.0, {0, 0, 0}, context.allocator))
+	terrain.surface_rules = LEVEL_TERRAIN_SURFACE_RULES_DEFAULT
+
+	spline := LEVEL_SPLINE {
+		id = level_id_next(),
+		space = .World,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		points = make([dynamic]LEVEL_SPLINE_POINT, 0, 2, context.allocator),
+	}
+	defer level_spline_free(&spline, context.allocator)
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {2, 0, 4}, width = 4})
+	append(&spline.points, LEVEL_SPLINE_POINT{position = {6, 0, 4}, width = 4})
+
+	stride := int(terrain.cells + 1)
+	center_index := 4 * stride + 4
+	outside_index := 0
+	testing.expect(t, level_terrain_set(terrain, 4, 4, 4), "set corridor spike")
+	changed, ok := level_spline_apply_terrain(
+		terrain, &spline, .Smooth, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, changed > 0)
+	testing.expectf(
+		t, terrain.heights[center_index] > 0 && terrain.heights[center_index] < 4,
+		"smooth lowers spike toward neighbours: %v", terrain.heights[center_index],
+	)
+	testing.expectf(t, abs(terrain.heights[outside_index]) < 1e-5, "outside unchanged after smooth")
+
+	// Restore clears deformation back to the base height along the corridor.
+	terrain.base[center_index] = 0
+	terrain.deltas[center_index] = 5
+	terrain.heights[center_index] = 5
+	changed, ok = level_spline_apply_terrain(
+		terrain, &spline, .Restore, 1, 1, 0, context.allocator,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, changed > 0)
+	testing.expectf(t, abs(terrain.heights[center_index]) < 1e-3, "restored centre %v", terrain.heights[center_index])
+	testing.expectf(t, abs(terrain.deltas[center_index]) < 1e-3, "restored delta %v", terrain.deltas[center_index])
+	testing.expectf(t, abs(terrain.heights[outside_index]) < 1e-5, "outside unchanged after restore")
+
+	// Clearing a splat layer along the corridor returns its texels to the base.
+	painted, paint_ok := level_spline_paint_splat(terrain, &spline, 3, 1, 1, context.allocator)
+	testing.expect(t, paint_ok)
+	testing.expect(t, painted > 0)
+	testing.expect_value(t, level_splat_layer_at(&terrain.splat, 0.5, 0.5), u8(3))
+	cleared, clear_ok := level_spline_clear_splat(terrain, &spline, 3, 1, 1, context.allocator)
+	testing.expect(t, clear_ok)
+	testing.expect(t, cleared > 0)
+	testing.expect_value(t, level_splat_layer_at(&terrain.splat, 0.5, 0.5), LEVEL_SPLAT_BASE_LAYER)
+	testing.expect_value(t, level_splat_layer_at(&terrain.splat, 0.05, 0.05), LEVEL_SPLAT_BASE_LAYER)
+	cleared, clear_ok = level_spline_clear_splat(terrain, &spline, 3, 1, 1, context.allocator)
+	testing.expect(t, clear_ok)
+	testing.expect_value(t, cleared, 0)
+}
+
+@(test)
 test_hierarchy_filter_matches_case_insensitive_substrings :: proc(t: ^testing.T) {
 	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", ""))
 	testing.expect(t, level_hierarchy_filter_matches("Orange Lantern", "lantern"))

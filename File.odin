@@ -1136,7 +1136,7 @@ level_file_write_terrain_meta :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN)
 	level_writer_f32(w, terrain.height_scale)
 	for v in terrain.origin do level_writer_f32(w, v)
 	for v in terrain.base_color do level_writer_f32(w, v)
-	level_writer_u8(w, u8(terrain.method))
+	level_writer_u8(w, 0)
 	level_writer_u8(w, terrain.auto_lod ? 1 : 0)
 	level_writer_u8(w, u8(terrain.height_curve))
 	level_writer_u8(w, terrain.source_tiled ? 1 : 0)
@@ -1155,7 +1155,7 @@ level_file_write_terrain :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN) {
 	level_writer_f32(w, terrain.height_scale)
 	for v in terrain.origin do level_writer_f32(w, v)
 	for v in terrain.base_color do level_writer_f32(w, v)
-	level_writer_u8(w, u8(terrain.method))
+	level_writer_u8(w, 0)
 	level_writer_u8(w, terrain.auto_lod ? 1 : 0)
 	level_writer_u8(w, u8(terrain.height_curve))
 	level_writer_u8(w, 0)
@@ -1266,7 +1266,7 @@ level_file_read_terrain :: proc(
 		if !value_ok do return {}, false
 		v = value
 	}
-	method, method_ok := level_reader_u8(r)
+	_, method_ok := level_reader_u8(r)
 	auto_lod, auto_ok := level_reader_u8(r)
 	curve, curve_ok := level_reader_u8(r)
 	_, reserved_ok := level_reader_u8(r)
@@ -1334,7 +1334,6 @@ level_file_read_terrain :: proc(
 		material     = material,
 		material_graph = material_graph,
 		base_color   = base_color,
-		method       = .Default,
 		auto_lod     = auto_lod != 0,
 		lod_distance = lod_distance,
 		height_curve = .Linear,
@@ -1343,7 +1342,6 @@ level_file_read_terrain :: proc(
 		has_entity   = has_entity != 0,
 		surface_rules = LEVEL_TERRAIN_SURFACE_RULES_DEFAULT,
 	}
-	if int(method) < LEVEL_TERRAIN_METHOD_COUNT do terrain.method = LEVEL_TERRAIN_METHOD(method)
 	if int(curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
 		terrain.height_curve = LEVEL_TERRAIN_HEIGHT_CURVE(curve)
 	}
@@ -1376,7 +1374,7 @@ level_file_read_terrain_meta :: proc(
 		if !ok do return false
 		v = value
 	}
-	method, method_ok := level_reader_u8(r)
+	_, method_ok := level_reader_u8(r)
 	auto_lod, auto_ok := level_reader_u8(r)
 	curve, curve_ok := level_reader_u8(r)
 	tiled, tiled_ok := level_reader_u8(r)
@@ -1408,8 +1406,6 @@ level_file_read_terrain_meta :: proc(
 	terrain.height_scale = height_scale
 	terrain.origin = origin
 	terrain.base_color = base_color
-	terrain.method = .Default
-	if int(method) < LEVEL_TERRAIN_METHOD_COUNT do terrain.method = LEVEL_TERRAIN_METHOD(method)
 	terrain.auto_lod = auto_lod != 0
 	terrain.height_curve = .Linear
 	if int(curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
@@ -2219,6 +2215,16 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_POST, &post_writer)
 	}
 
+	if mapdb := EXT.mapdb; mapdb != nil && mapdb.has_map != nil && mapdb.has_map() {
+		physics_entries := level_physics_collect_mapdb(EXT.allocator)
+		defer level_physics_entries_free(&physics_entries, EXT.allocator)
+		if len(physics_entries) > 0 {
+			physics_writer: LEVEL_WRITER
+			level_file_write_physics(&physics_writer, physics_entries[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_PHYSICS, &physics_writer)
+		}
+	}
+
 	container_sections := make([]formats.Container_Section_Data, len(sections), EXT.allocator)
 	defer delete(container_sections, EXT.allocator)
 	for section, index in sections {
@@ -2272,6 +2278,8 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
 	has_post: bool
+	physics_entries: [dynamic]LEVEL_PHYSICS_ENTITY
+	defer level_physics_entries_free(&physics_entries, EXT.allocator)
 	success := false
 	defer {
 		if !success {
@@ -2451,6 +2459,12 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		post = value
 		has_post = true
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PHYSICS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_physics(&reader, EXT.allocator)
+		if !ok do return false
+		physics_entries = value
+	}
 
 	level_splat_layers_prepare_loaded(&terrain, base_blevel_path, EXT.allocator)
 	for &region in regions {
@@ -2504,6 +2518,7 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		level_terrain_entity_ensure(&region)
 		_ = level_terrain_entity_bind(&region)
 	}
+	if len(physics_entries) > 0 do level_physics_apply_mapdb(physics_entries[:])
 	level_touch_authoring()
 	success = true
 	return true

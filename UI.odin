@@ -516,7 +516,7 @@ LEVEL_UI :: struct {
 
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
-	terrain_live:    [15]u64,
+	terrain_live:    [14]u64,
 	sculpt_tools:    [23]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
@@ -715,6 +715,7 @@ LEVEL_UI :: struct {
 	spline_terrain_strength: u64,
 	spline_terrain_offset: u64,
 	spline_paint_splat:    u64,
+	spline_clear_splat:    u64,
 	spline_splat_layer:    u64,
 	spline_offset_label:   u64,
 	spline_offset_row:     u64,
@@ -736,12 +737,9 @@ LEVEL_UI :: struct {
 	terrain_height_box:     u64,
 	terrain_curve_combo:    u64,
 	terrain_heightmap:      u64,
-	terrain_method:         u64,
-	terrain_method_last:    i32,
 	terrain_fields_key:     u64,
 	terrain_auto_lod:       u64,
 	terrain_lod_box:        u64,
-	terrain_method_note:    u64,
 	terrain_detail:         LEVEL_SLIDER,
 	terrain_regenerate:     u64,
 	terrain_region_label:   u64,
@@ -3155,31 +3153,6 @@ level_build_terrain :: proc(parent: u64) {
 	// slot (drag .bgraph or right-click Create new); the Level panel only opens
 	// the material graph editor.
 
-	// A method without a builder stays selectable but generation refuses it.
-	level_label_tip(
-		body, "level.terrain.method.label", "Mesh method", &LEVEL_LABEL_STYLE,
-		"How the heightfield becomes a mesh. A method without a builder disables generation.",
-	)
-	method_items: [LEVEL_TERRAIN_METHOD_COUNT]CoreUI.UI_Widget_String
-	for i in 0 ..< LEVEL_TERRAIN_METHOD_COUNT {
-		level_combo_item(LEVEL_TERRAIN_METHODS[i].label, i, method_items[:])
-	}
-	LEVEL.terrain_method = level_combo(
-		body, "level.terrain.method", &LEVEL_CONTROL_STYLE, method_items[:], 0,
-	)
-	if int(LEVEL_DOC_VALUE.terrain.method) < LEVEL_TERRAIN_METHOD_COUNT {
-		level_set_selected(LEVEL.terrain_method, i32(LEVEL_DOC_VALUE.terrain.method))
-	}
-	// Only the default mesh builder (grid) is implemented; the shelved methods
-	// stay visible in the menu but are disabled and cannot be picked.
-	for i in 1 ..< LEVEL_TERRAIN_METHOD_COUNT {
-		level_combo_set_item_disabled(LEVEL.terrain_method, i32(i), true)
-	}
-	level_tip(LEVEL.terrain_method, "Mesh builder applied on the next Generate. Only the default grid builder is implemented; the other methods are disabled.")
-	LEVEL.terrain_method_last = -1
-	LEVEL.terrain_method_note = level_label(
-		body, "level.terrain.method.note", "", &LEVEL_NOTE_STYLE,
-	)
 	LEVEL.terrain_auto_lod = level_check_tip(
 		body, "level.terrain.auto_lod", "Auto LOD at distance", &LEVEL_CHECK_STYLE, true,
 		"Lets the runtime drop terrain LOD levels with distance. Applied on the next Generate.",
@@ -3355,7 +3328,6 @@ level_build_terrain :: proc(parent: u64) {
 		LEVEL.terrain_regenerate,
 		nodegraph,
 		material_graph,
-		LEVEL.terrain_method,
 		LEVEL.terrain_auto_lod,
 		LEVEL.terrain_lod_box,
 		LEVEL.terrain_detail.slider,
@@ -4176,16 +4148,18 @@ level_build_splines :: proc(parent: u64) {
 		body, "level.spline.mesh_radius", "Mesh snap radius (m)", "1.0",
 		"Maximum distance in metres from a selected spline point to a visible brush surface for mesh snapping.", 8,
 	)
-	terrain_mode_items: [3]CoreUI.UI_Widget_String
+	terrain_mode_items: [5]CoreUI.UI_Widget_String
 	level_combo_item("Flatten to spline", 0, terrain_mode_items[:])
 	level_combo_item("Raise toward spline", 1, terrain_mode_items[:])
 	level_combo_item("Carve toward spline", 2, terrain_mode_items[:])
+	level_combo_item("Smooth corridor", 3, terrain_mode_items[:])
+	level_combo_item("Restore base terrain", 4, terrain_mode_items[:])
 	LEVEL.spline_terrain_mode = level_combo(
 		body, "level.spline.terrain_mode", &LEVEL_CONTROL_STYLE, terrain_mode_items[:], 0,
 	)
 	level_tip(
 		LEVEL.spline_terrain_mode,
-		"Flatten blends both ways; Raise only raises above the spline; Carve only lowers below it.",
+		"Flatten blends both ways; Raise only raises above the spline; Carve only lowers below it; Smooth averages neighbouring heights inside the corridor; Restore removes deformation back to the base grid.",
 	)
 	LEVEL.spline_apply_terrain = level_button_tip(
 		body, "level.spline.apply_terrain", "Apply Spline to Terrain", &LEVEL_BUTTON_STYLE,
@@ -4209,9 +4183,14 @@ level_build_splines :: proc(parent: u64) {
 		level_spline_paint_splat_pressed, nil,
 		"Paints the chosen splat layer along the spline corridor using the terrain width scale and strength, with one undo command.",
 	)
+	LEVEL.spline_clear_splat = level_button_tip(
+		body, "level.spline.clear_splat", "Clear Splat to Spline", &LEVEL_BUTTON_STYLE,
+		level_spline_clear_splat_pressed, nil,
+		"Erases the chosen splat layer back to the base along the spline corridor using the terrain width scale and strength, with one undo command.",
+	)
 	LEVEL.spline_splat_layer = level_labeled_field(
 		body, "level.spline.splat_layer", "Splat layer id", "1",
-		"Material splat layer id painted by Paint Splat to Spline (1..255).", 4,
+		"Material splat layer id painted or cleared along the spline (1..255).", 4,
 	)
 	LEVEL.spline_duplicate = level_button_tip(
 		body, "level.spline.duplicate", "Duplicate Spline", &LEVEL_BUTTON_STYLE,
@@ -6468,7 +6447,6 @@ level_step :: proc(_: rawptr) {
 	level_layers_sync()
 	level_sync_sculpt()
 	level_sync_splat_status()
-	level_sync_terrain_method()
 	level_refresh_live_source()
 
 	// The loaded map can change while the panel is open; the root walk is
@@ -6514,52 +6492,6 @@ level_sync_panel_width :: proc(scroll, column: u64, last_w: ^f32) {
 	}
 }
 
-@(private)
-level_sync_terrain_method :: proc() {
-	if LEVEL.terrain_method == 0 do return
-	index := level_get_selected(LEVEL.terrain_method)
-	if index == LEVEL.terrain_method_last do return
-	LEVEL.terrain_method_last = index
-	if index < 0 || int(index) >= LEVEL_TERRAIN_METHOD_COUNT do return
-	desc := LEVEL_TERRAIN_METHODS[int(index)]
-	text := desc.description
-	if !desc.implemented do text = fmt.tprintf("%s Not implemented yet.", desc.description)
-	level_set_text(LEVEL.terrain_method_note, text)
-	level_apply_terrain_method_gate()
-}
-
-// level_terrain_method_ok reports whether the selected mesh method has a
-// builder. A shelved method keeps its row in the combo but cannot generate.
-@(private)
-level_terrain_method_ok :: proc() -> bool {
-	if LEVEL.terrain_method == 0 do return true
-	index := level_get_selected(LEVEL.terrain_method)
-	if index < 0 || int(index) >= LEVEL_TERRAIN_METHOD_COUNT do return false
-	return LEVEL_TERRAIN_METHODS[int(index)].implemented
-}
-
-// level_apply_terrain_method_gate disables the heightmap Generate button for a
-// shelved method and keeps its tooltip in step. Mode gating calls this after it
-// enables the terrain controls, so the two gates compose.
-@(private)
-level_apply_terrain_method_gate :: proc() {
-	if LEVEL.terrain_heightmap == 0 do return
-	ok := level_terrain_method_ok()
-	mode_on := LEVEL_MODES.active == .Terrain
-	level_set_enabled(LEVEL.terrain_heightmap, ok && mode_on)
-	if LEVEL.terrain_regenerate != 0 do level_set_enabled(LEVEL.terrain_regenerate, ok && mode_on)
-	if ok {
-		level_tip(
-			LEVEL.terrain_heightmap,
-			"Generates from an 8- or 16-bit PNG, resampled to the chosen chunk resolution. Existing splat and deformation sidecars load automatically.",
-		)
-	} else {
-		level_tip(
-			LEVEL.terrain_heightmap,
-			"Not implemented: the selected mesh method has no builder. Pick Default (grid) to generate terrain.",
-		)
-	}
-}
 
 @(private)
 level_sync_layer_status :: proc() {
@@ -7579,6 +7511,7 @@ level_sync_spline_status :: proc() {
 			can_splat := can_apply && terrain.splat.texels != nil &&
 				terrain.splat.width > 0 && terrain.splat.height > 0
 			level_set_enabled(LEVEL.spline_paint_splat, can_splat)
+			if LEVEL.spline_clear_splat != 0 do level_set_enabled(LEVEL.spline_clear_splat, can_splat)
 		}
 	}
 
@@ -10277,6 +10210,8 @@ level_spline_terrain_mode_selected :: proc() -> LEVEL_SPLINE_TERRAIN_MODE {
 	switch level_get_selected(LEVEL.spline_terrain_mode) {
 	case 1: return .Raise
 	case 2: return .Carve
+	case 3: return .Smooth
+	case 4: return .Restore
 	}
 	return .Flatten
 }
@@ -10316,6 +10251,8 @@ level_spline_apply_terrain_selected :: proc() -> (changed: int, ok: bool) {
 		#partial switch mode {
 		case .Raise: label = "Raise terrain to spline"
 		case .Carve: label = "Carve terrain to spline"
+		case .Smooth: label = "Smooth terrain corridor"
+		case .Restore: label = "Restore terrain along spline"
 		}
 		_ = level_undo_push_terrain(before, after, label)
 	}
@@ -10357,6 +10294,44 @@ level_spline_paint_splat_selected :: proc() -> (changed: int, ok: bool) {
 	if record {
 		after := level_undo_copy_u8(splat.texels, EXT.allocator)
 		_ = level_undo_push_splat(before, after)
+	}
+	LEVEL.splat_status_key = ~u64(0)
+	return changed_count, true
+}
+
+// level_spline_clear_splat_selected erases the configured splat layer along the
+// selected spline corridor and records one splat undo command.
+@(private)
+level_spline_clear_splat_selected :: proc() -> (changed: int, ok: bool) {
+	level_spline_selection_prune()
+	index := level_spline_index_by_id(LEVEL.selected_spline_id)
+	if index < 0 do return 0, false
+	terrain := &LEVEL_DOC_VALUE.terrain
+	if terrain.cells == 0 || terrain.source_tiled do return 0, false
+	splat := &terrain.splat
+	if splat.texels == nil || splat.width == 0 || splat.height == 0 do return 0, false
+	spline := &LEVEL_DOC_VALUE.splines[index]
+	width_scale := level_spline_field_f32(LEVEL.spline_terrain_width, 1.0)
+	strength := level_spline_field_f32(LEVEL.spline_terrain_strength, 1.0)
+	if !(width_scale > 0) do width_scale = 1.0
+	if !(strength > 0) do strength = 1.0
+	layer_value := int(level_spline_field_f32(LEVEL.spline_splat_layer, 1))
+	layer_value = clamp(layer_value, 1, LEVEL_SPLAT_MAX_LAYERS - 1)
+	layer := u8(layer_value)
+
+	record := len(splat.texels) <= LEVEL_UNDO_SPLAT_MAX_BYTES
+	before: []u8
+	if record do before = level_undo_copy_u8(splat.texels, EXT.allocator)
+	changed_count, applied := level_spline_clear_splat(
+		terrain, spline, layer, width_scale, strength, EXT.allocator,
+	)
+	if !applied || changed_count == 0 {
+		if before != nil do delete(before, EXT.allocator)
+		return 0, applied
+	}
+	if record {
+		after := level_undo_copy_u8(splat.texels, EXT.allocator)
+		_ = level_undo_push_splat(before, after, "Clear splat along spline")
 	}
 	LEVEL.splat_status_key = ~u64(0)
 	return changed_count, true
@@ -10478,6 +10453,23 @@ level_spline_paint_splat_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 	level_log(fmt.tprintf("splines: painted %d splat texel(s) along the spline\n", changed), true)
+}
+
+@(private)
+level_spline_clear_splat_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	changed, ok := level_spline_clear_splat_selected()
+	if !ok {
+		level_log("splines: select a spline over materialized terrain with a splat map\n", true)
+		return
+	}
+	if changed == 0 {
+		level_log("splines: no selected splat layer texels along the corridor\n", true)
+		return
+	}
+	level_log(fmt.tprintf("splines: cleared %d splat texel(s) along the spline\n", changed), true)
 }
 
 @(private)
@@ -12564,7 +12556,7 @@ level_terrain_new_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if level_terrain_generation_active() do level_terrain_generation_cancel()
 	cells, cell_size, height_scale, curve, fields_ok := level_terrain_read_fields()
 	if !fields_ok do return
-	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
+	auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return
 
 	// The active region's stable id and name survive a blank rebuild so selection,
@@ -12579,7 +12571,7 @@ level_terrain_new_pressed :: proc "c" (user: rawptr, widget: u64) {
 		if captured do level_terrain_doc_snapshot_free(&before, EXT.allocator)
 		return
 	}
-	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
+	level_terrain_set_build(terrain, auto_lod, lod_distance)
 	level_terrain_set_height_curve(terrain, curve)
 	terrain.region_id = region_id
 	if len(name) > 0 do level_string_own(&terrain.name, name, EXT.allocator)
@@ -12991,7 +12983,6 @@ level_sync_terrain_fields :: proc() {
 	level_hash_mix(&key, u64(transmute(u32)terrain.cell_size))
 	level_hash_mix(&key, u64(transmute(u32)terrain.height_scale))
 	level_hash_mix(&key, u64(terrain.height_curve))
-	level_hash_mix(&key, u64(terrain.method))
 	level_hash_mix(&key, terrain.auto_lod ? 1 : 0)
 	level_hash_mix(&key, u64(transmute(u32)terrain.lod_distance))
 	level_hash_mix(&key, terrain.region_id)
@@ -13007,9 +12998,6 @@ level_sync_terrain_fields :: proc() {
 	level_set_text(LEVEL.terrain_height_box, fmt.tprintf("%.4g", terrain.height_scale))
 	if int(terrain.height_curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
 		level_set_selected(LEVEL.terrain_curve_combo, i32(terrain.height_curve))
-	}
-	if int(terrain.method) < LEVEL_TERRAIN_METHOD_COUNT {
-		level_set_selected(LEVEL.terrain_method, i32(terrain.method))
 	}
 	level_set_checked(LEVEL.terrain_auto_lod, terrain.auto_lod)
 	level_set_text(LEVEL.terrain_lod_box, fmt.tprintf("%.4g", terrain.lod_distance))
@@ -13257,28 +13245,13 @@ level_terrain_regenerate :: proc() -> bool {
 	return true
 }
 
-// level_terrain_read_build reads the Mesh method and LOD controls. A method
-// without a builder is refused with a message naming it.
+// level_terrain_read_build reads the LOD controls for the CDLOD grid builder.
 @(private)
 level_terrain_read_build :: proc() -> (
-	method: LEVEL_TERRAIN_METHOD,
 	auto_lod: bool,
 	lod_distance: f32,
 	ok: bool,
 ) {
-	index := level_get_selected(LEVEL.terrain_method)
-	if index < 0 || int(index) >= LEVEL_TERRAIN_METHOD_COUNT {
-		level_log("terrain: pick a mesh method\n", reveal = true)
-		return {}, false, 0, false
-	}
-	desc := LEVEL_TERRAIN_METHODS[int(index)]
-	if !desc.implemented {
-		level_log(
-			fmt.tprintf("terrain: the %s mesh builder is not implemented yet\n", desc.label),
-			reveal = true,
-		)
-		return {}, false, 0, false
-	}
 	buf: [32]u8
 	lod, lod_ok := level_terrain_lod_from_text(level_get_text(LEVEL.terrain_lod_box, buf[:]))
 	if !lod_ok {
@@ -13289,9 +13262,9 @@ level_terrain_read_build :: proc() -> (
 			),
 			reveal = true,
 		)
-		return {}, false, 0, false
+		return false, 0, false
 	}
-	return desc.method, level_get_checked(LEVEL.terrain_auto_lod), lod, true
+	return level_get_checked(LEVEL.terrain_auto_lod), lod, true
 }
 
 // level_terrain_generate resamples an 8- or 16-bit PNG heightmap into the document
@@ -13300,7 +13273,7 @@ level_terrain_read_build :: proc() -> (
 level_terrain_generate :: proc(path: string) -> bool {
 	cells, cell_size, height_scale, curve, fields_ok := level_terrain_read_fields()
 	if !fields_ok do return false
-	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
+	auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return false
 	if level_terrain_generation_active() {
 		level_log("terrain: a generation is already running\n", reveal = true)
@@ -13334,7 +13307,7 @@ level_terrain_generate :: proc(path: string) -> bool {
 		state := LEVEL_TILED_SAMPLE{image = img}
 		started := level_terrain_generate_tiled(
 			cells, cell_size, height_scale, state, path,
-			method, auto_lod, lod_distance, curve,
+			auto_lod, lod_distance, curve,
 		)
 		if started do transferred = true
 		return started
@@ -13342,7 +13315,7 @@ level_terrain_generate :: proc(path: string) -> bool {
 
 	terrain, started := level_terrain_start(cells, cell_size, height_scale)
 	if !started do return false
-	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
+	level_terrain_set_build(terrain, auto_lod, lod_distance)
 	level_terrain_set_height_curve(terrain, curve)
 
 	if !level_terrain_fill(

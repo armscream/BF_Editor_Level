@@ -37,7 +37,6 @@ LEVEL_GRAPH_UI :: struct {
 	inspector: CGUI.Widget_ID,
 	status:    CGUI.Widget_ID,
 	generate:  CGUI.Widget_ID,
-	generate_method: i32,
 	built:     bool,
 	fitted:    bool,
 	// path is the graph file the panel reads on open and writes on save, owned.
@@ -222,7 +221,7 @@ level_graph_build :: proc "c" (
 	LEVEL_GRAPH.generate = level_graph_toolbar_button(
 		gui, toolbar, "Generate Terrain", level_graph_generate_pressed,
 	)
-	LEVEL_GRAPH.generate_method = -2
+	level_graph_tooltip(LEVEL_GRAPH.generate, "Generate the terrain from this graph.")
 	runtime_button := level_graph_toolbar_button(
 		gui, toolbar, "Generate at Runtime", level_graph_shelved_pressed,
 	)
@@ -977,7 +976,7 @@ level_graph_generate :: proc() -> bool {
 
 	cells, cell_size, height_scale, _, fields_ok := level_terrain_read_fields()
 	if !fields_ok do return false
-	method, auto_lod, lod_distance, build_ok := level_terrain_read_build()
+	auto_lod, lod_distance, build_ok := level_terrain_read_build()
 	if !build_ok do return false
 
 	// Above the materialize cap a flat f32 field (heights + base + deltas) would
@@ -986,7 +985,7 @@ level_graph_generate :: proc() -> bool {
 		state := LEVEL_TILED_SAMPLE{graph = graph}
 		return level_terrain_generate_tiled(
 			cells, cell_size, height_scale, state, LEVEL_GRAPH.path,
-			method, auto_lod, lod_distance, .Linear,
+			auto_lod, lod_distance, .Linear,
 		)
 	}
 
@@ -1017,7 +1016,7 @@ level_graph_generate :: proc() -> bool {
 			reveal = true,
 		)
 	}
-	level_terrain_set_method(terrain, method, auto_lod, lod_distance)
+	level_terrain_set_build(terrain, auto_lod, lod_distance)
 	level_terrain_finish(terrain, LEVEL_GRAPH.path)
 	if level_terrain_load_delta_sidecar(terrain, EXT.allocator) {
 		level_log("terrain: loaded deformation beside the graph\n")
@@ -1126,29 +1125,6 @@ level_graph_tooltip :: proc(id: CGUI.Widget_ID, text: string) {
 	)
 }
 
-@(private)
-level_graph_sync_generate_gate :: proc() {
-	gui := LEVEL_GRAPH.gui
-	if gui == nil || LEVEL_GRAPH.generate.index == 0 do return
-	index := level_get_selected(LEVEL.terrain_method)
-	if index < 0 do return
-	if index == LEVEL_GRAPH.generate_method do return
-	LEVEL_GRAPH.generate_method = index
-
-	ok := int(index) < LEVEL_TERRAIN_METHOD_COUNT && LEVEL_TERRAIN_METHODS[int(index)].implemented
-	CGUI.Widget_Set_Enabled(gui, LEVEL_GRAPH.generate, ok)
-	if ok {
-		level_graph_tooltip(
-			LEVEL_GRAPH.generate,
-			"Generate the terrain from this graph using the selected mesh method.",
-		)
-	} else {
-		level_graph_tooltip(
-			LEVEL_GRAPH.generate,
-			"Not implemented: the selected mesh method has no builder. Pick Default (grid) in Level Tools > Terrain.",
-		)
-	}
-}
 
 // level_graph_set_frozen disables (or re-enables) the live node graph widget. A
 // background terrain generation samples the graph on its worker, so the graph must
@@ -1164,9 +1140,8 @@ level_graph_set_frozen :: proc(frozen: bool) {
 level_graph_step :: proc() {
 	if !LEVEL_GRAPH.built do return
 	// The graph is frozen while a background build samples it; leave the widget
-	// and its gate untouched until the build ends.
+	// untouched until the build ends.
 	if level_terrain_generation_active() do return
-	level_graph_sync_generate_gate()
 	_ = level_graph_panel_step(
 		LEVEL_GRAPH.gui, LEVEL_GRAPH.panel, LEVEL_GRAPH.inspector, LEVEL_GRAPH.graph,
 		&LEVEL_GRAPH.fitted,

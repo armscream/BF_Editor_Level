@@ -9,21 +9,6 @@ import "core:testing"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 import shader_graph "../../Shared/Shader_Graph"
 
-@(test)
-test_terrain_methods_have_one_implemented :: proc(t: ^testing.T) {
-	implemented := 0
-	for desc in LEVEL_TERRAIN_METHODS {
-		if desc.implemented do implemented += 1
-	}
-	testing.expect_value(t, implemented, 1)
-	testing.expect(t, LEVEL_TERRAIN_METHODS[0].implemented, "the default method builds")
-	testing.expect_value(t, LEVEL_TERRAIN_METHODS[0].method, LEVEL_TERRAIN_METHOD.Default)
-}
-
-@(test)
-test_terrain_method_implemented_helper :: proc(t: ^testing.T) {
-	testing.expect(t, level_terrain_method_implemented(.Default))
-}
 
 @(test)
 test_material_catalog_registers_variation_and_noise :: proc(t: ^testing.T) {

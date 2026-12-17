@@ -120,7 +120,6 @@ level_modes_gate :: proc() {
 	level_mode_gate_group(LEVEL.sculpt_tools[:], .Sculpt)
 	level_mode_gate_group(LEVEL.splat_tools[:], .Splat)
 	level_mode_gate_group(LEVEL.geometry_tools[:], .Geometry)
-	level_apply_terrain_method_gate()
 }
 
 @(private)

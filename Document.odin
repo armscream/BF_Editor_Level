@@ -171,54 +171,6 @@ level_doc_free :: proc() {
 LEVEL_TERRAIN_PROTOTYPE_BASE :: [4]f32{0.94, 0.90, 0.62, 1}
 LEVEL_TERRAIN_PROTOTYPE_GRID_M :: f32(2.0)
 
-// LEVEL_TERRAIN_METHOD names how the mesh is built from the heightfield. A method
-// is offered in the panel only while `implemented` is true; selecting a shelved
-// method disables the Generate buttons and explains why in a tooltip.
-//
-// Only the CDLOD grid builder lives here. Voxel and other meshing strategies are
-// the concern of separate terrain modules, not this authoring extension, but
-// their names are reserved so a project can select and save the intended method.
-LEVEL_TERRAIN_METHOD :: enum u8 {
-	Default,
-	Voxel,
-	Marching_Cubes,
-	Dual_Contour,
-}
-LEVEL_TERRAIN_METHOD_COUNT :: 4
-
-LEVEL_TERRAIN_METHOD_DESC :: struct {
-	label:       string,
-	method:      LEVEL_TERRAIN_METHOD,
-	implemented: bool,
-	description: string,
-}
-
-LEVEL_TERRAIN_METHODS := [LEVEL_TERRAIN_METHOD_COUNT]LEVEL_TERRAIN_METHOD_DESC {
-	{
-		label       = "Default (grid)",
-		method      = .Default,
-		implemented = true,
-		description = "Regular vertices from the heightfield, auto-LOD at distance.",
-	},
-	{
-		label       = "Voxel",
-		method      = .Voxel,
-		implemented = false,
-		description = "Voxel remeshing is not implemented in this extension.",
-	},
-	{
-		label       = "Marching cubes",
-		method      = .Marching_Cubes,
-		implemented = false,
-		description = "Marching-cubes remeshing is not implemented in this extension.",
-	},
-	{
-		label       = "Dual contour",
-		method      = .Dual_Contour,
-		implemented = false,
-		description = "Dual-contour remeshing is not implemented in this extension.",
-	},
-}
 
 // LEVEL_TERRAIN_HEIGHT_CURVE selects how a heightmap sample is filtered and
 // mapped into the 0..1 height range before `height_scale` is applied.
@@ -272,9 +224,7 @@ LEVEL_TERRAIN :: struct {
 	// prototype surface is used. A future drag-and-drop slot reassigns it.
 	material_graph: string,
 	base_color:   [4]f32,
-	// method, auto_lod and lod_distance are the mesh-build settings; the default
-	// method is a regular grid.
-	method:       LEVEL_TERRAIN_METHOD,
+	// auto_lod and lod_distance are the mesh-build settings for the CDLOD grid.
 	auto_lod:     bool,
 	lod_distance: f32,
 	// height_curve is how a heightmap sample maps to the 0..1 height range.
@@ -347,7 +297,6 @@ level_terrain_reserve :: proc(
 	terrain.height_scale = height_scale
 	terrain.origin = origin
 	terrain.base_color = LEVEL_TERRAIN_PROTOTYPE_BASE
-	terrain.method = .Default
 	terrain.auto_lod = true
 	terrain.lod_distance = 16
 	terrain.height_curve = .Linear
@@ -1138,7 +1087,6 @@ level_terrain_region_add :: proc(allocator := context.allocator) -> u64 {
 		return 0
 	}
 	if source.cells > 0 {
-		region.method = source.method
 		region.auto_lod = source.auto_lod
 		region.lod_distance = source.lod_distance
 		region.height_curve = source.height_curve
@@ -1284,13 +1232,11 @@ level_terrain_set_material :: proc(
 }
 
 @(private)
-level_terrain_set_method :: proc(
+level_terrain_set_build :: proc(
 	terrain: ^LEVEL_TERRAIN,
-	method: LEVEL_TERRAIN_METHOD,
 	auto_lod: bool,
 	lod_distance: f32,
 ) {
-	terrain.method = method
 	terrain.auto_lod = auto_lod
 	terrain.lod_distance = max(lod_distance, 0)
 	level_touch_authoring()
@@ -1306,13 +1252,6 @@ level_terrain_set_height_curve :: proc(
 	level_touch_authoring()
 }
 
-@(private)
-level_terrain_method_implemented :: proc(method: LEVEL_TERRAIN_METHOD) -> bool {
-	for desc in LEVEL_TERRAIN_METHODS {
-		if desc.method == method do return desc.implemented
-	}
-	return false
-}
 
 @(private)
 level_terrain_set :: proc(terrain: ^LEVEL_TERRAIN, x, z: u32, height: f32) -> bool {

@@ -58,7 +58,6 @@ LEVEL_TILED_PENDING :: struct {
 	region_name: string, // owned carry
 	base_color: [4]f32,
 	region_id: u64,
-	method: LEVEL_TERRAIN_METHOD,
 	auto_lod: bool,
 	lod_distance: f32,
 	curve: LEVEL_TERRAIN_HEIGHT_CURVE,
@@ -193,7 +192,6 @@ level_terrain_generate_tiled :: proc(
 	cell_size, height_scale: f32,
 	sample: LEVEL_TILED_SAMPLE,
 	source: string,
-	method: LEVEL_TERRAIN_METHOD,
 	auto_lod: bool,
 	lod_distance: f32,
 	curve: LEVEL_TERRAIN_HEIGHT_CURVE,
@@ -221,7 +219,6 @@ level_terrain_generate_tiled :: proc(
 	p.cell_size = cell_size
 	p.height_scale = height_scale
 	p.origin = origin
-	p.method = method
 	p.auto_lod = auto_lod
 	p.lod_distance = max(lod_distance, 0)
 	p.curve = curve
@@ -368,7 +365,6 @@ level_terrain_install_tiled :: proc(p: ^LEVEL_TILED_PENDING) {
 	terrain.origin = p.origin
 	terrain.source_tiled = true
 	terrain.base_color = p.base_color
-	terrain.method = p.method
 	terrain.auto_lod = p.auto_lod
 	terrain.lod_distance = p.lod_distance
 	terrain.height_curve = p.curve

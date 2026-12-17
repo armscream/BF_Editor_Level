@@ -563,7 +563,7 @@ level_undo_push_terrain :: proc(before, after: []f32, label := "Sculpt terrain")
 }
 
 @(private)
-level_undo_push_splat :: proc(before, after: []u8) -> bool {
+level_undo_push_splat :: proc(before, after: []u8, label := "Paint splat") -> bool {
 	if len(before) == 0 || len(before) != len(after) {
 		if before != nil do delete(before, EXT.allocator)
 		if after != nil do delete(after, EXT.allocator)
@@ -571,7 +571,7 @@ level_undo_push_splat :: proc(before, after: []u8) -> bool {
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_SPLAT{before = before, after = after}
-	return level_undo_push(command, "Paint splat")
+	return level_undo_push(command, label)
 }
 
 @(private)
