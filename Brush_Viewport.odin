@@ -41,6 +41,8 @@ level_brush_handle_release :: proc() {
 	LEVEL.brush_handle_kind = .None
 	LEVEL.brush_handle_index = -1
 	LEVEL.brush_handle_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.brush_handle_pane = -1
+	LEVEL.brush_handle_rect = {}
 	if LEVEL.brush_handle_start_state_valid {
 		level_brush_state_free(&LEVEL.brush_handle_start_state, EXT.allocator)
 		LEVEL.brush_handle_start_state = {}
@@ -69,11 +71,10 @@ level_brush_handle_cancel :: proc() {
 level_brush_viewport_project :: proc(
 	world: [3]f32,
 	rect: [4]f32,
+	pane: int,
 ) -> (x, y: f32, ok: bool) {
-	renderer := EXT.renderer
-	if renderer == nil || renderer.active_camera_view_proj == nil do return 0, 0, false
-	vp: [16]f32
-	if !renderer.active_camera_view_proj(&vp, nil) do return 0, 0, false
+	vp, _, vp_ok := level_viewport_view_proj(pane)
+	if !vp_ok do return 0, 0, false
 	ndc, w := mth.mat4_project_point(vp, world)
 	if w <= 1e-6 do return 0, 0, false
 	x = rect[0] + (ndc.x * 0.5 + 0.5) * rect[2]
@@ -85,6 +86,7 @@ level_brush_viewport_project :: proc(
 level_brush_viewport_pick_handle :: proc(
 	x, y: f32,
 	rect: [4]f32,
+	pane: int,
 ) -> (kind: LEVEL_BRUSH_HANDLE_KIND, index: int, world: [3]f32, ok: bool) {
 	index = -1
 	if len(LEVEL.selected_brush_ids) != 1 do return .None, -1, {}, false
@@ -98,7 +100,7 @@ level_brush_viewport_pick_handle :: proc(
 	best_dist_sq := LEVEL_BRUSH_HANDLE_PICK_PIXELS * LEVEL_BRUSH_HANDLE_PICK_PIXELS
 	for vertex, vertex_index in topology.vertices {
 		world_vertex := level_brush_local_to_world(brush, vertex)
-		sx, sy, projected := level_brush_viewport_project(world_vertex, rect)
+		sx, sy, projected := level_brush_viewport_project(world_vertex, rect, pane)
 		if !projected do continue
 		dx := sx - x
 		dy := sy - y
@@ -114,7 +116,7 @@ level_brush_viewport_pick_handle :: proc(
 		if int(edge[0]) >= len(topology.vertices) || int(edge[1]) >= len(topology.vertices) do continue
 		mid_local := (topology.vertices[edge[0]] + topology.vertices[edge[1]]) * 0.5
 		mid_world := level_brush_local_to_world(brush, mid_local)
-		sx, sy, projected := level_brush_viewport_project(mid_world, rect)
+		sx, sy, projected := level_brush_viewport_project(mid_world, rect, pane)
 		if !projected do continue
 		dx := sx - x
 		dy := sy - y
@@ -151,6 +153,8 @@ level_brush_handle_arm :: proc(
 	x, y: f32,
 	origin, direction: [3]f32,
 	handle_world: [3]f32,
+	pane: int,
+	rect: [4]f32,
 ) -> bool {
 	if len(LEVEL.selected_brush_ids) != 1 do return false
 	brush_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
@@ -180,6 +184,8 @@ level_brush_handle_arm :: proc(
 	LEVEL.brush_handle_kind = kind
 	LEVEL.brush_handle_index = index
 	LEVEL.brush_handle_brush_id = brush.id
+	LEVEL.brush_handle_pane = pane
+	LEVEL.brush_handle_rect = rect
 	LEVEL.brush_handle_start_pointer = {x, y}
 	LEVEL.brush_handle_plane_point = handle_world
 	LEVEL.brush_handle_plane_normal = direction
@@ -219,7 +225,9 @@ level_brush_handle_step :: proc() {
 		}
 		LEVEL.brush_handle_dragging = true
 	}
-	origin, direction, ray_ok := level_brush_viewport_ray(ptr.x, ptr.y)
+	origin, direction, ray_ok := level_brush_viewport_ray(
+		ptr.x, ptr.y, LEVEL.brush_handle_rect, LEVEL.brush_handle_pane,
+	)
 	if !ray_ok do return
 	hit, hit_ok := level_brush_viewport_plane_hit(
 		origin, direction, LEVEL.brush_handle_plane_point, LEVEL.brush_handle_plane_normal,
@@ -297,6 +305,8 @@ level_brush_handle_finish :: proc() {
 level_brush_viewport_release :: proc() {
 	LEVEL.brush_viewport_pending = false
 	LEVEL.brush_viewport_dragging = false
+	LEVEL.brush_viewport_pane = -1
+	LEVEL.brush_viewport_rect = {}
 	for &state in LEVEL.brush_viewport_start_states {
 		level_brush_state_free(&state, EXT.allocator)
 	}
@@ -376,14 +386,12 @@ level_brush_viewport_apply_delta :: proc(delta: [3]f32) {
 }
 
 @(private)
-level_brush_viewport_ray :: proc(x, y: f32) -> (origin, direction: [3]f32, ok: bool) {
-	rect, has_rect := level_viewport_rect()
-	if !has_rect do return {}, {}, false
-	ptr := level_pointer()
-	if !ptr.known do return {}, {}, false
-	ptr.x = x
-	ptr.y = y
-	origin, direction, ok = level_pointer_ray(ptr, rect)
+level_brush_viewport_ray :: proc(
+	x, y: f32,
+	rect: [4]f32,
+	pane: int,
+) -> (origin, direction: [3]f32, ok: bool) {
+	origin, direction, ok = level_viewport_pointer_ray(x, y, rect, pane)
 	if !ok do return {}, {}, false
 	length := mth.vec3_len(direction)
 	if !(length > 1e-8) do return {}, {}, false
@@ -416,6 +424,8 @@ level_brush_viewport_arm :: proc(
 	x, y: f32,
 	origin, direction: [3]f32,
 	hit_distance: f32,
+	pane: int,
+	rect: [4]f32,
 ) -> bool {
 	level_brush_viewport_release()
 	if LEVEL.brush_viewport_start_states == nil {
@@ -440,6 +450,8 @@ level_brush_viewport_arm :: proc(
 	}
 	LEVEL.brush_viewport_pending = true
 	LEVEL.brush_viewport_dragging = false
+	LEVEL.brush_viewport_pane = pane
+	LEVEL.brush_viewport_rect = rect
 	LEVEL.brush_viewport_start_pointer = {x, y}
 	LEVEL.brush_viewport_plane_point = hit
 	LEVEL.brush_viewport_plane_normal = direction
@@ -462,7 +474,7 @@ level_geometry_viewport_press :: proc "c" (
 	if !EXT.built do return false
 	if LEVEL_MODES.active != .Geometry || !level_doc_open() do return false
 
-	rect, has_rect := level_viewport_rect()
+	rect, pane, has_rect := level_viewport_rect_for_point(x, y)
 	if !has_rect do return false
 	if x < rect[0] || x > rect[0] + rect[2] || y < rect[1] || y > rect[1] + rect[3] {
 		return false
@@ -471,17 +483,17 @@ level_geometry_viewport_press :: proc "c" (
 	ptr := level_pointer()
 	if !ptr.known do return false
 
-	origin, direction, ray_ok := level_brush_viewport_ray(x, y)
+	origin, direction, ray_ok := level_brush_viewport_ray(x, y, rect, pane)
 	if !ray_ok do return false
 
 	if handle_kind, handle_index, handle_world, handle_ok :=
-	   level_brush_viewport_pick_handle(x, y, rect); handle_ok {
+	   level_brush_viewport_pick_handle(x, y, rect, pane); handle_ok {
 		if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
 			ep.clear_selection(ep.instance)
 		}
 		level_brush_viewport_select_handle(handle_kind, handle_index)
 		if level_brush_handle_arm(
-			handle_kind, handle_index, x, y, origin, direction, handle_world,
+			handle_kind, handle_index, x, y, origin, direction, handle_world, pane, rect,
 		) {
 			return true
 		}
@@ -517,8 +529,19 @@ level_geometry_viewport_press :: proc "c" (
 		level_brush_viewport_release()
 		return true
 	}
-	_ = level_brush_viewport_arm(x, y, origin, direction, distance)
+	_ = level_brush_viewport_arm(x, y, origin, direction, distance, pane, rect)
 	return true
+}
+
+@(private)
+level_geometry_viewport_press_pane :: proc "c" (
+	user: rawptr,
+	pane: u32,
+	x, y: f32,
+	mods: u32,
+) -> bool {
+	_ = pane
+	return level_geometry_viewport_press(user, x, y, mods)
 }
 
 // level_brush_viewport_step advances an armed viewport drag and commits one
@@ -554,7 +577,9 @@ level_brush_viewport_step :: proc() {
 		LEVEL.brush_viewport_dragging = true
 	}
 
-	origin, direction, ray_ok := level_brush_viewport_ray(ptr.x, ptr.y)
+	origin, direction, ray_ok := level_brush_viewport_ray(
+		ptr.x, ptr.y, LEVEL.brush_viewport_rect, LEVEL.brush_viewport_pane,
+	)
 	if !ray_ok do return
 	hit, hit_ok := level_brush_viewport_plane_hit(
 		origin, direction, LEVEL.brush_viewport_plane_point, LEVEL.brush_viewport_plane_normal,

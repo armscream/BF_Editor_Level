@@ -538,6 +538,8 @@ LEVEL_UI :: struct {
 	brush_snap_socket_radius: u64,
 	brush_viewport_pending:      bool,
 	brush_viewport_dragging:     bool,
+	brush_viewport_pane:         int,
+	brush_viewport_rect:         [4]f32,
 	brush_viewport_start_pointer: [2]f32,
 	brush_viewport_plane_point:  [3]f32,
 	brush_viewport_plane_normal: [3]f32,
@@ -549,6 +551,8 @@ LEVEL_UI :: struct {
 	brush_handle_kind:              LEVEL_BRUSH_HANDLE_KIND,
 	brush_handle_index:             int,
 	brush_handle_brush_id:          CoreEditor.Level_Object_ID,
+	brush_handle_pane:              int,
+	brush_handle_rect:              [4]f32,
 	brush_handle_start_pointer:     [2]f32,
 	brush_handle_plane_point:       [3]f32,
 	brush_handle_plane_normal:      [3]f32,
@@ -7152,6 +7156,93 @@ level_pcg_gizmo_end :: proc "c" (user: rawptr) {
 }
 
 @(private)
+level_publish_gizmo :: proc(
+	state: CoreUI.UI_Gizmo3D_State,
+	begin: CoreEditor.Editor_Gizmo_Object_Begin,
+	update: CoreEditor.Editor_Gizmo_Object_Update,
+	end: CoreEditor.Editor_Gizmo_Object_End,
+	begin_pane: CoreEditor.Editor_Gizmo_Object_Begin_Pane,
+	update_pane: CoreEditor.Editor_Gizmo_Object_Update_Pane,
+	end_pane: CoreEditor.Editor_Gizmo_Object_End_Pane,
+) -> bool {
+	ep := EXT.ep
+	if ep == nil do return false
+	local := state
+	if ep.api_version >= 28 && ep.set_gizmo_object_pane != nil {
+		return ep.set_gizmo_object_pane(
+			ep.instance, &local, rawptr(&EXT), begin_pane, update_pane, end_pane,
+		)
+	}
+	if ep.set_gizmo_object == nil do return false
+	return ep.set_gizmo_object(ep.instance, &local, rawptr(&EXT), begin, update, end)
+}
+
+@(private)
+level_prefab_gizmo_begin_pane :: proc "c" (user: rawptr, pane: u32) {
+	_ = pane
+	level_prefab_gizmo_begin(user)
+}
+
+@(private)
+level_prefab_gizmo_update_pane :: proc "c" (
+	user: rawptr,
+	pane: u32,
+	state: ^CoreUI.UI_Gizmo3D_State,
+) {
+	_ = pane
+	level_prefab_gizmo_update(user, state)
+}
+
+@(private)
+level_prefab_gizmo_end_pane :: proc "c" (user: rawptr, pane: u32) {
+	_ = pane
+	level_prefab_gizmo_end(user)
+}
+
+@(private)
+level_spline_gizmo_begin_pane :: proc "c" (user: rawptr, pane: u32) {
+	_ = pane
+	level_spline_gizmo_begin(user)
+}
+
+@(private)
+level_spline_gizmo_update_pane :: proc "c" (
+	user: rawptr,
+	pane: u32,
+	state: ^CoreUI.UI_Gizmo3D_State,
+) {
+	_ = pane
+	level_spline_gizmo_update(user, state)
+}
+
+@(private)
+level_spline_gizmo_end_pane :: proc "c" (user: rawptr, pane: u32) {
+	_ = pane
+	level_spline_gizmo_end(user)
+}
+
+@(private)
+level_brush_gizmo_begin_pane :: proc "c" (user: rawptr, pane: u32) {
+	_ = pane
+	level_brush_gizmo_begin(user)
+}
+
+@(private)
+level_brush_gizmo_update_pane :: proc "c" (
+	user: rawptr,
+	pane: u32,
+	state: ^CoreUI.UI_Gizmo3D_State,
+) {
+	_ = pane
+	level_brush_gizmo_update(user, state)
+}
+
+@(private)
+level_brush_gizmo_end_pane :: proc "c" (user: rawptr, pane: u32) {
+	_ = pane
+	level_brush_gizmo_end(user)
+}
+
 level_sync_pcg_gizmo :: proc() {
 	level_pcg_selection_prune()
 	ep := EXT.ep
@@ -7203,7 +7294,7 @@ level_sync_prefab_gizmo :: proc() {
 	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 		level_pcg_gizmo_release()
 	}
-	if ep.set_gizmo_object == nil || LEVEL.prefab_gizmo_dragging do return
+	if LEVEL.prefab_gizmo_dragging do return
 	instance := &LEVEL_DOC_VALUE.prefabs[index]
 	pivot := instance.transform.position
 	rotation := level_brush_quat_normalize(instance.transform.rotation)
@@ -7212,9 +7303,10 @@ level_sync_prefab_gizmo :: proc() {
 		rotation = rotation,
 		scale    = {1, 1, 1},
 	}
-	if !ep.set_gizmo_object(
-		ep.instance, &state, rawptr(&EXT),
+	if !level_publish_gizmo(
+		state,
 		level_prefab_gizmo_begin, level_prefab_gizmo_update, level_prefab_gizmo_end,
+		level_prefab_gizmo_begin_pane, level_prefab_gizmo_update_pane, level_prefab_gizmo_end_pane,
 	) {
 		return
 	}
@@ -7241,7 +7333,7 @@ level_sync_spline_gizmo :: proc() {
 	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 		level_pcg_gizmo_release()
 	}
-	if ep.set_gizmo_object == nil || LEVEL.spline_gizmo_dragging do return
+	if LEVEL.spline_gizmo_dragging do return
 	pivot, rotation, ok := level_spline_gizmo_pose()
 	if !ok {
 		if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging {
@@ -7254,9 +7346,10 @@ level_sync_spline_gizmo :: proc() {
 		rotation = rotation,
 		scale    = {1, 1, 1},
 	}
-	if !ep.set_gizmo_object(
-		ep.instance, &state, rawptr(&EXT),
+	if !level_publish_gizmo(
+		state,
 		level_spline_gizmo_begin, level_spline_gizmo_update, level_spline_gizmo_end,
+		level_spline_gizmo_begin_pane, level_spline_gizmo_update_pane, level_spline_gizmo_end_pane,
 	) {
 		return
 	}
@@ -7314,7 +7407,7 @@ level_sync_brush_gizmo :: proc() {
 	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 		level_pcg_gizmo_release()
 	}
-	if ep.set_gizmo_object == nil || LEVEL.brush_gizmo_dragging do return
+	if LEVEL.brush_gizmo_dragging do return
 
 	pivot, rotation, ok := level_brush_gizmo_pose()
 	if !ok do return
@@ -7323,9 +7416,10 @@ level_sync_brush_gizmo :: proc() {
 		rotation = rotation,
 		scale    = {1, 1, 1},
 	}
-	if !ep.set_gizmo_object(
-		ep.instance, &state, rawptr(&EXT),
+	if !level_publish_gizmo(
+		state,
 		level_brush_gizmo_begin, level_brush_gizmo_update, level_brush_gizmo_end,
+		level_brush_gizmo_begin_pane, level_brush_gizmo_update_pane, level_brush_gizmo_end_pane,
 	) {
 		return
 	}
@@ -11117,14 +11211,14 @@ level_pick_terrain :: proc(
 ) -> (hit: [3]f32, ptr: CoreUI.UI_Pointer_State, ok: bool) {
 	ptr = level_pointer()
 	if !ptr.known || ptr.width <= 1 || ptr.height <= 1 do return
-	rect, has_rect := level_viewport_rect()
+	rect, pane, has_rect := level_viewport_rect_for_point(ptr.x, ptr.y)
 	if !has_rect do return
 	if ptr.x < rect[0] || ptr.x > rect[0] + rect[2] ||
 	   ptr.y < rect[1] || ptr.y > rect[1] + rect[3] {
 		return
 	}
 	if level_pointer_over_controls(ptr.x, ptr.y) do return
-	origin, direction, ray_ok := level_pointer_ray(ptr, rect)
+	origin, direction, ray_ok := level_pointer_ray(ptr, rect, pane)
 	if !ray_ok do return
 	ok = level_terrain_raycast(terrain, origin, direction, LEVEL_SCULPT_RAY_MAX, &hit)
 	return
@@ -11638,6 +11732,19 @@ level_terrain_center :: proc(terrain: ^LEVEL_TERRAIN) -> [3]f32 {
 // A hit selects the backing MapDB node, which makes the Inspector, undo and the
 // shared gizmo behave exactly as they do for any other object.
 @(private)
+level_terrain_pick_entity_pane :: proc "c" (
+	user: rawptr,
+	pane: u32,
+	origin: [3]f32,
+	direction: [3]f32,
+	max_distance: f32,
+	out_entity_index: ^u32,
+) -> bool {
+	_ = pane
+	return level_terrain_pick_entity(user, origin, direction, max_distance, out_entity_index)
+}
+
+@(private)
 level_terrain_pick_entity :: proc "c" (
 	user: rawptr,
 	origin: [3]f32,
@@ -11708,27 +11815,17 @@ level_viewport_ndc :: #force_inline proc(x, y: f32, cell: [4]f32) -> [2]f32 {
 	return {(x - cell[0]) / cell[2] * 2 - 1, 1 - (y - cell[1]) / cell[3] * 2}
 }
 
-// level_pointer_ray unprojects the pointer through the active camera. The 3D pass
-// renders into the viewport cell (the camera aspect follows the cell), so NDC is
-// relative to that cell, exactly like the core editor's viewport ray.
+// level_pointer_ray unprojects the pointer through pane `pane`'s camera (or
+// the focused/legacy camera when pane < 0). NDC is relative to `cell`.
 @(private)
 level_pointer_ray :: proc(
 	ptr: CoreUI.UI_Pointer_State,
 	cell: [4]f32,
+	pane := -1,
 ) -> (origin, direction: [3]f32, ok: bool) {
-	renderer := EXT.renderer
-	if renderer == nil || renderer.active_camera_view_proj == nil do return {}, {}, false
-	vp: [16]f32
-	if !renderer.active_camera_view_proj(&vp, nil) do return {}, {}, false
-	inverse, invertible := mth.mat4_inverse(vp)
-	if !invertible do return {}, {}, false
-
-	ndc := level_viewport_ndc(ptr.x, ptr.y, cell)
-	near := mth.mat4_unproject_point(inverse, {ndc.x, ndc.y, 0, 1})
-	far := mth.mat4_unproject_point(inverse, {ndc.x, ndc.y, 1, 1})
-	origin = near
-	direction = {far.x - near.x, far.y - near.y, far.z - near.z}
-	return origin, direction, true
+	resolved := pane
+	if resolved < 0 do resolved = level_viewport_pane_at(ptr.x, ptr.y)
+	return level_viewport_pointer_ray(ptr.x, ptr.y, cell, resolved)
 }
 
 

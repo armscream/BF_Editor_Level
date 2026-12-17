@@ -350,11 +350,20 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	// The terrain has no render mesh, so it supplies the viewport pick. A hit
 	// selects its backing MapDB node, which gives it the standard Inspector,
 	// undo and shared gizmo.
-	if EXT.ep.set_pick_provider != nil {
+	if EXT.ep.api_version >= 28 && EXT.ep.set_pick_provider_pane != nil {
+		_ = EXT.ep.set_pick_provider_pane(EXT.ep, nil, level_terrain_pick_entity_pane)
+	} else if EXT.ep.set_pick_provider != nil {
 		_ = EXT.ep.set_pick_provider(EXT.ep, nil, level_terrain_pick_entity)
 	}
-	if EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
+	if EXT.ep.api_version >= 28 && EXT.ep.set_viewport_press_handler_pane != nil {
+		_ = EXT.ep.set_viewport_press_handler_pane(
+			EXT.ep, nil, level_geometry_viewport_press_pane,
+		)
+	} else if EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
 		_ = EXT.ep.set_viewport_press_handler(EXT.ep, nil, level_geometry_viewport_press)
+	}
+	if EXT.ep.api_version >= 28 && EXT.ep.set_icon_provider != nil {
+		_ = EXT.ep.set_icon_provider(EXT.ep, nil, level_icon_provider, level_icon_click)
 	}
 	if EXT.ep.api_version >= 21 && EXT.ep.set_asset_drop_handler != nil {
 		_ = EXT.ep.set_asset_drop_handler(EXT.ep, nil, level_asset_drop)
@@ -373,6 +382,17 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_clear_cancel_handler()
 	level_io_unregister()
 	level_undo_drop_all()
+	if EXT.ep != nil && EXT.ep.api_version >= 28 {
+		if EXT.ep.set_pick_provider_pane != nil {
+			_ = EXT.ep.set_pick_provider_pane(EXT.ep, nil, nil)
+		}
+		if EXT.ep.set_viewport_press_handler_pane != nil {
+			_ = EXT.ep.set_viewport_press_handler_pane(EXT.ep, nil, nil)
+		}
+		if EXT.ep.set_icon_provider != nil {
+			_ = EXT.ep.set_icon_provider(EXT.ep, nil, nil, nil)
+		}
+	}
 	if EXT.ep != nil && EXT.ep.set_pick_provider != nil {
 		_ = EXT.ep.set_pick_provider(EXT.ep, nil, nil)
 	}
