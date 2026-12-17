@@ -76,6 +76,9 @@ LEVEL_FILE_SECTION_SPLINE_BRANCHES :: u32(22)
 // Additive PCG bounds metadata: shape/local bounds/transform, graph asset
 // reference, instance parameters, preview flags and last graph source hash.
 LEVEL_FILE_SECTION_PCG_BOUNDS :: u32(23)
+// PCG_OVERRIDE_SLOTS stores per-override variant asset slots keyed by stable
+// point ID; additive so older records keep transform-only overrides.
+LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS :: u32(24)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -557,6 +560,49 @@ level_file_read_pcg_overrides :: proc(
 				target^ = value
 			}
 			append(&generator.overrides, override)
+		}
+	}
+	return true
+}
+
+@(private)
+level_file_write_pcg_override_slots :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators {
+		count := 0
+		for &override in generator.overrides {
+			if override.has_asset_slot do count += 1
+		}
+		level_writer_u32(w, u32(count))
+		for &override in generator.overrides {
+			if !override.has_asset_slot do continue
+			level_writer_u64(w, u64(override.stable_id))
+			level_writer_u64(w, u64(override.stable_id >> 64))
+			level_writer_u32(w, override.asset_slot)
+		}
+	}
+}
+
+@(private)
+level_file_read_pcg_override_slots :: proc(
+	r: ^LEVEL_READER,
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(generators^) do return false
+	for &generator in generators^ {
+		slot_count, slot_ok := level_reader_u32(r)
+		if !slot_ok || slot_count > LEVEL_FILE_MAX_PCG_OVERRIDES do return false
+		for _ in 0 ..< int(slot_count) {
+			low, low_ok := level_reader_u64(r)
+			high, high_ok := level_reader_u64(r)
+			slot, slot_ok := level_reader_u32(r)
+			if !low_ok || !high_ok || !slot_ok do return false
+			id := CoreEditor.Level_Object_ID((u128(high) << 64) | u128(low))
+			if index := level_pcg_override_index(&generator, id); index >= 0 {
+				generator.overrides[index].has_asset_slot = true
+				generator.overrides[index].asset_slot = slot
+			}
 		}
 	}
 	return true
@@ -1989,6 +2035,17 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		bounds_writer: LEVEL_WRITER
 		level_file_write_pcg_bounds(&bounds_writer, LEVEL_DOC_VALUE.generators[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_BOUNDS, &bounds_writer)
+		write_slots := false
+		for &generator in LEVEL_DOC_VALUE.generators {
+			for &override in generator.overrides {
+				if override.has_asset_slot do write_slots = true
+			}
+		}
+		if write_slots {
+			slots_writer: LEVEL_WRITER
+			level_file_write_pcg_override_slots(&slots_writer, LEVEL_DOC_VALUE.generators[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS, &slots_writer)
+		}
 	}
 
 	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
@@ -2194,6 +2251,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_BOUNDS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		if !level_file_read_pcg_bounds(&reader, &generators, EXT.allocator) do return false
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_pcg_override_slots(&reader, &generators) do return false
 	}
 	for &generator in generators {
 		level_pcg_generator_migrate_legacy(&generator)

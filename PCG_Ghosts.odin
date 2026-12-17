@@ -26,6 +26,11 @@ LEVEL_PCG_GHOST_COUNT :: struct {
 	count:    int,
 }
 
+LEVEL_PCG_GHOST_VARIANT :: struct {
+	slot:  u32,
+	count: int,
+}
+
 LEVEL_PCG_GHOST_STATS :: struct {
 	points_total:     int,
 	points_shown:     int,
@@ -37,7 +42,8 @@ LEVEL_PCG_GHOST_STATS :: struct {
 	spacing_shown:    int,
 	sampler_hints:    int,
 	budget_truncated: bool,
-	counts:           [dynamic]LEVEL_PCG_GHOST_COUNT, // owned
+	counts:           [dynamic]LEVEL_PCG_GHOST_COUNT,   // owned
+	variants:         [dynamic]LEVEL_PCG_GHOST_VARIANT, // owned
 }
 
 LEVEL_PCG_GHOST :: struct {
@@ -490,6 +496,32 @@ level_pcg_ghost_stats_count :: proc(
 }
 
 @(private)
+level_pcg_ghost_stats_variant :: proc(stats: ^LEVEL_PCG_GHOST_STATS, slot: u32) {
+	if stats.variants == nil {
+		stats.variants = make([dynamic]LEVEL_PCG_GHOST_VARIANT, 0, 4, EXT.allocator)
+	}
+	for &entry in stats.variants {
+		if entry.slot == slot {
+			entry.count += 1
+			return
+		}
+	}
+	append(&stats.variants, LEVEL_PCG_GHOST_VARIANT{slot = slot, count = 1})
+}
+
+@(private)
+level_pcg_ghost_variant_colour :: proc(slot: u32, base: [4]f32) -> [4]f32 {
+	if slot == 0 do return base
+	alt := LEVEL_PCG_GHOST_PALETTE[int(slot * 3 + 1) % len(LEVEL_PCG_GHOST_PALETTE)]
+	return {
+		base.r * 0.55 + alt.r * 0.45,
+		base.g * 0.55 + alt.g * 0.45,
+		base.b * 0.55 + alt.b * 0.45,
+		base.a,
+	}
+}
+
+@(private)
 level_pcg_ghost_draw_marker :: proc(
 	lines: ^[dynamic]Core.Overlay_Line_Vertex,
 	mesh: ^[dynamic]Core.Overlay_Line_Vertex,
@@ -562,6 +594,7 @@ level_pcg_ghost_build_applied :: proc(
 		}
 		in_bounds_count += 1
 		level_pcg_ghost_stats_count(&ghost.stats, point.pipeline, point.layer)
+		level_pcg_ghost_stats_variant(&ghost.stats, point.asset_slot)
 	}
 	if .Applied in flags && in_bounds_count > 0 {
 		budget := LEVEL_PCG_GHOST_APPLIED_POINT_BUDGET
@@ -580,7 +613,9 @@ level_pcg_ghost_build_applied :: proc(
 				continue
 			}
 			seen += 1
-			color := level_pcg_ghost_colour(point.pipeline, point.layer)
+			color := level_pcg_ghost_variant_colour(
+				point.asset_slot, level_pcg_ghost_colour(point.pipeline, point.layer),
+			)
 			if .Density in flags {
 				brightness := clamp(point.density, 0.25, 2)
 				color = [4]f32{color.r * brightness, color.g * brightness, color.b * brightness, color.a}
@@ -670,6 +705,7 @@ level_pcg_ghost_reset :: proc(ghost: ^LEVEL_PCG_GHOST) {
 	clear(&ghost.applied_lines)
 	clear(&ghost.applied_mesh)
 	if ghost.stats.counts != nil do delete(ghost.stats.counts)
+	if ghost.stats.variants != nil do delete(ghost.stats.variants)
 	ghost.stats = {}
 	ghost.source_hash = 0
 	ghost.stale = false
@@ -685,6 +721,7 @@ level_pcg_ghost_free :: proc(ghost: ^LEVEL_PCG_GHOST) {
 	if ghost.applied_lines != nil do delete(ghost.applied_lines)
 	if ghost.applied_mesh != nil do delete(ghost.applied_mesh)
 	if ghost.stats.counts != nil do delete(ghost.stats.counts)
+	if ghost.stats.variants != nil do delete(ghost.stats.variants)
 	ghost^ = {}
 }
 
@@ -869,6 +906,17 @@ level_pcg_ghost_stats_text :: proc(stats: ^LEVEL_PCG_GHOST_STATS) -> string {
 			fmt.sbprintf(&b, "p%d/l%d:%d", int(entry.pipeline), int(entry.layer), entry.count)
 		}
 		if len(stats.counts) > limit do fmt.sbprintf(&b, ", +%d", len(stats.counts) - limit)
+		strings.write_string(&b, "]")
+	}
+	if len(stats.variants) > 0 {
+		strings.write_string(&b, " [")
+		limit := min(len(stats.variants), 8)
+		for entry, i in stats.variants {
+			if i >= limit do break
+			if i > 0 do strings.write_string(&b, ", ")
+			fmt.sbprintf(&b, "v%v:%d", u64(entry.slot), entry.count)
+		}
+		if len(stats.variants) > limit do fmt.sbprintf(&b, ", +%d", len(stats.variants) - limit)
 		strings.write_string(&b, "]")
 	}
 	return strings.to_string(b)

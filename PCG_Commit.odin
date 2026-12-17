@@ -138,6 +138,8 @@ level_pcg_generator_set_override :: proc(
 		scale     = scale,
 	}
 	if index := level_pcg_override_index(generator, stable_id); index >= 0 {
+		override.has_asset_slot = generator.overrides[index].has_asset_slot
+		override.asset_slot = generator.overrides[index].asset_slot
 		generator.overrides[index] = override
 		level_touch_authoring()
 		return index
@@ -148,6 +150,32 @@ level_pcg_generator_set_override :: proc(
 	append(&generator.overrides, override)
 	level_touch_authoring()
 	return len(generator.overrides) - 1
+}
+
+@(private)
+level_pcg_generator_set_override_asset_slot :: proc(
+	generator: ^LEVEL_PCG_GENERATOR,
+	stable_id: CoreEditor.Level_Object_ID,
+	asset_slot: u32,
+	allocator := context.allocator,
+) -> int {
+	if generator == nil || stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
+	index := level_pcg_override_index(generator, stable_id)
+	if index < 0 {
+		if generator.overrides == nil {
+			generator.overrides = make([dynamic]LEVEL_PCG_OVERRIDE, 0, 4, allocator)
+		}
+		append(&generator.overrides, LEVEL_PCG_OVERRIDE {
+			stable_id = stable_id,
+			rotation  = quaternion(w = 1, x = 0, y = 0, z = 0),
+			scale     = {1, 1, 1},
+		})
+		index = len(generator.overrides) - 1
+	}
+	generator.overrides[index].has_asset_slot = true
+	generator.overrides[index].asset_slot = asset_slot
+	level_touch_authoring()
+	return index
 }
 
 @(private)
@@ -188,6 +216,7 @@ level_pcg_apply_overrides :: proc(
 			point.position = override.position
 			point.rotation = override.rotation
 			point.scale = override.scale
+			if override.has_asset_slot do point.asset_slot = override.asset_slot
 			point.flags |= {.Overridden}
 			found = true
 			matched += 1
@@ -233,6 +262,8 @@ level_pcg_overrides_equal :: proc(a, b: []LEVEL_PCG_OVERRIDE) -> bool {
 	for entry, i in a {
 		other := b[i]
 		if entry.stable_id != other.stable_id do return false
+		if entry.has_asset_slot != other.has_asset_slot do return false
+		if entry.has_asset_slot && entry.asset_slot != other.asset_slot do return false
 		if !level_pcg_transform_equal(
 			entry.position, entry.rotation, entry.scale,
 			other.position, other.rotation, other.scale,

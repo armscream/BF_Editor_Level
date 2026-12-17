@@ -28,7 +28,9 @@ LEVEL_PCG_SPLAT_LAYER_NONE :: "(none)"
 
 LEVEL_PCG_TYPE_POINTS :: "point_set"
 LEVEL_PCG_TYPE_OBJECT_PIPELINE :: "object_pipeline"
+LEVEL_PCG_TYPE_ASSET_TYPE :: "asset_type"
 LEVEL_PCG_COLOUR_POINTS :: CGUI.Colour{0.42, 0.82, 0.55, 1}
+LEVEL_PCG_COLOUR_ASSET_TYPE :: CGUI.Colour{0.95, 0.72, 0.35, 1}
 
 LEVEL_PCG_MAX_POINTS :: 16384
 LEVEL_PCG_POINT_SET_CAPACITY :: 64
@@ -53,10 +55,12 @@ LEVEL_PCG_COMMITTED_ENTITY :: struct {
 // A manual transform override keyed by stable point ID. Overrides survive
 // regeneration and are persisted in `.blevel` section 17.
 LEVEL_PCG_OVERRIDE :: struct {
-	stable_id: CoreEditor.Level_Object_ID,
-	position:  [3]f32,
-	rotation:  quaternion128,
-	scale:     [3]f32,
+	stable_id:      CoreEditor.Level_Object_ID,
+	position:       [3]f32,
+	rotation:       quaternion128,
+	scale:          [3]f32,
+	has_asset_slot: bool,
+	asset_slot:     u32,
 }
 
 LEVEL_PCG_COMMIT_HOOKS :: struct {
@@ -191,6 +195,8 @@ LEVEL_PCG_REJECT_KIND :: enum u8 {
 	Spacing,
 	Probability,
 	Bounds,
+	Constraint,
+	Socket,
 }
 
 LEVEL_PCG_REJECTED_POINT :: struct {
@@ -232,6 +238,8 @@ LEVEL_PCG_EVAL_INPUT :: struct {
 	terrain:      ^LEVEL_PCG_TERRAIN_SNAPSHOT,
 	spline:       ^LEVEL_SPLINE,
 	assets:       []LEVEL_PCG_ASSET,
+	asset_metas:  []LEVEL_PCG_ASSET_META,
+	sockets:      []LEVEL_PCG_SOCKET_SNAPSHOT,
 }
 
 LEVEL_PCG_EVAL_RESULT :: struct {
@@ -257,6 +265,7 @@ LEVEL_PCG_EVAL_ENV :: struct {
 	input:       LEVEL_PCG_EVAL_INPUT,
 	allocator:   mem.Allocator,
 	sets:        [dynamic]LEVEL_PCG_POINT_SET,
+	asset_types: [dynamic]LEVEL_PCG_ASSET_TYPE_VALUE,
 	memo:        map[NG.Graph_Node_ID]int,
 	output_memo: map[LEVEL_PCG_OUTPUT_KEY]int,
 	stat_counts: map[NG.Graph_Node_ID]int,
@@ -710,6 +719,10 @@ level_pcg_eval_node :: proc(
 		out = level_pcg_eval_probability_filter(env, node, depth)
 	case "Asset Selection":
 		out = level_pcg_eval_asset_selection(env, node, depth)
+	case LEVEL_PCG_ASSET_TYPE_NODE:
+		out = level_pcg_eval_asset_type_input(env, node, depth)
+	case LEVEL_PCG_PLACE_NODE:
+		out = level_pcg_eval_place(env, node, depth)
 	case LEVEL_PCG_OUTPUT_TYPE:
 		out = level_pcg_eval_input_set(env, node, "Points", depth)
 	case:
@@ -1283,6 +1296,10 @@ level_pcg_evaluate_graph :: proc(
 			if set.points != nil do delete(set.points)
 		}
 		if env.sets != nil do delete(env.sets)
+		for &value in env.asset_types {
+			if value.variants != nil do delete(value.variants)
+		}
+		if env.asset_types != nil do delete(env.asset_types)
 		delete(env.memo)
 		delete(env.output_memo)
 		delete(env.stat_counts)
@@ -1472,6 +1489,7 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
 		nil,
 	))
+	level_pcg_register_asset_pipeline_nodes(model)
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
@@ -1489,6 +1507,7 @@ level_pcg_type_compatible :: proc(user_data: rawptr, from_type, to_type: string)
 	_ = user_data
 	if from_type == to_type do return true
 	if from_type == "" || to_type == "" do return true
+	if from_type == LEVEL_PCG_TYPE_ASSET_TYPE || to_type == LEVEL_PCG_TYPE_ASSET_TYPE do return false
 	if (from_type == LEVEL_PCG_TYPE_POINTS && to_type == LEVEL_PCG_TYPE_OBJECT_PIPELINE) ||
 	   (from_type == LEVEL_PCG_TYPE_OBJECT_PIPELINE && to_type == LEVEL_PCG_TYPE_POINTS) {
 		return true

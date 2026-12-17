@@ -42,6 +42,8 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	have_spline:  bool,
 	spline:       LEVEL_SPLINE,
 	assets:       []LEVEL_PCG_ASSET,
+	asset_metas:  []LEVEL_PCG_ASSET_META,
+	sockets:      []LEVEL_PCG_SOCKET_SNAPSHOT,
 	source_hash:  u64,
 	graph_hash:   u64,
 }
@@ -471,6 +473,8 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 		if len(asset.source) > 0 do delete(asset.source, allocator)
 	}
 	if request.assets != nil do delete(request.assets, allocator)
+	level_pcg_asset_metas_free(request.asset_metas, allocator)
+	level_pcg_socket_snapshots_free(request.sockets, allocator)
 	request^ = {}
 }
 
@@ -605,6 +609,8 @@ level_pcg_job_compute_result :: proc(
 	}
 	graph: NG.Node_Graph
 	NG.Graph_Defaults(&graph)
+	graph.policy.allow_cycles = false
+	graph.policy.type_compatible = level_pcg_type_compatible
 	level_pcg_register_catalog(&graph)
 	if !NG.Graph_Load_Into(&graph, string(request.graph_text), false) {
 		NG.Graph_Free_Storage(&graph)
@@ -620,6 +626,8 @@ level_pcg_job_compute_result :: proc(
 		have_bounds  = request.have_bounds,
 		terrain      = &request.terrain,
 		assets       = request.assets,
+		asset_metas  = request.asset_metas,
+		sockets      = request.sockets,
 	}
 	if request.have_spline do input.spline = &request.spline
 	result^ = level_pcg_evaluate_graph(&graph, input, allocator)
@@ -772,7 +780,9 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 			if len(asset.source) > 0 do copy_asset.source = strings.clone(asset.source, allocator)
 			request.assets[i] = copy_asset
 		}
+		request.asset_metas = level_pcg_asset_metas_build(generator.assets[:], allocator)
 	}
+	request.sockets = level_pcg_socket_snapshots_build(allocator)
 	if spline_id := level_pcg_generator_input_spline_id(generator); spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
 		if spline_index := level_spline_index_by_id(spline_id); spline_index >= 0 {
 			src := &LEVEL_DOC_VALUE.splines[spline_index]

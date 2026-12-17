@@ -460,6 +460,26 @@ level_pcg_bounds_parameter_hash :: proc(record: ^LEVEL_PCG_GENERATOR) -> u64 {
 		}
 		h = level_pcg_hash_combine(h, u64(transmute(u32)parameter.value))
 	}
+	for asset in record.assets {
+		for c in asset.source {
+			h = level_pcg_hash_combine(h, u64(c))
+		}
+		h = level_pcg_hash_combine(h, u64(transmute(u32)asset.weight))
+	}
+	// Socket authoring changes invalidate socket-anchored placements.
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		h = level_pcg_hash_combine(h, u64(socket.id))
+		h = level_pcg_hash_combine(h, u64(socket.id >> 64))
+		for c in socket.name do h = level_pcg_hash_combine(h, u64(c))
+		for axis in 0 ..< 3 {
+			h = level_pcg_hash_combine(h, u64(transmute(u32)socket.position[axis]))
+			h = level_pcg_hash_combine(h, u64(transmute(u32)socket.scale[axis]))
+		}
+		h = level_pcg_hash_combine(h, u64(transmute(u32)socket.rotation.x))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)socket.rotation.y))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)socket.rotation.z))
+		h = level_pcg_hash_combine(h, u64(transmute(u32)socket.rotation.w))
+	}
 	return h
 }
 
