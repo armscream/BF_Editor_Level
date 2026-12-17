@@ -31,6 +31,46 @@ test_hierarchy_component_row_labels :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_hierarchy_multi_selection_signature_and_membership :: proc(t: ^testing.T) {
+	old_allocator := EXT.allocator
+	old_ep := EXT.ep
+	old_selected := LEVEL.hierarchy_selected_entities
+	EXT.allocator = context.allocator
+	EXT.ep = nil
+	LEVEL.hierarchy_selected_entities = make([dynamic]u32, 0, 4, context.allocator)
+	defer {
+		delete(LEVEL.hierarchy_selected_entities)
+		LEVEL.hierarchy_selected_entities = old_selected
+		EXT.allocator = old_allocator
+		EXT.ep = old_ep
+	}
+
+	// A single/empty selection keeps signature 0 (no label rebuilds).
+	testing.expect_value(t, level_hierarchy_selection_signature(), u64(0))
+	append(&LEVEL.hierarchy_selected_entities, 3)
+	testing.expect_value(t, level_hierarchy_selection_signature(), u64(0))
+
+	// With no extension selection provider the mirror contains no entities.
+	_ = level_hierarchy_sync_selected_entities()
+	testing.expect_value(t, len(LEVEL.hierarchy_selected_entities), 0)
+
+	append(&LEVEL.hierarchy_selected_entities, 3)
+	append(&LEVEL.hierarchy_selected_entities, 9)
+	testing.expect(t, level_hierarchy_entity_multi_selected(3))
+	testing.expect(t, level_hierarchy_entity_multi_selected(9))
+	testing.expect(t, !level_hierarchy_entity_multi_selected(4))
+
+	// The signature changes when the multi-selection extent changes.
+	first := level_hierarchy_selection_signature()
+	testing.expect(t, first != 0)
+	clear(&LEVEL.hierarchy_selected_entities)
+	append(&LEVEL.hierarchy_selected_entities, 3)
+	append(&LEVEL.hierarchy_selected_entities, 4)
+	second := level_hierarchy_selection_signature()
+	testing.expect(t, first != second)
+}
+
+@(test)
 test_hierarchy_system_row_labels :: proc(t: ^testing.T) {
 	old_allocator := EXT.allocator
 	EXT.allocator = context.allocator

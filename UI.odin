@@ -856,6 +856,10 @@ LEVEL_UI :: struct {
 	hierarchy_brush_signature: u64,
 	hierarchy_spline_signature: u64,
 	hierarchy_selected: i32,
+	// Current host entity selection mirrored for multi-row marking and the
+	// signature that rebuilds the tree when the extent changes.
+	hierarchy_selected_entities: [dynamic]u32,
+	hierarchy_selection_signature: u64,
 
 	// Authoring-object selection (brushes). Independent of the MapDB entity
 	// selection, which the editor owns.
@@ -2188,6 +2192,7 @@ level_build_panel :: proc "c" (
 	LEVEL.hierarchy_prefab_signature = ~u64(0)
 	LEVEL.hierarchy_socket_signature = ~u64(0)
 	LEVEL.hierarchy_layer_signature = ~u64(0)
+	LEVEL.hierarchy_selection_signature = ~u64(0)
 	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	level_pcg_state_ensure()

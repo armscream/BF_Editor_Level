@@ -125,7 +125,11 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		{LEVEL_PAD, LEVEL_HIER_TREE_TOP, -LEVEL_PAD, -LEVEL_PAD},
 		&LEVEL_TREE_STYLE,
 	)
-	level_tip(LEVEL.hierarchy_tree, "The loaded map's entities plus authored brushes. A press selects the object in the editor.")
+	LEVEL.hierarchy_selected_entities = make([dynamic]u32, 0, 8, EXT.allocator)
+	level_tip(
+		LEVEL.hierarchy_tree,
+		"The loaded map's entities plus authored brushes. A press selects the object; Shift adds and Ctrl toggles entity multi-selection.",
+	)
 	LEVEL.hierarchy_search = level_search_field(
 		parent, "level.hierarchy.search", "", "Filter hierarchy...",
 		{LEVEL_PAD, LEVEL_HIER_SEARCH_TOP, -LEVEL_PAD, LEVEL_HIER_SEARCH_TOP + LEVEL_HIER_SEARCH_H},
@@ -252,13 +256,15 @@ level_hierarchy_step :: proc() {
 	prefab_signature := level_prefab_instance_signature()
 	socket_signature := level_socket_signature()
 	layer_signature := level_layer_signature()
+	selection_signature := level_hierarchy_sync_selected_entities()
 	if revision != LEVEL.hierarchy_revision ||
 	   brush_signature != LEVEL.hierarchy_brush_signature ||
 	   spline_signature != LEVEL.hierarchy_spline_signature ||
 	   generator_signature != LEVEL.hierarchy_generator_signature ||
 	   prefab_signature != LEVEL.hierarchy_prefab_signature ||
 	   socket_signature != LEVEL.hierarchy_socket_signature ||
-	   layer_signature != LEVEL.hierarchy_layer_signature {
+	   layer_signature != LEVEL.hierarchy_layer_signature ||
+	   selection_signature != LEVEL.hierarchy_selection_signature {
 		LEVEL.hierarchy_revision = revision
 		LEVEL.hierarchy_brush_signature = brush_signature
 		LEVEL.hierarchy_spline_signature = spline_signature
@@ -266,6 +272,7 @@ level_hierarchy_step :: proc() {
 		LEVEL.hierarchy_prefab_signature = prefab_signature
 		LEVEL.hierarchy_socket_signature = socket_signature
 		LEVEL.hierarchy_layer_signature = layer_signature
+		LEVEL.hierarchy_selection_signature = selection_signature
 		level_hierarchy_save_expansion()
 		level_hierarchy_rebuild()
 	}
@@ -288,8 +295,25 @@ level_hierarchy_step :: proc() {
 				level_pcg_selection_clear()
 				level_prefab_selection_clear()
 				level_socket_selection_clear()
-				if ep != nil && ep.select_entity != nil {
-					_ = ep.select_entity(ep.instance, LEVEL.hierarchy_entities[index])
+				entity := LEVEL.hierarchy_entities[index]
+				mods := level_pointer().mods
+				additive := (mods & (CoreUI.UI_MOD_SHIFT | CoreUI.UI_MOD_CTRL)) != 0
+				toggle := (mods & CoreUI.UI_MOD_CTRL) != 0
+				selected_ok := false
+				if additive && ep != nil && ep.api_version >= 23 && ep.select_entity_mods != nil {
+					selected_ok = ep.select_entity_mods(ep.instance, entity, true, toggle)
+				} else if ep != nil && ep.select_entity != nil {
+					selected_ok = ep.select_entity(ep.instance, entity)
+				}
+				if !selected_ok {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+				} else if toggle && ep != nil && ep.selected_entity != nil {
+					primary: u32
+					if !ep.selected_entity(ep.instance, &primary) {
+						LEVEL.hierarchy_selected = -1
+						level_tree_set_selected(tree, -1)
+					}
 				}
 			case .Component, .System:
 				owner := LEVEL.hierarchy_entities[index]
@@ -1215,15 +1239,70 @@ level_hierarchy_label :: proc(entity_index: u32) -> string {
 	}
 
 	marker := level_hierarchy_marker(&info, entity_index)
+	label: string
 	if info.name_length > 0 {
 		name := string(info.name[:info.name_length])
-		if len(marker) > 0 do return fmt.aprintf("%s%s", marker, name, allocator = EXT.allocator)
-		return strings.clone(name, EXT.allocator)
+		if len(marker) > 0 {
+			label = fmt.aprintf("%s%s", marker, name, allocator = EXT.allocator)
+		} else {
+			label = strings.clone(name, EXT.allocator)
+		}
+	} else {
+		label = fmt.aprintf(
+			"%s%s #%d", marker, level_hierarchy_kind_name(info.kind), entity_index,
+			allocator = EXT.allocator,
+		)
 	}
-	return fmt.aprintf(
-		"%s%s #%d", marker, level_hierarchy_kind_name(info.kind), entity_index,
-		allocator = EXT.allocator,
-	)
+	if len(LEVEL.hierarchy_selected_entities) > 1 &&
+	   level_hierarchy_entity_multi_selected(entity_index) {
+		marked := fmt.aprintf("* %s", label, allocator = EXT.allocator)
+		delete(label, EXT.allocator)
+		return marked
+	}
+	return label
+}
+
+// level_hierarchy_entity_multi_selected reports whether `entity_index` is one
+// of the host's multi-selected roots (the tree widget itself holds one row).
+@(private)
+level_hierarchy_entity_multi_selected :: proc(entity_index: u32) -> bool {
+	for selected in LEVEL.hierarchy_selected_entities {
+		if selected == entity_index do return true
+	}
+	return false
+}
+
+// level_hierarchy_selection_signature fingerprints a multi-selection so the
+// tree rebuilds row markers when its extent changes. A single selection keeps
+// signature 0 so ordinary click selection never rebuilds the tree.
+@(private)
+level_hierarchy_selection_signature :: proc() -> u64 {
+	selected := &LEVEL.hierarchy_selected_entities
+	if len(selected^) <= 1 do return 0
+	sig := u64(len(selected^))
+	for entity in selected^ {
+		sig = sig * 0x100_0000_01B3 ~ u64(entity)
+	}
+	return sig
+}
+
+// level_hierarchy_sync_selected_entities mirrors the host selection roots into
+// the extension and returns the marker rebuild signature.
+@(private)
+level_hierarchy_sync_selected_entities :: proc() -> u64 {
+	selected := &LEVEL.hierarchy_selected_entities
+	if selected^ == nil {
+		selected^ = make([dynamic]u32, 0, 8, EXT.allocator)
+	}
+	clear(selected)
+	ep := EXT.ep
+	if ep != nil && ep.api_version >= 23 && ep.selected_entities != nil {
+		buf: [64]u32
+		count := ep.selected_entities(ep.instance, &buf[0], u32(len(buf)))
+		if count > u32(len(buf)) do count = u32(len(buf))
+		for i in 0 ..< count do append(selected, buf[i])
+	}
+	return level_hierarchy_selection_signature()
 }
 
 // level_hierarchy_marker tags rows that have a viewport billboard, so the two
@@ -1623,6 +1702,8 @@ level_hierarchy_free :: proc() {
 	delete(LEVEL.hierarchy_keys)
 	delete(LEVEL.hierarchy_instances)
 	delete(LEVEL.hierarchy_has_children)
+	delete(LEVEL.hierarchy_selected_entities)
+	LEVEL.hierarchy_selected_entities = nil
 	delete(LEVEL.hierarchy_collapsed)
 	LEVEL.hierarchy_names = nil
 	LEVEL.hierarchy_entities = nil
@@ -1638,6 +1719,7 @@ level_hierarchy_free :: proc() {
 	LEVEL.hierarchy_filter_len = 0
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_brush_signature = ~u64(0)
+	LEVEL.hierarchy_selection_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.brush_detail_count = 0
