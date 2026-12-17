@@ -21,6 +21,13 @@ LEVEL_DIALOG_PCG_GRAPH_PATH :: u64(0x4C45_5645_4C08)
 LEVEL_DIALOG_PCG_ASSET :: u64(0x4C45_5645_4C09)
 LEVEL_PCG_GRAPH_KIND :: "PCG"
 LEVEL_PCG_OUTPUT_TYPE :: "PCG Output"
+LEVEL_PCG_PLACEMENT_OUTPUT_TYPE :: "Placement Output"
+LEVEL_PCG_SPLINE_MODE_DISTANCE :: "Distance"
+LEVEL_PCG_SPLINE_MODE_COUNT :: "Count"
+LEVEL_PCG_SPLINE_MODES := [2]string {
+	LEVEL_PCG_SPLINE_MODE_DISTANCE,
+	LEVEL_PCG_SPLINE_MODE_COUNT,
+}
 LEVEL_PCG_GRAPH_FILE :: "pcg.bgraph"
 LEVEL_PCG_GRAPH_DEFAULT_PATH :: "assets/graphs/pcg/pcg.bgraph"
 LEVEL_PCG_SPLAT_LAYER_KEY :: "Splat Layer"
@@ -200,6 +207,9 @@ LEVEL_PCG_REJECT_KIND :: enum u8 {
 	Density,
 	Overlap,
 	Attribute,
+	Distance,
+	Tag,
+	Transform,
 }
 
 LEVEL_PCG_REJECTED_POINT :: struct {
@@ -763,6 +773,8 @@ level_pcg_eval_node :: proc(
 			out = level_pcg_eval_subgraph_output_node(env, node, depth)
 		case LEVEL_PCG_OUTPUT_TYPE:
 			out = level_pcg_eval_input_set(env, node, "Points", depth)
+		case LEVEL_PCG_PLACEMENT_OUTPUT_TYPE:
+			out = level_pcg_eval_input_set(env, node, "Placements", depth)
 		case:
 			level_pcg_eval_diag(env, node, "Unknown PCG node type '%s'", node.type_name)
 		}
@@ -888,12 +900,27 @@ level_pcg_eval_spline_points :: proc(
 		level_pcg_eval_diag(env, node, "Spline Points needs a spline input")
 		return -1
 	}
+	mode_count := false
+	if mode, found := level_pcg_config_text(env.graph, node, "Mode"); found {
+		if strings.equal_fold(strings.trim_space(mode), LEVEL_PCG_SPLINE_MODE_COUNT) do mode_count = true
+	}
 	spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 2), 0.01)
 	config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
 	length := level_spline_length(spline)
-	count := int(math.floor(length / spacing)) + 1
-	if spline.closed && count > 1 do count -= 1
-	count = clamp(count, 1, LEVEL_PCG_MAX_POINTS)
+	count: int
+	if mode_count {
+		count = clamp(level_pcg_config_int(env.graph, node, "Count", 16), 1, LEVEL_PCG_MAX_POINTS)
+		if count > 1 {
+			divisor := spline.closed ? f32(count) : f32(count - 1)
+			spacing = max(length / divisor, 0.01)
+		} else {
+			spacing = max(length, 0.01)
+		}
+	} else {
+		count = int(math.floor(length / spacing)) + 1
+		if spline.closed && count > 1 do count -= 1
+		count = clamp(count, 1, LEVEL_PCG_MAX_POINTS)
+	}
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
 	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
@@ -1307,7 +1334,10 @@ level_pcg_eval_asset_selection :: proc(
 @(private)
 level_pcg_eval_output_node :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
 	for &node in graph.nodes {
-		if node.alive && node.type_name == LEVEL_PCG_OUTPUT_TYPE do return &node
+		if !node.alive do continue
+		if node.type_name == LEVEL_PCG_OUTPUT_TYPE || node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE {
+			return &node
+		}
 	}
 	return nil
 }
@@ -1488,11 +1518,16 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 		},
 	))
 	NG.Graph_Register_Type(model, lg_type("Spline Points", "Sampling",
-		"Evenly spaced points along the generator's spline input",
+		"Evenly spaced points along the generator's spline input by distance or count",
 		nil,
 		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
 		[]NG.Graph_Config_Entry{
+			{
+				key = "Mode", value = NG.Graph_Value(LEVEL_PCG_SPLINE_MODE_DISTANCE),
+				options = LEVEL_PCG_SPLINE_MODES[:],
+			},
 			{key = "Spacing", value = NG.Graph_Value(f32(2))},
+			{key = "Count", value = NG.Graph_Value(i32(16))},
 			{key = "Seed", value = NG.Graph_Value(i32(0))},
 		},
 	))
@@ -1590,6 +1625,11 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		nil,
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_PLACEMENT_OUTPUT_TYPE, "Output",
+		"Object-pipeline placement output the generator previews or commits",
+		[]NG.Graph_Port_Desc{pcg_input("Placements", LEVEL_PCG_TYPE_OBJECT_PIPELINE, LEVEL_PCG_COLOUR_POINTS)},
 		nil,
 	))
 	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {

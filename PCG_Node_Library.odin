@@ -22,6 +22,15 @@ LEVEL_PCG_PROJECT_TERRAIN_TYPE :: "Project to Terrain"
 LEVEL_PCG_TO_POINT_SET_TYPE :: "To Point Set"
 LEVEL_PCG_TO_OBJECT_PIPELINE_TYPE :: "To Object Pipeline"
 LEVEL_PCG_DEBUG_TAG_TYPE :: "Debug Tag"
+LEVEL_PCG_CLUSTER_SCATTER_TYPE :: "Cluster Scatter"
+LEVEL_PCG_BOUNDS_FILTER_TYPE :: "Bounds Filter"
+LEVEL_PCG_DISTANCE_FILTER_TYPE :: "Distance Filter"
+LEVEL_PCG_TAG_FILTER_TYPE :: "Tag Filter"
+LEVEL_PCG_ALIGN_SURFACE_TYPE :: "Align to Surface"
+LEVEL_PCG_ROTATE_NORMAL_TYPE :: "Rotate to Normal"
+LEVEL_PCG_SCALE_DENSITY_TYPE :: "Scale by Density"
+LEVEL_PCG_COPY_TRANSFORM_TYPE :: "Copy Transform"
+LEVEL_PCG_SPACING_GUIDE_TYPE :: "Spacing Guide"
 
 @(private)
 level_pcg_library_input :: proc(name, type_name: string) -> NG.Graph_Port_Desc {
@@ -506,6 +515,442 @@ level_pcg_eval_debug_tag :: proc(
 }
 
 @(private)
+level_pcg_library_bounds :: proc(env: ^LEVEL_PCG_EVAL_ENV) -> (bounds: mth.AABB, ok: bool) {
+	bounds = env.input.bounds
+	ok = env.input.have_bounds && level_pcg_bounds_valid(bounds)
+	if !ok && env.input.terrain != nil {
+		bounds, ok = level_pcg_snapshot_terrain_bounds(env.input.terrain)
+	}
+	return
+}
+
+@(private)
+level_pcg_eval_cluster_scatter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	_ = depth
+	bounds, have_bounds := level_pcg_library_bounds(env)
+	if !have_bounds {
+		level_pcg_eval_diag(env, node, "%s needs generator bounds or a terrain region", node.type_name)
+		return -1
+	}
+	extent_x := bounds.max.x - bounds.min.x
+	extent_z := bounds.max.z - bounds.min.z
+	if !(extent_x > 0) || !(extent_z > 0) {
+		level_pcg_eval_diag(env, node, "%s bounds have no area", node.type_name)
+		return -1
+	}
+	clusters := clamp(level_pcg_config_int(env.graph, node, "Clusters", 8), 1, 4096)
+	per_cluster := clamp(level_pcg_config_int(env.graph, node, "Points Per Cluster", 6), 1, LEVEL_PCG_MAX_POINTS)
+	radius := max(level_pcg_config_f32(env.graph, node, "Cluster Radius", 4), 0.01)
+	min_spacing := max(level_pcg_config_f32(env.graph, node, "Min Spacing", 0), 0)
+	config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
+	base_seed := env.input.seed ~ config_seed
+	requested := i64(clusters) * i64(per_cluster)
+	if requested > i64(LEVEL_PCG_MAX_POINTS) {
+		level_pcg_eval_diag(
+			env, node, "%s exceeds the %d point budget; truncated", node.type_name, LEVEL_PCG_MAX_POINTS,
+		)
+	}
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
+		kind        = .Scatter,
+		spacing     = min_spacing,
+		count       = int(min(requested, i64(LEVEL_PCG_MAX_POINTS))),
+		have_bounds = true,
+		bounds      = bounds,
+	})
+	points := &env.sets[out].points
+	positions := make([dynamic][3]f32, 0, min(int(requested), LEVEL_PCG_MAX_POINTS), env.allocator)
+	defer delete(positions)
+	head: map[LEVEL_PCG_CELL]int
+	next := make([dynamic]int, 0, min(int(requested), LEVEL_PCG_MAX_POINTS), env.allocator)
+	defer {
+		delete(next)
+		if head != nil do delete(head)
+	}
+	truncated := false
+	for cluster in 0 ..< clusters {
+		if len(points) >= LEVEL_PCG_MAX_POINTS {
+			truncated = true
+			break
+		}
+		cluster_rng := level_pcg_hash_combine(
+			base_seed,
+			level_pcg_hash_combine(u64(node.id.index), u64(cluster) + 1),
+		)
+		center_x := bounds.min.x + level_pcg_rng_unit(&cluster_rng) * extent_x
+		center_z := bounds.min.z + level_pcg_rng_unit(&cluster_rng) * extent_z
+		for _ in 0 ..< per_cluster {
+			if len(points) >= LEVEL_PCG_MAX_POINTS {
+				truncated = true
+				break
+			}
+			for _ in 0 ..< 16 {
+				angle := level_pcg_rng_unit(&cluster_rng) * 2 * f32(math.PI)
+				r := radius * f32(math.sqrt(f64(level_pcg_rng_unit(&cluster_rng))))
+				x := center_x + f32(math.cos(f64(angle))) * r
+				z := center_z + f32(math.sin(f64(angle))) * r
+				if x < bounds.min.x || x > bounds.max.x || z < bounds.min.z || z > bounds.max.z {
+					continue
+				}
+				height := bounds.min.y
+				normal := [3]f32{0, 1, 0}
+				if env.input.terrain != nil && env.input.terrain.valid && env.input.terrain.has_heights {
+					h, ok := level_pcg_snapshot_height_at(env.input.terrain, x, z)
+					if !ok do continue
+					height = h
+					normal = level_pcg_snapshot_normal_at(env.input.terrain, x, z)
+				}
+				position := [3]f32{x, height, z}
+				if min_spacing > 0 && !level_pcg_spacing_accepts(positions[:], head, next[:], position, min_spacing) {
+					continue
+				}
+				sample_index := u64(len(points))
+				point_seed := level_pcg_hash_combine(
+					base_seed,
+					level_pcg_hash_combine(u64(node.id.index), sample_index),
+				)
+				append(&positions, position)
+				if min_spacing > 0 {
+					level_pcg_spacing_insert(&head, &next, position, min_spacing, len(positions) - 1)
+				}
+				append(points, LEVEL_PCG_POINT {
+					id       = level_pcg_make_point_id(
+						env.input.generator_id, node.id.index, env.input.generator_id, sample_index,
+					),
+					position = position,
+					rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+					scale    = {1, 1, 1},
+					normal   = normal,
+					density  = 1,
+					seed     = point_seed,
+					source   = env.input.generator_id,
+				})
+				break
+			}
+		}
+	}
+	_ = truncated
+	return out
+}
+
+@(private)
+level_pcg_eval_bounds_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	bounds, have_bounds := level_pcg_library_bounds(env)
+	if !have_bounds {
+		level_pcg_eval_diag(env, node, "%s needs generator bounds or a terrain region", node.type_name)
+		return -1
+	}
+	padding := level_pcg_config_f32(env.graph, node, "Padding", 0)
+	invert := level_pcg_config_bool(env.graph, node, "Invert", false)
+	Filter :: struct {
+		bounds: mth.AABB,
+		invert: bool,
+	}
+	filter := Filter {
+		bounds = mth.AABB {
+			min = {bounds.min.x - padding, bounds.min.y - padding, bounds.min.z - padding},
+			max = {bounds.max.x + padding, bounds.max.y + padding, bounds.max.z + padding},
+		},
+		invert = invert,
+	}
+	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
+		f := cast(^Filter)user
+		inside := level_pcg_point_in_aabb(point.position, f.bounds)
+		return f.invert ? !inside : inside
+	}
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter, .Bounds)
+}
+
+@(private)
+level_pcg_library_nearest_within :: proc(
+	positions: [][3]f32,
+	head: map[LEVEL_PCG_CELL]int,
+	next: []int,
+	position: [3]f32,
+	cell_size: f32,
+	radius: f32,
+) -> (distance: f32, found: bool) {
+	cell := level_pcg_cell_of(position, cell_size)
+	best := radius * radius
+	for dz in i32(-1) ..= i32(1) {
+		for dy in i32(-1) ..= i32(1) {
+			for dx in i32(-1) ..= i32(1) {
+				probe := LEVEL_PCG_CELL{cell.x + dx, cell.y + dy, cell.z + dz}
+				node, exists := head[probe]
+				if !exists do continue
+				for node > 0 {
+					index := node - 1
+					if index >= 0 && index < len(positions) {
+						delta := positions[index] - position
+						d2 := delta.x * delta.x + delta.y * delta.y + delta.z * delta.z
+						if d2 <= best {
+							best = d2
+							found = true
+						}
+					}
+					node = next[index]
+				}
+			}
+		}
+	}
+	if found do distance = f32(math.sqrt(f64(best)))
+	return
+}
+
+@(private)
+level_pcg_eval_distance_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	reference := level_pcg_eval_input_set(env, node, "Reference", depth)
+	if reference < 0 do return -1
+	min_dist := max(level_pcg_config_f32(env.graph, node, "Min Distance", 0), 0)
+	max_dist := max(level_pcg_config_f32(env.graph, node, "Max Distance", 1e30), 0)
+	if max_dist < min_dist do min_dist, max_dist = max_dist, min_dist
+	invert := level_pcg_config_bool(env.graph, node, "Invert", false)
+	unbounded := max_dist >= 1e6
+	cell_size := unbounded ? max(min_dist, 0.0001) : max(max_dist, 0.0001)
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	positions := make([dynamic][3]f32, 0, len(env.sets[reference].points), env.allocator)
+	defer delete(positions)
+	head: map[LEVEL_PCG_CELL]int
+	next := make([dynamic]int, 0, len(env.sets[reference].points), env.allocator)
+	defer {
+		delete(next)
+		if head != nil do delete(head)
+	}
+	for point in env.sets[reference].points {
+		append(&positions, point.position)
+		level_pcg_spacing_insert(&head, &next, point.position, cell_size, len(positions) - 1)
+	}
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		inside := false
+		if unbounded {
+			if min_dist <= 0 {
+				inside = true
+			} else {
+				_, near := level_pcg_library_nearest_within(
+					positions[:], head, next[:], point.position, cell_size, min_dist,
+				)
+				inside = !near
+			}
+		} else {
+			dist, found := level_pcg_library_nearest_within(
+				positions[:], head, next[:], point.position, cell_size, max_dist,
+			)
+			inside = found && dist >= min_dist
+		}
+		if invert do inside = !inside
+		if !inside {
+			level_pcg_eval_record_rejected(env, point, .Distance)
+			continue
+		}
+		append(points, point)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_tag_filter :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	pipeline := level_pcg_config_int(env.graph, node, "Pipeline", -1)
+	layer := level_pcg_config_int(env.graph, node, "Layer", -1)
+	Filter :: struct {
+		pipeline: int,
+		layer:    int,
+	}
+	filter := Filter{pipeline, layer}
+	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
+		f := cast(^Filter)user
+		if f.pipeline >= 0 && int(point.pipeline) != f.pipeline do return false
+		if f.layer >= 0 && int(point.layer) != f.layer do return false
+		return true
+	}
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter, .Tag)
+}
+
+@(private)
+level_pcg_eval_align_surface :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	if env.input.terrain == nil || !env.input.terrain.valid || !env.input.terrain.has_heights {
+		level_pcg_eval_diag(env, node, "%s needs terrain heights", node.type_name)
+		return -1
+	}
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	offset := level_pcg_config_f32(env.graph, node, "Offset", 0)
+	max_tilt := clamp(level_pcg_config_f32(env.graph, node, "Max Tilt Degrees", 45), 0, 180)
+	project := level_pcg_config_bool(env.graph, node, "Project to Terrain", true)
+	keep_yaw := level_pcg_config_bool(env.graph, node, "Keep Yaw", true)
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		height, ok := level_pcg_snapshot_height_at(env.input.terrain, point.position.x, point.position.z)
+		if !ok {
+			level_pcg_eval_record_rejected(env, point, .Bounds)
+			continue
+		}
+		normal := level_pcg_snapshot_normal_at(env.input.terrain, point.position.x, point.position.z)
+		aligned := point
+		if project do aligned.position.y = height + offset
+		align := level_pcg_variation_align_quat(normal, max_tilt)
+		if keep_yaw {
+			aligned.rotation = level_pcg_brush_quat_normalize(mth.quat_mul(align, point.rotation))
+		} else {
+			aligned.rotation = level_pcg_brush_quat_normalize(align)
+		}
+		aligned.normal = normal
+		append(points, aligned)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_rotate_normal :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	max_tilt := clamp(level_pcg_config_f32(env.graph, node, "Max Tilt Degrees", 45), 0, 180)
+	keep_yaw := level_pcg_config_bool(env.graph, node, "Keep Yaw", true)
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		normal := point.normal
+		if mth.vec3_len(normal) <= 1e-5 do normal = {0, 1, 0}
+		normal = mth.vec3_norm(normal)
+		align := level_pcg_variation_align_quat(normal, max_tilt)
+		rotated := point
+		if keep_yaw {
+			rotated.rotation = level_pcg_brush_quat_normalize(mth.quat_mul(align, point.rotation))
+		} else {
+			rotated.rotation = level_pcg_brush_quat_normalize(align)
+		}
+		append(points, rotated)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_scale_density :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	min_scale := max(level_pcg_config_f32(env.graph, node, "Min Scale", 0.5), 0)
+	max_scale := max(level_pcg_config_f32(env.graph, node, "Max Scale", 1.5), 0)
+	if max_scale < min_scale do min_scale, max_scale = max_scale, min_scale
+	density_min := level_pcg_config_f32(env.graph, node, "Density Min", 0)
+	density_max := level_pcg_config_f32(env.graph, node, "Density Max", 1)
+	if density_max < density_min do density_min, density_max = density_max, density_min
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		t := f32(1)
+		if density_max > density_min {
+			t = clamp((point.density - density_min) / (density_max - density_min), 0, 1)
+		}
+		multiplier := min_scale + (max_scale - min_scale) * t
+		scaled := point
+		scaled.scale *= multiplier
+		append(points, scaled)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_copy_transform :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	reference := level_pcg_eval_input_set(env, node, "Reference", depth)
+	if reference < 0 do return -1
+	drop_unmatched := level_pcg_config_bool(env.graph, node, "Drop Unmatched", false)
+	copy_normal := level_pcg_config_bool(env.graph, node, "Copy Normal", true)
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	by_id := make(map[CoreEditor.Level_Object_ID]int, len(env.sets[reference].points))
+	defer delete(by_id)
+	for ref, i in env.sets[reference].points {
+		if ref.id != CoreEditor.LEVEL_OBJECT_ID_INVALID do by_id[ref.id] = i
+	}
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		index, found := by_id[point.id]
+		if !found || point.id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			if drop_unmatched {
+				level_pcg_eval_record_rejected(env, point, .Transform)
+				continue
+			}
+			append(points, point)
+			continue
+		}
+		ref := env.sets[reference].points[index]
+		copied := point
+		copied.position = ref.position
+		copied.rotation = ref.rotation
+		copied.scale = ref.scale
+		if copy_normal do copied.normal = ref.normal
+		append(points, copied)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_spacing_guide :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 1), 0.01)
+	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
+		kind    = .Discs,
+		spacing = spacing,
+	})
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	for point in env.sets[source].points do append(points, point)
+	return out
+}
+
+@(private)
 level_pcg_eval_library_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
 	node: ^NG.Graph_Node,
@@ -533,6 +978,24 @@ level_pcg_eval_library_node :: proc(
 		return true, level_pcg_eval_library_conversion(env, node, depth)
 	case LEVEL_PCG_DEBUG_TAG_TYPE:
 		return true, level_pcg_eval_debug_tag(env, node, depth)
+	case LEVEL_PCG_CLUSTER_SCATTER_TYPE:
+		return true, level_pcg_eval_cluster_scatter(env, node, depth)
+	case LEVEL_PCG_BOUNDS_FILTER_TYPE:
+		return true, level_pcg_eval_bounds_filter(env, node, depth)
+	case LEVEL_PCG_DISTANCE_FILTER_TYPE:
+		return true, level_pcg_eval_distance_filter(env, node, depth)
+	case LEVEL_PCG_TAG_FILTER_TYPE:
+		return true, level_pcg_eval_tag_filter(env, node, depth)
+	case LEVEL_PCG_ALIGN_SURFACE_TYPE:
+		return true, level_pcg_eval_align_surface(env, node, depth)
+	case LEVEL_PCG_ROTATE_NORMAL_TYPE:
+		return true, level_pcg_eval_rotate_normal(env, node, depth)
+	case LEVEL_PCG_SCALE_DENSITY_TYPE:
+		return true, level_pcg_eval_scale_density(env, node, depth)
+	case LEVEL_PCG_COPY_TRANSFORM_TYPE:
+		return true, level_pcg_eval_copy_transform(env, node, depth)
+	case LEVEL_PCG_SPACING_GUIDE_TYPE:
+		return true, level_pcg_eval_spacing_guide(env, node, depth)
 	}
 	return false, -1
 }
@@ -650,6 +1113,100 @@ level_pcg_register_library_nodes :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Config_Entry{
 			{key = "Pipeline", value = NG.Graph_Value(i32(1))},
 			{key = "Layer", value = NG.Graph_Value(i32(0))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_CLUSTER_SCATTER_TYPE, "Sampling",
+		"Deterministic cluster scatter over bounds or terrain with a cluster radius",
+		nil,
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Clusters", value = NG.Graph_Value(i32(8))},
+			{key = "Points Per Cluster", value = NG.Graph_Value(i32(6))},
+			{key = "Cluster Radius", value = NG.Graph_Value(f32(4))},
+			{key = "Min Spacing", value = NG.Graph_Value(f32(0))},
+			{key = "Seed", value = NG.Graph_Value(i32(0))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_BOUNDS_FILTER_TYPE, "Filter",
+		"Keeps points inside the bounds (or outside when Invert is set) with padding",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Padding", value = NG.Graph_Value(f32(0))},
+			{key = "Invert", value = NG.Graph_Value(false)},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_DISTANCE_FILTER_TYPE, "Filter",
+		"Keeps points whose nearest Reference point distance is inside a range",
+		[]NG.Graph_Port_Desc{
+			level_pcg_library_input("Points", LEVEL_PCG_TYPE_POINTS),
+			level_pcg_library_input("Reference", LEVEL_PCG_TYPE_POINTS),
+		},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Min Distance", value = NG.Graph_Value(f32(0))},
+			{key = "Max Distance", value = NG.Graph_Value(f32(1e30))},
+			{key = "Invert", value = NG.Graph_Value(false)},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_TAG_FILTER_TYPE, "Filter",
+		"Keeps points matching a pipeline and/or layer tag (-1 matches any)",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Pipeline", value = NG.Graph_Value(i32(-1))},
+			{key = "Layer", value = NG.Graph_Value(i32(-1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_ALIGN_SURFACE_TYPE, "Transform",
+		"Samples the terrain surface normal and aligns point rotation to it",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Offset", value = NG.Graph_Value(f32(0))},
+			{key = "Project to Terrain", value = NG.Graph_Value(true)},
+			{key = "Keep Yaw", value = NG.Graph_Value(true)},
+			{key = "Max Tilt Degrees", value = NG.Graph_Value(f32(45))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_ROTATE_NORMAL_TYPE, "Transform",
+		"Aligns point rotation to each point's stored surface normal",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Keep Yaw", value = NG.Graph_Value(true)},
+			{key = "Max Tilt Degrees", value = NG.Graph_Value(f32(45))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_SCALE_DENSITY_TYPE, "Transform",
+		"Multiplies point scale by a range mapped from point density",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Min Scale", value = NG.Graph_Value(f32(0.5))},
+			{key = "Max Scale", value = NG.Graph_Value(f32(1.5))},
+			{key = "Density Min", value = NG.Graph_Value(f32(0))},
+			{key = "Density Max", value = NG.Graph_Value(f32(1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_COPY_TRANSFORM_TYPE, "Transform",
+		"Copies transform from Reference points with matching stable point IDs",
+		[]NG.Graph_Port_Desc{
+			level_pcg_library_input("Points", LEVEL_PCG_TYPE_POINTS),
+			level_pcg_library_input("Reference", LEVEL_PCG_TYPE_POINTS),
+		},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Drop Unmatched", value = NG.Graph_Value(false)},
+			{key = "Copy Normal", value = NG.Graph_Value(true)},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_SPACING_GUIDE_TYPE, "Debug",
+		"Passes points through and contributes a spacing-guide hint for ghosts",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Spacing", value = NG.Graph_Value(f32(1))},
 		},
 	))
 }

@@ -192,7 +192,7 @@ level_pcg_graph_validate :: proc(
 				"Unknown node type '%s'", node.type_name,
 			)
 		}
-		if node.type_name == LEVEL_PCG_OUTPUT_TYPE {
+		if node.type_name == LEVEL_PCG_OUTPUT_TYPE || node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE {
 			pcg_outputs += 1
 			if first_pcg_output.index == 0 do first_pcg_output = node.id
 		}
@@ -291,6 +291,13 @@ level_pcg_graph_validate :: proc(
 				)
 				continue
 			}
+			if node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE && port.name == "Placements" {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Placement Output input 'Placements' is not connected",
+				)
+				continue
+			}
 			if node.type_name == LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE && port.name == LEVEL_PCG_SUBGRAPH_VALUE_PORT {
 				level_pcg_validation_add(
 					&report, allocator, .Error, node.id.index,
@@ -370,6 +377,72 @@ level_pcg_graph_validate :: proc(
 					)
 				}
 			}
+		case "Spline Points":
+			mode := LEVEL_PCG_SPLINE_MODE_DISTANCE
+			if text, has_mode := level_pcg_config_text(graph, &node, "Mode"); has_mode {
+				trimmed := strings.trim_space(text)
+				if len(trimmed) > 0 do mode = trimmed
+			}
+			if !strings.equal_fold(mode, LEVEL_PCG_SPLINE_MODE_DISTANCE) &&
+			   !strings.equal_fold(mode, LEVEL_PCG_SPLINE_MODE_COUNT) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Spline Points has unknown mode '%s'", mode,
+				)
+			} else if strings.equal_fold(mode, LEVEL_PCG_SPLINE_MODE_COUNT) {
+				count := level_pcg_config_int(graph, &node, "Count", 16)
+				if count < 1 {
+					level_pcg_validation_add(
+						&report, allocator, .Error, node.id.index,
+						"Spline Points Count must be positive",
+					)
+				}
+			}
+		case LEVEL_PCG_CLUSTER_SCATTER_TYPE:
+			clusters := level_pcg_config_int(graph, &node, "Clusters", 8)
+			if clusters < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Cluster Scatter Clusters must be positive",
+				)
+			}
+			per_cluster := level_pcg_config_int(graph, &node, "Points Per Cluster", 6)
+			if per_cluster < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Cluster Scatter Points Per Cluster must be positive",
+				)
+			}
+			radius := level_pcg_config_f32(graph, &node, "Cluster Radius", 4)
+			if !(radius > 0) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Cluster Scatter Cluster Radius must be positive",
+				)
+			}
+		case LEVEL_PCG_DISTANCE_FILTER_TYPE:
+			min_dist := level_pcg_config_f32(graph, &node, "Min Distance", 0)
+			max_dist := level_pcg_config_f32(graph, &node, "Max Distance", 1e30)
+			if min_dist < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Distance Filter Min Distance must not be negative",
+				)
+			}
+			if max_dist < min_dist {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Distance Filter Max Distance is below Min Distance",
+				)
+			}
+		case LEVEL_PCG_SPACING_GUIDE_TYPE:
+			spacing := level_pcg_config_f32(graph, &node, "Spacing", 1)
+			if !(spacing > 0) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Spacing Guide Spacing must be positive",
+				)
+			}
 		case LEVEL_PCG_FOR_LOOP_TYPE:
 			_, have_ref := level_pcg_subgraph_config_ref(graph, &node)
 			if !have_ref {
@@ -417,7 +490,11 @@ level_pcg_graph_validate :: proc(
 	}
 	for &node in graph.nodes {
 		if !node.alive || node.kind != .Normal do continue
-		if node.type_name == LEVEL_PCG_OUTPUT_TYPE || node.type_name == LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE do continue
+		if node.type_name == LEVEL_PCG_OUTPUT_TYPE ||
+		   node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE ||
+		   node.type_name == LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE {
+			continue
+		}
 		if reachable[node.id] do continue
 		level_pcg_validation_add(
 			&report, allocator, .Warning, node.id.index,
