@@ -230,10 +230,14 @@ level_pcg_eval_for_loop_node :: proc(
 
 		nested: NG.Node_Graph
 		NG.Graph_Defaults(&nested)
-		nested.policy.allow_cycles = false
 		nested.policy.type_compatible = level_pcg_type_compatible
 		level_pcg_register_catalog(&nested)
-		if !NG.Graph_Load_Into(&nested, entry.text, false) {
+		// Graph_Load_Into's scratch graph leaks its cycle scratch buffers when cycle
+		// checking is active; evaluation's active-node guard still rejects cycles.
+		nested.policy.allow_cycles = true
+		loaded := NG.Graph_Load_Into(&nested, entry.text, false)
+		nested.policy.allow_cycles = false
+		if !loaded {
 			NG.Graph_Free_Storage(&nested)
 			level_pcg_eval_diag(env, node, "Subgraph '%s' could not be parsed", ref)
 			return -1

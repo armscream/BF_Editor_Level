@@ -9,6 +9,7 @@ package BF_Editor_Level
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import CGUI "../../Modules/BF_UI/facade"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
@@ -642,10 +643,14 @@ level_pcg_eval_subgraph_node :: proc(
 
 	nested: NG.Node_Graph
 	NG.Graph_Defaults(&nested)
-	nested.policy.allow_cycles = false
 	nested.policy.type_compatible = level_pcg_type_compatible
 	level_pcg_register_catalog(&nested)
-	if !NG.Graph_Load_Into(&nested, entry.text, false) {
+	// Graph_Load_Into's scratch graph leaks its cycle scratch buffers when cycle
+	// checking is active; evaluation's active-node guard still rejects cycles.
+	nested.policy.allow_cycles = true
+	loaded := NG.Graph_Load_Into(&nested, entry.text, false)
+	nested.policy.allow_cycles = false
+	if !loaded {
 		NG.Graph_Free_Storage(&nested)
 		level_pcg_eval_diag(env, node, "Subgraph '%s' could not be parsed", ref)
 		return -1
@@ -834,4 +839,558 @@ level_pcg_subgraph_interface_from_text :: proc(
 	meta := formats.pcg_graph_metadata_parse(text, allocator)
 	defer formats.pcg_graph_metadata_destroy(&meta, allocator)
 	return level_pcg_subgraph_interface_summary(&meta, allocator)
+}
+
+// level_pcg_subgraph_inline_node expands a PCG Subgraph node into the parent
+// graph. The node is replaced by the subgraph's internal nodes and wires, with
+// interface wires spliced in directly, nested graph references rebased and
+// child parameter declarations carried over when the parent does not already
+// declare them. Any failure restores the parent graph from a snapshot.
+LEVEL_PCG_SUBGRAPH_INLINE_RESULT :: struct {
+	ok:                bool,
+	message:           string, // owned
+	nodes_added:       int,
+	inputs_connected:  int,
+	outputs_connected: int,
+	parameters_added:  int,
+}
+
+@(private)
+LEVEL_PCG_INLINE_PORT_KEY :: struct {
+	node: NG.Graph_Node_ID,
+	port: NG.Graph_Port_ID,
+}
+
+@(private)
+LEVEL_PCG_INLINE_END :: struct {
+	node:   NG.Graph_Node_ID,
+	port:   NG.Graph_Port_ID,
+	colour: CGUI.Colour,
+}
+
+@(private)
+LEVEL_PCG_INLINE_ROUTE :: struct {
+	name:         string, // borrowed from the parsed interface metadata
+	parent_port:  NG.Graph_Port_ID,
+	ext:          [dynamic]LEVEL_PCG_INLINE_END,
+	child_source: LEVEL_PCG_INLINE_END,
+	have_source:  bool,
+}
+
+@(private)
+level_pcg_subgraph_inline_result_free :: proc(
+	result: ^LEVEL_PCG_SUBGRAPH_INLINE_RESULT,
+	allocator := context.allocator,
+) {
+	if result == nil do return
+	if len(result.message) > 0 do delete(result.message, allocator)
+	result^ = {}
+}
+
+@(private)
+level_pcg_inline_error :: proc(
+	model: ^NG.Node_Graph,
+	before: string,
+	allocator: mem.Allocator,
+	format: string,
+	args: ..any,
+) -> LEVEL_PCG_SUBGRAPH_INLINE_RESULT {
+	if model != nil && len(before) > 0 {
+		old_allow_cycles := model.policy.allow_cycles
+		model.policy.allow_cycles = true
+		_ = NG.Graph_Load_Into(model, before, false)
+		model.policy.allow_cycles = old_allow_cycles
+	}
+	return LEVEL_PCG_SUBGRAPH_INLINE_RESULT {
+		ok      = false,
+		message = fmt.aprintf(format, ..args, allocator = allocator),
+	}
+}
+
+@(private)
+level_pcg_inline_skip_node :: proc(node: ^NG.Graph_Node) -> bool {
+	if node == nil do return true
+	return node.type_name == LEVEL_PCG_SUBGRAPH_INPUT_TYPE ||
+		node.type_name == LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE
+}
+
+@(private)
+level_pcg_inline_is_graph_ref_key :: proc(key: string) -> bool {
+	return strings.equal_fold(key, LEVEL_PCG_SUBGRAPH_KEY) ||
+		strings.equal_fold(key, "Subgraph") ||
+		strings.equal_fold(key, "Subgraph Asset") ||
+		strings.equal_fold(key, "Graph Asset")
+}
+
+@(private)
+level_pcg_inline_metadata_parameter_declared :: proc(
+	metadata: map[string]string,
+	name: string,
+) -> bool {
+	if len(name) == 0 do return false
+	for key in metadata {
+		rest, is_param := level_pcg_validation_param_prefix(key)
+		if !is_param do continue
+		clean := strings.trim_space(rest)
+		if head, ok := level_pcg_validation_strip_suffix_fold(clean, ".description"); ok {
+			clean = head
+		} else if head, ok := level_pcg_validation_strip_suffix_fold(clean, ".min"); ok {
+			clean = head
+		} else if head, ok := level_pcg_validation_strip_suffix_fold(clean, ".max"); ok {
+			clean = head
+		}
+		if strings.equal_fold(strings.trim_space(clean), name) do return true
+	}
+	return false
+}
+
+@(private)
+level_pcg_inline_rebase_graph_ref :: proc(
+	value, child_path, parent_path: string,
+) -> (rebased: string, owned: bool) {
+	if len(parent_path) == 0 || len(child_path) == 0 do return "", false
+	cleaned := strings.trim_space(value)
+	if len(cleaned) < 7 || !strings.equal_fold(cleaned[len(cleaned) - 7:], ".bgraph") {
+		return "", false
+	}
+	resolved := level_pcg_graph_resolve_ref(child_path, cleaned, context.temp_allocator)
+	if len(resolved) == 0 do return "", false
+	parent_dir := filepath.dir(parent_path)
+	if len(parent_dir) == 0 do return "", false
+	rel, rel_err := filepath.rel(parent_dir, resolved, context.allocator)
+	if rel_err != nil || len(rel) == 0 {
+		if rel_err == nil && len(rel) == 0 do delete(rel, context.allocator)
+		return "", false
+	}
+	return rel, true
+}
+
+@(private)
+level_pcg_inline_connect :: proc(
+	model: ^NG.Node_Graph,
+	from_node: NG.Graph_Node_ID,
+	from_port: NG.Graph_Port_ID,
+	to_node: NG.Graph_Node_ID,
+	to_port: NG.Graph_Port_ID,
+	colour: CGUI.Colour,
+) -> bool {
+	if NG.Graph_Wire_Find(model, from_node, from_port, to_node, to_port).index != 0 do return true
+	if !NG.Graph_Connect_Valid(model, from_node, from_port, to_node, to_port) do return false
+	return NG.Graph_Connect(model, from_node, from_port, to_node, to_port, colour).index != 0
+}
+
+@(private)
+level_pcg_inline_clone_node :: proc(
+	parent: ^NG.Node_Graph,
+	src: ^NG.Graph_Node,
+	offset: CGUI.Vec2,
+	child_path, parent_path: string,
+	node_map: ^map[NG.Graph_Node_ID]NG.Graph_Node_ID,
+	port_map: ^map[LEVEL_PCG_INLINE_PORT_KEY]NG.Graph_Port_ID,
+) -> NG.Graph_Node_ID {
+	dst := NG.Graph_Node_Slot(parent)
+	dst.kind = src.kind
+	if len(src.type_name) > 0 do dst.type_name = strings.clone(src.type_name)
+	if len(src.title) > 0 do dst.title = strings.clone(src.title)
+	if len(src.short_title) > 0 do dst.short_title = strings.clone(src.short_title)
+	dst.pos = CGUI.Vec2{src.pos.x + offset.x, src.pos.y + offset.y}
+	dst.size = src.size
+	dst.min_size = src.min_size
+	dst.max_size = src.max_size
+	dst.colour = src.colour
+	dst.selected = false
+	dst.collapsed = src.collapsed
+	dst.collapsible = src.collapsible
+	dst.resizable = src.resizable
+	if len(src.reroute_input_type) > 0 do dst.reroute_input_type = strings.clone(src.reroute_input_type)
+	if len(src.reroute_output_type) > 0 do dst.reroute_output_type = strings.clone(src.reroute_output_type)
+	for entry in src.config {
+		value := NG.Graph_Value_Clone(entry.value)
+		if text, is_text := entry.value.(string); is_text {
+			if level_pcg_inline_is_graph_ref_key(entry.key) ||
+			   (len(text) >= 7 && strings.equal_fold(text[len(text) - 7:], ".bgraph")) {
+				if rebased, owned := level_pcg_inline_rebase_graph_ref(text, child_path, parent_path); owned {
+					NG.Graph_Value_Free(value)
+					value = NG.Graph_Value(rebased)
+				}
+			}
+		}
+		append(&dst.config, NG.Graph_Config_Entry{
+			key            = strings.clone(entry.key),
+			value          = value,
+			read_only      = entry.read_only,
+			hidden_in_body = entry.hidden_in_body,
+			options        = entry.options,
+		})
+	}
+	for &port in src.ports {
+		if !port.alive do continue
+		desc := NG.Graph_Port_Desc{
+			name                = port.name,
+			direction           = port.direction,
+			port_kind           = port.port_kind,
+			type                = port.type,
+			colour              = port.colour,
+			capacity            = port.capacity,
+			default_value       = port.default_value,
+			tooltip             = port.tooltip,
+			visible             = port.visible,
+			components_expanded = port.components_expanded,
+		}
+		new_id := NG.Graph_Add_Port(dst, desc)
+		port_map^[LEVEL_PCG_INLINE_PORT_KEY{node = src.id, port = port.id}] = new_id
+	}
+	for &port in src.ports {
+		if !port.alive || port.component_of.index == 0 do continue
+		new_id, found := port_map^[LEVEL_PCG_INLINE_PORT_KEY{node = src.id, port = port.id}]
+		if !found do continue
+		parent_id, parent_found := port_map^[LEVEL_PCG_INLINE_PORT_KEY{node = src.id, port = port.component_of}]
+		if !parent_found do continue
+		if new_port := NG.Node_Graph_Port_Of(parent, dst.id, new_id); new_port != nil {
+			new_port.component_of = parent_id
+			new_port.component = port.component
+		}
+	}
+	node_map^[src.id] = dst.id
+	return dst.id
+}
+
+@(private)
+level_pcg_subgraph_inline_node :: proc(
+	model: ^NG.Node_Graph,
+	node_id: NG.Graph_Node_ID,
+	base_path: string,
+	allocator := context.allocator,
+) -> LEVEL_PCG_SUBGRAPH_INLINE_RESULT {
+	if model == nil {
+		return level_pcg_inline_error(nil, "", allocator, "PCG graph is missing")
+	}
+	node := NG.Node_Graph_Node_Of(model, node_id)
+	if node == nil || !node.alive {
+		return level_pcg_inline_error(nil, "", allocator, "PCG Subgraph node is missing")
+	}
+	if node.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
+		return level_pcg_inline_error(
+			nil, "", allocator, "For Loop nodes cannot be inlined; open the subgraph instead",
+		)
+	}
+	if node.type_name != LEVEL_PCG_SUBGRAPH_TYPE {
+		return level_pcg_inline_error(nil, "", allocator, "Select a PCG Subgraph node to inline")
+	}
+	ref, have_ref := level_pcg_subgraph_config_ref(model, node)
+	if !have_ref {
+		return level_pcg_inline_error(
+			nil, "", allocator, "PCG Subgraph node needs a Graph asset reference",
+		)
+	}
+	ref = strings.clone(ref, context.temp_allocator)
+	path := level_pcg_graph_resolve_ref(base_path, ref, context.temp_allocator)
+	if len(path) == 0 {
+		return level_pcg_inline_error(nil, "", allocator, "Subgraph '%s' is missing", ref)
+	}
+	data, read_err := os.read_entire_file(path, context.temp_allocator)
+	if read_err != nil || len(data) == 0 {
+		return level_pcg_inline_error(nil, "", allocator, "Subgraph '%s' could not be read", ref)
+	}
+	meta := formats.pcg_graph_metadata_parse(string(data), context.temp_allocator)
+	defer formats.pcg_graph_metadata_destroy(&meta, context.temp_allocator)
+	if !meta.is_pcg {
+		return level_pcg_inline_error(
+			nil, "", allocator, "Subgraph '%s' is not a PCG graph asset", ref,
+		)
+	}
+	if len(meta.outputs) == 0 {
+		return level_pcg_inline_error(nil, "", allocator, "Subgraph '%s' has no interface outputs", ref)
+	}
+	for port in meta.inputs {
+		if !level_pcg_subgraph_type_valid(port.type) {
+			return level_pcg_inline_error(
+				nil, "", allocator, "Subgraph '%s' input '%s' has unknown type '%s'",
+				ref, port.name, port.type,
+			)
+		}
+	}
+	for port in meta.outputs {
+		if !level_pcg_subgraph_type_valid(port.type) {
+			return level_pcg_inline_error(
+				nil, "", allocator, "Subgraph '%s' output '%s' has unknown type '%s'",
+				ref, port.name, port.type,
+			)
+		}
+	}
+	child: NG.Node_Graph
+	NG.Graph_Defaults(&child)
+	child.policy.type_compatible = level_pcg_type_compatible
+	level_pcg_register_catalog(&child)
+	// Load with cycle checking disabled so Graph_Load_Into's scratch graph does
+	// not retain its cycle scratch buffers; parent connects still reject cycles.
+	child.policy.allow_cycles = true
+	loaded := NG.Graph_Load_Into(&child, string(data), false)
+	child.policy.allow_cycles = false
+	if !loaded {
+		NG.Graph_Free_Storage(&child)
+		return level_pcg_inline_error(nil, "", allocator, "Subgraph '%s' could not be parsed", ref)
+	}
+	defer NG.Graph_Free_Storage(&child)
+
+	parent_pos := node.pos
+	parent_size := node.size
+	input_routes := make([dynamic]LEVEL_PCG_INLINE_ROUTE, 0, len(meta.inputs))
+	defer {
+		for &route in input_routes {
+			if route.ext != nil do delete(route.ext)
+		}
+		delete(input_routes)
+	}
+	output_routes := make([dynamic]LEVEL_PCG_INLINE_ROUTE, 0, len(meta.outputs))
+	defer {
+		for &route in output_routes {
+			if route.ext != nil do delete(route.ext)
+		}
+		delete(output_routes)
+	}
+	for port in meta.inputs {
+		parent_port := level_pcg_subgraph_port_of(node, .Input, port.name)
+		if parent_port == nil {
+			return level_pcg_inline_error(
+				nil, "", allocator, "PCG Subgraph node is missing pin '%s'", port.name,
+			)
+		}
+		route := LEVEL_PCG_INLINE_ROUTE{name = port.name, parent_port = parent_port.id}
+		for &wire in model.wires {
+			if !wire.alive || wire.to_node != node_id || wire.to_port != parent_port.id do continue
+			append(&route.ext, LEVEL_PCG_INLINE_END{
+				node = wire.from_node, port = wire.from_port, colour = wire.colour,
+			})
+		}
+		append(&input_routes, route)
+	}
+	for port in meta.outputs {
+		parent_port := level_pcg_subgraph_port_of(node, .Output, port.name)
+		if parent_port == nil {
+			return level_pcg_inline_error(
+				nil, "", allocator, "PCG Subgraph node is missing pin '%s'", port.name,
+			)
+		}
+		out_node := level_pcg_subgraph_find_io_node(&child, LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE, port.name)
+		if out_node == nil {
+			return level_pcg_inline_error(
+				nil, "", allocator, "Subgraph '%s' has no output node named '%s'", ref, port.name,
+			)
+		}
+		out_port := level_pcg_subgraph_port_of(out_node, .Input, LEVEL_PCG_SUBGRAPH_VALUE_PORT)
+		if out_port == nil {
+			return level_pcg_inline_error(
+				nil, "", allocator, "Subgraph output node '%s' is missing its %s input",
+				port.name, LEVEL_PCG_SUBGRAPH_VALUE_PORT,
+			)
+		}
+		found_source := false
+		route := LEVEL_PCG_INLINE_ROUTE{name = port.name, parent_port = parent_port.id}
+		for &wire in child.wires {
+			if !wire.alive || wire.to_node != out_node.id || wire.to_port != out_port.id do continue
+			route.child_source = LEVEL_PCG_INLINE_END{
+				node = wire.from_node, port = wire.from_port, colour = wire.colour,
+			}
+			route.have_source = true
+			found_source = true
+			break
+		}
+		if !found_source {
+			return level_pcg_inline_error(
+				nil, "", allocator, "Subgraph output '%s' is not connected", port.name,
+			)
+		}
+		for &wire in model.wires {
+			if !wire.alive || wire.from_node != node_id || wire.from_port != parent_port.id do continue
+			append(&route.ext, LEVEL_PCG_INLINE_END{
+				node = wire.to_node, port = wire.to_port, colour = wire.colour,
+			})
+		}
+		append(&output_routes, route)
+	}
+
+	before := NG.Graph_Save(model, false)
+	defer delete(before, context.allocator)
+
+	min_x, min_y := f32(1e30), f32(1e30)
+	clone_count := 0
+	for &src in child.nodes {
+		if !src.alive || level_pcg_inline_skip_node(&src) do continue
+		if clone_count == 0 || src.pos.x < min_x do min_x = src.pos.x
+		if clone_count == 0 || src.pos.y < min_y do min_y = src.pos.y
+		clone_count += 1
+	}
+	offset := CGUI.Vec2{0, 0}
+	if clone_count > 0 {
+		width := parent_size.x > 0 ? parent_size.x : f32(220)
+		offset = CGUI.Vec2{parent_pos.x + width + 60 - min_x, parent_pos.y - min_y}
+	}
+	node_map := make(map[NG.Graph_Node_ID]NG.Graph_Node_ID)
+	defer delete(node_map)
+	port_map := make(map[LEVEL_PCG_INLINE_PORT_KEY]NG.Graph_Port_ID)
+	defer delete(port_map)
+	result: LEVEL_PCG_SUBGRAPH_INLINE_RESULT
+	for &src in child.nodes {
+		if !src.alive || level_pcg_inline_skip_node(&src) do continue
+		_ = level_pcg_inline_clone_node(model, &src, offset, path, base_path, &node_map, &port_map)
+		result.nodes_added += 1
+	}
+	for &wire in child.wires {
+		if !wire.alive do continue
+		from_node, from_ok := node_map[wire.from_node]
+		to_node, to_ok := node_map[wire.to_node]
+		if !from_ok || !to_ok do continue
+		from_port, from_port_ok := port_map[LEVEL_PCG_INLINE_PORT_KEY{
+			node = wire.from_node, port = wire.from_port,
+		}]
+		to_port, to_port_ok := port_map[LEVEL_PCG_INLINE_PORT_KEY{
+			node = wire.to_node, port = wire.to_port,
+		}]
+		if !from_port_ok || !to_port_ok do continue
+		if !level_pcg_inline_connect(model, from_node, from_port, to_node, to_port, wire.colour) {
+			return level_pcg_inline_error(
+				model, before, allocator, "Could not inline wire inside subgraph '%s'", ref,
+			)
+		}
+	}
+	parent_index := int(node_id.index) - 1
+	if parent_index < 0 || parent_index >= len(model.nodes) ||
+	   !model.nodes[parent_index].alive || model.nodes[parent_index].id != node_id {
+		return level_pcg_inline_error(model, before, allocator, "PCG Subgraph node is missing")
+	}
+	NG.Graph_Node_Release(model, parent_index)
+
+	for &route in input_routes {
+		connected := false
+		for &child_node in child.nodes {
+			if !child_node.alive || child_node.type_name != LEVEL_PCG_SUBGRAPH_INPUT_TYPE do continue
+			child_name, found := level_pcg_subgraph_node_name(&child, &child_node)
+			if !found || !strings.equal_fold(child_name, route.name) do continue
+			in_port := level_pcg_subgraph_port_of(&child_node, .Output, LEVEL_PCG_SUBGRAPH_VALUE_PORT)
+			if in_port == nil do continue
+			for &wire in child.wires {
+				if !wire.alive || wire.from_node != child_node.id || wire.from_port != in_port.id do continue
+				target_node, target_ok := node_map[wire.to_node]
+				if !target_ok do continue
+				target_port, target_port_ok := port_map[LEVEL_PCG_INLINE_PORT_KEY{
+					node = wire.to_node, port = wire.to_port,
+				}]
+				if !target_port_ok do continue
+				for source in route.ext {
+					if !level_pcg_inline_connect(model, source.node, source.port, target_node, target_port, source.colour) {
+						return level_pcg_inline_error(
+							model, before, allocator,
+							"Could not connect input '%s' of subgraph '%s'", route.name, ref,
+						)
+					}
+					connected = true
+				}
+			}
+		}
+		if connected do result.inputs_connected += 1
+	}
+	for &route in output_routes {
+		source_node := NG.Node_Graph_Node_Of(&child, route.child_source.node)
+		if source_node == nil {
+			return level_pcg_inline_error(
+				model, before, allocator, "Subgraph output '%s' is not connected", route.name,
+			)
+		}
+		connected := false
+		if mapped_node, mapped := node_map[route.child_source.node]; mapped {
+			mapped_port, mapped_port_ok := port_map[LEVEL_PCG_INLINE_PORT_KEY{
+				node = route.child_source.node, port = route.child_source.port,
+			}]
+			if !mapped_port_ok {
+				return level_pcg_inline_error(
+					model, before, allocator, "Subgraph output '%s' is not connected", route.name,
+				)
+			}
+			for target in route.ext {
+				if !level_pcg_inline_connect(model, mapped_node, mapped_port, target.node, target.port, target.colour) {
+					return level_pcg_inline_error(
+						model, before, allocator,
+						"Could not connect output '%s' of subgraph '%s'", route.name, ref,
+					)
+				}
+				connected = true
+			}
+		} else if source_node.type_name == LEVEL_PCG_SUBGRAPH_INPUT_TYPE {
+			source_name, has_name := level_pcg_subgraph_node_name(&child, source_node)
+			if !has_name {
+				return level_pcg_inline_error(
+					model, before, allocator, "Subgraph input node is missing its interface name",
+				)
+			}
+			matched_route := -1
+			for &in_route, i in input_routes {
+				if strings.equal_fold(in_route.name, source_name) {
+					matched_route = i
+					break
+				}
+			}
+			if matched_route < 0 {
+				return level_pcg_inline_error(
+					model, before, allocator,
+					"Subgraph output '%s' uses undeclared input '%s'", route.name, source_name,
+				)
+			}
+			for source in input_routes[matched_route].ext {
+				for target in route.ext {
+					if !level_pcg_inline_connect(model, source.node, source.port, target.node, target.port, target.colour) {
+						return level_pcg_inline_error(
+							model, before, allocator,
+							"Could not connect output '%s' of subgraph '%s'", route.name, ref,
+						)
+					}
+					connected = true
+				}
+			}
+		} else {
+			return level_pcg_inline_error(
+				model, before, allocator, "Subgraph output '%s' is not connected", route.name,
+			)
+		}
+		if connected do result.outputs_connected += 1
+	}
+	for def in meta.parameters {
+		if len(def.name) == 0 do continue
+		if level_pcg_inline_metadata_parameter_declared(model.metadata, def.name) do continue
+		NG.Graph_Metadata_Set(
+			model, fmt.tprintf("parameter:%s", def.name), fmt.tprintf("%v", def.default_value),
+		)
+		if def.have_min {
+			NG.Graph_Metadata_Set(
+				model, fmt.tprintf("parameter:%s.min", def.name), fmt.tprintf("%v", def.min_value),
+			)
+		}
+		if def.have_max {
+			NG.Graph_Metadata_Set(
+				model, fmt.tprintf("parameter:%s.max", def.name), fmt.tprintf("%v", def.max_value),
+			)
+		}
+		if len(def.description) > 0 {
+			NG.Graph_Metadata_Set(
+				model, fmt.tprintf("parameter:%s.description", def.name), def.description,
+			)
+		}
+		result.parameters_added += 1
+	}
+	NG.Graph_Geometry_Invalidate(model)
+	result.ok = true
+	if result.parameters_added > 0 {
+		result.message = fmt.aprintf(
+			"Inlined %d node(s), connected %d input(s) and %d output(s), added %d parameter(s).",
+			result.nodes_added, result.inputs_connected, result.outputs_connected,
+			result.parameters_added, allocator = allocator,
+		)
+	} else {
+		result.message = fmt.aprintf(
+			"Inlined %d node(s), connected %d input(s) and %d output(s).",
+			result.nodes_added, result.inputs_connected, result.outputs_connected,
+			allocator = allocator,
+		)
+	}
+	return result
 }

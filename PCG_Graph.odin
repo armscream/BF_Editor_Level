@@ -124,6 +124,7 @@ level_pcg_graph_build :: proc "c" (
 	level_graph_toolbar_button(gui, toolbar, "New", level_pcg_graph_new_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Open...", level_pcg_graph_open_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Back", level_pcg_graph_back_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Inline Subgraph", level_pcg_graph_inline_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Save", level_pcg_graph_save_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Validate", level_pcg_graph_validate_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Splat Mask...", level_pcg_graph_splat_mask_pressed)
@@ -168,6 +169,13 @@ level_pcg_graph_configure :: proc(gui: ^CGUI.GUI) {
 		description = "Shows evaluation output count and time for the selected node from the active bounds preview",
 		applies     = level_pcg_graph_node_stats_applies,
 		invoke      = level_pcg_graph_node_stats_invoke,
+	})
+	_ = NG.Graph_Register_Inspector_Action(model, NG.Graph_Inspector_Action {
+		name        = "pcg_inline_subgraph",
+		label       = "Inline Subgraph",
+		description = "Replaces the selected PCG Subgraph node with its internal nodes and wires",
+		applies     = level_pcg_graph_inline_applies,
+		invoke      = level_pcg_graph_inline_invoke,
 	})
 }
 
@@ -233,6 +241,87 @@ level_pcg_graph_validate_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 			reveal = issue.severity == .Error,
 		)
 	}
+}
+
+@(private)
+level_pcg_graph_inline_applies :: proc(
+	user_data: rawptr,
+	summary: NG.Graph_Selection_Summary,
+) -> bool {
+	_ = user_data
+	return summary.kind == .Node && strings.equal_fold(summary.node_type, LEVEL_PCG_SUBGRAPH_TYPE)
+}
+
+@(private)
+level_pcg_graph_inline_selected :: proc(
+	g: ^CGUI.GUI,
+	graph: CGUI.Widget_ID,
+	model: ^NG.Node_Graph,
+	node_id: NG.Graph_Node_ID,
+) -> bool {
+	context = runtime.default_context()
+	if g == nil || model == nil || graph.index == 0 do return false
+	node := NG.Node_Graph_Node_Of(model, node_id)
+	if node == nil do return false
+	if node.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
+		level_pcg_graph_set_status("For Loop nodes cannot be inlined; open the subgraph instead.")
+		return false
+	}
+	if node.type_name != LEVEL_PCG_SUBGRAPH_TYPE {
+		level_pcg_graph_set_status("Select a PCG Subgraph node to inline.")
+		return false
+	}
+	NG.node_graph_undo_begin(g, graph)
+	result := level_pcg_subgraph_inline_node(model, node_id, LEVEL_PCG_GRAPH.path, EXT.allocator)
+	defer level_pcg_subgraph_inline_result_free(&result, EXT.allocator)
+	if !result.ok {
+		NG.node_graph_undo_cancel(g, graph)
+		level_pcg_graph_set_status(fmt.tprintf("Inline subgraph: %s", result.message))
+		return false
+	}
+	NG.node_graph_undo_commit(g, graph, "inline subgraph")
+	NG.node_graph_set_style(g, graph, NG.Graph_Style {
+		port_spacing     = 18,
+		pin_font_size    = 10,
+		lod_compact_zoom = 0.45,
+	})
+	LEVEL_PCG_GRAPH.subgraph_ports_hash = 0
+	_ = NG.node_graph_inspector_refresh(g, LEVEL_PCG_GRAPH.inspector)
+	level_pcg_graph_set_status(result.message)
+	level_log(fmt.tprintf("pcg graph: %s\n", result.message))
+	return true
+}
+
+@(private)
+level_pcg_graph_inline_invoke :: proc(
+	user_data: rawptr,
+	g: ^CGUI.GUI,
+	graph: CGUI.Widget_ID,
+	summary: NG.Graph_Selection_Summary,
+) {
+	context = runtime.default_context()
+	_ = user_data
+	_ = summary
+	model := NG.node_graph_model(g, graph)
+	if model == nil do return
+	node := NG.Graph_Selected_Node(model)
+	if node == nil do return
+	_ = level_pcg_graph_inline_selected(g, graph, model, node.id)
+}
+
+@(private)
+level_pcg_graph_inline_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	_ = id
+	if g == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return
+	model := NG.node_graph_model(g, LEVEL_PCG_GRAPH.graph)
+	if model == nil do return
+	node := NG.Graph_Selected_Node(model)
+	if node == nil {
+		level_pcg_graph_set_status("Select a PCG Subgraph node to inline.")
+		return
+	}
+	_ = level_pcg_graph_inline_selected(g, LEVEL_PCG_GRAPH.graph, model, node.id)
 }
 
 @(private)
