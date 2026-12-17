@@ -79,6 +79,8 @@ LEVEL_PCG_POINT :: struct {
 	source:     CoreEditor.Level_Object_ID,
 	asset_slot: u32,
 	attributes: u32,
+	pipeline:   u16,
+	layer:      u8,
 	flags:      bit_set[LEVEL_PCG_POINT_FLAG; u8],
 }
 
@@ -178,6 +180,39 @@ LEVEL_PCG_DIAGNOSTIC :: struct {
 	message:    string, // owned
 }
 
+LEVEL_PCG_REJECT_KIND :: enum u8 {
+	Height,
+	Slope,
+	Splat,
+	Spacing,
+	Probability,
+	Bounds,
+}
+
+LEVEL_PCG_REJECTED_POINT :: struct {
+	point:  LEVEL_PCG_POINT,
+	reason: LEVEL_PCG_REJECT_KIND,
+}
+
+LEVEL_PCG_SAMPLER_KIND :: enum u8 {
+	Grid,
+	Scatter,
+	Spline,
+	Discs,
+}
+
+LEVEL_PCG_SAMPLER_HINT :: struct {
+	kind:        LEVEL_PCG_SAMPLER_KIND,
+	node_index:  u32,
+	spacing:     f32,
+	jitter:      f32,
+	count:       int,
+	have_bounds: bool,
+	bounds:      mth.AABB,
+}
+
+LEVEL_PCG_REJECTED_CAP :: 4096
+
 LEVEL_PCG_NODE_STAT :: struct {
 	node_index:  u32,
 	type_name:   string, // owned
@@ -201,6 +236,8 @@ LEVEL_PCG_EVAL_RESULT :: struct {
 	have_bounds:  bool,
 	diagnostics:  [dynamic]LEVEL_PCG_DIAGNOSTIC,
 	node_stats:   [dynamic]LEVEL_PCG_NODE_STAT,
+	rejected:     [dynamic]LEVEL_PCG_REJECTED_POINT,
+	samplers:     [dynamic]LEVEL_PCG_SAMPLER_HINT,
 	source_hash:  u64,
 	graph_hash:   u64,
 	ok:           bool,
@@ -498,6 +535,8 @@ level_pcg_eval_result_free :: proc(
 		if len(stat.type_name) > 0 do delete(stat.type_name, allocator)
 	}
 	if result.node_stats != nil do delete(result.node_stats)
+	if result.rejected != nil do delete(result.rejected)
+	if result.samplers != nil do delete(result.samplers)
 	result^ = {}
 }
 
@@ -692,6 +731,14 @@ level_pcg_eval_terrain_grid :: proc(
 	}
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
+	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
+		kind        = .Grid,
+		spacing     = spacing,
+		jitter      = jitter,
+		count       = nx * nz,
+		have_bounds = true,
+		bounds      = bounds,
+	})
 	points := &env.sets[out].points
 	jitter = min(jitter, spacing * 0.49)
 	base_seed := env.input.seed ~ config_seed
@@ -749,6 +796,11 @@ level_pcg_eval_spline_points :: proc(
 	count = clamp(count, 1, LEVEL_PCG_MAX_POINTS)
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
+	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
+		kind    = .Spline,
+		spacing = spacing,
+		count   = count,
+	})
 	points := &env.sets[out].points
 	base_seed := env.input.seed ~ config_seed
 	for i in 0 ..< count {
@@ -784,17 +836,42 @@ level_pcg_eval_spline_points :: proc(
 }
 
 @(private)
+level_pcg_eval_record_rejected :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	point: LEVEL_PCG_POINT,
+	reason: LEVEL_PCG_REJECT_KIND,
+) {
+	if len(env.result.rejected) >= LEVEL_PCG_REJECTED_CAP do return
+	append(&env.result.rejected, LEVEL_PCG_REJECTED_POINT{point = point, reason = reason})
+}
+
+@(private)
+level_pcg_eval_add_sampler :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	hint: LEVEL_PCG_SAMPLER_HINT,
+) {
+	hint.node_index = node.id.index
+	append(&env.result.samplers, hint)
+}
+
+@(private)
 level_pcg_eval_copy_filtered :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
 	source: int,
 	keep: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool,
 	user: rawptr,
+	reason := LEVEL_PCG_REJECT_KIND.Bounds,
 ) -> int {
 	if source < 0 || source >= len(env.sets) do return -1
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
 	for &point in env.sets[source].points {
-		if keep(&point, user) do append(&env.sets[out].points, point)
+		if keep(&point, user) {
+			append(&env.sets[out].points, point)
+		} else {
+			level_pcg_eval_record_rejected(env, point, reason)
+		}
 	}
 	return out
 }
@@ -816,7 +893,7 @@ level_pcg_eval_height_filter :: proc(
 		f := cast(^Filter)user
 		return point.position.y >= f.lo && point.position.y <= f.hi
 	}
-	return level_pcg_eval_copy_filtered(env, source, keep, &filter)
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter, .Height)
 }
 
 @(private)
@@ -837,7 +914,7 @@ level_pcg_eval_slope_filter :: proc(
 		up := clamp(mth.vec3_norm(normal).y, -1, 1)
 		return up >= limit
 	}
-	return level_pcg_eval_copy_filtered(env, source, keep, &cos_limit_ref)
+	return level_pcg_eval_copy_filtered(env, source, keep, &cos_limit_ref, .Slope)
 }
 
 @(private)
@@ -888,7 +965,7 @@ level_pcg_eval_splat_filter :: proc(
 		value, ok := level_pcg_snapshot_splat_layer(f.snapshot, point.position.x, point.position.z)
 		return !ok || value == f.layer
 	}
-	return level_pcg_eval_copy_filtered(env, source, keep, &filter)
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter, .Splat)
 }
 
 @(private)
@@ -1019,6 +1096,13 @@ level_pcg_eval_scatter :: proc(
 	rng := level_pcg_hash_combine(base_seed, u64(node.id.index))
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
+	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
+		kind        = .Scatter,
+		spacing     = spacing,
+		count       = count,
+		have_bounds = true,
+		bounds      = bounds,
+	})
 	points := &env.sets[out].points
 	positions := make([dynamic][3]f32, 0, count, env.allocator)
 	defer delete(positions)
@@ -1072,6 +1156,10 @@ level_pcg_eval_spacing_filter :: proc(
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
 	if source < 0 do return -1
 	spacing := max(level_pcg_config_f32(env.graph, node, "Min Distance", 1), 0)
+	level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT{
+		kind    = .Discs,
+		spacing = spacing,
+	})
 	out := level_pcg_env_new_set(env)
 	if out < 0 do return -1
 	points := &env.sets[out].points
@@ -1088,7 +1176,10 @@ level_pcg_eval_spacing_filter :: proc(
 		if head != nil do delete(head)
 	}
 	for point in env.sets[source].points {
-		if !level_pcg_spacing_accepts(positions[:], head, next[:], point.position, spacing) do continue
+		if !level_pcg_spacing_accepts(positions[:], head, next[:], point.position, spacing) {
+			level_pcg_eval_record_rejected(env, point, .Spacing)
+			continue
+		}
 		append(&positions, point.position)
 		level_pcg_spacing_insert(&head, &next, point.position, spacing, len(positions) - 1)
 		append(points, point)
@@ -1114,7 +1205,7 @@ level_pcg_eval_probability_filter :: proc(
 		rng := level_pcg_hash_combine(point.seed, f.node_index)
 		return level_pcg_rng_unit(&rng) < f.chance
 	}
-	return level_pcg_eval_copy_filtered(env, source, keep, &filter)
+	return level_pcg_eval_copy_filtered(env, source, keep, &filter, .Probability)
 }
 
 @(private)
@@ -1220,6 +1311,18 @@ level_pcg_evaluate_graph :: proc(
 	// Transfer the output point buffer to the result; the env guard must not free it.
 	result.points = env.sets[out_set].points
 	env.sets[out_set].points = nil
+	if input.terrain != nil && input.terrain.valid && input.terrain.splat_texels != nil {
+		for &point in result.points {
+			if layer, ok := level_pcg_snapshot_splat_layer(input.terrain, point.position.x, point.position.z); ok {
+				point.layer = layer
+			}
+		}
+		for &rejected in result.rejected {
+			if layer, ok := level_pcg_snapshot_splat_layer(input.terrain, rejected.point.position.x, rejected.point.position.z); ok {
+				rejected.point.layer = layer
+			}
+		}
+	}
 	if len(result.points) > 0 {
 		bounds := mth.AABB{
 			min = result.points[0].position,
