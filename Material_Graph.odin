@@ -26,6 +26,7 @@ import shader_graph "../../Shared/Shader_Graph"
 LEVEL_MATERIAL_GRAPH_TOOL_KEY :: "level_terrain_material_graph"
 LEVEL_DIALOG_MATERIAL_GRAPH :: u64(0x4C45_5645_4C05)
 LEVEL_DIALOG_MATERIAL_TEXTURE :: u64(0x4C45_5645_4C06)
+LEVEL_DIALOG_MATERIAL_GRAPH_SAVE :: u64(0x4C45_5645_4C10)
 
 LEVEL_MATERIAL_GRAPH_KIND :: "Terrain Material"
 LEVEL_MATERIAL_GRAPH_OUTPUT :: "Terrain Material Output"
@@ -128,6 +129,8 @@ LEVEL_MATERIAL_UI :: struct {
 	// were built for, so adding, deleting or renaming a layer refreshes every
 	// Splat Map node's output pins.
 	splat_ports_hash: u64,
+	// create_entity is the terrain entity the create-new dialog was opened for.
+	create_entity: u32,
 }
 
 @(private)
@@ -1166,6 +1169,154 @@ level_material_graph_save :: proc() -> bool {
 		LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL.path, "material graph",
 		level_material_graph_set_status,
 	)
+}
+
+// level_material_save_dialog_or_new_pressed starts the right-click "Create new"
+// flow: pick a save path, build a default material graph there and bind it.
+@(private)
+level_material_graph_save_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
+	context = runtime.default_context()
+	_ = user
+	if path_len == 0 do return
+	abs := string(path[:path_len])
+	save_path := abs
+	allocated := false
+	if !strings.equal_fold(filepath.ext(abs), ".bgraph") {
+		save_path = fmt.aprintf("%s.bgraph", abs, allocator = EXT.allocator)
+		allocated = true
+	}
+	defer if allocated do delete(save_path, EXT.allocator)
+
+	if LEVEL_MATERIAL.gui == nil || LEVEL_MATERIAL.graph.index == 0 {
+		level_log("terrain material: the material graph panel is unavailable\n", reveal = true)
+		return
+	}
+	header := fmt.tprintf("graph version=1 kind=\"%s\"\n", LEVEL_MATERIAL_GRAPH_KIND)
+	if !NG.node_graph_load(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, header) do return
+	NG.node_graph_set_kind(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph, LEVEL_MATERIAL_GRAPH_KIND)
+	level_material_graph_populate_default(LEVEL_MATERIAL.gui)
+	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
+	LEVEL_MATERIAL.splat_ports_hash = 0
+	LEVEL_MATERIAL.fitted = false
+	level_string_own(&LEVEL_MATERIAL.path, save_path, EXT.allocator)
+	if !level_material_graph_save() {
+		level_log(fmt.tprintf("terrain material: could not write %s\n", save_path), reveal = true)
+		return
+	}
+	terrain := level_material_terrain_for_entity(LEVEL_MATERIAL.create_entity)
+	if terrain == nil do terrain = &LEVEL_DOC_VALUE.terrain
+	level_terrain_set_material_graph(terrain, save_path, EXT.allocator)
+	if terrain == &LEVEL_DOC_VALUE.terrain {
+		switch level_material_commit_to_terrain() {
+		case .Ok:
+			LEVEL_MATERIAL.apply_pending = false
+		case .Retry:
+			LEVEL_MATERIAL.apply_pending = true
+			LEVEL_MATERIAL.apply_retry_frames = 0
+		case .Failed:
+			LEVEL_MATERIAL.apply_pending = false
+			level_material_fallback_prototype()
+		}
+	}
+	LEVEL_MATERIAL.create_entity = 0
+	LEVEL.terrain_status_key = ~u64(0)
+	level_log(fmt.tprintf("terrain material: created %s\n", save_path), reveal = true)
+}
+
+@(private)
+level_material_terrain_for_entity :: proc(entity: u32) -> ^LEVEL_TERRAIN {
+	if entity == 0 do return nil
+	if terrain := &LEVEL_DOC_VALUE.terrain;
+	   terrain.has_entity && terrain.entity == entity {
+		return terrain
+	}
+	for &terrain in LEVEL_DOC_VALUE.other_terrains {
+		if terrain.has_entity && terrain.entity == entity do return &terrain
+	}
+	return nil
+}
+
+// === Terrain material graph extension handlers (Inspector slot) ===
+
+@(private)
+level_terrain_graph_is_terrain :: proc "c" (user: rawptr, entity: u32) -> bool {
+	context = runtime.default_context()
+	_ = user
+	return level_material_terrain_for_entity(entity) != nil
+}
+
+@(private)
+level_terrain_graph_get_path :: proc "c" (
+	user: rawptr,
+	entity: u32,
+	out: [^]u8,
+	capacity: u32,
+) -> u32 {
+	context = runtime.default_context()
+	_ = user
+	if out == nil || capacity == 0 do return 0
+	terrain := level_material_terrain_for_entity(entity)
+	if terrain == nil || len(terrain.material_graph) == 0 do return 0
+	n := min(len(terrain.material_graph), int(capacity))
+	copy(out[:n], terrain.material_graph[:n])
+	return u32(n)
+}
+
+@(private)
+level_terrain_graph_set_path :: proc "c" (
+	user: rawptr,
+	entity: u32,
+	path: [^]u8,
+	path_len: u32,
+) -> bool {
+	context = runtime.default_context()
+	_ = user
+	terrain := level_material_terrain_for_entity(entity)
+	if terrain == nil do return false
+	if path_len == 0 || path == nil {
+		level_terrain_set_material_graph(terrain, "", EXT.allocator)
+		if terrain == &LEVEL_DOC_VALUE.terrain {
+			LEVEL_MATERIAL.applied = false
+			LEVEL_MATERIAL.restore_attempted = false
+			if EXT.renderer != nil && EXT.renderer.terrain_use_prototype != nil {
+				EXT.renderer.terrain_use_prototype()
+			}
+		}
+		LEVEL.terrain_status_key = ~u64(0)
+		return true
+	}
+	target := string(path[:path_len])
+	if terrain == &LEVEL_DOC_VALUE.terrain {
+		if !level_material_bind_graph_path(target) do return false
+		LEVEL.terrain_status_key = ~u64(0)
+		return true
+	}
+	if !os.exists(target) {
+		level_log(fmt.tprintf("terrain material: %s is missing\n", filepath.base(target)), reveal = true)
+		return false
+	}
+	level_terrain_set_material_graph(terrain, target, EXT.allocator)
+	LEVEL.terrain_status_key = ~u64(0)
+	level_log(fmt.tprintf("terrain material: bound %s\n", filepath.base(target)), reveal = true)
+	return true
+}
+
+@(private)
+level_terrain_graph_create :: proc "c" (user: rawptr, entity: u32) -> bool {
+	context = runtime.default_context()
+	_ = user
+	terrain := level_material_terrain_for_entity(entity)
+	if terrain == nil || terrain.cells == 0 {
+		level_log("terrain: generate a terrain before creating a material graph\n", reveal = true)
+		return false
+	}
+	LEVEL_MATERIAL.create_entity = entity
+	level_dialog_request(
+		LEVEL_DIALOG_MATERIAL_GRAPH_SAVE, LEVEL_MATERIAL_FILTERS[:],
+		level_dialog_location("assets/graphs/terrain"), "terrain material: ",
+		kind = .Save,
+	)
+	return true
 }
 
 @(private)

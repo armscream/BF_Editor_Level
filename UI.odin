@@ -272,12 +272,15 @@ LEVEL_BRUSH_FIELDS :: struct {
 	pos_label:     u64,
 	pos_row:       u64,
 	pos:           [3]u64,
+	pos_axis:      [3]u64,
 	rot_label:     u64,
 	rot_row:       u64,
 	rot:           [4]u64,
+	rot_axis:      [4]u64,
 	size_label:    u64,
 	size_row:      u64,
 	size:          [3]u64,
+	size_axis:     [3]u64,
 	size_visible:  bool,
 	param_label:   u64,
 	param_box:     u64,
@@ -305,15 +308,19 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	uv_u_label:      u64,
 	uv_u_row:        u64,
 	uv_u:            [3]u64,
+	uv_u_axis:       [3]u64,
 	uv_v_label:      u64,
 	uv_v_row:        u64,
 	uv_v:            [3]u64,
+	uv_v_axis:       [3]u64,
 	uv_scale_label:  u64,
 	uv_scale_row:    u64,
 	uv_scale:        [2]u64,
+	uv_scale_axis:   [2]u64,
 	uv_offset_label: u64,
 	uv_offset_row:   u64,
 	uv_offset:       [2]u64,
+	uv_offset_axis:  [2]u64,
 	uv_rot_label:    u64,
 	uv_rot_box:      u64,
 	flags_label:     u64,
@@ -335,6 +342,7 @@ LEVEL_BRUSH_EDIT_FIELDS :: struct {
 	vertex_pos_label:   u64,
 	vertex_pos_row:     u64,
 	vertex_pos:         [3]u64,
+	vertex_pos_axis:    [3]u64,
 	vertex_apply:       u64,
 	edge_label:         u64,
 	edge_combo:         u64,
@@ -366,9 +374,11 @@ LEVEL_SPLINE_FIELDS :: struct {
 	origin_label:      u64,
 	origin_row:        u64,
 	origin:            [3]u64,
+	origin_axis:       [3]u64,
 	rot_label:         u64,
 	rot_row:           u64,
 	rot:               [4]u64,
+	rot_axis:          [4]u64,
 	parent_label:      u64,
 	parent_box:        u64,
 	label_label:       u64,
@@ -379,12 +389,15 @@ LEVEL_SPLINE_FIELDS :: struct {
 	pos_label:         u64,
 	pos_row:          u64,
 	pos:              [3]u64,
+	pos_axis:         [3]u64,
 	in_label:         u64,
 	in_row:           u64,
 	in_tangent:       [3]u64,
+	in_axis:          [3]u64,
 	out_label:        u64,
 	out_row:          u64,
 	out_tangent:      [3]u64,
+	out_axis:         [3]u64,
 	width_label:      u64,
 	width_box:        u64,
 	roll_label:       u64,
@@ -409,12 +422,15 @@ LEVEL_PREFAB_FIELDS :: struct {
 	pos_label:   u64,
 	pos_row:     u64,
 	pos:         [3]u64,
+	pos_axis:    [3]u64,
 	rot_label:   u64,
 	rot_row:     u64,
 	rot:         [4]u64,
+	rot_axis:    [4]u64,
 	scale_label: u64,
 	scale_row:   u64,
 	scale:       [3]u64,
+	scale_axis:  [3]u64,
 	edit_active: bool,
 	edit_id:     CoreEditor.Level_Object_ID,
 	edit_before: LEVEL_PREFAB_INSTANCE,
@@ -435,16 +451,20 @@ LEVEL_PREFAB_OVERRIDE_FIELDS :: struct {
 	pos_label:    u64,
 	pos_row:      u64,
 	pos:          [3]u64,
+	pos_axis:     [3]u64,
 	rot_label:    u64,
 	rot_row:      u64,
 	rot:          [4]u64,
+	rot_axis:     [4]u64,
 	scale_label:  u64,
 	scale_row:    u64,
 	scale:        [3]u64,
+	scale_axis:   [3]u64,
 	set_transform: u64,
 	bounds_label: u64,
 	bounds_row:   u64,
 	bounds:       [6]u64,
+	bounds_axis:  [6]u64,
 	set_bounds:   u64,
 	light_label:  u64,
 	light_kind_label: u64,
@@ -490,10 +510,13 @@ LEVEL_UI :: struct {
 	sculpt_last_content_w: f32,
 
 	sections: [LEVEL_SECTION_COUNT]LEVEL_SECTION_STATE,
+	section_scroll_pending: bool,
+	section_scroll_target:  LEVEL_SECTION,
+	section_scroll_wait:    int,
 
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
-	terrain_live:    [18]u64,
+	terrain_live:    [15]u64,
 	sculpt_tools:    [21]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
@@ -691,13 +714,14 @@ LEVEL_UI :: struct {
 	spline_offset_label:   u64,
 	spline_offset_row:     u64,
 	spline_offset:         [3]u64,
+	spline_offset_axis:    [3]u64,
 	spline_offset_apply:   u64,
 	spline_fields:         LEVEL_SPLINE_FIELDS,
 	spline_overlay_active: bool,
 
 	terrain_chunks_box:     u64,
 	terrain_size_label:     u64,
-	terrain_material_box:   u64,
+	// Terrain sculpted/surface state.
 	terrain_size_text:      [64]u8,
 	terrain_size_len:       int,
 	terrain_pages_label:    u64,
@@ -707,8 +731,6 @@ LEVEL_UI :: struct {
 	terrain_height_box:     u64,
 	terrain_curve_combo:    u64,
 	terrain_heightmap:      u64,
-	terrain_material:       u64,
-	terrain_material_clear: u64,
 	terrain_method:         u64,
 	terrain_method_last:    i32,
 	terrain_fields_key:     u64,
@@ -735,8 +757,7 @@ LEVEL_UI :: struct {
 	terrain_region_name_id: u64,
 	terrain_region_duplicate: u64,
 	terrain_region_resize:  u64,
-	terrain_material_graph_pick: u64,
-	terrain_material_graph_clear: u64,
+
 
 	// Sculpting: the mode-scoped brush controls and the last viewport hit.
 	sculpt_tool_active: LEVEL_SCULPT_TOOL,
@@ -1217,6 +1238,27 @@ level_scroll :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.
 }
 
 @(private)
+level_scroll_offset :: proc(scroll: u64) -> f32 {
+	w := level_widgets()
+	if w == nil || w.scroll_offset == nil || scroll == 0 do return 0
+	return w.scroll_offset(w.instance, EXT.ui_ctx, scroll)
+}
+
+@(private)
+level_scroll_set_offset :: proc(scroll: u64, y: f32) {
+	w := level_widgets()
+	if w == nil || w.scroll_set_offset == nil || scroll == 0 do return
+	w.scroll_set_offset(w.instance, EXT.ui_ctx, scroll, y)
+}
+
+@(private)
+level_scroll_max :: proc(scroll: u64) -> f32 {
+	w := level_widgets()
+	if w == nil || w.scroll_max == nil || scroll == 0 do return 0
+	return w.scroll_max(w.instance, EXT.ui_ctx, scroll)
+}
+
+@(private)
 level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	w := level_widgets()
 	if w == nil || w.make_panel == nil do return 0
@@ -1630,6 +1672,13 @@ level_combo_items :: proc(names: []string, items: []CoreUI.UI_Widget_String) {
 }
 
 @(private)
+level_combo_set_item_disabled :: proc(widget: u64, index: i32, disabled: bool) {
+	w := level_widgets()
+	if w == nil || w.combo_box_set_item_disabled == nil || widget == 0 do return
+	w.combo_box_set_item_disabled(w.instance, EXT.ui_ctx, widget, index, disabled)
+}
+
+@(private)
 level_set_combo_items :: proc(widget: u64, texts: []string) {
 	w := level_widgets()
 	if w == nil || w.set_combo_items == nil || widget == 0 do return
@@ -1797,6 +1846,38 @@ level_section_set_open :: proc(section: LEVEL_SECTION, open: bool) {
 }
 
 @(private)
+level_section_scroll_request :: proc(section: LEVEL_SECTION) {
+	LEVEL.section_scroll_pending = true
+	LEVEL.section_scroll_target = section
+	// Opening a section relayouts the column on the next UI pass; wait a couple
+	// of extension ticks so the section's rect reflects the new arrangement.
+	LEVEL.section_scroll_wait = 2
+}
+
+@(private)
+level_section_scroll_step :: proc() {
+	if !LEVEL.section_scroll_pending do return
+	if LEVEL.section_scroll_wait > 0 {
+		LEVEL.section_scroll_wait -= 1
+		return
+	}
+	LEVEL.section_scroll_pending = false
+	if LEVEL.scroll == 0 do return
+	s := int(LEVEL.section_scroll_target)
+	if s < 0 || s >= LEVEL_SECTION_COUNT do return
+	container := LEVEL.sections[s].container
+	if container == 0 do return
+	scroll_rect, scroll_ok := level_rect(LEVEL.scroll)
+	container_rect, container_ok := level_rect(container)
+	if !scroll_ok || !container_ok do return
+	offset := level_scroll_offset(LEVEL.scroll)
+	next := offset + (container_rect[1] - scroll_rect[1])
+	max_offset := level_scroll_max(LEVEL.scroll)
+	if max_offset > 0 do next = clamp(next, 0, max_offset)
+	level_scroll_set_offset(LEVEL.scroll, max(0, next))
+}
+
+@(private)
 level_section_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	s := int(uintptr(user))
@@ -1861,6 +1942,44 @@ level_labeled_field :: proc(
 @(private)
 LEVEL_FIELD_FORMATS := [?]string{"%.0f", "%.1f", "%.2f", "%.3f", "%.4f"}
 
+// Coloured axis chips matching the Inspector transform fields.
+@(private)
+LEVEL_AXIS_LABELS := [4]string{"X", "Y", "Z", "W"}
+@(private)
+LEVEL_AXIS_COLOURS := [4][4]f32{
+	{0.62, 0.16, 0.18, 1},
+	{0.16, 0.52, 0.24, 1},
+	{0.18, 0.32, 0.70, 1},
+	{0.38, 0.40, 0.46, 1},
+}
+
+@(private)
+level_axis_label :: proc(parent: u64, name: string, index: int) -> u64 {
+	style := CoreUI.UI_Widget_Style {
+		has_box      = true,
+		bg           = LEVEL_AXIS_COLOURS[clamp(index, 0, len(LEVEL_AXIS_COLOURS) - 1)],
+		corner_radius = 2,
+		min_size     = {14, 16},
+		max_size     = {14, 16},
+		size_flags_h = CoreUI.UI_SIZE_FILL,
+		shrink_weight = 1,
+		text         = {size = 10, colour = {1, 1, 1, 1}, align = 1, valign = 1},
+	}
+	return level_label(parent, name, LEVEL_AXIS_LABELS[clamp(index, 0, len(LEVEL_AXIS_LABELS) - 1)], &style)
+}
+
+// level_axis_field adds a coloured axis chip and its numeric box to a row.
+@(private)
+level_axis_field :: proc(
+	row: u64, key: string, axis_widgets, fields: []u64, index, axis_index: int,
+	initial, tip: string,
+) {
+	axis_widgets[index] = level_axis_label(row, fmt.tprintf("%s.axis.%d", key, index), axis_index)
+	fields[index] = level_text_box_tip(
+		row, fmt.tprintf("%s.%d", key, index), initial, &LEVEL_FIELD_STYLE, 24, tip,
+	)
+}
+
 @(private)
 level_field_show :: proc(
 	widget, focused: u64, value: f32, decimals := 2,
@@ -1908,6 +2027,7 @@ level_set_brush_size_visible :: proc(visible: bool) {
 	level_set_visible(f.size_label, visible)
 	level_set_visible(f.size_row, visible)
 	for widget in f.size do level_set_visible(widget, visible)
+	for widget in f.size_axis do level_set_visible(widget, visible)
 }
 
 @(private)
@@ -1917,9 +2037,11 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 	level_set_visible(f.pos_label, visible)
 	level_set_visible(f.pos_row, visible)
 	for widget in f.pos do level_set_visible(widget, visible)
+	for widget in f.pos_axis do level_set_visible(widget, visible)
 	level_set_visible(f.rot_label, visible)
 	level_set_visible(f.rot_row, visible)
 	for widget in f.rot do level_set_visible(widget, visible)
+	for widget in f.rot_axis do level_set_visible(widget, visible)
 	level_set_brush_size_visible(visible)
 	level_set_visible(f.param_label, visible)
 	level_set_visible(f.param_box, visible)
@@ -1932,16 +2054,19 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 level_set_brush_face_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_face_fields
 	f.visible = visible
-	for widget in ([29]u64{
+	for widget in ([36]u64{
 		f.combo_label, f.face_combo,
 		f.material_label, f.material_box,
 		f.uv_u_label, f.uv_u_row, f.uv_u[0], f.uv_u[1], f.uv_u[2],
+		f.uv_u_axis[0], f.uv_u_axis[1], f.uv_u_axis[2],
 		f.uv_v_label, f.uv_v_row, f.uv_v[0], f.uv_v[1], f.uv_v[2],
+		f.uv_v_axis[0], f.uv_v_axis[1], f.uv_v_axis[2],
 		f.uv_scale_label, f.uv_scale_row, f.uv_scale[0], f.uv_scale[1],
+		f.uv_scale_axis[0], f.uv_scale_axis[1],
 		f.uv_offset_label, f.uv_offset_row, f.uv_offset[0], f.uv_offset[1],
+		f.uv_offset_axis[0], f.uv_offset_axis[1],
 		f.uv_rot_label, f.uv_rot_box,
 		f.flags_label, f.flags_box,
-		0, 0, 0,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -1951,15 +2076,15 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 level_set_brush_edit_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_edit_fields
 	f.visible = visible
-	for widget in ([22]u64{
+	for widget in ([24]u64{
 		f.face_offset_label, f.face_offset_box, f.face_extrude, f.face_inset,
 		f.vertex_label, f.vertex_combo,
 		f.vertex_pos_label, f.vertex_pos_row, f.vertex_pos[0], f.vertex_pos[1], f.vertex_pos[2],
+		f.vertex_pos_axis[0], f.vertex_pos_axis[1], f.vertex_pos_axis[2],
 		f.vertex_apply,
 		f.edge_label, f.edge_combo,
 		f.edge_bevel_label, f.edge_bevel_box, f.edge_bevel,
 		f.edge_second_label, f.edge_second_combo, f.edge_split, f.edge_bridge,
-		0,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -2070,11 +2195,13 @@ level_brush_edit_release :: proc() {
 level_set_prefab_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.prefab_fields
 	f.visible = visible
-	for widget in ([17]u64{
+	for widget in ([26]u64{
 		f.pos_label, f.pos_row, f.pos[0], f.pos[1], f.pos[2],
+		f.pos_axis[0], f.pos_axis[1], f.pos_axis[2],
 		f.rot_label, f.rot_row, f.rot[0], f.rot[1], f.rot[2], f.rot[3],
+		f.rot_axis[0], f.rot_axis[1], f.rot_axis[2], f.rot_axis[3],
 		f.scale_label, f.scale_row, f.scale[0], f.scale[1], f.scale[2],
-		0,
+		f.scale_axis[0], f.scale_axis[1], f.scale_axis[2],
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -2247,6 +2374,8 @@ level_set_spline_transform_visible :: proc(visible: bool) {
 		level_set_visible(widget, visible)
 	}
 	for widget in f.rot do level_set_visible(widget, visible)
+	for widget in f.origin_axis do level_set_visible(widget, visible)
+	for widget in f.rot_axis do level_set_visible(widget, visible)
 	level_set_visible(f.label_label, visible)
 	level_set_visible(f.label_box, visible)
 	level_set_visible(f.tags_label, visible)
@@ -2257,10 +2386,13 @@ level_set_spline_transform_visible :: proc(visible: bool) {
 level_set_spline_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.spline_fields
 	f.visible = visible
-	for widget in ([15]u64{
+	for widget in ([24]u64{
 		f.pos_label, f.pos_row, f.pos[0], f.pos[1], f.pos[2],
+		f.pos_axis[0], f.pos_axis[1], f.pos_axis[2],
 		f.in_label, f.in_row, f.in_tangent[0], f.in_tangent[1], f.in_tangent[2],
+		f.in_axis[0], f.in_axis[1], f.in_axis[2],
 		f.out_label, f.out_row, f.out_tangent[0], f.out_tangent[1], f.out_tangent[2],
+		f.out_axis[0], f.out_axis[1], f.out_axis[2],
 	}) {
 		level_set_visible(widget, visible)
 	}
@@ -3010,37 +3142,9 @@ level_build_terrain :: proc(parent: u64) {
 		"Opens the terrain material graph. Use Apply to Terrain there to bind it to this terrain.",
 	)
 
-	LEVEL.terrain_material = level_button_tip(
-		body, "level.terrain.material", "Pick Terrain Base Colour...",
-		&LEVEL_BUTTON_STYLE, level_terrain_material_pressed, nil,
-		"Picks a cooked .bmat and uses only its first material's base colour as the terrain surface colour; other .bmat fields are ignored.",
-	)
-	LEVEL.terrain_material_clear = level_button_tip(
-		body, "level.terrain.material.clear", "Use Prototype Material",
-		&LEVEL_BUTTON_STYLE, level_terrain_material_clear_pressed, nil,
-		"Restores the prototype surface and unbinds the terrain material graph.",
-	)
-	// The assigned material-graph asset. Read-only for now; the model field is
-	// what a drag-and-drop drop target will write when that lands.
-	level_label_tip(
-		body, "level.terrain.material.label", "Material graph", &LEVEL_LABEL_STYLE,
-		"The material graph bound to this terrain. Empty means the prototype surface.",
-	)
-	LEVEL.terrain_material_box = level_text_box_tip(
-		body, "level.terrain.material.asset", "", &LEVEL_CONTROL_STYLE, 64,
-		"Read-only binding. Open the material graph and use Apply to Terrain to change it.",
-	)
-	material_graph_row := level_hbox(body, "level.terrain.material_graph.row", &LEVEL_ROW_STYLE)
-	LEVEL.terrain_material_graph_pick = level_button_tip(
-		material_graph_row, "level.terrain.material_graph.bind", "Bind Material Graph...",
-		&LEVEL_ROW_BUTTON_STYLE, level_terrain_graph_browse_pressed, nil,
-		"Picks an existing terrain material .bgraph, binds it to the active region and applies it.",
-	)
-	LEVEL.terrain_material_graph_clear = level_button_tip(
-		material_graph_row, "level.terrain.material_graph.unbind", "Unbind",
-		&LEVEL_ROW_BUTTON_STYLE, level_terrain_graph_unbind_pressed, nil,
-		"Unbinds the material graph and restores the prototype terrain surface.",
-	)
+	// The assigned material-graph asset is edited through the Inspector resource
+	// slot (drag .bgraph or right-click Create new); the Level panel only opens
+	// the material graph editor.
 
 	// A method without a builder stays selectable but generation refuses it.
 	level_label_tip(
@@ -3057,7 +3161,12 @@ level_build_terrain :: proc(parent: u64) {
 	if int(LEVEL_DOC_VALUE.terrain.method) < LEVEL_TERRAIN_METHOD_COUNT {
 		level_set_selected(LEVEL.terrain_method, i32(LEVEL_DOC_VALUE.terrain.method))
 	}
-	level_tip(LEVEL.terrain_method, "Mesh builder applied on the next Generate. Shelved methods are selectable but disable generation.")
+	// Only the default mesh builder (grid) is implemented; the shelved methods
+	// stay visible in the menu but are disabled and cannot be picked.
+	for i in 1 ..< LEVEL_TERRAIN_METHOD_COUNT {
+		level_combo_set_item_disabled(LEVEL.terrain_method, i32(i), true)
+	}
+	level_tip(LEVEL.terrain_method, "Mesh builder applied on the next Generate. Only the default grid builder is implemented; the other methods are disabled.")
 	LEVEL.terrain_method_last = -1
 	LEVEL.terrain_method_note = level_label(
 		body, "level.terrain.method.note", "", &LEVEL_NOTE_STYLE,
@@ -3237,7 +3346,6 @@ level_build_terrain :: proc(parent: u64) {
 		LEVEL.terrain_regenerate,
 		nodegraph,
 		material_graph,
-		LEVEL.terrain_material,
 		LEVEL.terrain_method,
 		LEVEL.terrain_auto_lod,
 		LEVEL.terrain_lod_box,
@@ -3245,8 +3353,6 @@ level_build_terrain :: proc(parent: u64) {
 		LEVEL.terrain_new,
 		LEVEL.terrain_clear_deform,
 		LEVEL.terrain_delete,
-		LEVEL.terrain_material_graph_pick,
-		LEVEL.terrain_material_graph_clear,
 	}
 	for id in LEVEL.terrain_shelved do level_set_enabled(id, false)
 }
@@ -3734,8 +3840,8 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	fields.pos_row = level_hbox(body, "level.brush.pos.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		fields.pos[i] = level_text_box_tip(
-			fields.pos_row, fmt.tprintf("level.brush.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			fields.pos_row, "level.brush.pos", fields.pos_axis[:], fields.pos[:], i, i, "",
 			"Position axis in metres.",
 		)
 	}
@@ -3745,8 +3851,8 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	fields.rot_row = level_hbox(body, "level.brush.rot.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 4 {
-		fields.rot[i] = level_text_box_tip(
-			fields.rot_row, fmt.tprintf("level.brush.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			fields.rot_row, "level.brush.rot", fields.rot_axis[:], fields.rot[:], i, i, "",
 			"Quaternion component (x, y, z, w), not Euler degrees.",
 		)
 	}
@@ -3756,8 +3862,8 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	fields.size_row = level_hbox(body, "level.brush.size.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		fields.size[i] = level_text_box_tip(
-			fields.size_row, fmt.tprintf("level.brush.size.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			fields.size_row, "level.brush.size", fields.size_axis[:], fields.size[:], i, i, "",
 			"Size extent in metres.",
 		)
 	}
@@ -3808,8 +3914,8 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	ff.uv_u_row = level_hbox(body, "level.brush.face.uv_u.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		ff.uv_u[i] = level_text_box_tip(
-			ff.uv_u_row, fmt.tprintf("level.brush.face.uv_u.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			ff.uv_u_row, "level.brush.face.uv_u", ff.uv_u_axis[:], ff.uv_u[:], i, i, "",
 			"Planar UV U axis component.",
 		)
 	}
@@ -3819,8 +3925,8 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	ff.uv_v_row = level_hbox(body, "level.brush.face.uv_v.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		ff.uv_v[i] = level_text_box_tip(
-			ff.uv_v_row, fmt.tprintf("level.brush.face.uv_v.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			ff.uv_v_row, "level.brush.face.uv_v", ff.uv_v_axis[:], ff.uv_v[:], i, i, "",
 			"Planar UV V axis component.",
 		)
 	}
@@ -3830,9 +3936,9 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	ff.uv_scale_row = level_hbox(body, "level.brush.face.uv_scale.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 2 {
-		ff.uv_scale[i] = level_text_box_tip(
-			ff.uv_scale_row, fmt.tprintf("level.brush.face.uv_scale.%d", i), "", &LEVEL_FIELD_STYLE, 24,
-			"UV scale factor along this axis.",
+		level_axis_field(
+			ff.uv_scale_row, "level.brush.face.uv_scale", ff.uv_scale_axis[:], ff.uv_scale[:],
+			i, i, "", "UV scale factor along this axis.",
 		)
 	}
 	ff.uv_offset_label = level_label_tip(
@@ -3841,9 +3947,9 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	ff.uv_offset_row = level_hbox(body, "level.brush.face.uv_offset.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 2 {
-		ff.uv_offset[i] = level_text_box_tip(
-			ff.uv_offset_row, fmt.tprintf("level.brush.face.uv_offset.%d", i), "", &LEVEL_FIELD_STYLE, 24,
-			"UV offset along this axis.",
+		level_axis_field(
+			ff.uv_offset_row, "level.brush.face.uv_offset", ff.uv_offset_axis[:], ff.uv_offset[:],
+			i, i, "", "UV offset along this axis.",
 		)
 	}
 	ff.uv_rot_label = level_label_tip(
@@ -3897,9 +4003,9 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	ef.vertex_pos_row = level_hbox(body, "level.brush.vertex.pos.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		ef.vertex_pos[i] = level_text_box_tip(
-			ef.vertex_pos_row, fmt.tprintf("level.brush.vertex.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
-			"Target position component in brush-local metres.",
+		level_axis_field(
+			ef.vertex_pos_row, "level.brush.vertex.pos", ef.vertex_pos_axis[:], ef.vertex_pos[:],
+			i, i, "", "Target position component in brush-local metres.",
 		)
 	}
 	ef.vertex_apply = level_button_tip(
@@ -4106,10 +4212,9 @@ level_build_splines :: proc(parent: u64) {
 	)
 	LEVEL.spline_offset_row = level_hbox(body, "level.spline.offset.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		LEVEL.spline_offset[i] = level_text_box_tip(
-			LEVEL.spline_offset_row, fmt.tprintf("level.spline.offset.%d", i), "0",
-			&LEVEL_FIELD_STYLE, 24,
-			"Spline offset axis in metres.",
+		level_axis_field(
+			LEVEL.spline_offset_row, "level.spline.offset", LEVEL.spline_offset_axis[:],
+			LEVEL.spline_offset[:], i, i, "0", "Spline offset axis in metres.",
 		)
 	}
 	LEVEL.spline_offset_apply = level_button_tip(
@@ -4135,8 +4240,8 @@ level_build_splines :: proc(parent: u64) {
 	)
 	f.origin_row = level_hbox(body, "level.spline.origin.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		f.origin[i] = level_text_box_tip(
-			f.origin_row, fmt.tprintf("level.spline.origin.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			f.origin_row, "level.spline.origin", f.origin_axis[:], f.origin[:], i, i, "",
 			"Spline local transform origin axis in metres.",
 		)
 	}
@@ -4146,8 +4251,8 @@ level_build_splines :: proc(parent: u64) {
 	)
 	f.rot_row = level_hbox(body, "level.spline.rot.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 4 {
-		f.rot[i] = level_text_box_tip(
-			f.rot_row, fmt.tprintf("level.spline.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			f.rot_row, "level.spline.rot", f.rot_axis[:], f.rot[:], i, i, "",
 			"Rotation quaternion component (XYZW).",
 		)
 	}
@@ -4181,8 +4286,8 @@ level_build_splines :: proc(parent: u64) {
 	)
 	f.pos_row = level_hbox(body, "level.spline.pos.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		f.pos[i] = level_text_box_tip(
-			f.pos_row, fmt.tprintf("level.spline.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			f.pos_row, "level.spline.pos", f.pos_axis[:], f.pos[:], i, i, "",
 			"Control point position axis in metres.",
 		)
 	}
@@ -4192,8 +4297,8 @@ level_build_splines :: proc(parent: u64) {
 	)
 	f.in_row = level_hbox(body, "level.spline.in.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		f.in_tangent[i] = level_text_box_tip(
-			f.in_row, fmt.tprintf("level.spline.in.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			f.in_row, "level.spline.in", f.in_axis[:], f.in_tangent[:], i, i, "",
 			"Incoming tangent offset axis in metres.",
 		)
 	}
@@ -4203,8 +4308,8 @@ level_build_splines :: proc(parent: u64) {
 	)
 	f.out_row = level_hbox(body, "level.spline.out.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		f.out_tangent[i] = level_text_box_tip(
-			f.out_row, fmt.tprintf("level.spline.out.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			f.out_row, "level.spline.out", f.out_axis[:], f.out_tangent[:], i, i, "",
 			"Outgoing tangent offset axis in metres.",
 		)
 	}
@@ -4450,8 +4555,8 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	fields.pos_row = level_hbox(body, "level.prefab.pos.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		fields.pos[i] = level_text_box_tip(
-			fields.pos_row, fmt.tprintf("level.prefab.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			fields.pos_row, "level.prefab.pos", fields.pos_axis[:], fields.pos[:], i, i, "",
 			"Placement position axis in metres.",
 		)
 	}
@@ -4461,8 +4566,8 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	fields.rot_row = level_hbox(body, "level.prefab.rot.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 4 {
-		fields.rot[i] = level_text_box_tip(
-			fields.rot_row, fmt.tprintf("level.prefab.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			fields.rot_row, "level.prefab.rot", fields.rot_axis[:], fields.rot[:], i, i, "",
 			"Quaternion component (x, y, z, w), not Euler degrees.",
 		)
 	}
@@ -4472,8 +4577,8 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	fields.scale_row = level_hbox(body, "level.prefab.scale.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		fields.scale[i] = level_text_box_tip(
-			fields.scale_row, fmt.tprintf("level.prefab.scale.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			fields.scale_row, "level.prefab.scale", fields.scale_axis[:], fields.scale[:], i, i, "",
 			"Scale factor along this axis.",
 		)
 	}
@@ -4529,8 +4634,8 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	of.pos_row = level_hbox(body, "level.prefab.override.pos.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		of.pos[i] = level_text_box_tip(
-			of.pos_row, fmt.tprintf("level.prefab.override.pos.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			of.pos_row, "level.prefab.override.pos", of.pos_axis[:], of.pos[:], i, i, "",
 			"Transform override position axis in metres.",
 		)
 	}
@@ -4540,8 +4645,8 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	of.rot_row = level_hbox(body, "level.prefab.override.rot.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 4 {
-		of.rot[i] = level_text_box_tip(
-			of.rot_row, fmt.tprintf("level.prefab.override.rot.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			of.rot_row, "level.prefab.override.rot", of.rot_axis[:], of.rot[:], i, i, "",
 			"Transform override quaternion component (XYZW).",
 		)
 	}
@@ -4551,8 +4656,8 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	of.scale_row = level_hbox(body, "level.prefab.override.scale.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
-		of.scale[i] = level_text_box_tip(
-			of.scale_row, fmt.tprintf("level.prefab.override.scale.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			of.scale_row, "level.prefab.override.scale", of.scale_axis[:], of.scale[:], i, i, "",
 			"Transform override scale factor along this axis.",
 		)
 	}
@@ -4567,8 +4672,9 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	of.bounds_row = level_hbox(body, "level.prefab.override.bounds.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 6 {
-		of.bounds[i] = level_text_box_tip(
-			of.bounds_row, fmt.tprintf("level.prefab.override.bounds.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+		level_axis_field(
+			of.bounds_row, "level.prefab.override.bounds", of.bounds_axis[:], of.bounds[:],
+			i, i % 3, "",
 			i < 3 ? "Bounds override minimum axis in metres." : "Bounds override maximum axis in metres.",
 		)
 	}
@@ -6279,6 +6385,7 @@ level_step :: proc(_: rawptr) {
 	level_script_graph_step()
 	level_splat_step()
 	level_viewport_controls_step()
+	level_section_scroll_step()
 	level_sculpt_step()
 	level_sync_overlay()
 	level_decals_sync()
@@ -6313,7 +6420,6 @@ level_step :: proc(_: rawptr) {
 	level_sync_terrain_regions()
 	level_sync_terrain_pages()
 	level_sync_terrain_collider()
-	level_sync_terrain_material_box()
 	level_sync_layer_status()
 	level_sync_brush_details()
 	level_sync_brush_fields()
@@ -6438,8 +6544,6 @@ level_sync_layer_status :: proc() {
 		}
 		if key != LEVEL.terrain_status_key {
 			LEVEL.terrain_status_key = key
-			// The prototype is the resting state, so the button stays enabled.
-			level_set_enabled(LEVEL.terrain_material_clear, true)
 			text := "Terrain: none"
 			if terrain.cells > 0 {
 				material := "prototype"
@@ -12385,42 +12489,10 @@ level_terrain_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 @(private)
-level_terrain_graph_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	if EXT.dialogs == nil {
-		level_log("level: the file dialog service is unavailable\n", reveal = true)
-		return
-	}
-	if LEVEL_DOC_VALUE.terrain.cells == 0 {
-		level_log("terrain: generate a terrain before binding a material graph\n", reveal = true)
-		return
-	}
-	level_dialog_request(
-		LEVEL_DIALOG_TERRAIN_GRAPH, MATERIAL_GRAPH_FILTERS[:],
-		level_dialog_location("assets/graphs/terrain"), "terrain graph: ",
-	)
-}
-
-@(private)
 level_terrain_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 	context = runtime.default_context()
 	if path_len == 0 do return
 	_ = level_material_bind_graph_path(string(path[:path_len]))
-}
-
-@(private)
-level_terrain_graph_unbind_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.cells == 0 do return
-	level_terrain_set_material_graph(terrain, "", EXT.allocator)
-	LEVEL_MATERIAL.applied = false
-	LEVEL_MATERIAL.restore_attempted = false
-	if EXT.renderer != nil && EXT.renderer.terrain_use_prototype != nil {
-		EXT.renderer.terrain_use_prototype()
-	}
-	LEVEL.terrain_status_key = ~u64(0)
-	level_log("terrain: material graph unbound\n", reveal = true)
 }
 
 // level_geometry_add places the brush type at `type_index` next to the existing
@@ -12573,41 +12645,6 @@ level_heightmap_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 }
 
 @(private)
-level_terrain_material_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	if EXT.dialogs == nil {
-		level_log("level: the file dialog service is unavailable\n", reveal = true)
-		return
-	}
-	if LEVEL_DOC_VALUE.terrain.cells == 0 {
-		level_log("terrain: generate a terrain before setting its material\n", reveal = true)
-		return
-	}
-	level_dialog_request(
-		LEVEL_DIALOG_MATERIAL, MATERIAL_FILTERS[:], level_dialog_location("assets/materials"),
-	)
-}
-
-@(private)
-level_terrain_material_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.cells == 0 do return
-	level_terrain_set_material(terrain, "", {}, EXT.allocator)
-	// Drop the assigned graph too, so the surface really returns to the
-	// prototype material rather than a generated shader from an earlier apply.
-	level_terrain_set_material_graph(terrain, "", EXT.allocator)
-	LEVEL_MATERIAL.applied = false
-	// The material switch is independent of the mesh rebuild (which only runs when
-	// the heightfield or camera moves), so restore the prototype immediately.
-	if EXT.renderer != nil && EXT.renderer.terrain_use_prototype != nil {
-		EXT.renderer.terrain_use_prototype()
-	}
-	LEVEL.terrain_status_key = ~u64(0)
-	level_log("terrain: prototype material restored\n", reveal = true)
-}
-
-@(private)
 level_material_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 	context = runtime.default_context()
 	if path_len == 0 do return
@@ -12707,19 +12744,6 @@ level_terrain_read_fields :: proc() -> (
 		return 0, 0, 0, .Linear, false
 	}
 	return cells, cell_size, height_scale, curve, true
-}
-
-// level_sync_terrain_material_box shows the material-graph asset bound to the
-// terrain. Saving that graph re-applies it automatically.
-@(private)
-level_sync_terrain_material_box :: proc() {
-	if LEVEL.terrain_material_box == 0 do return
-	path := LEVEL_DOC_VALUE.terrain.material_graph
-	text := len(path) > 0 ? path : "prototype (no material graph)"
-	buf: [256]u8
-	if level_get_text(LEVEL.terrain_material_box, buf[:]) != text {
-		level_set_text(LEVEL.terrain_material_box, text)
-	}
 }
 
 // level_sync_terrain_regions updates the region readout, selector and name field,

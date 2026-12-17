@@ -96,11 +96,18 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 		prev := LEVEL_MODES.active
 		LEVEL_MODES.active = mode
 		level_log(fmt.tprintf("mode: %s\n", d.label))
-		if d.has_section do level_section_set_open(d.section, true)
 		level_mode_view_follow(prev, mode)
-		if mode == .Sculpt do level_select_sculpt_inspector()
-		level_viewport_controls_refresh()
 	}
+	// Each mode owns one Level panel section: fold the others away, open the
+	// active section and bring its header to the top of the panel.
+	for s in 0 ..< LEVEL_SECTION_COUNT {
+		if LEVEL.sections[s].container == 0 do continue
+		target := d.has_section && LEVEL_SECTION(s) == d.section
+		level_section_set_open(LEVEL_SECTION(s), target)
+	}
+	if d.has_section do level_section_scroll_request(d.section)
+	if mode == .Sculpt do level_select_sculpt_inspector()
+	level_viewport_controls_refresh()
 	level_modes_gate()
 	return true
 }

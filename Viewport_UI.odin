@@ -355,6 +355,7 @@ level_sculpt_tool_button_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if index < 0 || index >= LEVEL_SCULPT_TOOL_COUNT do return
 	LEVEL.sculpt_tool_active = LEVEL_SCULPT_TOOL(index)
 	level_viewport_controls_refresh()
+	level_select_sculpt_inspector()
 }
 
 @(private)
@@ -386,6 +387,9 @@ level_viewport_controls_build :: proc() {
 
 	overlay := level_panel(root, "level.viewport.controls", {0, 0, 0, 0}, &LEVEL_ICON_OVERLAY_STYLE)
 	if overlay == 0 do return
+	// The overlay spans the viewport only to position its buttons; let clicks
+	// through to the scene and to the editor's own viewport controls.
+	level_set_mouse_filter(overlay, .Ignore)
 	LEVEL.viewport_overlay = overlay
 
 	// Mode icons across the top-left of the viewport.

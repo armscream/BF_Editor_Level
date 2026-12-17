@@ -70,7 +70,7 @@ LEVEL_HIER_MENU_PAD :: f32(2)
 @(private)
 LEVEL_HIER_SEARCH_TOP :: LEVEL_PAD + LEVEL_HIER_ADD_H + 2
 @(private)
-LEVEL_HIER_SEARCH_H :: f32(20)
+LEVEL_HIER_SEARCH_H :: f32(28)
 @(private)
 LEVEL_HIER_TREE_TOP :: LEVEL_HIER_SEARCH_TOP + LEVEL_HIER_SEARCH_H + 4
 
@@ -276,6 +276,7 @@ level_hierarchy_step :: proc() {
 
 	level_hierarchy_menus_step(tree)
 	level_hierarchy_drag_step(tree)
+	level_hierarchy_visibility_step(tree)
 
 	ep := EXT.ep
 
@@ -516,6 +517,63 @@ level_hierarchy_tree_item_at :: proc(tree: u64, x, y: f32) -> int {
 }
 
 @(private)
+level_hierarchy_tree_trailing_at :: proc(tree: u64, x, y: f32) -> int {
+	ui := EXT.ui
+	if tree == 0 || ui == nil || ui.get_gui == nil || EXT.ui_ctx == nil do return -1
+	gui := cast(^CGUI.GUI)ui.get_gui(ui.instance, EXT.ui_ctx)
+	if gui == nil do return -1
+	handle := CGUI.Widget_ID {
+		index      = u32(tree & 0xFFFF_FFFF),
+		generation = u32(tree >> 32),
+	}
+	return CGUI.Tree_Trailing_Item_At_Point(gui, handle, x, y)
+}
+
+@(private)
+level_hierarchy_tree_set_trailing :: proc(
+	tree: u64,
+	index: i32,
+	has_trailing: bool,
+	visible: bool,
+) {
+	ui := EXT.ui
+	if tree == 0 || index < 0 || ui == nil || ui.get_gui == nil || EXT.ui_ctx == nil do return
+	gui := cast(^CGUI.GUI)ui.get_gui(ui.instance, EXT.ui_ctx)
+	if gui == nil do return
+	handle := CGUI.Widget_ID {
+		index      = u32(tree & 0xFFFF_FFFF),
+		generation = u32(tree >> 32),
+	}
+	CGUI.Tree_Set_Item_Trailing(gui, handle, int(index), has_trailing, visible)
+}
+
+// level_hierarchy_visibility_step toggles an entity's MapDB Visible flag when
+// its trailing eye / closed-eye control is clicked.
+@(private)
+level_hierarchy_visibility_step :: proc(tree: u64) {
+	if LEVEL.hierarchy_tabs != 0 && level_tab_active(LEVEL.hierarchy_tabs) != 1 do return
+	ptr := level_pointer()
+	if !ptr.known || !ptr.released || ptr.right_released do return
+	row := level_hierarchy_tree_trailing_at(tree, ptr.x, ptr.y)
+	if row < 0 || row >= len(LEVEL.hierarchy_kinds) do return
+	if LEVEL.hierarchy_kinds[row] != .Entity do return
+	entity := LEVEL.hierarchy_entities[row]
+	info: Core.Map_DB_Entity_Info
+	if Core.engine_mapdb_get_entity(entity, &info).error != .None do return
+	old_flags := info.flags
+	new_flags := old_flags
+	if .Visible in new_flags {
+		new_flags -= {.Visible}
+	} else {
+		new_flags += {.Visible}
+	}
+	if Core.engine_mapdb_set_entity_flags(entity, new_flags).error != .None do return
+	visible := .Visible in new_flags
+	level_hierarchy_tree_set_trailing(tree, i32(row), true, visible)
+	_ = level_undo_push_entity_flags(entity, old_flags, new_flags)
+}
+
+@(private)
 level_hierarchy_drag_clear :: proc() {
 	LEVEL.hierarchy_drag_pending = false
 	LEVEL.hierarchy_dragging = false
@@ -563,7 +621,8 @@ level_hierarchy_drag_step :: proc(tree: u64) {
 		level_hierarchy_drag_clear()
 		row := level_hierarchy_tree_item_at(tree, ptr.x, ptr.y)
 		if row >= 0 && int(row) < len(LEVEL.hierarchy_kinds) &&
-		   LEVEL.hierarchy_kinds[row] == .Entity {
+		   LEVEL.hierarchy_kinds[row] == .Entity &&
+		   level_hierarchy_tree_trailing_at(tree, ptr.x, ptr.y) < 0 {
 			LEVEL.hierarchy_drag_pending = true
 			LEVEL.hierarchy_drag_entity = LEVEL.hierarchy_entities[row]
 			LEVEL.hierarchy_drag_start = {ptr.x, ptr.y}
@@ -741,6 +800,16 @@ level_hierarchy_record :: proc(
 	append(&LEVEL.hierarchy_keys, len(key) > 0 ? strings.clone(key, EXT.allocator) : "")
 	append(&LEVEL.hierarchy_instances, len(instance) > 0 ? strings.clone(instance, EXT.allocator) : "")
 	append(&LEVEL.hierarchy_has_children, has_children)
+	if kind == .Entity && LEVEL.hierarchy_tree != 0 {
+		info: Core.Map_DB_Entity_Info
+		visible := true
+		if Core.engine_mapdb_get_entity(entity, &info).error == .None {
+			visible = .Visible in info.flags
+		}
+		level_hierarchy_tree_set_trailing(
+			LEVEL.hierarchy_tree, i32(len(LEVEL.hierarchy_kinds) - 1), true, visible,
+		)
+	}
 }
 
 @(private)

@@ -208,6 +208,13 @@ LEVEL_UNDO_ENTITY_PARENT :: struct {
 }
 
 @(private)
+LEVEL_UNDO_ENTITY_FLAGS :: struct {
+	entity_index: u32,
+	old_flags:    Core.Map_DB_Entity_Flags,
+	new_flags:    Core.Map_DB_Entity_Flags,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_TERRAIN_STATE,
@@ -236,6 +243,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_SOCKET_EDIT,
 	LEVEL_UNDO_LAYERS,
 	LEVEL_UNDO_ENTITY_PARENT,
+	LEVEL_UNDO_ENTITY_FLAGS,
 }
 
 @(private)
@@ -377,6 +385,7 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		level_layers_free_list(c.before, EXT.allocator)
 		level_layers_free_list(c.after, EXT.allocator)
 	case LEVEL_UNDO_ENTITY_PARENT:
+	case LEVEL_UNDO_ENTITY_FLAGS:
 	}
 	free(command, EXT.allocator)
 }
@@ -419,6 +428,21 @@ level_undo_push_entity_parent :: proc(
 		old_has      = old_has,
 		new_parent   = new_parent,
 		new_has      = new_has,
+	}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_push_entity_flags :: proc(
+	entity: u32,
+	old_flags, new_flags: Core.Map_DB_Entity_Flags,
+	label := "Toggle visibility",
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_ENTITY_FLAGS {
+		entity_index = entity,
+		old_flags    = old_flags,
+		new_flags    = new_flags,
 	}
 	return level_undo_push(command, label)
 }
@@ -1222,6 +1246,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_layers_replace_all(c.after)
 	case LEVEL_UNDO_ENTITY_PARENT:
 		return level_entity_parent_apply(c.entity_index, c.new_parent, c.new_has).error == .None
+	case LEVEL_UNDO_ENTITY_FLAGS:
+		return Core.engine_mapdb_set_entity_flags(c.entity_index, c.new_flags).error == .None
 	}
 	return false
 }
@@ -1358,6 +1384,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_layers_replace_all(c.before)
 	case LEVEL_UNDO_ENTITY_PARENT:
 		return level_entity_parent_apply(c.entity_index, c.old_parent, c.old_has).error == .None
+	case LEVEL_UNDO_ENTITY_FLAGS:
+		return Core.engine_mapdb_set_entity_flags(c.entity_index, c.old_flags).error == .None
 	}
 	return false
 }

@@ -124,6 +124,7 @@ EXT_STATE :: struct {
 	prefab_source_dialog_registered: bool,
 	material_dialog_registered:     bool,
 	material_graph_dialog_registered: bool,
+	material_graph_save_dialog_registered: bool,
 	material_texture_dialog_registered: bool,
 	terrain_graph_dialog_registered: bool,
 	level_io_registered:            bool,
@@ -171,6 +172,16 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	} else {
 		level_register_hotkeys()
 		level_register_cancel_handler()
+		if EXT.ep.api_version >= 27 && EXT.ep.set_terrain_material_graph_handler != nil {
+			handler := CoreEditor.Editor_Terrain_Graph_Handler{
+				user       = rawptr(&EXT),
+				is_terrain = level_terrain_graph_is_terrain,
+				get_path   = level_terrain_graph_get_path,
+				set_path   = level_terrain_graph_set_path,
+				create_new = level_terrain_graph_create,
+			}
+			_ = EXT.ep.set_terrain_material_graph_handler(EXT.ep, &handler)
+		}
 	}
 
 	// Registration order is module-first: BF_Editor.UiStep (which applies tool
@@ -318,6 +329,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.material_graph_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_GRAPH, level_material_graph_dialog,
 	)
+	EXT.material_graph_save_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_MATERIAL_GRAPH_SAVE, level_material_graph_save_dialog,
+	)
 	EXT.material_texture_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_TEXTURE, level_material_texture_dialog,
 	)
@@ -371,6 +385,9 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	if EXT.ep != nil && EXT.ep.api_version >= 24 && EXT.ep.set_asset_drag_handler != nil {
 		_ = EXT.ep.set_asset_drag_handler(EXT.ep, nil, nil)
 	}
+	if EXT.ep != nil && EXT.ep.api_version >= 27 && EXT.ep.set_terrain_material_graph_handler != nil {
+		_ = EXT.ep.set_terrain_material_graph_handler(EXT.ep, nil)
+	}
 	level_remove_dialog(LEVEL_DIALOG_HDR, &EXT.dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_GRAPH, &EXT.graph_dialog_registered)
@@ -384,6 +401,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_PREFAB_SOURCE, &EXT.prefab_source_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH_SAVE, &EXT.material_graph_save_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_TEXTURE, &EXT.material_texture_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_TERRAIN_GRAPH, &EXT.terrain_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_SLAYER, &EXT.slayer_dialog_registered)
