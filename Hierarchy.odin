@@ -77,7 +77,7 @@ LEVEL_HIER_TREE_TOP :: LEVEL_HIER_SEARCH_TOP + LEVEL_HIER_SEARCH_H + 4
 @(private)
 LEVEL_HIER_SEARCH_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
-	anchors     = {0, 0, 0, 0},
+	anchors     = {0, 0, 1, 0},
 	text        = {size = 11},
 }
 
@@ -155,13 +155,8 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		LEVEL.hierarchy_add_menu, "level.hierarchy.add.entity", "Entity",
 		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_add_entity_pressed,
 	)
-	LEVEL.hierarchy_add_mesh = level_button(
-		LEVEL.hierarchy_add_menu, "level.hierarchy.add.mesh", "Mesh",
-		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_add_mesh_pressed,
-	)
 	level_tip(LEVEL.hierarchy_add_entity, "Adds an empty Node entity under the map root.")
-	level_tip(LEVEL.hierarchy_add_mesh, "Places the .bmodel selected in the Asset Browser.")
-	level_hierarchy_layout_menu(LEVEL.hierarchy_add_menu, LEVEL.hierarchy_add_entity, LEVEL.hierarchy_add_mesh)
+	level_hierarchy_layout_menu(LEVEL.hierarchy_add_menu, LEVEL.hierarchy_add_entity, 0, 1)
 	level_set_visible(LEVEL.hierarchy_add_menu, false)
 
 	LEVEL.hierarchy_context = level_panel(
@@ -179,17 +174,18 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	level_tip(LEVEL.hierarchy_context_duplicate, "Duplicates the right-clicked entity and its subtree.")
 	level_hierarchy_layout_menu(
 		LEVEL.hierarchy_context, LEVEL.hierarchy_context_delete, LEVEL.hierarchy_context_duplicate,
+		LEVEL_HIER_MENU_ROWS,
 	)
 	level_set_visible(LEVEL.hierarchy_context, false)
 
 	return LEVEL.hierarchy_tree
 }
 
-// level_hierarchy_layout_menu places two item buttons inside a menu panel.
+// level_hierarchy_layout_menu places up to two item buttons inside a menu panel.
 @(private)
-level_hierarchy_layout_menu :: proc(menu, first, second: u64) {
+level_hierarchy_layout_menu :: proc(menu, first, second: u64, rows := LEVEL_HIER_MENU_ROWS) {
 	if menu == 0 do return
-	level_set_offsets(menu, {0, 0, LEVEL_HIER_MENU_W, LEVEL_HIER_MENU_PAD * 2 + LEVEL_HIER_MENU_ROW * LEVEL_HIER_MENU_ROWS})
+	level_set_offsets(menu, {0, 0, LEVEL_HIER_MENU_W, LEVEL_HIER_MENU_PAD * 2 + LEVEL_HIER_MENU_ROW * rows})
 	if first != 0 do level_set_offsets(first, {
 		LEVEL_HIER_MENU_PAD, LEVEL_HIER_MENU_PAD,
 		LEVEL_HIER_MENU_W - LEVEL_HIER_MENU_PAD,
@@ -683,7 +679,7 @@ level_hierarchy_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 		LEVEL_PAD, LEVEL_PAD + LEVEL_HIER_ADD_H + 2,
 		LEVEL_PAD + LEVEL_HIER_MENU_W,
 		LEVEL_PAD + LEVEL_HIER_ADD_H + 2 + LEVEL_HIER_MENU_PAD * 2 +
-			LEVEL_HIER_MENU_ROW * LEVEL_HIER_MENU_ROWS,
+			LEVEL_HIER_MENU_ROW * 1,
 	})
 	level_set_visible(LEVEL.hierarchy_add_menu, true)
 }
@@ -704,20 +700,6 @@ level_hierarchy_add_entity_pressed :: proc "c" (user: rawptr, widget: u64) {
 	)
 }
 
-@(private = "file")
-level_hierarchy_add_mesh_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	_ = user
-	_ = widget
-	level_set_visible(LEVEL.hierarchy_add_menu, false)
-	ep := EXT.ep
-	if ep == nil || ep.place_selected_model == nil do return
-	if ep.place_selected_model(ep.instance, nil) do return
-	if ep.log != nil {
-		msg := "Add > Mesh: select a cooked .bmodel in the Asset Browser first.\n"
-		ep.log(ep.instance, CoreEditor.Editor_String{data = raw_data(msg), len = u32(len(msg))})
-	}
-}
 
 @(private = "file")
 level_hierarchy_context_delete_pressed :: proc "c" (user: rawptr, widget: u64) {

@@ -4123,10 +4123,9 @@ level_build_prefabs :: proc(parent: u64) {
 		&LEVEL_NOTE_STYLE,
 		"The instance row lives under Prefabs in Scene Hierarchy. Edit its transform here; the spawned entity root follows.",
 	)
-	LEVEL.prefab_place = level_button_tip(
-		body, "level.prefab.place", "Place Prefab...", &LEVEL_BUTTON_STYLE,
-		level_prefab_place_pressed, nil,
-		"Picks a .bprefab and places an instance at the last terrain point under the viewport cursor (or the origin).",
+	level_label_tip(
+		body, "level.prefab.drag_note", "Drag a .bprefab from the Asset Browser into the viewport to place it.",
+		&LEVEL_NOTE_STYLE, "Prefab placement uses the same drag-and-drop as models.",
 	)
 	LEVEL.prefab_delete = level_button_tip(
 		body, "level.prefab.delete", "Delete Instance", &LEVEL_BUTTON_STYLE,
@@ -4423,20 +4422,6 @@ LEVEL_PREFAB_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("All files"), pattern = cstring("*")},
 }
 
-@(private)
-level_prefab_place_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	_ = user
-	_ = widget
-	if !level_doc_open() {
-		level_log("prefab: open a level first\n", reveal = true)
-		return
-	}
-	level_dialog_request(
-		LEVEL_DIALOG_PREFAB, LEVEL_PREFAB_FILTERS[:], level_dialog_location("assets/prefabs"),
-		"prefab: ",
-	)
-}
 
 @(private)
 level_prefab_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
@@ -5678,7 +5663,6 @@ level_sync_prefab_status :: proc() {
 
 	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
 	has_selected := index >= 0
-	level_set_enabled(LEVEL.prefab_place, level_doc_open())
 	level_set_enabled(LEVEL.prefab_delete, has_selected)
 	if !has_selected {
 		level_prefab_override_release()
