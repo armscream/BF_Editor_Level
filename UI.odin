@@ -668,6 +668,7 @@ LEVEL_UI :: struct {
 	pcg_bind_spline:       u64,
 	pcg_clear_spline:      u64,
 	pcg_graph_status:      u64,
+	pcg_node_debug:        u64,
 	pcg_pick_graph:        u64,
 	pcg_param_status:      u64,
 	pcg_param_name_box:    u64,
@@ -4448,6 +4449,9 @@ level_build_pcg :: proc(parent: u64) {
 	LEVEL.pcg_graph_status = level_label(
 		body, "level.pcg.graph_status", "Graph: select a generator", &LEVEL_NOTE_STYLE,
 	)
+	LEVEL.pcg_node_debug = level_label(
+		body, "level.pcg.node_debug", "Nodes: select a generator", &LEVEL_NOTE_STYLE,
+	)
 	LEVEL.pcg_pick_graph = level_button_tip(
 		body, "level.pcg.pick_graph", "Pick Graph...", &LEVEL_BUTTON_STYLE,
 		level_pcg_pick_graph_pressed, nil,
@@ -5630,6 +5634,7 @@ level_sync_pcg_status :: proc() {
 		}
 		level_set_text(LEVEL.pcg_spline_status, "Spline input: select a generator")
 		level_set_text(LEVEL.pcg_graph_status, "Graph: select a generator")
+		if LEVEL.pcg_node_debug != 0 do level_set_text(LEVEL.pcg_node_debug, "Nodes: select a generator")
 		level_set_text(LEVEL.pcg_param_status, "Parameters: select a generator")
 		if LEVEL.pcg_param_name_box != 0 do level_set_text(LEVEL.pcg_param_name_box, "")
 		if LEVEL.pcg_param_value_box != 0 do level_set_text(LEVEL.pcg_param_value_box, "")
@@ -5825,6 +5830,16 @@ level_sync_pcg_status :: proc() {
 		)
 	} else {
 		level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s", graph_path))
+	}
+	if LEVEL.pcg_node_debug != 0 {
+		if preview_index := level_pcg_preview_find(generator.id); preview_index >= 0 {
+			level_set_text(
+				LEVEL.pcg_node_debug,
+				level_pcg_preview_debug_text_for(&LEVEL_PCG_STATE_VALUE.previews[preview_index]),
+			)
+		} else {
+			level_set_text(LEVEL.pcg_node_debug, "Nodes: none")
+		}
 	}
 	if LEVEL.pcg_param_status != 0 {
 		level_set_text(

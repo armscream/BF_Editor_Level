@@ -125,6 +125,7 @@ level_pcg_graph_build :: proc "c" (
 	level_graph_toolbar_button(gui, toolbar, "Open...", level_pcg_graph_open_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Back", level_pcg_graph_back_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Save", level_pcg_graph_save_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Validate", level_pcg_graph_validate_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Splat Mask...", level_pcg_graph_splat_mask_pressed)
 	if w := level_widgets(); w != nil && w.make_popup_menu != nil {
 		name := "level.pcg.splat.mask"
@@ -161,6 +162,70 @@ level_pcg_graph_configure :: proc(gui: ^CGUI.GUI) {
 			wire_connect_failed = level_pcg_graph_wire_connect_failed,
 		},
 	)
+	_ = NG.Graph_Register_Inspector_Action(model, NG.Graph_Inspector_Action {
+		name        = "pcg_node_stats",
+		label       = "Node Stats",
+		description = "Shows evaluation output count and time for the selected node from the active bounds preview",
+		applies     = level_pcg_graph_node_stats_applies,
+		invoke      = level_pcg_graph_node_stats_invoke,
+	})
+}
+
+@(private)
+level_pcg_graph_node_stats_applies :: proc(
+	user_data: rawptr,
+	summary: NG.Graph_Selection_Summary,
+) -> bool {
+	_ = user_data
+	return summary.kind == .Node
+}
+
+@(private)
+level_pcg_graph_node_stats_invoke :: proc(
+	user_data: rawptr,
+	g: ^CGUI.GUI,
+	graph: CGUI.Widget_ID,
+	summary: NG.Graph_Selection_Summary,
+) {
+	context = runtime.default_context()
+	_ = user_data
+	_ = summary
+	model := NG.node_graph_model(g, graph)
+	node := NG.Graph_Selected_Node(model)
+	if node == nil do return
+	preview_index := level_pcg_preview_find(LEVEL.selected_generator_id)
+	if preview_index < 0 {
+		level_pcg_graph_set_status("Node stats: evaluate the selected bounds first.")
+		return
+	}
+	preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
+	if stat, found := level_pcg_preview_node_stat_find(preview.node_stats[:], node.id.index); found {
+		level_pcg_graph_set_status(fmt.tprintf(
+			"Node %s: %d output(s), %.2f ms", node.title, stat.output_count, stat.elapsed_ms,
+		))
+	} else {
+		level_pcg_graph_set_status(fmt.tprintf("Node %s: no stats in the last evaluation.", node.title))
+	}
+}
+
+@(private)
+level_pcg_graph_validate_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	_ = g
+	_ = id
+	if LEVEL_PCG_GRAPH.gui == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return
+	model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph)
+	if model == nil do return
+	report := level_pcg_graph_validate(model, EXT.allocator)
+	defer level_pcg_graph_validation_free(&report, EXT.allocator)
+	level_pcg_graph_set_status(level_pcg_graph_validation_summary(&report))
+	for issue in report.issues {
+		kind := issue.severity == .Error ? "error" : "warning"
+		level_log(
+			fmt.tprintf("pcg validate [%s] node #%v: %s\n", kind, u64(issue.node_index), issue.message),
+			reveal = issue.severity == .Error,
+		)
+	}
 }
 
 @(private)

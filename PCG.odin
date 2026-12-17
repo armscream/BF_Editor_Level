@@ -197,6 +197,8 @@ LEVEL_PCG_REJECT_KIND :: enum u8 {
 	Bounds,
 	Constraint,
 	Socket,
+	Density,
+	Overlap,
 }
 
 LEVEL_PCG_REJECTED_POINT :: struct {
@@ -704,43 +706,47 @@ level_pcg_eval_node :: proc(
 	start := time.tick_now()
 
 	out := -1
-	switch node.type_name {
-	case "Terrain Grid":
-		out = level_pcg_eval_terrain_grid(env, node, depth)
-	case "Spline Points":
-		out = level_pcg_eval_spline_points(env, node, depth)
-	case "Height Filter":
-		out = level_pcg_eval_height_filter(env, node, depth)
-	case "Slope Filter":
-		out = level_pcg_eval_slope_filter(env, node, depth)
-	case LEVEL_PCG_SPLAT_FILTER_TYPE:
-		out = level_pcg_eval_splat_filter(env, node, depth)
-	case LEVEL_PCG_SPLAT_ROUTE_TYPE:
-		out = level_pcg_eval_splat_route(env, node, depth)
-	case "Random Transform":
-		out = level_pcg_eval_random_transform(env, node, depth)
-	case "Scatter":
-		out = level_pcg_eval_scatter(env, node, depth)
-	case "Spacing Filter":
-		out = level_pcg_eval_spacing_filter(env, node, depth)
-	case "Probability Filter":
-		out = level_pcg_eval_probability_filter(env, node, depth)
-	case "Asset Selection":
-		out = level_pcg_eval_asset_selection(env, node, depth)
-	case LEVEL_PCG_ASSET_TYPE_NODE:
-		out = level_pcg_eval_asset_type_input(env, node, depth)
-	case LEVEL_PCG_PLACE_NODE:
-		out = level_pcg_eval_place(env, node, depth)
-	case LEVEL_PCG_SUBGRAPH_TYPE:
-		out = level_pcg_eval_subgraph_node(env, node, depth)
-	case LEVEL_PCG_SUBGRAPH_INPUT_TYPE:
-		out = level_pcg_eval_subgraph_input_node(env, node)
-	case LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE:
-		out = level_pcg_eval_subgraph_output_node(env, node, depth)
-	case LEVEL_PCG_OUTPUT_TYPE:
-		out = level_pcg_eval_input_set(env, node, "Points", depth)
-	case:
-		level_pcg_eval_diag(env, node, "Unknown PCG node type '%s'", node.type_name)
+	if handled, library_out := level_pcg_eval_library_node(env, node, depth); handled {
+		out = library_out
+	} else {
+		switch node.type_name {
+		case "Terrain Grid":
+			out = level_pcg_eval_terrain_grid(env, node, depth)
+		case "Spline Points":
+			out = level_pcg_eval_spline_points(env, node, depth)
+		case "Height Filter":
+			out = level_pcg_eval_height_filter(env, node, depth)
+		case "Slope Filter":
+			out = level_pcg_eval_slope_filter(env, node, depth)
+		case LEVEL_PCG_SPLAT_FILTER_TYPE:
+			out = level_pcg_eval_splat_filter(env, node, depth)
+		case LEVEL_PCG_SPLAT_ROUTE_TYPE:
+			out = level_pcg_eval_splat_route(env, node, depth)
+		case "Random Transform":
+			out = level_pcg_eval_random_transform(env, node, depth)
+		case "Scatter":
+			out = level_pcg_eval_scatter(env, node, depth)
+		case "Spacing Filter":
+			out = level_pcg_eval_spacing_filter(env, node, depth)
+		case "Probability Filter":
+			out = level_pcg_eval_probability_filter(env, node, depth)
+		case "Asset Selection":
+			out = level_pcg_eval_asset_selection(env, node, depth)
+		case LEVEL_PCG_ASSET_TYPE_NODE:
+			out = level_pcg_eval_asset_type_input(env, node, depth)
+		case LEVEL_PCG_PLACE_NODE:
+			out = level_pcg_eval_place(env, node, depth)
+		case LEVEL_PCG_SUBGRAPH_TYPE:
+			out = level_pcg_eval_subgraph_node(env, node, depth)
+		case LEVEL_PCG_SUBGRAPH_INPUT_TYPE:
+			out = level_pcg_eval_subgraph_input_node(env, node)
+		case LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE:
+			out = level_pcg_eval_subgraph_output_node(env, node, depth)
+		case LEVEL_PCG_OUTPUT_TYPE:
+			out = level_pcg_eval_input_set(env, node, "Points", depth)
+		case:
+			level_pcg_eval_diag(env, node, "Unknown PCG node type '%s'", node.type_name)
+		}
 	}
 
 	elapsed := f32(time.duration_seconds(time.tick_diff(start, time.tick_now())) * 1000.0)
@@ -1280,6 +1286,40 @@ level_pcg_eval_output_node :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
 	return nil
 }
 
+// level_pcg_eval_check_wire_types rejects wires whose pin types are not
+// compatible before evaluation touches any node. Graph edits normally enforce
+// this, but loaded or hand-built graphs may carry mismatched wires.
+@(private)
+level_pcg_eval_check_wire_types :: proc(env: ^LEVEL_PCG_EVAL_ENV) -> bool {
+	if env == nil || env.graph == nil do return false
+	ok := true
+	for &wire in env.graph.wires {
+		if !wire.alive do continue
+		from_node := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+		to_node := NG.Node_Graph_Node_Of(env.graph, wire.to_node)
+		if from_node == nil || to_node == nil do continue
+		from_type := NG.Graph_Effective_Port_Type(env.graph, wire.from_node, wire.from_port)
+		to_type := NG.Graph_Effective_Port_Type(env.graph, wire.to_node, wire.to_port)
+		if len(from_type) == 0 || len(to_type) == 0 do continue
+		if level_pcg_type_compatible(nil, from_type, to_type) do continue
+		from_port := NG.Node_Graph_Port_Of(env.graph, wire.from_node, wire.from_port)
+		to_port := NG.Node_Graph_Port_Of(env.graph, wire.to_node, wire.to_port)
+		from_port_name := from_port != nil ? from_port.name : "?"
+		to_port_name := to_port != nil ? to_port.name : "?"
+		append(&env.result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+			node_index = to_node.id.index,
+			message = fmt.aprintf(
+				"Type mismatch: %s.%s (%s) -> %s.%s (%s)",
+				from_node.title, from_port_name, from_type,
+				to_node.title, to_port_name, to_type,
+				allocator = env.allocator,
+			),
+		})
+		ok = false
+	}
+	return ok
+}
+
 // level_pcg_evaluate_graph evaluates the graph into an owned point set.
 @(private)
 level_pcg_evaluate_graph :: proc(
@@ -1328,6 +1368,9 @@ level_pcg_evaluate_graph :: proc(
 		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
 			message = strings.clone("PCG graph has no PCG Output node", allocator),
 		})
+		return result
+	}
+	if !level_pcg_eval_check_wire_types(&env) {
 		return result
 	}
 	out_set := level_pcg_eval_node(&env, output, 0)
@@ -1508,6 +1551,7 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 		nil,
 	))
 	level_pcg_register_asset_pipeline_nodes(model)
+	level_pcg_register_library_nodes(model)
 	level_pcg_register_subgraph_nodes(model)
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",
