@@ -830,6 +830,47 @@ level_validation_check_layers :: proc(
 				}
 			}
 		}
+		for member, member_index in layer.entity_members {
+			if level_layer_mapdb_has_map() && !level_layer_entity_member_valid(member) {
+				level_validation_push(
+					result, .Warning, "layer_entity_missing",
+					fmt.tprintf(
+						"layer %s references missing or recycled entity #%d (%s)",
+						label, member.entity_index, member.name,
+					),
+					allocator,
+				)
+			}
+			for earlier in 0 ..< member_index {
+				if layer.entity_members[earlier].entity_index == member.entity_index {
+					level_validation_push(
+						result, .Warning, "layer_entity_duplicate",
+						fmt.tprintf(
+							"layer %s lists entity #%d more than once",
+							label, member.entity_index,
+						),
+						allocator,
+					)
+					break
+				}
+			}
+			for other_layer, other_index in LEVEL_DOC_VALUE.layers {
+				if other_index <= index do continue
+				for other_member in other_layer.entity_members {
+					if other_member.entity_index == member.entity_index {
+						level_validation_push(
+							result, .Warning, "layer_entity_multiple",
+							fmt.tprintf(
+								"entity #%d is assigned to multiple layers",
+								member.entity_index,
+							),
+							allocator,
+						)
+						break
+					}
+				}
+			}
+		}
 	}
 }
 

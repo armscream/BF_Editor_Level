@@ -79,6 +79,13 @@ LEVEL_FILE_SECTION_PCG_BOUNDS :: u32(23)
 // PCG_OVERRIDE_SLOTS stores per-override variant asset slots keyed by stable
 // point ID; additive so older records keep transform-only overrides.
 LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS :: u32(24)
+// Additive decal extras aligned with DECALS: owning terrain region ID, textured
+// albedo rotation and the optional texture asset source. Absent when every
+// decal uses the active region and no texture.
+LEVEL_FILE_SECTION_DECAL_EXTRAS :: u32(25)
+// Additive layer entity membership aligned with LAYERS: entity index and name
+// snapshot used to detect recycled entity indices.
+LEVEL_FILE_SECTION_LAYER_ENTITIES :: u32(26)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -1089,6 +1096,36 @@ level_file_read_decals :: proc(r: ^LEVEL_READER) -> (decals: [dynamic]Terrain_De
 	return decals, true
 }
 
+@(private)
+level_file_write_decal_extras :: proc(w: ^LEVEL_WRITER, decals: []Terrain_Decal_Desc) {
+	level_writer_u32(w, u32(len(decals)))
+	for desc in decals {
+		level_writer_u64(w, desc.region_id)
+		level_writer_f32(w, desc.rotation)
+		level_writer_string(w, desc.texture)
+	}
+}
+
+@(private)
+level_file_read_decal_extras :: proc(
+	r: ^LEVEL_READER,
+	decals: []Terrain_Decal_Desc,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(decals) do return false
+	for &desc in decals {
+		region_id, id_ok := level_reader_u64(r)
+		rotation, rotation_ok := level_reader_f32(r)
+		if !id_ok || !rotation_ok do return false
+		texture, texture_ok := level_reader_string(r, EXT.allocator)
+		if !texture_ok do return false
+		desc.region_id = region_id
+		desc.rotation = rotation
+		desc.texture = texture
+	}
+	return true
+}
+
 // level_file_write_terrain_meta persists the fields the legacy TERRAIN section
 // omits for a paged tiled region (which has no heights). New readers apply it on
 // load; older readers skip the unknown section and fall back to the .bmap tiles.
@@ -1887,6 +1924,47 @@ level_file_read_layers :: proc(
 }
 
 @(private)
+level_file_write_layer_entities :: proc(w: ^LEVEL_WRITER, layers: []LEVEL_LAYER) {
+	level_writer_u32(w, u32(len(layers)))
+	for &layer in layers {
+		level_writer_u32(w, u32(len(layer.entity_members)))
+		for member in layer.entity_members {
+			level_writer_u32(w, member.entity_index)
+			level_writer_string(w, member.name)
+		}
+	}
+}
+
+@(private)
+level_file_read_layer_entities :: proc(
+	r: ^LEVEL_READER,
+	layers: ^[dynamic]LEVEL_LAYER,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(layers^) do return false
+	for &layer in layers^ {
+		member_count, member_ok := level_reader_u32(r)
+		if !member_ok || member_count > LEVEL_FILE_MAX_LAYER_MEMBERS do return false
+		if member_count == 0 do continue
+		layer.entity_members = make([dynamic]LEVEL_LAYER_ENTITY, 0, int(member_count), allocator)
+		for _ in 0 ..< int(member_count) {
+			entity_index, index_ok := level_reader_u32(r)
+			name, name_ok := level_reader_string(r, allocator)
+			if !index_ok || !name_ok {
+				if name_ok && len(name) > 0 do delete(name, allocator)
+				return false
+			}
+			append(&layer.entity_members, LEVEL_LAYER_ENTITY {
+				entity_index = entity_index,
+				name         = name,
+			})
+		}
+	}
+	return true
+}
+
+@(private)
 level_file_save :: proc(path: string) -> bool {
 	if len(path) == 0 do return false
 	if !level_splat_layers_prepare_save(path, EXT.allocator) do return false
@@ -2072,6 +2150,18 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		decals_writer: LEVEL_WRITER
 		level_file_write_decals(&decals_writer, LEVEL_DOC_VALUE.decals[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_DECALS, &decals_writer)
+		has_decal_extras := false
+		for desc in LEVEL_DOC_VALUE.decals {
+			if desc.region_id != 0 || desc.rotation != 0 || len(desc.texture) > 0 {
+				has_decal_extras = true
+				break
+			}
+		}
+		if has_decal_extras {
+			extras_writer: LEVEL_WRITER
+			level_file_write_decal_extras(&extras_writer, LEVEL_DOC_VALUE.decals[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_DECAL_EXTRAS, &extras_writer)
+		}
 	}
 
 	if len(LEVEL_DOC_VALUE.sockets) > 0 {
@@ -2083,6 +2173,18 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		layers_writer: LEVEL_WRITER
 		level_file_write_layers(&layers_writer, LEVEL_DOC_VALUE.layers[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_LAYERS, &layers_writer)
+		has_layer_entities := false
+		for &layer in LEVEL_DOC_VALUE.layers {
+			if len(layer.entity_members) > 0 {
+				has_layer_entities = true
+				break
+			}
+		}
+		if has_layer_entities {
+			layer_entities_writer: LEVEL_WRITER
+			level_file_write_layer_entities(&layer_entities_writer, LEVEL_DOC_VALUE.layers[:])
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_LAYER_ENTITIES, &layer_entities_writer)
+		}
 	}
 
 	any_region_name := len(LEVEL_DOC_VALUE.terrain.name) > 0
@@ -2181,7 +2283,7 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 			level_prefab_instances_clear(&prefabs, EXT.allocator)
 			level_socket_clear(&sockets, EXT.allocator)
 			level_layers_clear(&layers, EXT.allocator)
-			if decals != nil do delete(decals)
+			level_decals_free_list(decals[:], EXT.allocator)
 			for &region in regions do level_terrain_free(&region, EXT.allocator)
 			delete(regions)
 		}
@@ -2282,6 +2384,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		if !ok do return false
 		decals = value
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_DECAL_EXTRAS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_decal_extras(&reader, decals[:]) do return false
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SOCKETS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		value, ok := level_file_read_sockets(&reader, EXT.allocator)
@@ -2293,6 +2399,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		value, ok := level_file_read_layers(&reader, EXT.allocator)
 		if !ok do return false
 		layers = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_LAYER_ENTITIES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_layer_entities(&reader, &layers, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_REGIONS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

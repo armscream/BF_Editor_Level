@@ -82,9 +82,9 @@ level_layers_build :: proc(parent: u64) {
 	)
 	level_label_tip(
 		body, "level.layer.note",
-		"Editor-only layers for authoring objects. Hidden layers skip previews and Scene Hierarchy rows; locked layers reject selection and edits.",
+		"Editor-only layers for authoring objects and MapDB entities. Hidden layers skip previews and Scene Hierarchy rows; locked layers reject selection and edits.",
 		&LEVEL_NOTE_STYLE,
-		"Layer data persists in .blevel. MapDB entity renderer visibility is owned by the map/streamer and is not changed here.",
+		"Layer data persists in .blevel. Entity members use the entity flags API for visibility and stay in the map/streamer unchanged otherwise.",
 	)
 	action_row := level_hbox(body, "level.layer.actions", &LEVEL_ROW_STYLE)
 	LEVEL.layer_add = level_button_tip(
@@ -118,12 +118,12 @@ level_layers_build :: proc(parent: u64) {
 	LEVEL.layer_assign = level_button_tip(
 		assign_row, "level.layer.assign", "Assign Selected", &LEVEL_BUTTON_STYLE,
 		level_layer_assign_pressed, nil,
-		"Moves the selected authoring object into the selected layer.",
+		"Moves the selected authoring object (or selected MapDB entity) into the selected layer.",
 	)
 	LEVEL.layer_clear_assign = level_button_tip(
 		assign_row, "level.layer.clear_assign", "Clear Assignment", &LEVEL_BUTTON_STYLE,
 		level_layer_clear_assign_pressed, nil,
-		"Removes the selected authoring object from every layer.",
+		"Removes the selected authoring object (or selected MapDB entity) from every layer.",
 	)
 }
 
@@ -135,6 +135,16 @@ level_layer_combo_texts :: proc() -> [dynamic]string {
 		append(&items, level_layer_label(&layer, context.temp_allocator))
 	}
 	return items
+}
+
+@(private)
+level_layer_selected_entity :: proc() -> (u32, bool) {
+	ep := EXT.ep
+	if ep != nil && ep.selected_entity != nil {
+		entity: u32
+		if ep.selected_entity(ep.instance, &entity) do return entity, true
+	}
+	return 0, false
 }
 
 @(private)
@@ -209,16 +219,29 @@ level_layer_assign_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 	object := level_layer_selected_authoring_id()
-	if object == CoreEditor.LEVEL_OBJECT_ID_INVALID {
-		level_log("layer: select an authoring object first\n", reveal = true)
-		return
-	}
-	if !level_layer_object_editable(object) {
-		level_log("layer: the selected object is hidden or locked by its layer\n", reveal = true)
-		return
-	}
 	before := level_layers_clone_list(LEVEL_DOC_VALUE.layers[:], EXT.allocator)
-	_ = level_layer_assign_object(object, layer_index)
+	if object != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if !level_layer_object_editable(object) {
+			level_layers_free_list(before, EXT.allocator)
+			level_log("layer: the selected object is hidden or locked by its layer\n", reveal = true)
+			return
+		}
+		_ = level_layer_assign_object(object, layer_index)
+	} else if entity, ok := level_layer_selected_entity(); ok {
+		if !level_layer_entity_editable(entity) {
+			level_layers_free_list(before, EXT.allocator)
+			level_log("layer: the selected entity is hidden or locked by its layer\n", reveal = true)
+			return
+		}
+		if !level_layer_entity_assign(entity, layer_index) {
+			level_layers_free_list(before, EXT.allocator)
+			return
+		}
+	} else {
+		level_layers_free_list(before, EXT.allocator)
+		level_log("layer: select an authoring object or entity first\n", reveal = true)
+		return
+	}
 	level_layers_record_change(before, "Assign layer")
 }
 
@@ -228,12 +251,18 @@ level_layer_clear_assign_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = user
 	_ = widget
 	object := level_layer_selected_authoring_id()
-	if object == CoreEditor.LEVEL_OBJECT_ID_INVALID {
-		level_log("layer: select an authoring object first\n", reveal = true)
+	before := level_layers_clone_list(LEVEL_DOC_VALUE.layers[:], EXT.allocator)
+	removed := false
+	if object != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		removed = level_layer_remove_object(object)
+	} else if entity, ok := level_layer_selected_entity(); ok {
+		removed = level_layer_entity_remove(entity)
+	} else {
+		level_layers_free_list(before, EXT.allocator)
+		level_log("layer: select an authoring object or entity first\n", reveal = true)
 		return
 	}
-	before := level_layers_clone_list(LEVEL_DOC_VALUE.layers[:], EXT.allocator)
-	if !level_layer_remove_object(object) {
+	if !removed {
 		level_layers_free_list(before, EXT.allocator)
 		return
 	}
@@ -375,9 +404,10 @@ level_layers_sync :: proc() {
 	level_set_text(
 		LEVEL.layer_status,
 		fmt.tprintf(
-			"Layers: %s (%d member(s), %s, %s)",
+			"Layers: %s (%d object(s), %d entity(ies), %s, %s)",
 			level_layer_label(layer, context.temp_allocator),
 			len(layer.members),
+			len(layer.entity_members),
 			layer.visible ? "visible" : "hidden",
 			layer.locked ? "locked" : "unlocked",
 		),

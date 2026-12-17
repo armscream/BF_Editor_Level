@@ -1,6 +1,6 @@
-// The Level Tools panel: project HDR source (applied live), the live post chain
-// with save/reset against config/project.toml, the chunk configuration with
-// read-only inspection, and the terrain, splat, sculpt and brush sections.
+// The Level Tools panel: per-level HDR source (applied live), the live post
+// chain with save/reset against config/project.toml, the chunk configuration
+// with read-only inspection, and the terrain, splat, sculpt and brush sections.
 package BF_Editor_Level
 
 import "base:runtime"
@@ -517,7 +517,7 @@ LEVEL_UI :: struct {
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
 	terrain_live:    [15]u64,
-	sculpt_tools:    [21]u64,
+	sculpt_tools:    [23]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
 	geometry_tools:  [2]u64,
@@ -796,6 +796,8 @@ LEVEL_UI :: struct {
 	decal_depth:        LEVEL_SLIDER,
 	decal_strength:     LEVEL_SLIDER,
 	decal_shoulder:     LEVEL_SLIDER,
+	decal_rotation:     LEVEL_SLIDER,
+	decal_texture_box:  u64,
 	decal_track:        u64,
 	decal_track_mode:   bool,
 
@@ -929,6 +931,7 @@ LEVEL_UI :: struct {
 	hdr_presets:    [dynamic]string,
 	hdr_names:      [dynamic]string,
 	hdr_live:       string,
+	hdr_doc_version: u64,
 
 	// Project chunks.
 	chunk_box:       u64,
@@ -2622,6 +2625,7 @@ level_build_panel :: proc "c" (
 	level_sync_layer_status()
 
 	level_load_project_fields()
+	level_load_environment_field()
 	level_load_post()
 	level_viewport_controls_build()
 	log.info("[BF_Editor_Level] build panel: done")
@@ -2765,12 +2769,12 @@ level_build_hdr :: proc(parent: u64) {
 		level_tip(LEVEL.hdr_combo, "Fills the source path from a discovered HDR/EXR preset. Press Apply to rebake.")
 	}
 	level_label_tip(
-		body, "level.hdr.source.label", "Source path (empty = auto)", &LEVEL_LABEL_STYLE,
-		"Relative to the project root. Empty uses the automatic/procedural sky.",
+		body, "level.hdr.source.label", "Source path (empty = project default)", &LEVEL_LABEL_STYLE,
+		"Relative to the project root. Empty uses the project environment_hdr.",
 	)
 	LEVEL.hdr_box = level_text_box_tip(
 		body, "level.hdr.source", "", &LEVEL_CONTROL_STYLE, 512,
-		"HDR/EXR path. Empty uses the automatic/procedural sky.",
+		"HDR/EXR path stored in this level. Empty uses the project environment_hdr.",
 	)
 	LEVEL.hdr_browse = level_button_tip(
 		body, "level.hdr.browse", "Browse...", &LEVEL_BUTTON_STYLE,
@@ -2779,7 +2783,7 @@ level_build_hdr :: proc(parent: u64) {
 	LEVEL.hdr_apply = level_button_tip(
 		body, "level.hdr.apply", "Apply", &LEVEL_BUTTON_STYLE,
 		level_hdr_apply_pressed, nil,
-		"Writes the source to the project and queues a live environment rebake.",
+		"Writes the source to the current level and queues a live environment rebake.",
 	)
 	LEVEL.hdr_note = level_label(body, "level.hdr.note", "", &LEVEL_NOTE_STYLE)
 	level_tip(LEVEL.hdr_note, "The environment source the renderer is actually using.")
@@ -3570,6 +3574,11 @@ level_build_sculpt_inspector :: proc(parent: u64) {
 	LEVEL.decal_depth = level_tight_slider_row(parent, "sculpt.decal.depth", "Depth", {0, 1, 0.25, 0.05})
 	LEVEL.decal_strength = level_tight_slider_row(parent, "sculpt.decal.strength", "Strength", {0, 1, 1, 0.05})
 	LEVEL.decal_shoulder = level_tight_slider_row(parent, "sculpt.decal.shoulder", "Shoulder", {0, 1, 0, 0.05})
+	LEVEL.decal_rotation = level_tight_slider_row(parent, "sculpt.decal.rotation", "Rotation", {-180, 180, 0, 5})
+	LEVEL.decal_texture_box = level_tight_field_row(
+		parent, "sculpt.decal.texture", "Texture", "",
+		"Optional asset-root-relative texture path (.btex/.png). Empty places a normal-depth mark; a texture blends its albedo over the mark.", 96,
+	)
 	level_tip(LEVEL.decal_radius.slider, "Half-length of a footprint or track mark in metres.")
 	level_tip(LEVEL.decal_depth.slider, "Visual occlusion depth of the mark, 0..1.")
 	level_tip(LEVEL.decal_strength.slider, "Coverage weight of each decal mark, 0..1.")
@@ -3577,6 +3586,7 @@ level_build_sculpt_inspector :: proc(parent: u64) {
 		LEVEL.decal_shoulder.slider,
 		"Falloff shape: 0 is a soft smooth falloff, 1 flattens the core and tightens the edge transition.",
 	)
+	level_tip(LEVEL.decal_rotation.slider, "Rotation in degrees of a textured decal's U axis around its centre.")
 	decal_row := level_hbox(parent, "level.sculpt.decal.actions", &LEVEL_TIGHT_ROW_STYLE)
 	LEVEL.decal_stamp = level_button_tip(
 		decal_row, "level.sculpt.decal", "Place Decal", &LEVEL_ROW_BUTTON_STYLE,
@@ -3614,6 +3624,8 @@ level_build_sculpt_inspector :: proc(parent: u64) {
 		LEVEL.decal_depth.slider,
 		LEVEL.decal_strength.slider,
 		LEVEL.decal_shoulder.slider,
+		LEVEL.decal_rotation.slider,
+		LEVEL.decal_texture_box,
 		LEVEL.decal_track,
 	}
 	level_modes_gate()
@@ -6376,6 +6388,9 @@ level_step :: proc(_: rawptr) {
 	if level_doc_version() != LEVEL.post_doc_version {
 		level_load_post()
 	}
+	if level_doc_version() != LEVEL.hdr_doc_version {
+		level_load_environment_field()
+	}
 	// Undo re-adds a deleted Terrain node with the same entity index; restore the
 	// retained layer before the sync loop so it is usable again this frame.
 	level_terrain_tombstone_restore()
@@ -6393,6 +6408,7 @@ level_step :: proc(_: rawptr) {
 	// Poll a background tiled generation and install it when it finishes. Runs even
 	// while the panel is hidden so a build always completes.
 	level_terrain_generation_step()
+	level_layer_entity_sync_step()
 	level_hierarchy_step()
 	level_brush_viewport_step()
 	level_brush_handle_step()
@@ -11344,9 +11360,20 @@ level_decal_normal_at :: proc(terrain: ^LEVEL_TERRAIN, point: [3]f32) -> [3]f32 
 	return level_terrain_normal(terrain, cx, cz)
 }
 
-// level_decal_stamp_pressed paints one normal-depth footprint at the current
-// sculpt hit. The terrain normal becomes the decal's shading perturbation so the
-// mark follows the slope, while the height field and collider stay untouched.
+@(private)
+level_decal_texture_path :: proc(buf: []u8) -> string {
+	if LEVEL.decal_texture_box == 0 do return ""
+	return level_get_text(LEVEL.decal_texture_box, buf)
+}
+
+@(private)
+level_decal_rotation_radians :: proc() -> f32 {
+	return level_get_slider(LEVEL.decal_rotation.slider) * (math.PI / 180)
+}
+
+// level_decal_stamp_pressed paints one footprint at the current sculpt hit. The
+// terrain normal becomes the decal's shading perturbation so the mark follows
+// the slope, while the height field and collider stay untouched.
 @(private)
 level_decal_stamp_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = user
@@ -11357,6 +11384,7 @@ level_decal_stamp_pressed :: proc "c" (user: rawptr, widget: u64) {
 
 	radius := max(level_get_slider(LEVEL.decal_radius.slider), 0.05)
 	normal := level_decal_normal_at(terrain, LEVEL.sculpt_point)
+	texture_buf: [256]u8
 	ok := level_decal_record_add_undo(Terrain_Decal_Desc {
 		position = LEVEL.sculpt_point,
 		radius   = radius,
@@ -11364,6 +11392,9 @@ level_decal_stamp_pressed :: proc "c" (user: rawptr, widget: u64) {
 		depth    = clamp(level_get_slider(LEVEL.decal_depth.slider), 0, 1),
 		strength = clamp(level_get_slider(LEVEL.decal_strength.slider), 0, 1),
 		shoulder = clamp(level_get_slider(LEVEL.decal_shoulder.slider), 0, 1),
+		rotation = level_decal_rotation_radians(),
+		region_id = terrain.region_id,
+		texture  = level_decal_texture_path(texture_buf[:]),
 	})
 	if ok do level_log("terrain: footprint decal placed\n")
 }
@@ -11393,7 +11424,11 @@ level_decal_track_step :: proc(terrain: ^LEVEL_TERRAIN, hit: [3]f32, ptr: CoreUI
 		_ = level_decal_track_begin()
 	}
 	normal := level_decal_normal_at(terrain, hit)
-	_ = level_decal_track_add_point(hit, normal, radius, depth, strength, shoulder)
+	texture_buf: [256]u8
+	_ = level_decal_track_add_point(
+		hit, normal, radius, depth, strength, shoulder,
+		level_decal_texture_path(texture_buf[:]),
+	)
 }
 
 // level_splat_step paints the active layer while the left button is held in the
@@ -11888,6 +11923,7 @@ level_sync_sculpt :: proc() {
 	level_slider_readout(LEVEL.decal_depth, "%.2f")
 	level_slider_readout(LEVEL.decal_strength, "%.2f")
 	level_slider_readout(LEVEL.decal_shoulder, "%.2f")
+	level_slider_readout(LEVEL.decal_rotation, "%.0f deg")
 	level_sync_sculpt_surface_rule()
 }
 
@@ -12341,18 +12377,15 @@ level_refresh_live_source :: proc() {
 }
 
 @(private)
-level_apply_project_values :: proc(hdr: string, chunk_size: u32, cell_size: f32, cubic: bool) {
-	level_set_text(LEVEL.hdr_box, hdr)
-	level_sync_hdr_selection(hdr)
+level_apply_project_values :: proc(chunk_size: u32, cell_size: f32, cubic: bool) {
 	level_set_text(LEVEL.chunk_box, fmt.tprintf("%d", chunk_size))
 	level_set_text(LEVEL.cell_box, fmt.tprintf("%v", cell_size))
 	level_set_checked(LEVEL.cubic_check, cubic)
 	level_chunk_summary(chunk_size, cell_size, false)
 }
 
-// level_load_project_fields fills the HDR and chunk fields from
-// config/project.toml, so the panel shows what is on disk rather than the
-// settings the editor booted with.
+// level_load_project_fields fills the chunk fields from config/project.toml, so
+// the panel shows what is on disk rather than the settings the editor booted with.
 @(private)
 level_load_project_fields :: proc() {
 	ps: Core.Project_Settings
@@ -12368,7 +12401,6 @@ level_load_project_fields :: proc() {
 		return
 	}
 	level_apply_project_values(
-		settings.renderer_settings.environment_hdr,
 		settings.spatial_settings.chunk_size,
 		settings.spatial_settings.cell_size,
 		settings.spatial_settings.cubic,
@@ -12379,7 +12411,6 @@ level_load_project_fields :: proc() {
 @(private)
 level_apply_project_fields :: proc(ps: ^Core.Project_Settings) {
 	level_apply_project_values(
-		ps.renderer_settings.environment_hdr,
 		ps.spatial_settings.chunk_size,
 		ps.spatial_settings.cell_size,
 		ps.spatial_settings.cubic,
@@ -12399,6 +12430,16 @@ level_sync_hdr_selection :: proc(path: string) {
 	}
 	level_set_selected(LEVEL.hdr_combo, idx)
 	LEVEL.hdr_combo_last = idx
+}
+
+// level_load_environment_field fills the source box from the active level's
+// environment override. Empty means the level inherits the project setting.
+@(private)
+level_load_environment_field :: proc() {
+	path := level_doc_open() ? Core.engine_mapdb_environment_hdr() : ""
+	level_set_text(LEVEL.hdr_box, path)
+	level_sync_hdr_selection(path)
+	LEVEL.hdr_doc_version = level_doc_version()
 }
 
 
@@ -13322,11 +13363,16 @@ level_terrain_generate :: proc(path: string) -> bool {
 	return true
 }
 
-// level_hdr_apply_pressed persists the source and queues a live rebake, which the
-// renderer consumes on its submit worker.
+// level_hdr_apply_pressed stores the source on the current level and queues a
+// live rebake, which the renderer consumes on its submit worker.
 @(private)
 level_hdr_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
+
+	if !level_doc_open() {
+		level_log("level: open a level to set its environment\n", reveal = true)
+		return
+	}
 
 	buf: [512]u8
 	path := level_get_text(LEVEL.hdr_box, buf[:])
@@ -13343,23 +13389,17 @@ level_hdr_apply_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 
-	if !level_project_write({set_hdr = true, environment_hdr = path}) do return
-	// Show what was actually written: the file holds the absolute path.
+	if !Core.engine_mapdb_set_environment_hdr(path) {
+		level_log("level: could not store the environment on the level\n", reveal = true)
+		return
+	}
 	level_set_text(LEVEL.hdr_box, path)
 	level_sync_hdr_selection(path)
 
-	applied := false
-	if renderer := EXT.renderer; renderer != nil && renderer.environment_set_source != nil {
-		applied = renderer.environment_set_source(raw_data(path), u32(len(path)))
-	}
-	source := len(path) > 0 ? path : "the automatic source"
-	if applied {
-		level_log(fmt.tprintf("level: rebaking environment from %s\n", source), reveal = true)
+	if len(path) > 0 {
+		level_log(fmt.tprintf("level: environment set to %s; rebaking\n", path), reveal = true)
 	} else {
-		level_log(
-			fmt.tprintf("level: saved %s; the renderer could not queue a rebake\n", source),
-			reveal = true,
-		)
+		level_log("level: environment cleared; using the project default\n", reveal = true)
 	}
 	level_refresh_live_source()
 }
@@ -13669,9 +13709,6 @@ level_env_dir :: proc(allocator: mem.Allocator) -> string {
 // other field keeps the value the file already holds.
 @(private)
 Level_Project_Patch :: struct {
-	set_hdr:         bool,
-	environment_hdr: string,
-
 	set_chunks: bool,
 	chunk_size: u32,
 	cell_size:  f32,
@@ -13758,7 +13795,6 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		return false
 	}
 
-	if patch.set_hdr do next.renderer_settings.environment_hdr = patch.environment_hdr
 	if patch.set_chunks {
 		next.spatial_settings.chunk_size = patch.chunk_size
 		next.spatial_settings.cell_size  = patch.cell_size

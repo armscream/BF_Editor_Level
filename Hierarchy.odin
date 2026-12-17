@@ -295,6 +295,11 @@ level_hierarchy_step :: proc() {
 				level_prefab_selection_clear()
 				level_socket_selection_clear()
 				entity := LEVEL.hierarchy_entities[index]
+				if !level_layer_entity_selectable(entity) {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+					break
+				}
 				mods := level_pointer().mods
 				additive := (mods & (CoreUI.UI_MOD_SHIFT | CoreUI.UI_MOD_CTRL)) != 0
 				toggle := (mods & CoreUI.UI_MOD_CTRL) != 0
@@ -316,6 +321,11 @@ level_hierarchy_step :: proc() {
 				}
 			case .Component, .System:
 				owner := LEVEL.hierarchy_entities[index]
+				if !level_layer_entity_selectable(owner) {
+					LEVEL.hierarchy_selected = -1
+					level_tree_set_selected(tree, -1)
+					break
+				}
 				level_brush_selection_clear()
 				level_spline_selection_clear()
 				level_pcg_selection_clear()
@@ -558,6 +568,7 @@ level_hierarchy_visibility_step :: proc(tree: u64) {
 	if row < 0 || row >= len(LEVEL.hierarchy_kinds) do return
 	if LEVEL.hierarchy_kinds[row] != .Entity do return
 	entity := LEVEL.hierarchy_entities[row]
+	if !level_layer_entity_editable(entity) do return
 	info: Core.Map_DB_Entity_Info
 	if Core.engine_mapdb_get_entity(entity, &info).error != .None do return
 	old_flags := info.flags
@@ -585,6 +596,7 @@ level_hierarchy_drag_clear :: proc() {
 @(private)
 level_hierarchy_reparent_entity :: proc(entity, parent: u32) -> bool {
 	if entity == parent do return false
+	if !level_layer_entity_editable(entity) || !level_layer_entity_editable(parent) do return false
 	info: Core.Map_DB_Entity_Info
 	if Core.engine_mapdb_get_entity(entity, &info).error != .None {
 		level_log("hierarchy: dragged entity no longer exists\n", reveal = true)
@@ -622,7 +634,8 @@ level_hierarchy_drag_step :: proc(tree: u64) {
 		row := level_hierarchy_tree_item_at(tree, ptr.x, ptr.y)
 		if row >= 0 && int(row) < len(LEVEL.hierarchy_kinds) &&
 		   LEVEL.hierarchy_kinds[row] == .Entity &&
-		   level_hierarchy_tree_trailing_at(tree, ptr.x, ptr.y) < 0 {
+		   level_hierarchy_tree_trailing_at(tree, ptr.x, ptr.y) < 0 &&
+		   level_layer_entity_editable(LEVEL.hierarchy_entities[row]) {
 			LEVEL.hierarchy_drag_pending = true
 			LEVEL.hierarchy_drag_entity = LEVEL.hierarchy_entities[row]
 			LEVEL.hierarchy_drag_start = {ptr.x, ptr.y}
@@ -648,8 +661,9 @@ level_hierarchy_drag_step :: proc(tree: u64) {
 	if LEVEL.hierarchy_dragging {
 		row := level_hierarchy_tree_item_at(tree, ptr.x, ptr.y)
 		if row >= 0 && int(row) < len(LEVEL.hierarchy_kinds) &&
-		   LEVEL.hierarchy_kinds[row] == .Entity {
-			LEVEL.hierarchy_drag_target = LEVEL.hierarchy_entities[row]
+		   LEVEL.hierarchy_kinds[row] == .Entity &&
+		   level_layer_entity_editable(LEVEL.hierarchy_entities[row]) {
+				LEVEL.hierarchy_drag_target = LEVEL.hierarchy_entities[row]
 			LEVEL.hierarchy_drag_has_target = true
 		} else {
 			LEVEL.hierarchy_drag_target = 0
@@ -677,9 +691,12 @@ level_hierarchy_menus_step :: proc(tree: u64) {
 			if LEVEL.hierarchy_selected >= 0 &&
 			   int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) &&
 			   LEVEL.hierarchy_kinds[int(LEVEL.hierarchy_selected)] == .Entity {
-				LEVEL.hierarchy_context_entity = LEVEL.hierarchy_entities[int(LEVEL.hierarchy_selected)]
-				level_hierarchy_open_context(ptr.x, ptr.y)
-				level_set_visible(LEVEL.hierarchy_add_menu, false)
+				entity := LEVEL.hierarchy_entities[int(LEVEL.hierarchy_selected)]
+				if level_layer_entity_editable(entity) {
+					LEVEL.hierarchy_context_entity = entity
+					level_hierarchy_open_context(ptr.x, ptr.y)
+					level_set_visible(LEVEL.hierarchy_add_menu, false)
+				}
 			}
 		}
 	}
@@ -1251,6 +1268,7 @@ level_hierarchy_add :: proc(
 	filter: string,
 ) -> bool {
 	if depth > LEVEL_HIERARCHY_MAX_DEPTH do return false
+	if !level_layer_entity_visible(entity_index) do return false
 
 	label := level_hierarchy_label(entity_index)
 	self_match := level_hierarchy_filter_matches(label, filter)

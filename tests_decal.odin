@@ -25,6 +25,7 @@ test_decal_records_persist_roundtrip :: proc(t: ^testing.T) {
 
 	terrain := &LEVEL_DOC_VALUE.terrain
 	testing.expect(t, level_terrain_reserve(terrain, 4, 2.0, 8.0, {10, 3, 20}))
+	LEVEL_DOC_VALUE.terrain.region_id = 42
 	testing.expect(t, level_decal_record_add(Terrain_Decal_Desc {
 		position = {12, 3, 22},
 		radius   = 0.75,
@@ -32,6 +33,9 @@ test_decal_records_persist_roundtrip :: proc(t: ^testing.T) {
 		depth    = 0.4,
 		strength = 0.9,
 		shoulder = 0.65,
+		rotation = 0.5,
+		region_id = 42,
+		texture  = "textures/marks/print.btex",
 	}))
 	testing.expect_value(t, len(LEVEL_DOC_VALUE.decals), 1)
 
@@ -58,6 +62,9 @@ test_decal_records_persist_roundtrip :: proc(t: ^testing.T) {
 		testing.expect(t, abs(desc.depth - 0.4) < 1e-5)
 		testing.expect(t, abs(desc.strength - 0.9) < 1e-5)
 		testing.expect(t, abs(desc.shoulder - 0.65) < 1e-5)
+		testing.expect(t, abs(desc.rotation - 0.5) < 1e-5)
+		testing.expect_value(t, desc.region_id, u64(42))
+		testing.expect_value(t, desc.texture, "textures/marks/print.btex")
 	}
 }
 
@@ -86,6 +93,8 @@ test_decal_stamp_and_clear_undo :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(LEVEL_DOC_VALUE.decals), 0)
 	testing.expect(t, command.apply(command.user), "redo stamp")
 	testing.expect_value(t, len(LEVEL_DOC_VALUE.decals), 1)
+	testing.expect(t, command.revert(command.user), "revert stamp with texture path")
+	testing.expect(t, command.apply(command.user), "redo stamp with texture path")
 
 	testing.expect(t, level_decals_clear_undo(), "clear decals")
 	testing.expect_value(t, len(LEVEL_DOC_VALUE.decals), 0)

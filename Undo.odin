@@ -372,8 +372,8 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		level_prefab_instance_free(&c.before, EXT.allocator)
 		level_prefab_instance_free(&c.after, EXT.allocator)
 	case LEVEL_UNDO_DECALS:
-		if c.before != nil do delete(c.before, EXT.allocator)
-		if c.after != nil do delete(c.after, EXT.allocator)
+		level_decals_free_list(c.before, EXT.allocator)
+		level_decals_free_list(c.after, EXT.allocator)
 	case LEVEL_UNDO_SOCKET_ADD:
 		level_socket_free(&c.socket, EXT.allocator)
 	case LEVEL_UNDO_SOCKET_REMOVE:
