@@ -38,6 +38,7 @@ level_service_register :: proc(
 		shared_session_stop = shared_session_request_stop,
 		shared_session_sync_now = shared_session_request_sync,
 		shared_session_status = shared_session_status_query,
+		terrain_surface_at  = level_service_terrain_surface_at,
 	}
 	if !api.add_service(ctx, Core.Service_Registration {
 		name     = CoreEditor.LEVEL_AUTHORING_SERVICE_NAME,
@@ -146,4 +147,48 @@ level_service_terrain_splat_at :: proc(
 
 	out_weights^ = level_splat_sample(&LEVEL_DOC_VALUE.terrain.splat, u, v)
 	return true
+}
+
+@(private)
+level_service_region_surface :: proc(
+	terrain: ^LEVEL_TERRAIN,
+	x, z: f32,
+	out: ^Core.Physics_Surface_Sample,
+) -> bool {
+	if terrain == nil || out == nil do return false
+	span := f32(terrain.cells) * terrain.cell_size
+	if span <= 0 do return false
+	u := (x - terrain.origin[0]) / span
+	v := (z - terrain.origin[2]) / span
+	if u < 0 || u > 1 || v < 0 || v > 1 do return false
+	layer := 0
+	if terrain.splat.texels != nil {
+		layer = clamp(int(level_splat_layer_at(&terrain.splat, u, v)), 0, LEVEL_SPLAT_CHANNELS - 1)
+	}
+	softness := clamp(terrain.surface_rules[layer].softness, 0, 1)
+	out^ = Core.Physics_Surface_Sample {
+		friction_scale     = 1.0,
+		rolling_resistance = softness * 0.08,
+		sinkage            = softness,
+		drag               = softness * 0.02,
+		softness           = softness,
+		material_id        = u32(layer + 1),
+	}
+	return true
+}
+
+@(private)
+level_service_terrain_surface_at :: proc(
+	instance: rawptr,
+	x, z: f32,
+	out: ^Core.Physics_Surface_Sample,
+) -> bool {
+	st := level_service_state(instance)
+	if st == nil || !st.active || out == nil do return false
+	if !LEVEL_DOC_VALUE.open do return false
+	if level_service_region_surface(&LEVEL_DOC_VALUE.terrain, x, z, out) do return true
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if level_service_region_surface(&region, x, z, out) do return true
+	}
+	return false
 }
