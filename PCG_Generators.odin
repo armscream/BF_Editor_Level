@@ -31,8 +31,12 @@ LEVEL_PCG_PREVIEW :: struct {
 	have_bounds: bool,
 	status:         LEVEL_PCG_STATUS,
 	message:        string, // owned
-	attribute_text: string, // owned
-	source_hash:    u64,
+	attribute_text:  string, // owned
+	attribute_store: LEVEL_PCG_ATTRIBUTE_STORE,
+	output_type:     string, // owned
+	output_label:    string, // owned
+	output_cap:      int,
+	source_hash:     u64,
 }
 
 LEVEL_PCG_JOB_REQUEST :: struct {
@@ -391,6 +395,9 @@ level_pcg_preview_free :: proc(preview: ^LEVEL_PCG_PREVIEW, allocator := EXT.all
 	if preview.diagnostics != nil do delete(preview.diagnostics, allocator)
 	if len(preview.message) > 0 do delete(preview.message, allocator)
 	if len(preview.attribute_text) > 0 do delete(preview.attribute_text, allocator)
+	if len(preview.output_type) > 0 do delete(preview.output_type, allocator)
+	if len(preview.output_label) > 0 do delete(preview.output_label, allocator)
+	level_pcg_attribute_store_free(&preview.attribute_store, allocator)
 	preview^ = {}
 }
 
@@ -408,6 +415,10 @@ level_pcg_preview_set :: proc(
 	node_stats: []LEVEL_PCG_NODE_STAT = nil,
 	diagnostics: []LEVEL_PCG_DIAGNOSTIC = nil,
 	attribute_text: string = "",
+	attribute_store: ^LEVEL_PCG_ATTRIBUTE_STORE = nil,
+	output_type: string = "",
+	output_label: string = "",
+	output_cap: int = 0,
 ) {
 	level_pcg_state_ensure()
 	index := level_pcg_preview_find(id)
@@ -452,6 +463,12 @@ level_pcg_preview_set :: proc(
 	preview.status = status
 	if len(message) > 0 do preview.message = strings.clone(message, EXT.allocator)
 	if len(attribute_text) > 0 do preview.attribute_text = strings.clone(attribute_text, EXT.allocator)
+	if attribute_store != nil {
+		preview.attribute_store = level_pcg_attribute_store_clone(attribute_store, EXT.allocator)
+	}
+	if len(output_type) > 0 do preview.output_type = strings.clone(output_type, EXT.allocator)
+	if len(output_label) > 0 do preview.output_label = strings.clone(output_label, EXT.allocator)
+	preview.output_cap = output_cap
 	preview.source_hash = source_hash
 }
 
@@ -813,6 +830,7 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 		id, result.points[:], result.bounds, result.have_bounds,
 		status, message, result.source_hash, result.rejected[:], result.samplers[:],
 		result.node_stats[:], result.diagnostics[:], attribute_text,
+		&result.attribute_store, result.output_type, result.output_label, result.output_cap,
 	)
 	if len(attribute_text) > 0 do delete(attribute_text, EXT.allocator)
 	level_pcg_ghost_rebuild(id)

@@ -6,9 +6,12 @@ package BF_Editor_Level
 
 import "core:math"
 import "core:mem"
+import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 LEVEL_PCG_VOLUME_GRID_TYPE :: "Volume Grid"
@@ -31,6 +34,20 @@ LEVEL_PCG_ROTATE_NORMAL_TYPE :: "Rotate to Normal"
 LEVEL_PCG_SCALE_DENSITY_TYPE :: "Scale by Density"
 LEVEL_PCG_COPY_TRANSFORM_TYPE :: "Copy Transform"
 LEVEL_PCG_SPACING_GUIDE_TYPE :: "Spacing Guide"
+LEVEL_PCG_LAYER_MASK_TYPE :: "Layer Mask"
+LEVEL_PCG_TEXTURE_MASK_TYPE :: "Texture Mask"
+LEVEL_PCG_TEXTURE_CHANNEL_LUMINANCE :: "Luminance"
+LEVEL_PCG_TEXTURE_CHANNEL_RED :: "R"
+LEVEL_PCG_TEXTURE_CHANNEL_GREEN :: "G"
+LEVEL_PCG_TEXTURE_CHANNEL_BLUE :: "B"
+LEVEL_PCG_TEXTURE_CHANNEL_ALPHA :: "A"
+LEVEL_PCG_TEXTURE_CHANNELS := [5]string {
+	LEVEL_PCG_TEXTURE_CHANNEL_LUMINANCE,
+	LEVEL_PCG_TEXTURE_CHANNEL_RED,
+	LEVEL_PCG_TEXTURE_CHANNEL_GREEN,
+	LEVEL_PCG_TEXTURE_CHANNEL_BLUE,
+	LEVEL_PCG_TEXTURE_CHANNEL_ALPHA,
+}
 
 @(private)
 level_pcg_library_input :: proc(name, type_name: string) -> NG.Graph_Port_Desc {
@@ -1000,8 +1017,171 @@ level_pcg_eval_library_node :: proc(
 		return true, level_pcg_eval_surface_sampler(env, node, depth)
 	case LEVEL_PCG_MESH_TO_POINTS_TYPE:
 		return true, level_pcg_eval_mesh_to_points(env, node, depth)
+	case LEVEL_PCG_LAYER_MASK_TYPE:
+		return true, level_pcg_eval_layer_mask(env, node, depth)
+	case LEVEL_PCG_TEXTURE_MASK_TYPE:
+		return true, level_pcg_eval_texture_mask(env, node, depth)
 	}
 	return false, -1
+}
+
+level_pcg_texture_channel_valid :: proc(text: string) -> bool {
+	clean := strings.trim_space(text)
+	for channel in LEVEL_PCG_TEXTURE_CHANNELS {
+		if strings.equal_fold(clean, channel) do return true
+	}
+	return false
+}
+
+@(private)
+level_pcg_texture_channel_value :: proc(channel: string, r, g, b, a: u8) -> f32 {
+	clean := strings.trim_space(channel)
+	switch {
+	case strings.equal_fold(clean, LEVEL_PCG_TEXTURE_CHANNEL_RED):   return f32(r) / 255
+	case strings.equal_fold(clean, LEVEL_PCG_TEXTURE_CHANNEL_GREEN): return f32(g) / 255
+	case strings.equal_fold(clean, LEVEL_PCG_TEXTURE_CHANNEL_BLUE):  return f32(b) / 255
+	case strings.equal_fold(clean, LEVEL_PCG_TEXTURE_CHANNEL_ALPHA): return f32(a) / 255
+	}
+	return (0.299 * f32(r) + 0.587 * f32(g) + 0.114 * f32(b)) / 255
+}
+
+@(private)
+level_pcg_eval_layer_mask :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	mask: LEVEL_PCG_SPLAT_LAYER_MASK
+	if !level_pcg_splat_mask_from_node(env, node, &mask) do return -1
+	snapshot := env.input.terrain
+	if !level_pcg_splat_snapshot_has_texels(snapshot) {
+		level_pcg_eval_diag(
+			env, node, "%s needs terrain splat data; non-terrain samples only match a base/any mask",
+			node.type_name,
+		)
+	}
+	inside := max(level_pcg_config_f32(env.graph, node, "Inside Density", 1), 0)
+	outside := max(level_pcg_config_f32(env.graph, node, "Outside Density", 1), 0)
+	drop_outside := level_pcg_config_bool(env.graph, node, "Drop Outside", false)
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		layer, has_terrain := level_pcg_snapshot_splat_layer(
+			snapshot, point.position.x, point.position.z,
+		)
+		matched := level_pcg_splat_mask_matches(mask, layer, has_terrain)
+		if !matched && drop_outside {
+			level_pcg_eval_record_rejected(env, point, .Splat)
+			continue
+		}
+		masked := point
+		masked.density *= matched ? inside : outside
+		append(points, masked)
+	}
+	return out
+}
+
+@(private)
+level_pcg_eval_texture_mask :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	depth: int,
+) -> int {
+	source := level_pcg_eval_input_set(env, node, "Points", depth)
+	if source < 0 do return -1
+	texture_text, has_texture := level_pcg_config_text(env.graph, node, "Texture")
+	texture_source := has_texture ? strings.trim_space(texture_text) : ""
+	if len(texture_source) == 0 {
+		level_pcg_eval_diag(env, node, "%s needs a Texture source", node.type_name)
+		return -1
+	}
+	channel := LEVEL_PCG_TEXTURE_CHANNEL_LUMINANCE
+	if text, has_channel := level_pcg_config_text(env.graph, node, "Channel"); has_channel {
+		trimmed := strings.trim_space(text)
+		if len(trimmed) > 0 do channel = trimmed
+	}
+	if !level_pcg_texture_channel_valid(channel) {
+		level_pcg_eval_diag(env, node, "%s has unknown channel '%s'", node.type_name, channel)
+		return -1
+	}
+	texture_path: string
+	if filepath.is_abs(texture_source) {
+		texture_path = strings.clone(texture_source, env.allocator)
+	} else if len(env.input.asset_root) > 0 {
+		joined, join_err := filepath.join({env.input.asset_root, texture_source}, env.allocator)
+		if join_err != nil {
+			level_pcg_eval_diag(env, node, "%s could not resolve texture '%s'", node.type_name, texture_source)
+			return -1
+		}
+		texture_path = joined
+	} else {
+		level_pcg_eval_diag(env, node, "%s has no asset root to resolve texture '%s'", node.type_name, texture_source)
+		return -1
+	}
+	defer delete(texture_path, env.allocator)
+	data, read_err := os.read_entire_file(texture_path, env.allocator)
+	if read_err != nil || len(data) == 0 {
+		if data != nil do delete(data, env.allocator)
+		level_pcg_eval_diag(env, node, "%s could not read texture '%s'", node.type_name, texture_source)
+		return -1
+	}
+	defer delete(data, env.allocator)
+	view, parsed := formats.btex_view_parse(data, env.allocator)
+	if !parsed {
+		level_pcg_eval_diag(env, node, "%s could not parse texture '%s'", node.type_name, texture_source)
+		return -1
+	}
+	defer formats.btex_view_destroy(&view)
+	pixels, decoded := formats.btex_decode_mip_rgba8(&view, 0, env.allocator)
+	if !decoded || len(view.mips) == 0 {
+		if pixels != nil do delete(pixels, env.allocator)
+		level_pcg_eval_diag(env, node, "%s could not decode texture '%s'", node.type_name, texture_source)
+		return -1
+	}
+	defer delete(pixels, env.allocator)
+	width := int(view.mips[0].width)
+	height := int(view.mips[0].height)
+	if width <= 0 || height <= 0 || len(pixels) < width * height * 4 {
+		level_pcg_eval_diag(env, node, "%s texture '%s' has no usable pixels", node.type_name, texture_source)
+		return -1
+	}
+	bounds, have_bounds := level_pcg_library_bounds(env)
+	if !have_bounds {
+		level_pcg_eval_diag(env, node, "%s needs generator bounds or a terrain region", node.type_name)
+		return -1
+	}
+	threshold := level_pcg_config_f32(env.graph, node, "Threshold", 0.5)
+	invert := level_pcg_config_bool(env.graph, node, "Invert", false)
+	density_scale := max(level_pcg_config_f32(env.graph, node, "Density Scale", 1), 0)
+	drop_below := level_pcg_config_bool(env.graph, node, "Drop Below", false)
+	extent_x := max(bounds.max.x - bounds.min.x, 1e-5)
+	extent_z := max(bounds.max.z - bounds.min.z, 1e-5)
+	out := level_pcg_env_new_set(env)
+	if out < 0 do return -1
+	points := &env.sets[out].points
+	for point in env.sets[source].points {
+		u := clamp((point.position.x - bounds.min.x) / extent_x, 0, 1)
+		v := clamp((point.position.z - bounds.min.z) / extent_z, 0, 1)
+		tx := clamp(int(math.floor(f64(u) * f64(width))), 0, width - 1)
+		tz := clamp(int(math.floor(f64(v) * f64(height))), 0, height - 1)
+		pixel := (tz * width + tx) * 4
+		value := level_pcg_texture_channel_value(
+			channel, pixels[pixel], pixels[pixel + 1], pixels[pixel + 2], pixels[pixel + 3],
+		)
+		pass := value >= threshold
+		if invert do pass = !pass
+		if !pass && drop_below {
+			level_pcg_eval_record_rejected(env, point, .Texture)
+			continue
+		}
+		masked := point
+		if pass do masked.density *= density_scale
+		append(points, masked)
+	}
+	return out
 }
 
 // level_pcg_register_library_nodes installs the expanded catalog on the model.
@@ -1211,6 +1391,39 @@ level_pcg_register_library_nodes :: proc(model: ^NG.Node_Graph) {
 		[]NG.Graph_Port_Desc{point_out},
 		[]NG.Graph_Config_Entry{
 			{key = "Spacing", value = NG.Graph_Value(f32(1))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_LAYER_MASK_TYPE, "Filter",
+		"Scales point density by a multi-layer terrain splat mask and optionally drops non-matching points",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{
+				key = LEVEL_PCG_SPLAT_MODE_KEY,
+				value = NG.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
+				options = LEVEL_PCG_SPLAT_MODE_OPTIONS[:],
+			},
+			{key = LEVEL_PCG_SPLAT_LAYERS_KEY, value = NG.Graph_Value("Layer 1")},
+			{key = "Inside Density", value = NG.Graph_Value(f32(1))},
+			{key = "Outside Density", value = NG.Graph_Value(f32(1))},
+			{key = "Drop Outside", value = NG.Graph_Value(false)},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_TEXTURE_MASK_TYPE, "Filter",
+		"Samples a cooked texture channel over the bounds and scales density or drops points below the threshold",
+		[]NG.Graph_Port_Desc{point_in},
+		[]NG.Graph_Port_Desc{point_out},
+		[]NG.Graph_Config_Entry{
+			{key = "Texture", value = NG.Graph_Value("")},
+			{
+				key = "Channel",
+				value = NG.Graph_Value(LEVEL_PCG_TEXTURE_CHANNEL_LUMINANCE),
+				options = LEVEL_PCG_TEXTURE_CHANNELS[:],
+			},
+			{key = "Threshold", value = NG.Graph_Value(f32(0.5))},
+			{key = "Invert", value = NG.Graph_Value(false)},
+			{key = "Density Scale", value = NG.Graph_Value(f32(1))},
+			{key = "Drop Below", value = NG.Graph_Value(false)},
 		},
 	))
 }

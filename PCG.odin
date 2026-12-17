@@ -22,6 +22,8 @@ LEVEL_DIALOG_PCG_ASSET :: u64(0x4C45_5645_4C09)
 LEVEL_PCG_GRAPH_KIND :: "PCG"
 LEVEL_PCG_OUTPUT_TYPE :: "PCG Output"
 LEVEL_PCG_PLACEMENT_OUTPUT_TYPE :: "Placement Output"
+LEVEL_PCG_COMMIT_OUTPUT_TYPE :: "Commit Output"
+LEVEL_PCG_BAKE_OUTPUT_TYPE :: "Bake Output"
 LEVEL_PCG_SPLINE_MODE_DISTANCE :: "Distance"
 LEVEL_PCG_SPLINE_MODE_COUNT :: "Count"
 LEVEL_PCG_SPLINE_MODES := [2]string {
@@ -210,6 +212,7 @@ LEVEL_PCG_REJECT_KIND :: enum u8 {
 	Distance,
 	Tag,
 	Transform,
+	Texture,
 }
 
 LEVEL_PCG_REJECTED_POINT :: struct {
@@ -270,6 +273,9 @@ LEVEL_PCG_EVAL_RESULT :: struct {
 	rejected:        [dynamic]LEVEL_PCG_REJECTED_POINT,
 	samplers:        [dynamic]LEVEL_PCG_SAMPLER_HINT,
 	attribute_store: LEVEL_PCG_ATTRIBUTE_STORE,
+	output_type:     string, // owned; output sink node type
+	output_label:    string, // owned; output sink name prefix / model name override
+	output_cap:      int,    // 0 = policy default
 	source_hash:     u64,
 	graph_hash:      u64,
 	ok:              bool,
@@ -591,6 +597,8 @@ level_pcg_eval_result_free :: proc(
 	if result.node_stats != nil do delete(result.node_stats)
 	if result.rejected != nil do delete(result.rejected)
 	if result.samplers != nil do delete(result.samplers)
+	if len(result.output_type) > 0 do delete(result.output_type, allocator)
+	if len(result.output_label) > 0 do delete(result.output_label, allocator)
 	level_pcg_attribute_store_free(&result.attribute_store, allocator)
 	result^ = {}
 }
@@ -776,6 +784,8 @@ level_pcg_eval_node :: proc(
 			out = level_pcg_eval_input_set(env, node, "Points", depth)
 		case LEVEL_PCG_PLACEMENT_OUTPUT_TYPE:
 			out = level_pcg_eval_input_set(env, node, "Placements", depth)
+		case LEVEL_PCG_COMMIT_OUTPUT_TYPE, LEVEL_PCG_BAKE_OUTPUT_TYPE:
+			out = level_pcg_eval_input_set(env, node, "Points", depth)
 		case:
 			level_pcg_eval_diag(env, node, "Unknown PCG node type '%s'", node.type_name)
 		}
@@ -1332,13 +1342,18 @@ level_pcg_eval_asset_selection :: proc(
 	return out
 }
 
+level_pcg_node_is_output :: proc(type_name: string) -> bool {
+	return type_name == LEVEL_PCG_OUTPUT_TYPE ||
+	       type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE ||
+	       type_name == LEVEL_PCG_COMMIT_OUTPUT_TYPE ||
+	       type_name == LEVEL_PCG_BAKE_OUTPUT_TYPE
+}
+
 @(private)
 level_pcg_eval_output_node :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
 	for &node in graph.nodes {
 		if !node.alive do continue
-		if node.type_name == LEVEL_PCG_OUTPUT_TYPE || node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE {
-			return &node
-		}
+		if level_pcg_node_is_output(node.type_name) do return &node
 	}
 	return nil
 }
@@ -1430,6 +1445,20 @@ level_pcg_evaluate_graph :: proc(
 			message = strings.clone("PCG graph has no PCG Output node", allocator),
 		})
 		return result
+	}
+	result.output_type = strings.clone(output.type_name, allocator)
+	if output.type_name == LEVEL_PCG_COMMIT_OUTPUT_TYPE {
+		if text, found := level_pcg_config_text(graph, output, "Name Prefix"); found {
+			clean := strings.trim_space(text)
+			if len(clean) > 0 do result.output_label = strings.clone(clean, allocator)
+		}
+		result.output_cap = max(level_pcg_config_int(graph, output, "Max Entities", 0), 0)
+	} else if output.type_name == LEVEL_PCG_BAKE_OUTPUT_TYPE {
+		if text, found := level_pcg_config_text(graph, output, "Model Name"); found {
+			clean := strings.trim_space(text)
+			if len(clean) > 0 do result.output_label = strings.clone(clean, allocator)
+		}
+		result.output_cap = max(level_pcg_config_int(graph, output, "Max Points", 0), 0)
 	}
 	if !level_pcg_eval_check_wire_types(&env) {
 		return result
@@ -1633,6 +1662,24 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 		"Object-pipeline placement output the generator previews or commits",
 		[]NG.Graph_Port_Desc{pcg_input("Placements", LEVEL_PCG_TYPE_OBJECT_PIPELINE, LEVEL_PCG_COLOUR_POINTS)},
 		nil,
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_COMMIT_OUTPUT_TYPE, "Output",
+		"Commits the connected point set as bounded MapDB entities when the bounds policy allows it",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		nil,
+		[]NG.Graph_Config_Entry{
+			{key = "Name Prefix", value = NG.Graph_Value("")},
+			{key = "Max Entities", value = NG.Graph_Value(i32(0))},
+		},
+	))
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_BAKE_OUTPUT_TYPE, "Output",
+		"Bakes the connected point set into a cooked asset when the bounds policy allows it",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		nil,
+		[]NG.Graph_Config_Entry{
+			{key = "Model Name", value = NG.Graph_Value("")},
+			{key = "Max Points", value = NG.Graph_Value(i32(0))},
+		},
 	))
 	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {
 		name        = LEVEL_PCG_GRAPH_KIND,

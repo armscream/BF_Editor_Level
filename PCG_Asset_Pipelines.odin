@@ -19,13 +19,25 @@ LEVEL_PCG_PLACE_NODE :: "Place on Terrain"
 LEVEL_PCG_PLACE_METHOD_SCATTER :: "Scatter"
 LEVEL_PCG_PLACE_METHOD_GRID :: "Grid"
 LEVEL_PCG_PLACE_METHOD_SOCKETS :: "Sockets"
+LEVEL_PCG_PLACE_METHOD_SPLINE :: "Spline"
+LEVEL_PCG_PLACE_METHOD_CLUSTERS :: "Clusters"
 LEVEL_PCG_VARIANT_PICK_WEIGHTED :: "Weighted"
 LEVEL_PCG_VARIANT_PICK_ROUND_ROBIN :: "Round Robin"
 LEVEL_PCG_VARIANT_PICK_STABLE_CELL :: "Stable Cell"
-LEVEL_PCG_PLACE_METHODS := [3]string {
+LEVEL_PCG_PLACE_METHODS := [5]string {
 	LEVEL_PCG_PLACE_METHOD_SCATTER,
 	LEVEL_PCG_PLACE_METHOD_GRID,
 	LEVEL_PCG_PLACE_METHOD_SOCKETS,
+	LEVEL_PCG_PLACE_METHOD_SPLINE,
+	LEVEL_PCG_PLACE_METHOD_CLUSTERS,
+}
+
+level_pcg_place_method_valid :: proc(text: string) -> bool {
+	clean := strings.trim_space(text)
+	for method in LEVEL_PCG_PLACE_METHODS {
+		if strings.equal_fold(clean, method) do return true
+	}
+	return false
 }
 LEVEL_PCG_PICK_MODES := [3]string {
 	LEVEL_PCG_VARIANT_PICK_WEIGHTED,
@@ -648,9 +660,97 @@ level_pcg_place_gather_candidates :: proc(
 			method = LEVEL_PCG_PLACE_METHOD_GRID
 		case strings.equal_fold(text, LEVEL_PCG_PLACE_METHOD_SOCKETS):
 			method = LEVEL_PCG_PLACE_METHOD_SOCKETS
+		case strings.equal_fold(text, LEVEL_PCG_PLACE_METHOD_SPLINE):
+			method = LEVEL_PCG_PLACE_METHOD_SPLINE
+		case strings.equal_fold(text, LEVEL_PCG_PLACE_METHOD_CLUSTERS):
+			method = LEVEL_PCG_PLACE_METHOD_CLUSTERS
 		case:
 			method = LEVEL_PCG_PLACE_METHOD_SCATTER
 		}
+	}
+	if method == LEVEL_PCG_PLACE_METHOD_SPLINE {
+		spline := env.input.spline
+		if spline == nil || len(spline.points) < 2 {
+			level_pcg_eval_diag(env, node, "%s Spline method needs a spline input", node.type_name)
+			return false
+		}
+		mode_count := false
+		if mode, has_mode := level_pcg_config_text(env.graph, node, "Mode"); has_mode {
+			if strings.equal_fold(strings.trim_space(mode), LEVEL_PCG_SPLINE_MODE_COUNT) do mode_count = true
+		}
+		spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 2), 0.01)
+		width := max(level_pcg_config_f32(env.graph, node, "Width", 0), 0)
+		config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
+		base_seed := env.input.seed ~ config_seed
+		length := level_spline_length(spline)
+		count: int
+		if mode_count {
+			count = clamp(level_pcg_config_int(env.graph, node, "Count", 16), 1, LEVEL_PCG_MAX_POINTS)
+			if count > 1 {
+				divisor := spline.closed ? f32(count) : f32(count - 1)
+				spacing = max(length / divisor, 0.01)
+			} else {
+				spacing = max(length, 0.01)
+			}
+		} else {
+			count = int(math.floor(length / spacing)) + 1
+			if spline.closed && count > 1 do count -= 1
+			count = clamp(count, 1, LEVEL_PCG_MAX_POINTS)
+		}
+		level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
+			kind    = .Spline,
+			spacing = spacing,
+			count   = count,
+		})
+		for i in 0 ..< count {
+			if len(candidates^) >= LEVEL_PCG_MAX_POINTS do break
+			sample_index := u64(i)
+			t := f32(0)
+			if count > 1 {
+				if spline.closed {
+					t = f32(i) / f32(count)
+				} else {
+					t = f32(i) / f32(count - 1)
+				}
+			}
+			sample := level_spline_sample_at(spline, t)
+			rotation := mth.quat_from_basis(
+				sample.binormal.x, sample.normal.x, sample.tangent.x,
+				sample.binormal.y, sample.normal.y, sample.tangent.y,
+				sample.binormal.z, sample.normal.z, sample.tangent.z,
+			)
+			position := sample.position
+			if width > 0 {
+				rng := level_pcg_hash_combine(
+					base_seed,
+					level_pcg_hash_combine(u64(node.id.index), sample_index ~ 0x5350_4C49_4E45),
+				)
+				side := mth.vec3_cross({0, 1, 0}, sample.tangent)
+				if mth.vec3_len(side) <= 1e-5 do side = sample.binormal
+				if mth.vec3_len(side) > 1e-5 {
+					side = mth.vec3_norm(side)
+					position += side * ((level_pcg_rng_unit(&rng) * 2 - 1) * width)
+				}
+			}
+			sample_seed := level_pcg_hash_combine(
+				base_seed,
+				level_pcg_hash_combine(u64(node.id.index), sample_index),
+			)
+			append(candidates, LEVEL_PCG_POINT {
+				position = position,
+				rotation = rotation,
+				scale    = {1, 1, 1},
+				normal   = sample.normal,
+				density  = 1,
+				seed     = sample_seed,
+				source   = spline.id,
+			})
+		}
+		if len(candidates^) == 0 {
+			level_pcg_eval_diag(env, node, "%s Spline method produced no candidates", node.type_name)
+			return false
+		}
+		return true
 	}
 	if method == LEVEL_PCG_PLACE_METHOD_SOCKETS {
 		target := ""
@@ -701,6 +801,90 @@ level_pcg_place_gather_candidates :: proc(
 	}
 	config_seed := u64(u32(level_pcg_config_int(env.graph, node, "Seed", 0)))
 	base_seed := env.input.seed ~ config_seed
+
+	if method == LEVEL_PCG_PLACE_METHOD_CLUSTERS {
+		clusters := clamp(level_pcg_config_int(env.graph, node, "Clusters", 4), 1, 4096)
+		per_cluster := clamp(level_pcg_config_int(env.graph, node, "Points Per Cluster", 4), 1, LEVEL_PCG_MAX_POINTS)
+		radius := max(level_pcg_config_f32(env.graph, node, "Cluster Radius", 4), 0.01)
+		min_spacing := max(level_pcg_config_f32(env.graph, node, "Min Spacing", 0), 0)
+		requested := i64(clusters) * i64(per_cluster)
+		if requested > i64(LEVEL_PCG_MAX_POINTS) {
+			level_pcg_eval_diag(
+				env, node, "%s exceeds the %d placement budget; truncated",
+				node.type_name, LEVEL_PCG_MAX_POINTS,
+			)
+		}
+		level_pcg_eval_add_sampler(env, node, LEVEL_PCG_SAMPLER_HINT {
+			kind        = .Scatter,
+			spacing     = min_spacing,
+			count       = int(min(requested, i64(LEVEL_PCG_MAX_POINTS))),
+			have_bounds = true,
+			bounds      = bounds,
+		})
+		extent_x := bounds.max.x - bounds.min.x
+		extent_z := bounds.max.z - bounds.min.z
+		if !(extent_x > 0) || !(extent_z > 0) {
+			level_pcg_eval_diag(env, node, "%s bounds have no area", node.type_name)
+			return false
+		}
+		positions := make([dynamic][3]f32, 0, min(int(requested), LEVEL_PCG_MAX_POINTS), env.allocator)
+		defer delete(positions)
+		head: map[LEVEL_PCG_CELL]int
+		next := make([dynamic]int, 0, min(int(requested), LEVEL_PCG_MAX_POINTS), env.allocator)
+		defer {
+			delete(next)
+			if head != nil do delete(head)
+		}
+		for cluster in 0 ..< clusters {
+			if len(candidates^) >= LEVEL_PCG_MAX_POINTS do break
+			cluster_rng := level_pcg_hash_combine(
+				base_seed,
+				level_pcg_hash_combine(u64(node.id.index), u64(cluster) + 1),
+			)
+			center_x := bounds.min.x + level_pcg_rng_unit(&cluster_rng) * extent_x
+			center_z := bounds.min.z + level_pcg_rng_unit(&cluster_rng) * extent_z
+			for _ in 0 ..< per_cluster {
+				if len(candidates^) >= LEVEL_PCG_MAX_POINTS do break
+				for _ in 0 ..< 16 {
+					angle := level_pcg_rng_unit(&cluster_rng) * 2 * f32(math.PI)
+					r := radius * f32(math.sqrt(f64(level_pcg_rng_unit(&cluster_rng))))
+					x := center_x + f32(math.cos(f64(angle))) * r
+					z := center_z + f32(math.sin(f64(angle))) * r
+					if x < bounds.min.x || x > bounds.max.x || z < bounds.min.z || z > bounds.max.z {
+						continue
+					}
+					position, normal, terrain_ok := level_pcg_place_candidate_terrain(
+						env, {x, bounds.min.y, z}, bounds.min.y,
+					)
+					if !terrain_ok do continue
+					if min_spacing > 0 &&
+					   !level_pcg_spacing_accepts(positions[:], head, next[:], position, min_spacing) {
+						continue
+					}
+					sample_index := u64(len(candidates^))
+					seed := level_pcg_hash_combine(
+						base_seed,
+						level_pcg_hash_combine(u64(node.id.index), sample_index),
+					)
+					append(&positions, position)
+					if min_spacing > 0 {
+						level_pcg_spacing_insert(&head, &next, position, min_spacing, len(positions) - 1)
+					}
+					append(candidates, LEVEL_PCG_POINT {
+						position = position,
+						rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+						scale    = {1, 1, 1},
+						normal   = normal,
+						density  = 1,
+						seed     = seed,
+						source   = env.input.generator_id,
+					})
+					break
+				}
+			}
+		}
+		return true
+	}
 
 	if method == LEVEL_PCG_PLACE_METHOD_GRID {
 		spacing := max(level_pcg_config_f32(env.graph, node, "Spacing", 4), 0.01)
@@ -983,6 +1167,11 @@ level_pcg_register_asset_pipeline_nodes :: proc(model: ^NG.Node_Graph) {
 			},
 			{key = "Count", value = NG.Graph_Value(i32(64))},
 			{key = "Spacing", value = NG.Graph_Value(f32(4))},
+			{key = "Mode", value = NG.Graph_Value(LEVEL_PCG_SPLINE_MODE_DISTANCE), options = LEVEL_PCG_SPLINE_MODES[:]},
+			{key = "Width", value = NG.Graph_Value(f32(0))},
+			{key = "Clusters", value = NG.Graph_Value(i32(4))},
+			{key = "Points Per Cluster", value = NG.Graph_Value(i32(4))},
+			{key = "Cluster Radius", value = NG.Graph_Value(f32(4))},
 			{key = "Min Spacing", value = NG.Graph_Value(f32(1))},
 			{key = "Seed", value = NG.Graph_Value(i32(0))},
 			{key = "Max Slope Degrees", value = NG.Graph_Value(f32(90))},

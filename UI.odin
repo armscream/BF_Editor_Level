@@ -673,6 +673,11 @@ LEVEL_UI :: struct {
 	pcg_clear_spline:      u64,
 	pcg_graph_status:      u64,
 	pcg_node_debug:        u64,
+	pcg_attribute_picker:  u64,
+	pcg_attribute_status:  u64,
+	pcg_attribute_generator: CoreEditor.Level_Object_ID,
+	pcg_attribute_last:    i32,
+	pcg_attribute_key:     u64,
 	pcg_pick_graph:        u64,
 	pcg_param_status:      u64,
 	pcg_param_name_box:    u64,
@@ -4447,6 +4452,20 @@ level_build_pcg :: proc(parent: u64) {
 	LEVEL.pcg_node_debug = level_label(
 		body, "level.pcg.node_debug", "Nodes: select a generator", &LEVEL_NOTE_STYLE,
 	)
+	empty_attr_items: [1]CoreUI.UI_Widget_String
+	LEVEL.pcg_attribute_picker = level_combo(
+		body, "level.pcg.attribute", &LEVEL_CONTROL_STYLE, empty_attr_items[:], -1,
+	)
+	level_tip(
+		LEVEL.pcg_attribute_picker,
+		"Selects an evaluated point attribute to inspect with per-column statistics and a sample value.",
+	)
+	LEVEL.pcg_attribute_status = level_label(
+		body, "level.pcg.attribute_status", "Attributes: none", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.pcg_attribute_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.pcg_attribute_last = -1
+	LEVEL.pcg_attribute_key = 0
 	LEVEL.pcg_pick_graph = level_button_tip(
 		body, "level.pcg.pick_graph", "Pick Graph...", &LEVEL_BUTTON_STYLE,
 		level_pcg_pick_graph_pressed, nil,
@@ -5630,6 +5649,12 @@ level_sync_pcg_status :: proc() {
 		level_set_text(LEVEL.pcg_spline_status, "Spline input: select a generator")
 		level_set_text(LEVEL.pcg_graph_status, "Graph: select a generator")
 		if LEVEL.pcg_node_debug != 0 do level_set_text(LEVEL.pcg_node_debug, "Nodes: select a generator")
+		if LEVEL.pcg_attribute_status != 0 do level_set_text(LEVEL.pcg_attribute_status, "Attributes: none")
+		level_set_enabled(LEVEL.pcg_attribute_picker, false)
+		level_set_enabled(LEVEL.pcg_attribute_status, false)
+		LEVEL.pcg_attribute_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		LEVEL.pcg_attribute_last = -1
+		LEVEL.pcg_attribute_key = 0
 		level_set_text(LEVEL.pcg_param_status, "Parameters: select a generator")
 		if LEVEL.pcg_param_name_box != 0 do level_set_text(LEVEL.pcg_param_name_box, "")
 		if LEVEL.pcg_param_value_box != 0 do level_set_text(LEVEL.pcg_param_value_box, "")
@@ -5846,6 +5871,58 @@ level_sync_pcg_status :: proc() {
 	level_set_enabled(LEVEL.pcg_param_value_box, len(defs) > 0)
 	level_set_enabled(LEVEL.pcg_param_set, len(defs) > 0)
 	level_set_enabled(LEVEL.pcg_param_reset, len(generator.parameters) > 0)
+	if LEVEL.pcg_attribute_status != 0 {
+		preview_index := level_pcg_preview_find(generator.id)
+		store: ^LEVEL_PCG_ATTRIBUTE_STORE
+		preview: ^LEVEL_PCG_PREVIEW
+		if preview_index >= 0 {
+			preview = &LEVEL_PCG_STATE_VALUE.previews[preview_index]
+			store = &preview.attribute_store
+		}
+		def_count := store != nil ? len(store.defs) : 0
+		key := preview != nil ? preview.source_hash : u64(0)
+		if store != nil {
+			for def in store.defs {
+				for c in def.name do key = level_pcg_hash_combine(key, u64(c))
+				key = level_pcg_hash_combine(key, u64(def.type))
+			}
+		}
+		key = level_pcg_hash_combine(key, u64(def_count))
+		if LEVEL.pcg_attribute_generator != generator.id || LEVEL.pcg_attribute_key != key {
+			LEVEL.pcg_attribute_generator = generator.id
+			LEVEL.pcg_attribute_key = key
+			items := make([]string, def_count + 1, context.temp_allocator)
+			items[0] = "All attributes"
+			if store != nil {
+				for def, i in store.defs {
+					items[i + 1] = fmt.tprintf("%s (%s)", def.name, level_pcg_attribute_type_name(def.type))
+				}
+			}
+			level_set_combo_items(LEVEL.pcg_attribute_picker, items)
+			selected := i32(0)
+			if LEVEL.pcg_attribute_last > 0 && int(LEVEL.pcg_attribute_last) <= def_count {
+				selected = LEVEL.pcg_attribute_last
+			}
+			level_set_selected(LEVEL.pcg_attribute_picker, selected)
+			LEVEL.pcg_attribute_last = selected
+		}
+		selected := level_get_selected(LEVEL.pcg_attribute_picker)
+		if selected != LEVEL.pcg_attribute_last {
+			LEVEL.pcg_attribute_last = selected
+		}
+		if preview != nil && def_count > 0 {
+			def_index := int(LEVEL.pcg_attribute_last) - 1
+			if def_index >= def_count do def_index = -1
+			level_set_text(
+				LEVEL.pcg_attribute_status,
+				level_pcg_attribute_store_inspector_text(store, preview.points, def_index),
+			)
+		} else {
+			level_set_text(LEVEL.pcg_attribute_status, "Attributes: none")
+		}
+		level_set_enabled(LEVEL.pcg_attribute_picker, def_count > 0)
+		level_set_enabled(LEVEL.pcg_attribute_status, def_count > 0)
+	}
 	if len(generator.assets) == 0 {
 		level_set_text(LEVEL.pcg_asset_status, "Assets: none")
 	} else {
@@ -5874,16 +5951,25 @@ level_sync_pcg_status :: proc() {
 		)
 	}
 	points := 0
+	output_suffix := ""
 	if preview_index := level_pcg_preview_find(generator.id); preview_index >= 0 {
-		points = len(LEVEL_PCG_STATE_VALUE.previews[preview_index].points)
+		preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
+		points = len(preview.points)
+		if len(preview.output_type) > 0 {
+			if preview.output_cap > 0 {
+				output_suffix = fmt.tprintf(" [%s cap %d]", preview.output_type, preview.output_cap)
+			} else {
+				output_suffix = fmt.tprintf(" [%s]", preview.output_type)
+			}
+		}
 	}
 	label := len(generator.name) > 0 ? generator.name : fmt.tprintf("#%v", u64(generator.id))
 	status := level_pcg_status_name(generator.last_status)
 	shape_name := level_pcg_bounds_shape_name(generator.shape)
 	if len(generator.status_message) > 0 {
-		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts) - %s", label, shape_name, status, points, generator.status_message))
+		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts)%s - %s", label, shape_name, status, points, output_suffix, generator.status_message))
 	} else {
-		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts)", label, shape_name, status, points))
+		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts)%s", label, shape_name, status, points, output_suffix))
 	}
 	if LEVEL.pcg_ghost_status != 0 {
 		if ghost_index := level_pcg_ghost_find(generator.id); ghost_index >= 0 {
@@ -5895,6 +5981,7 @@ level_sync_pcg_status :: proc() {
 			level_set_text(LEVEL.pcg_ghost_status, "Ghost: none")
 		}
 	}
+
 	spline_id := level_pcg_generator_input_spline_id(generator)
 	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
 		level_set_text(LEVEL.pcg_spline_status, "Spline input: none")

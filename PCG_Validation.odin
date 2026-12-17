@@ -226,7 +226,7 @@ level_pcg_graph_validate :: proc(
 				"Unknown node type '%s'", node.type_name,
 			)
 		}
-		if node.type_name == LEVEL_PCG_OUTPUT_TYPE || node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE {
+		if level_pcg_node_is_output(node.type_name) {
 			pcg_outputs += 1
 			if first_pcg_output.index == 0 do first_pcg_output = node.id
 		}
@@ -318,10 +318,12 @@ level_pcg_graph_validate :: proc(
 			if node.type_name == LEVEL_PCG_BRANCH_TYPE || node.type_name == LEVEL_PCG_SWITCH_TYPE {
 				continue
 			}
-			if node.type_name == LEVEL_PCG_OUTPUT_TYPE && port.name == "Points" {
+			if (node.type_name == LEVEL_PCG_OUTPUT_TYPE ||
+			    node.type_name == LEVEL_PCG_COMMIT_OUTPUT_TYPE ||
+			    node.type_name == LEVEL_PCG_BAKE_OUTPUT_TYPE) && port.name == "Points" {
 				level_pcg_validation_add(
 					&report, allocator, .Error, node.id.index,
-					"PCG Output input 'Points' is not connected",
+					"%s input 'Points' is not connected", node.type_name,
 				)
 				continue
 			}
@@ -477,6 +479,107 @@ level_pcg_graph_validate :: proc(
 					"Spacing Guide Spacing must be positive",
 				)
 			}
+		case LEVEL_PCG_LAYER_MASK_TYPE:
+			mode := LEVEL_PCG_SPLAT_MODE_SELECTED
+			if text, has_mode := level_pcg_config_text(graph, &node, LEVEL_PCG_SPLAT_MODE_KEY); has_mode {
+				trimmed := strings.trim_space(text)
+				if len(trimmed) > 0 do mode = trimmed
+			}
+			if !strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_ANY) &&
+			   !strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_SELECTED) &&
+			   !strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_EXCLUDE) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Layer Mask has unknown mode '%s'", mode,
+				)
+			}
+			inside := level_pcg_config_f32(graph, &node, "Inside Density", 1)
+			outside := level_pcg_config_f32(graph, &node, "Outside Density", 1)
+			if inside < 0 || outside < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Layer Mask densities must not be negative",
+				)
+			}
+		case LEVEL_PCG_TEXTURE_MASK_TYPE:
+			texture_text, has_texture := level_pcg_config_text(graph, &node, "Texture")
+			if !has_texture || len(strings.trim_space(texture_text)) == 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Texture Mask needs a Texture source",
+				)
+			}
+			channel := LEVEL_PCG_TEXTURE_CHANNEL_LUMINANCE
+			if text, has_channel := level_pcg_config_text(graph, &node, "Channel"); has_channel {
+				trimmed := strings.trim_space(text)
+				if len(trimmed) > 0 do channel = trimmed
+			}
+			if !level_pcg_texture_channel_valid(channel) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Texture Mask has unknown channel '%s'", channel,
+				)
+			}
+			if level_pcg_config_f32(graph, &node, "Density Scale", 1) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Texture Mask Density Scale must not be negative",
+				)
+			}
+		case LEVEL_PCG_PLACE_NODE:
+			method := LEVEL_PCG_PLACE_METHOD_SCATTER
+			if text, has_method := level_pcg_config_text(graph, &node, "Method"); has_method {
+				trimmed := strings.trim_space(text)
+				if len(trimmed) > 0 do method = trimmed
+			}
+			if !level_pcg_place_method_valid(method) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Place on Terrain has unknown method '%s'", method,
+				)
+			}
+			if strings.equal_fold(method, LEVEL_PCG_PLACE_METHOD_SPLINE) {
+				if !(level_pcg_config_f32(graph, &node, "Spacing", 2) > 0) {
+					level_pcg_validation_add(
+						&report, allocator, .Error, node.id.index,
+						"Place on Terrain Spline Spacing must be positive",
+					)
+				}
+			}
+			if strings.equal_fold(method, LEVEL_PCG_PLACE_METHOD_CLUSTERS) {
+				if level_pcg_config_int(graph, &node, "Clusters", 4) < 1 {
+					level_pcg_validation_add(
+						&report, allocator, .Error, node.id.index,
+						"Place on Terrain Clusters must be positive",
+					)
+				}
+				if level_pcg_config_int(graph, &node, "Points Per Cluster", 4) < 1 {
+					level_pcg_validation_add(
+						&report, allocator, .Error, node.id.index,
+						"Place on Terrain Points Per Cluster must be positive",
+					)
+				}
+				if !(level_pcg_config_f32(graph, &node, "Cluster Radius", 4) > 0) {
+					level_pcg_validation_add(
+						&report, allocator, .Error, node.id.index,
+						"Place on Terrain Cluster Radius must be positive",
+					)
+				}
+			}
+		case LEVEL_PCG_COMMIT_OUTPUT_TYPE:
+			if level_pcg_config_int(graph, &node, "Max Entities", 0) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Commit Output Max Entities must not be negative",
+				)
+			}
+		case LEVEL_PCG_BAKE_OUTPUT_TYPE:
+			if level_pcg_config_int(graph, &node, "Max Points", 0) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Bake Output Max Points must not be negative",
+				)
+			}
 		case LEVEL_PCG_SURFACE_SAMPLER_TYPE:
 			asset_text, has_asset := level_pcg_config_text(graph, &node, "Asset")
 			if !has_asset || len(strings.trim_space(asset_text)) == 0 {
@@ -566,8 +669,7 @@ level_pcg_graph_validate :: proc(
 	}
 	for &node in graph.nodes {
 		if !node.alive || node.kind != .Normal do continue
-		if node.type_name == LEVEL_PCG_OUTPUT_TYPE ||
-		   node.type_name == LEVEL_PCG_PLACEMENT_OUTPUT_TYPE ||
+		if level_pcg_node_is_output(node.type_name) ||
 		   node.type_name == LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE {
 			continue
 		}

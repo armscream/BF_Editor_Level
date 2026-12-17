@@ -459,13 +459,16 @@ level_pcg_commit_generator :: proc(
 		level_pcg_generator_set_status(generator, .Error, "PCG commit failed: no preview was produced")
 		return false
 	}
-	points := LEVEL_PCG_STATE_VALUE.previews[preview_index].points
-	if len(points) > LEVEL_PCG_COMMIT_CAP {
+	preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
+	commit_cap := LEVEL_PCG_COMMIT_CAP
+	if preview.output_cap > 0 do commit_cap = min(preview.output_cap, LEVEL_PCG_COMMIT_CAP)
+	points := preview.points
+	if len(points) > commit_cap {
 		level_pcg_generator_set_status(
 			generator, .Error,
 			fmt.tprintf(
 				"Commit would create %d entities, above the %d entity budget",
-				len(points), LEVEL_PCG_COMMIT_CAP,
+				len(points), commit_cap,
 			),
 		)
 		return false
@@ -495,7 +498,8 @@ level_pcg_commit_generator :: proc(
 	before_overrides := make([]LEVEL_PCG_OVERRIDE, len(generator.overrides), EXT.allocator)
 	copy(before_overrides, generator.overrides[:])
 
-	prefix := fmt.tprintf("PCG #%v ", u64(generator.id))
+	prefix_label := len(preview.output_label) > 0 ? preview.output_label : "PCG"
+	prefix := fmt.tprintf("%s #%v ", prefix_label, u64(generator.id))
 	point_by_id := make(map[CoreEditor.Level_Object_ID]int, len(points))
 	defer delete(point_by_id)
 	for point, i in points {

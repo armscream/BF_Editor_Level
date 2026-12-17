@@ -696,13 +696,16 @@ level_pcg_bake_generator :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 		level_pcg_generator_set_status(generator, .Error, "PCG bake failed: no preview was produced")
 		return false
 	}
-	points := LEVEL_PCG_STATE_VALUE.previews[preview_index].points
-	if len(points) > LEVEL_PCG_BAKE_CAP {
+	preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
+	bake_cap := LEVEL_PCG_BAKE_CAP
+	if preview.output_cap > 0 do bake_cap = min(preview.output_cap, LEVEL_PCG_BAKE_CAP)
+	points := preview.points
+	if len(points) > bake_cap {
 		level_pcg_generator_set_status(
 			generator, .Error,
 			fmt.tprintf(
 				"Bake would process %d points, above the %d point budget",
-				len(points), LEVEL_PCG_BAKE_CAP,
+				len(points), bake_cap,
 			),
 		)
 		return false
@@ -757,7 +760,7 @@ level_pcg_bake_generator :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 	defer delete(mesh_source, EXT.allocator)
 	model_source := fmt.aprintf("pcg/models/%s.bmodel", model_file, allocator = EXT.allocator)
 	defer delete(model_source, EXT.allocator)
-	model_name := len(generator.name) > 0 ? generator.name : "PCG Baked"
+	model_name := len(preview.output_label) > 0 ? preview.output_label : (len(generator.name) > 0 ? generator.name : "PCG Baked")
 
 	result := level_pcg_bake_to_paths(
 		points, generator.assets[:], root, model_path, mesh_path, mesh_source, model_name,

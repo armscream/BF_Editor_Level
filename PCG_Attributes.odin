@@ -272,6 +272,119 @@ level_pcg_attribute_compare :: proc(
 	return false
 }
 
+level_pcg_attribute_store_clone :: proc(
+	src: ^LEVEL_PCG_ATTRIBUTE_STORE,
+	allocator := context.allocator,
+) -> LEVEL_PCG_ATTRIBUTE_STORE {
+	store: LEVEL_PCG_ATTRIBUTE_STORE
+	if src == nil || len(src.defs) == 0 do return store
+	store.defs = make([dynamic]LEVEL_PCG_ATTRIBUTE_DEF, 0, len(src.defs), allocator)
+	store.columns = make([dynamic]LEVEL_PCG_ATTRIBUTE_COLUMN, 0, len(src.columns), allocator)
+	store.rows = src.rows
+	for def in src.defs {
+		append(&store.defs, LEVEL_PCG_ATTRIBUTE_DEF {
+			name = strings.clone(def.name, allocator),
+			type = def.type,
+		})
+	}
+	for column in src.columns {
+		values := make([dynamic]LEVEL_PCG_ATTRIBUTE_VALUE, 0, len(column.values), allocator)
+		for value in column.values do append(&values, value)
+		append(&store.columns, LEVEL_PCG_ATTRIBUTE_COLUMN{values = values})
+	}
+	return store
+}
+
+LEVEL_PCG_ATTRIBUTE_STATS :: struct {
+	count: int,
+	min:   f32,
+	max:   f32,
+	avg:   f32,
+}
+
+@(private)
+level_pcg_attribute_value_text :: proc(
+	builder: ^strings.Builder,
+	value: LEVEL_PCG_ATTRIBUTE_VALUE,
+) {
+	#partial switch v in value {
+	case bool:   strings.write_string(builder, v ? "true" : "false")
+	case i64:    fmt.sbprintf(builder, "%d", v)
+	case f32:    fmt.sbprintf(builder, "%.3f", f64(v))
+	case [3]f32: fmt.sbprintf(builder, "(%.2f, %.2f, %.2f)", f64(v.x), f64(v.y), f64(v.z))
+	}
+}
+
+@(private)
+level_pcg_attribute_column_stats :: proc(
+	store: ^LEVEL_PCG_ATTRIBUTE_STORE,
+	points: []LEVEL_PCG_POINT,
+	def_index: int,
+) -> LEVEL_PCG_ATTRIBUTE_STATS {
+	stats := LEVEL_PCG_ATTRIBUTE_STATS{min = 1e30, max = -1e30}
+	if store == nil || def_index < 0 || def_index >= len(store.columns) do return stats
+	for point in points {
+		value, has := level_pcg_attribute_store_value(store, point.attributes, def_index)
+		if !has do continue
+		scalar := level_pcg_attribute_value_scalar(value)
+		stats.count += 1
+		stats.min = min(stats.min, scalar)
+		stats.max = max(stats.max, scalar)
+		stats.avg += scalar
+	}
+	if stats.count > 0 {
+		stats.avg /= f32(stats.count)
+	} else {
+		stats.min = 0
+		stats.max = 0
+	}
+	return stats
+}
+
+// level_pcg_attribute_store_inspector_text renders per-attribute statistics and
+// a sample value for the bounds Inspector. A negative def_index lists every
+// attribute; otherwise only the selected column is described.
+level_pcg_attribute_store_inspector_text :: proc(
+	store: ^LEVEL_PCG_ATTRIBUTE_STORE,
+	points: []LEVEL_PCG_POINT,
+	def_index: int,
+	allocator := context.temp_allocator,
+) -> string {
+	if store == nil || len(store.defs) == 0 do return "Attributes: none"
+	if def_index >= len(store.defs) do return "Attributes: none"
+	builder := strings.builder_make(allocator)
+	defer strings.builder_destroy(&builder)
+	selected_only := def_index >= 0
+	first := selected_only ? def_index : 0
+	last := selected_only ? def_index : len(store.defs) - 1
+	if selected_only {
+		fmt.sbprintf(&builder, "Attribute ")
+	} else {
+		fmt.sbprintf(&builder, "Attributes (%d): ", len(store.defs))
+	}
+	limit_last := min(last, first + (selected_only ? 0 : 5))
+	for index in first ..= limit_last {
+		if index > first do strings.write_string(&builder, " | ")
+		def := store.defs[index]
+		stats := level_pcg_attribute_column_stats(store, points, index)
+		fmt.sbprintf(
+			&builder, "%s:%s n=%d min=%.3f avg=%.3f max=%.3f",
+			def.name, level_pcg_attribute_type_name(def.type), stats.count,
+			f64(stats.min), f64(stats.avg), f64(stats.max),
+		)
+		if len(points) > 0 {
+			if value, has := level_pcg_attribute_store_value(store, points[0].attributes, index); has {
+				strings.write_string(&builder, " sample=")
+				level_pcg_attribute_value_text(&builder, value)
+			}
+		}
+	}
+	if !selected_only && last > limit_last {
+		fmt.sbprintf(&builder, " | +%d", last - limit_last)
+	}
+	return strings.clone(strings.to_string(builder), allocator)
+}
+
 // level_pcg_attribute_store_summary renders the attribute schema plus the first
 // point's values for the bounds/node debug views. Empty when no attributes exist.
 @(private)
