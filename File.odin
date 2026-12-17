@@ -70,6 +70,9 @@ LEVEL_FILE_SECTION_SOCKETS :: u32(19)
 LEVEL_FILE_SECTION_LAYERS :: u32(20)
 // Additive per-instance sparse prefab overrides, aligned with PREFABS order.
 LEVEL_FILE_SECTION_PREFAB_OVERRIDES :: u32(21)
+// Spline branch links: stable branch IDs and the two connected spline/point
+// anchors that weld connected spline networks.
+LEVEL_FILE_SECTION_SPLINE_BRANCHES :: u32(22)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -77,6 +80,7 @@ LEVEL_FILE_MAX_TERRAIN_SAMPLES :: u32(1 << 22)
 LEVEL_FILE_MAX_BRUSHES :: u32(1 << 16)
 LEVEL_FILE_MAX_SPLINES :: u32(1 << 12)
 LEVEL_FILE_MAX_SPLINE_POINTS :: u32(1 << 16)
+LEVEL_FILE_MAX_SPLINE_BRANCHES :: u32(1 << 14)
 LEVEL_FILE_MAX_PCG_GENERATORS :: u32(1 << 12)
 LEVEL_FILE_MAX_PCG_INPUTS :: u32(64)
 LEVEL_FILE_MAX_PCG_ASSETS :: u32(64)
@@ -341,11 +345,60 @@ level_file_read_splines :: proc(
 		})
 	}
 	success = true
-	return splines, true
-}
+		return splines, true
+	}
 
-@(private)
-level_writer_pcg_generator :: proc(w: ^LEVEL_WRITER, generator: ^LEVEL_PCG_GENERATOR) {
+	@(private)
+	level_file_write_spline_branches :: proc(w: ^LEVEL_WRITER, branches: []LEVEL_SPLINE_BRANCH) {
+		level_writer_u32(w, u32(len(branches)))
+		for branch in branches {
+			level_writer_u64(w, u64(branch.id))
+			level_writer_u64(w, u64(branch.id >> 64))
+			level_writer_u64(w, u64(branch.from_spline))
+			level_writer_u64(w, u64(branch.from_spline >> 64))
+			level_writer_u32(w, u32(branch.from_point))
+			level_writer_u64(w, u64(branch.to_spline))
+			level_writer_u64(w, u64(branch.to_spline >> 64))
+			level_writer_u32(w, u32(branch.to_point))
+		}
+	}
+
+	@(private)
+	level_file_read_spline_branches :: proc(
+		r: ^LEVEL_READER,
+		allocator := context.allocator,
+	) -> (branches: [dynamic]LEVEL_SPLINE_BRANCH, ok: bool) {
+		count, count_ok := level_reader_u32(r)
+		if !count_ok || count > LEVEL_FILE_MAX_SPLINE_BRANCHES do return nil, false
+		if count == 0 do return nil, true
+		branches = make([dynamic]LEVEL_SPLINE_BRANCH, 0, int(count), allocator)
+		for _ in 0 ..< int(count) {
+			id_low, id_low_ok := level_reader_u64(r)
+			id_high, id_high_ok := level_reader_u64(r)
+			from_low, from_low_ok := level_reader_u64(r)
+			from_high, from_high_ok := level_reader_u64(r)
+			from_point, from_point_ok := level_reader_u32(r)
+			to_low, to_low_ok := level_reader_u64(r)
+			to_high, to_high_ok := level_reader_u64(r)
+			to_point, to_point_ok := level_reader_u32(r)
+			if !id_low_ok || !id_high_ok || !from_low_ok || !from_high_ok ||
+			   !from_point_ok || !to_low_ok || !to_high_ok || !to_point_ok {
+				delete(branches)
+				return nil, false
+			}
+			append(&branches, LEVEL_SPLINE_BRANCH{
+				id          = CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low)),
+				from_spline = CoreEditor.Level_Object_ID((u128(from_high) << 64) | u128(from_low)),
+				from_point  = int(from_point),
+				to_spline   = CoreEditor.Level_Object_ID((u128(to_high) << 64) | u128(to_low)),
+				to_point    = int(to_point),
+			})
+		}
+		return branches, true
+	}
+
+	@(private)
+	level_writer_pcg_generator :: proc(w: ^LEVEL_WRITER, generator: ^LEVEL_PCG_GENERATOR) {
 	level_writer_u64(w, u64(generator.id))
 	level_writer_u64(w, u64(generator.id >> 64))
 	level_writer_string(w, generator.name)
@@ -1774,6 +1827,11 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		level_file_write_splines(&splines_writer, LEVEL_DOC_VALUE.splines[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLINES, &splines_writer)
 	}
+	if len(LEVEL_DOC_VALUE.spline_branches) > 0 {
+		branches_writer: LEVEL_WRITER
+		level_file_write_spline_branches(&branches_writer, LEVEL_DOC_VALUE.spline_branches[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_SPLINE_BRANCHES, &branches_writer)
+	}
 
 	if len(LEVEL_DOC_VALUE.generators) > 0 {
 		pcg_writer: LEVEL_WRITER
@@ -1918,6 +1976,7 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	terrain: LEVEL_TERRAIN
 	surface: LEVEL_SURFACE
 	splines: [dynamic]LEVEL_SPLINE
+	spline_branches: [dynamic]LEVEL_SPLINE_BRANCH
 	generators: [dynamic]LEVEL_PCG_GENERATOR
 	prefabs: [dynamic]LEVEL_PREFAB_INSTANCE
 	sockets: [dynamic]LEVEL_SOCKET
@@ -1932,6 +1991,7 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 			level_terrain_free(&terrain, EXT.allocator)
 			level_surface_clear(&surface, EXT.allocator)
 			level_spline_clear(&splines, EXT.allocator)
+			level_spline_branches_clear(&spline_branches)
 			level_pcg_generators_clear(&generators, EXT.allocator)
 			level_prefab_instances_clear(&prefabs, EXT.allocator)
 			level_socket_clear(&sockets, EXT.allocator)
@@ -1982,6 +2042,12 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		value, ok := level_file_read_splines(&reader, EXT.allocator)
 		if !ok do return false
 		splines = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SPLINE_BRANCHES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		value, ok := level_file_read_spline_branches(&reader, EXT.allocator)
+		if !ok do return false
+		spline_branches = value
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_GENERATORS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
@@ -2081,6 +2147,7 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	LEVEL_DOC_VALUE.terrain = terrain
 	LEVEL_DOC_VALUE.surface = surface
 	LEVEL_DOC_VALUE.splines = splines
+	LEVEL_DOC_VALUE.spline_branches = spline_branches
 	LEVEL_DOC_VALUE.generators = generators
 	LEVEL_DOC_VALUE.prefabs = prefabs
 	LEVEL_DOC_VALUE.sockets = sockets

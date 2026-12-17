@@ -48,6 +48,24 @@ LEVEL_SPLINE :: struct {
 	points:   [dynamic]LEVEL_SPLINE_POINT,
 }
 
+// LEVEL_SPLINE_BRANCH links a control point on one spline to a control point on
+// another spline. Linked anchors are welded in world space and form connected
+// spline networks; branch records are persisted in `.blevel` section 22.
+@(private)
+LEVEL_SPLINE_BRANCH :: struct {
+	id:          CoreEditor.Level_Object_ID,
+	from_spline: CoreEditor.Level_Object_ID,
+	from_point:  int,
+	to_spline:   CoreEditor.Level_Object_ID,
+	to_point:    int,
+}
+
+@(private)
+LEVEL_SPLINE_NETWORK_ANCHOR :: struct {
+	spline_id: CoreEditor.Level_Object_ID,
+	point:     int,
+}
+
 
 @(private)
 level_spline_default_point :: proc(position: [3]f32) -> LEVEL_SPLINE_POINT {
@@ -92,6 +110,32 @@ level_spline_clear :: proc(splines: ^[dynamic]LEVEL_SPLINE, allocator := context
 }
 
 @(private)
+level_spline_branches_clear :: proc(branches: ^[dynamic]LEVEL_SPLINE_BRANCH) {
+	if branches == nil do return
+	if branches^ != nil do delete(branches^)
+	branches^ = nil
+}
+
+@(private)
+level_spline_branch_clone_list :: proc(
+	src: []LEVEL_SPLINE_BRANCH,
+	allocator := context.allocator,
+) -> []LEVEL_SPLINE_BRANCH {
+	if len(src) == 0 do return nil
+	out := make([]LEVEL_SPLINE_BRANCH, len(src), allocator)
+	for branch, index in src do out[index] = branch
+	return out
+}
+
+@(private)
+level_spline_branch_free_list :: proc(
+	list: []LEVEL_SPLINE_BRANCH,
+	allocator := context.allocator,
+) {
+	if list != nil do delete(list, allocator)
+}
+
+@(private)
 level_spline_add_default :: proc(
 	splines: ^[dynamic]LEVEL_SPLINE,
 	position: [3]f32,
@@ -129,6 +173,410 @@ level_spline_index_by_id :: proc(id: CoreEditor.Level_Object_ID) -> int {
 		if spline.id == id do return index
 	}
 	return -1
+}
+
+@(private)
+level_spline_list_index_by_id :: proc(splines: []LEVEL_SPLINE, id: CoreEditor.Level_Object_ID) -> int {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
+	for &spline, index in splines {
+		if spline.id == id do return index
+	}
+	return -1
+}
+
+@(private)
+level_spline_branch_anchor_valid :: proc(
+	splines: []LEVEL_SPLINE,
+	spline_id: CoreEditor.Level_Object_ID,
+	point: int,
+) -> bool {
+	index := level_spline_list_index_by_id(splines, spline_id)
+	if index < 0 do return false
+	return point >= 0 && point < len(splines[index].points)
+}
+
+@(private)
+level_spline_branch_valid :: proc(splines: []LEVEL_SPLINE, branch: LEVEL_SPLINE_BRANCH) -> bool {
+	if !level_spline_branch_anchor_valid(splines, branch.from_spline, branch.from_point) do return false
+	if !level_spline_branch_anchor_valid(splines, branch.to_spline, branch.to_point) do return false
+	return branch.from_spline != branch.to_spline || branch.from_point != branch.to_point
+}
+
+@(private)
+level_spline_branch_duplicate :: proc(
+	branches: []LEVEL_SPLINE_BRANCH,
+	from_spline: CoreEditor.Level_Object_ID,
+	from_point: int,
+	to_spline: CoreEditor.Level_Object_ID,
+	to_point: int,
+) -> bool {
+	for branch in branches {
+		same := branch.from_spline == from_spline && branch.from_point == from_point &&
+		        branch.to_spline == to_spline && branch.to_point == to_point
+		reverse := branch.from_spline == to_spline && branch.from_point == to_point &&
+		           branch.to_spline == from_spline && branch.to_point == from_point
+		if same || reverse do return true
+	}
+	return false
+}
+
+// level_spline_branch_duplicate_id reports whether another branch already uses
+// `id`; branch IDs are stable authoring object IDs.
+@(private)
+level_spline_branch_duplicate_id :: proc(
+	branches: []LEVEL_SPLINE_BRANCH,
+	id: CoreEditor.Level_Object_ID,
+	skip_index := -1,
+) -> bool {
+	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return true
+	for branch, index in branches {
+		if index == skip_index do continue
+		if branch.id == id do return true
+	}
+	return false
+}
+
+@(private)
+level_spline_branch_weld :: proc(splines: []LEVEL_SPLINE, branch: LEVEL_SPLINE_BRANCH) -> bool {
+	from_index := level_spline_list_index_by_id(splines, branch.from_spline)
+	to_index := level_spline_list_index_by_id(splines, branch.to_spline)
+	if from_index < 0 || to_index < 0 do return false
+	from := &splines[from_index]
+	to := &splines[to_index]
+	if branch.from_point < 0 || branch.from_point >= len(from.points) do return false
+	if branch.to_point < 0 || branch.to_point >= len(to.points) do return false
+	world := level_spline_point_world(from, from.points[branch.from_point])
+	to.points[branch.to_point].position = level_spline_position_to_space(to, world)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_spline_branch_add :: proc(
+	branches: ^[dynamic]LEVEL_SPLINE_BRANCH,
+	splines: []LEVEL_SPLINE,
+	from_spline: CoreEditor.Level_Object_ID,
+	from_point: int,
+	to_spline: CoreEditor.Level_Object_ID,
+	to_point: int,
+	allocator := context.allocator,
+) -> (index: int, ok: bool) {
+	if branches == nil do return -1, false
+	if !level_spline_branch_anchor_valid(splines, from_spline, from_point) do return -1, false
+	if !level_spline_branch_anchor_valid(splines, to_spline, to_point) do return -1, false
+	if from_spline == to_spline && from_point == to_point do return -1, false
+	if level_spline_branch_duplicate(branches^[:], from_spline, from_point, to_spline, to_point) {
+		return -1, false
+	}
+	if branches^ == nil {
+		branches^ = make([dynamic]LEVEL_SPLINE_BRANCH, 0, 4, allocator)
+	}
+	branch := LEVEL_SPLINE_BRANCH {
+		id          = level_id_next(),
+		from_spline = from_spline,
+		from_point  = from_point,
+		to_spline   = to_spline,
+		to_point    = to_point,
+	}
+	append(branches, branch)
+	level_spline_branch_weld(splines, branch)
+	level_touch_authoring()
+	return len(branches^) - 1, true
+}
+
+@(private)
+level_spline_branch_remove_at :: proc(
+	branches: ^[dynamic]LEVEL_SPLINE_BRANCH,
+	index: int,
+) -> bool {
+	if branches == nil || index < 0 || index >= len(branches^) do return false
+	ordered_remove(branches, index)
+	level_touch_authoring()
+	return true
+}
+
+@(private)
+level_spline_branch_incident_count :: proc(
+	branches: []LEVEL_SPLINE_BRANCH,
+	spline_id: CoreEditor.Level_Object_ID,
+	point: int,
+) -> int {
+	count := 0
+	for branch in branches {
+		if (branch.from_spline == spline_id && branch.from_point == point) ||
+		   (branch.to_spline == spline_id && branch.to_point == point) {
+			count += 1
+		}
+	}
+	return count
+}
+
+@(private)
+level_spline_branch_remove_incident :: proc(
+	branches: ^[dynamic]LEVEL_SPLINE_BRANCH,
+	spline_id: CoreEditor.Level_Object_ID,
+	point: int,
+) -> int {
+	if branches == nil do return 0
+	removed := 0
+	for i := len(branches^) - 1; i >= 0; i -= 1 {
+		branch := branches^[i]
+		if (branch.from_spline == spline_id && branch.from_point == point) ||
+		   (branch.to_spline == spline_id && branch.to_point == point) {
+			ordered_remove(branches, i)
+			removed += 1
+		}
+	}
+	if removed > 0 do level_touch_authoring()
+	return removed
+}
+
+@(private)
+level_spline_branch_remove_for_spline :: proc(
+	branches: ^[dynamic]LEVEL_SPLINE_BRANCH,
+	spline_id: CoreEditor.Level_Object_ID,
+) -> int {
+	if branches == nil do return 0
+	removed := 0
+	for i := len(branches^) - 1; i >= 0; i -= 1 {
+		branch := branches^[i]
+		if branch.from_spline == spline_id || branch.to_spline == spline_id {
+			ordered_remove(branches, i)
+			removed += 1
+		}
+	}
+	if removed > 0 do level_touch_authoring()
+	return removed
+}
+
+// level_spline_branch_collect_network walks every branch reachable from one
+// anchor and includes every point of each connected spline. The returned list
+// starts with the start anchor.
+@(private)
+level_spline_branch_collect_network :: proc(
+	splines: []LEVEL_SPLINE,
+	branches: []LEVEL_SPLINE_BRANCH,
+	start_spline: CoreEditor.Level_Object_ID,
+	start_point: int,
+	allocator := context.allocator,
+) -> [dynamic]LEVEL_SPLINE_NETWORK_ANCHOR {
+	out := make([dynamic]LEVEL_SPLINE_NETWORK_ANCHOR, 0, 4, allocator)
+	append(&out, LEVEL_SPLINE_NETWORK_ANCHOR{spline_id = start_spline, point = start_point})
+	expanded: [dynamic]CoreEditor.Level_Object_ID
+	defer delete(expanded)
+	for head := 0; head < len(out); head += 1 {
+		anchor := out[head]
+		seen_spline := false
+		for id in expanded {
+			if id == anchor.spline_id {
+				seen_spline = true
+				break
+			}
+		}
+		if !seen_spline {
+			append(&expanded, anchor.spline_id)
+			if spline_index := level_spline_list_index_by_id(splines, anchor.spline_id); spline_index >= 0 {
+				for _, point_index in splines[spline_index].points {
+					seen := false
+					for existing in out {
+						if existing.spline_id == anchor.spline_id && existing.point == point_index {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						append(&out, LEVEL_SPLINE_NETWORK_ANCHOR{
+							spline_id = anchor.spline_id,
+							point     = point_index,
+						})
+					}
+				}
+			}
+		}
+		for branch in branches {
+			mate: LEVEL_SPLINE_NETWORK_ANCHOR
+			matched := false
+			if branch.from_spline == anchor.spline_id && branch.from_point == anchor.point {
+				mate = LEVEL_SPLINE_NETWORK_ANCHOR{
+					spline_id = branch.to_spline,
+					point     = branch.to_point,
+				}
+				matched = true
+			} else if branch.to_spline == anchor.spline_id && branch.to_point == anchor.point {
+				mate = LEVEL_SPLINE_NETWORK_ANCHOR{
+					spline_id = branch.from_spline,
+					point     = branch.from_point,
+				}
+				matched = true
+			}
+			if !matched do continue
+			seen := false
+			for existing in out {
+				if existing.spline_id == mate.spline_id && existing.point == mate.point {
+					seen = true
+					break
+				}
+			}
+			if !seen do append(&out, mate)
+		}
+	}
+	return out
+}
+
+@(private)
+level_spline_branch_seed_contains :: proc(
+	seeds: []LEVEL_SPLINE_NETWORK_ANCHOR,
+	spline_id: CoreEditor.Level_Object_ID,
+	point: int,
+) -> bool {
+	for seed in seeds {
+		if seed.spline_id == spline_id && seed.point == point do return true
+	}
+	return false
+}
+
+// level_spline_branch_propagate copies the changed anchor positions through the
+// branch graph breadth-first. Seed anchors keep their own positions; every
+// reachable connected point is moved to match its parent anchor's world
+// position. Returns the number of points updated.
+@(private)
+level_spline_branch_propagate :: proc(
+	splines: []LEVEL_SPLINE,
+	branches: []LEVEL_SPLINE_BRANCH,
+	spline_id: CoreEditor.Level_Object_ID,
+	point_index: int,
+	point_indices: []int,
+	all: bool,
+) -> int {
+	if len(branches) == 0 do return 0
+	index := level_spline_list_index_by_id(splines, spline_id)
+	if index < 0 do return 0
+	spline := &splines[index]
+	seeds := make([dynamic]LEVEL_SPLINE_NETWORK_ANCHOR, 0, 8, context.temp_allocator)
+	defer delete(seeds)
+	if all {
+		for point in 0 ..< len(spline.points) {
+			append(&seeds, LEVEL_SPLINE_NETWORK_ANCHOR{spline_id = spline_id, point = point})
+		}
+	} else if len(point_indices) > 0 {
+		for point in point_indices {
+			if point >= 0 && point < len(spline.points) &&
+			   !level_spline_branch_seed_contains(seeds[:], spline_id, point) {
+				append(&seeds, LEVEL_SPLINE_NETWORK_ANCHOR{spline_id = spline_id, point = point})
+			}
+		}
+	} else if point_index >= 0 && point_index < len(spline.points) {
+		append(&seeds, LEVEL_SPLINE_NETWORK_ANCHOR{spline_id = spline_id, point = point_index})
+	}
+	if len(seeds) == 0 do return 0
+
+	visited := make([dynamic]LEVEL_SPLINE_NETWORK_ANCHOR, 0, len(seeds) + 4, context.temp_allocator)
+	defer delete(visited)
+	queue := make([dynamic]LEVEL_SPLINE_NETWORK_ANCHOR, 0, len(seeds) + 4, context.temp_allocator)
+	defer delete(queue)
+	for seed in seeds {
+		append(&visited, seed)
+		append(&queue, seed)
+	}
+
+	updated := 0
+	for head := 0; head < len(queue); head += 1 {
+		anchor := queue[head]
+		source_index := level_spline_list_index_by_id(splines, anchor.spline_id)
+		if source_index < 0 do continue
+		source := &splines[source_index]
+		if anchor.point < 0 || anchor.point >= len(source.points) do continue
+		world := level_spline_point_world(source, source.points[anchor.point])
+		for branch in branches {
+			mate: LEVEL_SPLINE_NETWORK_ANCHOR
+			matched := false
+			if branch.from_spline == anchor.spline_id && branch.from_point == anchor.point {
+				mate = LEVEL_SPLINE_NETWORK_ANCHOR{
+					spline_id = branch.to_spline,
+					point     = branch.to_point,
+				}
+				matched = true
+			} else if branch.to_spline == anchor.spline_id && branch.to_point == anchor.point {
+				mate = LEVEL_SPLINE_NETWORK_ANCHOR{
+					spline_id = branch.from_spline,
+					point     = branch.from_point,
+				}
+				matched = true
+			}
+			if !matched do continue
+			seen := false
+			for existing in visited {
+				if existing.spline_id == mate.spline_id && existing.point == mate.point {
+					seen = true
+					break
+				}
+			}
+			if seen do continue
+			mate_index := level_spline_list_index_by_id(splines, mate.spline_id)
+			if mate_index < 0 do continue
+			mate_spline := &splines[mate_index]
+			if mate.point < 0 || mate.point >= len(mate_spline.points) do continue
+			mate_spline.points[mate.point].position = level_spline_position_to_space(mate_spline, world)
+			append(&visited, mate)
+			append(&queue, mate)
+			updated += 1
+		}
+	}
+	if updated > 0 do level_touch_authoring()
+	return updated
+}
+
+// level_spline_branch_prune_removed_points removes branches incident to deleted
+// points and shifts remaining point indices down for points after them.
+@(private)
+level_spline_branch_on_points_removed :: proc(
+	branches: ^[dynamic]LEVEL_SPLINE_BRANCH,
+	spline_id: CoreEditor.Level_Object_ID,
+	selected: []bool,
+) {
+	if branches == nil do return
+	for i := len(branches^) - 1; i >= 0; i -= 1 {
+		branch := &branches^[i]
+		remove := false
+		if branch.from_spline == spline_id {
+			if branch.from_point < 0 || branch.from_point >= len(selected) ||
+			   selected[branch.from_point] {
+				remove = true
+			} else {
+				removed_before := 0
+				for k in 0 ..< branch.from_point do if selected[k] do removed_before += 1
+				branch.from_point -= removed_before
+			}
+		}
+		if branch.to_spline == spline_id {
+			if branch.to_point < 0 || branch.to_point >= len(selected) ||
+			   selected[branch.to_point] {
+				remove = true
+			} else {
+				removed_before := 0
+				for k in 0 ..< branch.to_point do if selected[k] do removed_before += 1
+				branch.to_point -= removed_before
+			}
+		}
+		if remove do ordered_remove(branches, i)
+	}
+}
+
+@(private)
+level_spline_branch_on_reversed_points :: proc(
+	branches: ^[dynamic]LEVEL_SPLINE_BRANCH,
+	spline_id: CoreEditor.Level_Object_ID,
+	point_count: int,
+) {
+	if branches == nil do return
+	for &branch in branches^ {
+		if branch.from_spline == spline_id && branch.from_point >= 0 && branch.from_point < point_count {
+			branch.from_point = point_count - 1 - branch.from_point
+		}
+		if branch.to_spline == spline_id && branch.to_point >= 0 && branch.to_point < point_count {
+			branch.to_point = point_count - 1 - branch.to_point
+		}
+	}
 }
 
 @(private)

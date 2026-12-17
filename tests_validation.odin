@@ -359,3 +359,55 @@ test_validation_clean_document_is_ok :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error_count, 0)
 	testing.expect_value(t, result.warning_count, 0)
 }
+
+@(test)
+test_validation_reports_spline_branch_issues :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator, old_settings, old_mapdb := validation_test_setup()
+	defer validation_test_teardown(old_allocator, old_settings, old_mapdb)
+
+	_ = level_spline_add_default(&LEVEL_DOC_VALUE.splines, {0, 0, 0}, EXT.allocator)
+	_ = level_spline_add_default(&LEVEL_DOC_VALUE.splines, {0, 0, 10}, EXT.allocator)
+	a_id := LEVEL_DOC_VALUE.splines[0].id
+	b_id := LEVEL_DOC_VALUE.splines[1].id
+	_, added := level_spline_branch_add(
+		&LEVEL_DOC_VALUE.spline_branches,
+		LEVEL_DOC_VALUE.splines[:],
+		a_id, 2, b_id, 2, EXT.allocator,
+	)
+	testing.expect(t, added, "valid branch")
+	branch_id := LEVEL_DOC_VALUE.spline_branches[0].id
+	// Separate the welded endpoints so the gap warning is exercised.
+	LEVEL_DOC_VALUE.splines[0].points[2].position.x += 5
+	append(&LEVEL_DOC_VALUE.spline_branches, LEVEL_SPLINE_BRANCH {
+		id = branch_id,
+		from_spline = a_id, from_point = 2, to_spline = b_id, to_point = 2,
+	})
+	append(&LEVEL_DOC_VALUE.spline_branches, LEVEL_SPLINE_BRANCH {
+		id = level_id_next(),
+		from_spline = a_id, from_point = 2, to_spline = b_id, to_point = 2,
+	})
+	append(&LEVEL_DOC_VALUE.spline_branches, LEVEL_SPLINE_BRANCH {
+		id = level_id_next(),
+		from_spline = 9999, from_point = 0, to_spline = b_id, to_point = 0,
+	})
+	append(&LEVEL_DOC_VALUE.spline_branches, LEVEL_SPLINE_BRANCH {
+		id = level_id_next(),
+		from_spline = a_id, from_point = 99, to_spline = b_id, to_point = 0,
+	})
+	append(&LEVEL_DOC_VALUE.spline_branches, LEVEL_SPLINE_BRANCH {
+		id = level_id_next(),
+		from_spline = a_id, from_point = 1, to_spline = a_id, to_point = 1,
+	})
+
+	result := level_validate_document(context.allocator)
+	defer level_validation_result_free(&result, context.allocator)
+	testing.expect(t, level_validation_has_code(&result, "spline_branch_invalid_id"), "duplicate branch ID")
+	testing.expect(t, level_validation_has_code(&result, "spline_branch_duplicate"), "duplicate branch link")
+	testing.expect(t, level_validation_has_code(&result, "spline_branch_missing_spline"), "missing owner spline")
+	testing.expect(t, level_validation_has_code(&result, "spline_branch_point_out_of_range"), "point range")
+	testing.expect(t, level_validation_has_code(&result, "spline_branch_self"), "self branch")
+	testing.expect(t, level_validation_has_code(&result, "spline_branch_endpoint_gap"), "unwelded endpoints")
+}

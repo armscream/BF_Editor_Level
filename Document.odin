@@ -22,9 +22,10 @@ LEVEL_DOC :: struct {
 	// always the active one, so existing single-region code paths are unchanged.
 	terrain:        LEVEL_TERRAIN,
 	other_terrains: [dynamic]LEVEL_TERRAIN,
-	surface:        LEVEL_SURFACE,
-	splines:        [dynamic]LEVEL_SPLINE,
-	generators:     [dynamic]LEVEL_PCG_GENERATOR,
+	surface:         LEVEL_SURFACE,
+	splines:         [dynamic]LEVEL_SPLINE,
+	spline_branches: [dynamic]LEVEL_SPLINE_BRANCH,
+	generators:      [dynamic]LEVEL_PCG_GENERATOR,
 	prefabs:        [dynamic]LEVEL_PREFAB_INSTANCE,
 	sockets:        [dynamic]LEVEL_SOCKET,
 	layers:         [dynamic]LEVEL_LAYER,
@@ -136,6 +137,7 @@ level_doc_reset_layers :: proc() {
 	level_spline_gizmo_release()
 	level_spline_edit_release()
 	level_spline_clear(&LEVEL_DOC_VALUE.splines, EXT.allocator)
+	level_spline_branches_clear(&LEVEL_DOC_VALUE.spline_branches)
 	level_pcg_state_reset_document()
 	level_pcg_generators_clear(&LEVEL_DOC_VALUE.generators, EXT.allocator)
 	level_prefab_edit_release()

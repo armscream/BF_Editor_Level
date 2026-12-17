@@ -255,6 +255,119 @@ level_validation_check_splines :: proc(
 }
 
 @(private)
+level_validation_check_spline_branches :: proc(
+	result: ^LEVEL_VALIDATION_RESULT,
+	allocator: mem.Allocator,
+) {
+	branches := LEVEL_DOC_VALUE.spline_branches[:]
+	splines := LEVEL_DOC_VALUE.splines[:]
+	for branch, index in branches {
+		if level_spline_branch_duplicate_id(branches, branch.id, index) ||
+		   branch.id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			level_validation_push(
+				result, .Error, "spline_branch_invalid_id",
+				fmt.tprintf("spline branch %d has an invalid or duplicate ID", index),
+				allocator,
+			)
+		}
+		from_index := level_spline_list_index_by_id(splines, branch.from_spline)
+		to_index := level_spline_list_index_by_id(splines, branch.to_spline)
+		if from_index < 0 {
+			level_validation_push(
+				result, .Error, "spline_branch_missing_spline",
+				fmt.tprintf(
+					"spline branch #%v from spline #%v does not exist",
+					u64(branch.id), u64(branch.from_spline),
+				),
+				allocator,
+			)
+		}
+		if to_index < 0 {
+			level_validation_push(
+				result, .Error, "spline_branch_missing_spline",
+				fmt.tprintf(
+					"spline branch #%v to spline #%v does not exist",
+					u64(branch.id), u64(branch.to_spline),
+				),
+				allocator,
+			)
+		}
+		from_valid := from_index >= 0 && branch.from_point >= 0 &&
+		              branch.from_point < len(splines[from_index].points)
+		to_valid := to_index >= 0 && branch.to_point >= 0 &&
+		            branch.to_point < len(splines[to_index].points)
+		if from_index >= 0 && !from_valid {
+			level_validation_push(
+				result, .Error, "spline_branch_point_out_of_range",
+				fmt.tprintf(
+					"spline branch #%v from point %d is out of range on spline #%v",
+					u64(branch.id), branch.from_point, u64(branch.from_spline),
+				),
+				allocator,
+			)
+		}
+		if to_index >= 0 && !to_valid {
+			level_validation_push(
+				result, .Error, "spline_branch_point_out_of_range",
+				fmt.tprintf(
+					"spline branch #%v to point %d is out of range on spline #%v",
+					u64(branch.id), branch.to_point, u64(branch.to_spline),
+				),
+				allocator,
+			)
+		}
+		if from_valid && to_valid {
+			if branch.from_spline == branch.to_spline && branch.from_point == branch.to_point {
+				level_validation_push(
+					result, .Error, "spline_branch_self",
+					fmt.tprintf("spline branch #%v links point %d to itself", u64(branch.id), branch.from_point),
+					allocator,
+				)
+				continue
+			}
+			for previous, previous_index in branches {
+				if previous_index >= index do break
+				same := previous.from_spline == branch.from_spline &&
+				        previous.from_point == branch.from_point &&
+				        previous.to_spline == branch.to_spline &&
+				        previous.to_point == branch.to_point
+				reverse := previous.from_spline == branch.to_spline &&
+				           previous.from_point == branch.to_point &&
+				           previous.to_spline == branch.from_spline &&
+				           previous.to_point == branch.from_point
+				if same || reverse {
+					level_validation_push(
+						result, .Warning, "spline_branch_duplicate",
+						fmt.tprintf(
+							"spline branch #%v duplicates branch #%v",
+							u64(branch.id), u64(previous.id),
+						),
+						allocator,
+					)
+					break
+				}
+			}
+			from_world := level_spline_point_world(
+				&splines[from_index], splines[from_index].points[branch.from_point],
+			)
+			to_world := level_spline_point_world(
+				&splines[to_index], splines[to_index].points[branch.to_point],
+			)
+			if mth.vec3_len(from_world - to_world) > 1e-3 {
+				level_validation_push(
+					result, .Warning, "spline_branch_endpoint_gap",
+					fmt.tprintf(
+						"spline branch #%v endpoints are not welded (gap %.3f m)",
+						u64(branch.id), mth.vec3_len(from_world - to_world),
+					),
+					allocator,
+				)
+			}
+		}
+	}
+}
+
+@(private)
 level_validation_check_generator_assets :: proc(
 	result: ^LEVEL_VALIDATION_RESULT,
 	generator: ^LEVEL_PCG_GENERATOR,
@@ -785,6 +898,7 @@ level_validate_document :: proc(
 	}
 	level_validation_check_terrain(&result, allocator)
 	level_validation_check_splines(&result, allocator)
+	level_validation_check_spline_branches(&result, allocator)
 	level_validation_check_generators(&result, allocator)
 	level_validation_check_prefabs(&result, allocator)
 	level_validation_check_sockets(&result, allocator)

@@ -338,6 +338,9 @@ LEVEL_SPLINE_FIELDS :: struct {
 	edit_spline_id:   CoreEditor.Level_Object_ID,
 	edit_point_index: int,
 	edit_before:      LEVEL_SPLINE,
+	edit_network:     bool,
+	edit_before_all:  []LEVEL_SPLINE,
+	edit_before_branches: []LEVEL_SPLINE_BRANCH,
 }
 
 @(private)
@@ -542,6 +545,7 @@ LEVEL_UI :: struct {
 
 	// Spline authoring section.
 	spline_status:         u64,
+	spline_branch_status:  u64,
 	spline_add:            u64,
 	spline_delete:         u64,
 	spline_duplicate:      u64,
@@ -551,6 +555,11 @@ LEVEL_UI :: struct {
 	spline_reverse:        u64,
 	spline_split:          u64,
 	spline_join:           u64,
+	spline_branch_add:     u64,
+	spline_branch_connect: u64,
+	spline_branch_disconnect: u64,
+	spline_branch_sync:    u64,
+	spline_branch_radius:  u64,
 	spline_snap:           u64,
 	spline_snap_mesh:      u64,
 	spline_mesh_radius:    u64,
@@ -884,6 +893,9 @@ LEVEL_UI :: struct {
 	spline_gizmo_start_scale:    [3]f32,
 	spline_gizmo_before:         LEVEL_SPLINE,
 	spline_gizmo_before_valid:   bool,
+	spline_gizmo_network:        bool,
+	spline_gizmo_before_all:     []LEVEL_SPLINE,
+	spline_gizmo_before_branches: []LEVEL_SPLINE_BRANCH,
 	spline_gizmo_point_index:    int,
 	spline_gizmo_point_indices:  [dynamic]int,
 
@@ -2076,18 +2088,47 @@ level_spline_edit_begin :: proc(spline: ^LEVEL_SPLINE, point_index: int) {
 	f.edit_active = true
 	f.edit_spline_id = spline.id
 	f.edit_point_index = point_index
-	f.edit_before = level_spline_clone(spline, EXT.allocator)
+	f.edit_network = len(LEVEL_DOC_VALUE.spline_branches) > 0
+	if f.edit_network {
+		f.edit_before_all = level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		f.edit_before_branches = level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	} else {
+		f.edit_before = level_spline_clone(spline, EXT.allocator)
+	}
 }
 
 @(private)
 level_spline_edit_finish :: proc() {
 	f := &LEVEL.spline_fields
 	if !f.edit_active do return
+	network := f.edit_network
 	before := f.edit_before
-	f.edit_before = {}
+	before_all := f.edit_before_all
+	before_branches := f.edit_before_branches
 	f.edit_active = false
+	f.edit_network = false
+	f.edit_before = {}
+	f.edit_before_all = nil
+	f.edit_before_branches = nil
 	f.edit_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	f.edit_point_index = -1
+
+	if network {
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		if level_spline_lists_equal(before_all, after_all) &&
+		   level_spline_branch_lists_equal(before_branches, after_branches) {
+			level_spline_free_list(before_all, EXT.allocator)
+			level_spline_free_list(after_all, EXT.allocator)
+			level_spline_branch_free_list(before_branches, EXT.allocator)
+			level_spline_branch_free_list(after_branches, EXT.allocator)
+			return
+		}
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, "Edit spline",
+		)
+		return
+	}
 
 	index := level_spline_index_by_id(before.id)
 	if index < 0 {
@@ -2109,7 +2150,14 @@ level_spline_edit_release :: proc() {
 	if f.edit_active {
 		level_spline_free(&f.edit_before, EXT.allocator)
 		f.edit_before = {}
+		if f.edit_network {
+			level_spline_free_list(f.edit_before_all, EXT.allocator)
+			level_spline_branch_free_list(f.edit_before_branches, EXT.allocator)
+			f.edit_before_all = nil
+			f.edit_before_branches = nil
+		}
 		f.edit_active = false
+		f.edit_network = false
 		f.edit_spline_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 		f.edit_point_index = -1
 	}
@@ -3628,6 +3676,9 @@ level_build_geometry :: proc(parent: u64) {
 level_build_splines :: proc(parent: u64) {
 	body := level_section(parent, .Splines, false)
 	LEVEL.spline_status = level_label(body, "level.spline.status", "Splines: none", &LEVEL_NOTE_STYLE)
+	LEVEL.spline_branch_status = level_label(
+		body, "level.spline.branch_status", "Branches: none", &LEVEL_NOTE_STYLE,
+	)
 	level_label_tip(
 		body, "level.spline.note", "Create a spline and edit its points and tangents in the Splines section or Scene Hierarchy.",
 		&LEVEL_NOTE_STYLE, "Splines persist in .blevel and are sampled in world space for PCG and terrain tools.",
@@ -3667,6 +3718,30 @@ level_build_splines :: proc(parent: u64) {
 		body, "level.spline.join", "Join Nearest Spline", &LEVEL_BUTTON_STYLE,
 		level_spline_join_pressed, nil,
 		"Appends the nearest endpoint of another open spline to the selected spline's last point.",
+	)
+	LEVEL.spline_branch_add = level_button_tip(
+		body, "level.spline.branch.add", "Branch Spline from Point", &LEVEL_BUTTON_STYLE,
+		level_spline_branch_add_pressed, nil,
+		"Creates a new spline branching from the selected point and links the two points in a spline network.",
+	)
+	LEVEL.spline_branch_connect = level_button_tip(
+		body, "level.spline.branch.connect", "Connect Point to Nearest", &LEVEL_BUTTON_STYLE,
+		level_spline_branch_connect_pressed, nil,
+		"Links the selected point to the nearest point on another spline within the connect radius, welding the points together.",
+	)
+	LEVEL.spline_branch_disconnect = level_button_tip(
+		body, "level.spline.branch.disconnect", "Disconnect Point", &LEVEL_BUTTON_STYLE,
+		level_spline_branch_disconnect_pressed, nil,
+		"Removes every spline branch link attached to the selected point.",
+	)
+	LEVEL.spline_branch_sync = level_button_tip(
+		body, "level.spline.branch.sync", "Sync Branch Network", &LEVEL_BUTTON_STYLE,
+		level_spline_branch_sync_pressed, nil,
+		"Moves every point connected to the selected point through branches to match it.",
+	)
+	LEVEL.spline_branch_radius = level_labeled_field(
+		body, "level.spline.branch.radius", "Branch connect radius (m)", "5.0",
+		"Maximum distance from the selected spline point to another spline point for Connect Point to Nearest.", 8,
 	)
 	LEVEL.spline_snap = level_button_tip(
 		body, "level.spline.snap", "Snap Point to Terrain", &LEVEL_BUTTON_STYLE,
@@ -5675,6 +5750,13 @@ level_spline_gizmo_release :: proc() {
 		LEVEL.spline_gizmo_before = {}
 		LEVEL.spline_gizmo_before_valid = false
 	}
+	if LEVEL.spline_gizmo_network {
+		level_spline_free_list(LEVEL.spline_gizmo_before_all, EXT.allocator)
+		level_spline_branch_free_list(LEVEL.spline_gizmo_before_branches, EXT.allocator)
+		LEVEL.spline_gizmo_before_all = nil
+		LEVEL.spline_gizmo_before_branches = nil
+		LEVEL.spline_gizmo_network = false
+	}
 }
 
 @(private)
@@ -5725,6 +5807,13 @@ level_spline_gizmo_begin :: proc "c" (user: rawptr) {
 		LEVEL.spline_gizmo_before = {}
 		LEVEL.spline_gizmo_before_valid = false
 	}
+	if LEVEL.spline_gizmo_network {
+		level_spline_free_list(LEVEL.spline_gizmo_before_all, EXT.allocator)
+		level_spline_branch_free_list(LEVEL.spline_gizmo_before_branches, EXT.allocator)
+		LEVEL.spline_gizmo_before_all = nil
+		LEVEL.spline_gizmo_before_branches = nil
+		LEVEL.spline_gizmo_network = false
+	}
 	LEVEL.spline_gizmo_point_index = -1
 	level_spline_gizmo_points_ensure()
 	clear(&LEVEL.spline_gizmo_point_indices)
@@ -5743,6 +5832,15 @@ level_spline_gizmo_begin :: proc "c" (user: rawptr) {
 		}
 		LEVEL.spline_gizmo_before = level_spline_clone(spline, EXT.allocator)
 		LEVEL.spline_gizmo_before_valid = true
+		LEVEL.spline_gizmo_network = len(LEVEL_DOC_VALUE.spline_branches) > 0
+		if LEVEL.spline_gizmo_network {
+			LEVEL.spline_gizmo_before_all = level_spline_clone_list(
+				LEVEL_DOC_VALUE.splines[:], EXT.allocator,
+			)
+			LEVEL.spline_gizmo_before_branches = level_spline_branch_clone_list(
+				LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator,
+			)
+		}
 	}
 }
 
@@ -5804,6 +5902,15 @@ level_spline_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_S
 			}
 		}
 	}
+	if LEVEL.spline_gizmo_network {
+		all := LEVEL.spline_gizmo_point_index < 0 &&
+		       len(LEVEL.spline_gizmo_point_indices) == 0
+		_ = level_spline_branch_propagate(
+			LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+			spline.id, LEVEL.spline_gizmo_point_index,
+			LEVEL.spline_gizmo_point_indices[:], all,
+		)
+	}
 }
 
 @(private)
@@ -5815,8 +5922,31 @@ level_spline_gizmo_end :: proc "c" (user: rawptr) {
 	before := LEVEL.spline_gizmo_before
 	LEVEL.spline_gizmo_before = {}
 	LEVEL.spline_gizmo_before_valid = false
+	network := LEVEL.spline_gizmo_network
+	before_all := LEVEL.spline_gizmo_before_all
+	before_branches := LEVEL.spline_gizmo_before_branches
+	LEVEL.spline_gizmo_network = false
+	LEVEL.spline_gizmo_before_all = nil
+	LEVEL.spline_gizmo_before_branches = nil
 	LEVEL.spline_gizmo_point_index = -1
 	clear(&LEVEL.spline_gizmo_point_indices)
+	if network {
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		level_spline_free(&before, EXT.allocator)
+		if level_spline_lists_equal(before_all, after_all) &&
+		   level_spline_branch_lists_equal(before_branches, after_branches) {
+			level_spline_free_list(before_all, EXT.allocator)
+			level_spline_free_list(after_all, EXT.allocator)
+			level_spline_branch_free_list(before_branches, EXT.allocator)
+			level_spline_branch_free_list(after_branches, EXT.allocator)
+			return
+		}
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, "Transform spline",
+		)
+		return
+	}
 	index := level_spline_index_by_id(before.id)
 	if index < 0 {
 		level_spline_free(&before, EXT.allocator)
@@ -6264,6 +6394,36 @@ level_sync_spline_status :: proc() {
 	if LEVEL.spline_join != 0 {
 		level_set_enabled(LEVEL.spline_join, has_spline && len(LEVEL_DOC_VALUE.splines) > 1)
 	}
+	branch_ok := has_spline && point_count == 1
+	for widget in ([4]u64{
+		LEVEL.spline_branch_add,
+		LEVEL.spline_branch_connect,
+		LEVEL.spline_branch_disconnect,
+		LEVEL.spline_branch_sync,
+	}) {
+		if widget != 0 do level_set_enabled(widget, branch_ok)
+	}
+	if LEVEL.spline_branch_status != 0 {
+		branch_count := len(LEVEL_DOC_VALUE.spline_branches)
+		if branch_count == 0 {
+			level_set_text(LEVEL.spline_branch_status, "Branches: none")
+		} else if branch_ok {
+			links := level_spline_branch_incident_count(
+				LEVEL_DOC_VALUE.spline_branches[:],
+				LEVEL_DOC_VALUE.splines[index].id,
+				LEVEL.selected_spline_point,
+			)
+			level_set_text(
+				LEVEL.spline_branch_status,
+				fmt.tprintf("Branches: %d (selected point: %d link(s))", branch_count, links),
+			)
+		} else {
+			level_set_text(
+				LEVEL.spline_branch_status,
+				fmt.tprintf("Branches: %d (select one spline point)", branch_count),
+			)
+		}
+	}
 	if LEVEL.spline_delete_point != 0 do level_set_enabled(LEVEL.spline_delete_point, has_point)
 	if LEVEL.spline_snap != 0 do level_set_enabled(LEVEL.spline_snap, has_point)
 	if LEVEL.spline_snap_mesh != 0 do level_set_enabled(LEVEL.spline_snap_mesh, has_point)
@@ -6401,6 +6561,12 @@ level_sync_spline_fields :: proc() {
 		spline.rotation = level_brush_quat_normalize(
 			quaternion(x = rot[0], y = rot[1], z = rot[2], w = rot[3]),
 		)
+		if len(LEVEL_DOC_VALUE.spline_branches) > 0 {
+			_ = level_spline_branch_propagate(
+				LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+				spline.id, -1, nil, true,
+			)
+		}
 		level_touch_authoring()
 	}
 
@@ -6509,6 +6675,12 @@ level_sync_spline_fields :: proc() {
 	if out_changed do level_spline_point_set_out_tangent(point, out_tangent)
 	if width_changed do point.width = max(width, 0.001)
 	if roll_changed do point.roll = roll
+	if position_changed && len(LEVEL_DOC_VALUE.spline_branches) > 0 {
+		_ = level_spline_branch_propagate(
+			LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+			spline.id, point_index, nil, false,
+		)
+	}
 	level_touch_authoring()
 }
 
@@ -8251,7 +8423,21 @@ level_spline_delete_selected_point :: proc() -> bool {
 	if level_spline_point_selection_count() <= 0 do return false
 	spline_id := spline.id
 	primary := LEVEL.selected_spline_point
-	before := level_spline_clone(spline, EXT.allocator)
+	has_branches := len(LEVEL_DOC_VALUE.spline_branches) > 0
+	before_all: []LEVEL_SPLINE
+	before_branches: []LEVEL_SPLINE_BRANCH
+	before := LEVEL_SPLINE{}
+	selected_flags: []bool
+	if has_branches {
+		before_all = level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		before_branches = level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		selected_flags = make([]bool, len(spline.points), EXT.allocator)
+		for i in 0 ..< len(spline.points) {
+			if level_spline_point_selected(i) do selected_flags[i] = true
+		}
+	} else {
+		before = level_spline_clone(spline, EXT.allocator)
+	}
 	removed := 0
 	for i := len(spline.points) - 1; i >= 0; i -= 1 {
 		if !level_spline_point_selected(i) do continue
@@ -8259,11 +8445,29 @@ level_spline_delete_selected_point :: proc() -> bool {
 		removed += 1
 	}
 	if removed == 0 {
-		level_spline_free(&before, EXT.allocator)
+		if has_branches {
+			level_spline_free_list(before_all, EXT.allocator)
+			level_spline_branch_free_list(before_branches, EXT.allocator)
+			delete(selected_flags, EXT.allocator)
+		} else {
+			level_spline_free(&before, EXT.allocator)
+		}
 		return false
 	}
 	label := removed > 1 ? "Delete spline points" : "Delete spline point"
-	level_spline_push_difference(before, spline, label)
+	if has_branches {
+		level_spline_branch_on_points_removed(
+			&LEVEL_DOC_VALUE.spline_branches, spline_id, selected_flags,
+		)
+		delete(selected_flags, EXT.allocator)
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, label,
+		)
+	} else {
+		level_spline_push_difference(before, spline, label)
+	}
 	if len(spline.points) == 0 {
 		_ = level_spline_selection_set(spline_id, -1)
 	} else {
@@ -8291,6 +8495,22 @@ level_spline_reverse_selected :: proc() -> bool {
 	index := level_spline_index_by_id(LEVEL.selected_spline_id)
 	if index < 0 do return false
 	spline := &LEVEL_DOC_VALUE.splines[index]
+	if len(LEVEL_DOC_VALUE.spline_branches) > 0 {
+		spline_id := spline.id
+		point_count := len(spline.points)
+		before_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		level_spline_reverse(spline)
+		level_spline_branch_on_reversed_points(
+			&LEVEL_DOC_VALUE.spline_branches, spline_id, point_count,
+		)
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, "Reverse spline",
+		)
+		return true
+	}
 	before := level_spline_clone(spline, EXT.allocator)
 	level_spline_reverse(spline)
 	level_spline_push_difference(before, spline, "Reverse spline")
@@ -8308,15 +8528,30 @@ level_spline_split_selected :: proc() -> bool {
 	if spline.closed || point_index <= 0 || point_index >= len(spline.points) - 1 do return false
 	spline_id := spline.id
 	before := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
 	new_id := level_id_next()
 	second, ok := level_spline_split_at(spline, point_index, new_id, EXT.allocator)
 	if !ok {
 		level_spline_free_list(before, EXT.allocator)
+		level_spline_branch_free_list(before_branches, EXT.allocator)
 		return false
 	}
 	append(&LEVEL_DOC_VALUE.splines, second)
+	for &branch in LEVEL_DOC_VALUE.spline_branches {
+		if branch.from_spline == spline_id && branch.from_point > point_index {
+			branch.from_spline = new_id
+			branch.from_point -= point_index
+		}
+		if branch.to_spline == spline_id && branch.to_point > point_index {
+			branch.to_spline = new_id
+			branch.to_point -= point_index
+		}
+	}
 	after := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
-	_ = level_undo_push_spline_snapshot(before, after, "Split spline")
+	after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_undo_push_spline_snapshot(
+		before, after, before_branches, after_branches, "Split spline",
+	)
 	level_touch_authoring()
 	_ = level_spline_selection_set(spline_id, point_index)
 	return true
@@ -8357,22 +8592,56 @@ level_spline_join_selected :: proc() -> bool {
 	}
 	if best_other < 0 do return false
 	other_id := splines^[best_other].id
+	other_count := len(splines^[best_other].points)
 	before := level_spline_clone_list(splines^[:], EXT.allocator)
+	before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
 	target = &splines^[index]
 	other := &splines^[best_other]
+	target_last_index := len(target.points) - 1
 	if !level_spline_join(target, other, best_reverse, EXT.allocator) {
 		level_spline_free_list(before, EXT.allocator)
+		level_spline_branch_free_list(before_branches, EXT.allocator)
 		return false
 	}
 	remove_index := level_spline_index_by_id(other_id)
 	if remove_index < 0 {
 		level_spline_free_list(before, EXT.allocator)
+		level_spline_branch_free_list(before_branches, EXT.allocator)
 		return false
 	}
 	level_spline_free(&splines^[remove_index], EXT.allocator)
 	ordered_remove(splines, remove_index)
+	for &branch in LEVEL_DOC_VALUE.spline_branches {
+		if branch.from_spline == other_id {
+			j := branch.from_point
+			if other_count <= 1 {
+				j = target_last_index
+			} else if best_reverse {
+				j = j == other_count - 1 ? target_last_index : target_last_index + (other_count - 1 - j)
+			} else {
+				j = j == 0 ? target_last_index : target_last_index + j
+			}
+			branch.from_spline = target_id
+			branch.from_point = j
+		}
+		if branch.to_spline == other_id {
+			j := branch.to_point
+			if other_count <= 1 {
+				j = target_last_index
+			} else if best_reverse {
+				j = j == other_count - 1 ? target_last_index : target_last_index + (other_count - 1 - j)
+			} else {
+				j = j == 0 ? target_last_index : target_last_index + j
+			}
+			branch.to_spline = target_id
+			branch.to_point = j
+		}
+	}
 	after := level_spline_clone_list(splines^[:], EXT.allocator)
-	_ = level_undo_push_spline_snapshot(before, after, "Join splines")
+	after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_undo_push_spline_snapshot(
+		before, after, before_branches, after_branches, "Join splines",
+	)
 	level_touch_authoring()
 	_ = level_spline_selection_set(target_id, -1)
 	return true
@@ -8410,6 +8679,22 @@ level_spline_offset_selected :: proc() -> bool {
 	}
 	if abs(offset[0]) <= 1e-6 && abs(offset[1]) <= 1e-6 && abs(offset[2]) <= 1e-6 do return false
 	spline := &LEVEL_DOC_VALUE.splines[index]
+	if len(LEVEL_DOC_VALUE.spline_branches) > 0 {
+		spline_id := spline.id
+		before_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		level_spline_offset(spline, offset)
+		_ = level_spline_branch_propagate(
+			LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+			spline_id, -1, nil, true,
+		)
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, "Offset spline",
+		)
+		return true
+	}
 	before := level_spline_clone(spline, EXT.allocator)
 	level_spline_offset(spline, offset)
 	level_spline_push_difference(before, spline, "Offset spline")
@@ -8427,12 +8712,280 @@ level_spline_offset_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 @(private)
+level_spline_single_selected_point :: proc() -> (spline_index, point_index: int, ok: bool) {
+	level_spline_selection_prune()
+	if level_spline_point_selection_count() != 1 do return -1, -1, false
+	spline_index = level_spline_index_by_id(LEVEL.selected_spline_id)
+	point_index = LEVEL.selected_spline_point
+	if spline_index < 0 || point_index < 0 ||
+	   point_index >= len(LEVEL_DOC_VALUE.splines[spline_index].points) {
+		return -1, -1, false
+	}
+	return spline_index, point_index, true
+}
+
+// level_spline_branch_selected creates a new spline attached to the selected
+// point and records the branch link; undo restores both spline and branch lists.
+@(private)
+level_spline_branch_selected :: proc() -> (new_index: int, ok: bool) {
+	source_index, anchor_index, valid := level_spline_single_selected_point()
+	if !valid do return -1, false
+	source := &LEVEL_DOC_VALUE.splines[source_index]
+	source_id := source.id
+	point := source.points[anchor_index]
+	anchor_world := level_spline_point_world(source, point)
+	direction: [3]f32
+	out_world := level_spline_tangent_world(source, point.out_tangent)
+	if mth.vec3_len(out_world) > LEVEL_SPLINE_EPSILON {
+		direction = mth.vec3_norm(out_world)
+	} else {
+		in_world := level_spline_tangent_world(source, point.in_tangent)
+		if mth.vec3_len(in_world) > LEVEL_SPLINE_EPSILON {
+			direction = -mth.vec3_norm(in_world)
+		} else {
+			direction = {1, 0, 0}
+		}
+	}
+	width := point.width > 0 ? point.width : f32(1)
+
+	before := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	points := make([dynamic]LEVEL_SPLINE_POINT, 0, 3, EXT.allocator)
+	handle := f32(2.0)
+	for step in 0 ..< 3 {
+		p := level_spline_default_point(anchor_world + direction * (f32(step) * 3.0))
+		p.in_tangent = direction * -handle
+		p.out_tangent = direction * handle
+		p.tangent_mode = .Aligned
+		p.width = width
+		p.roll = 0
+		append(&points, p)
+	}
+	new_id := level_id_next()
+	append(&LEVEL_DOC_VALUE.splines, LEVEL_SPLINE{
+		id       = new_id,
+		space    = .World,
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		points   = points,
+	})
+	level_touch_authoring()
+	if _, added := level_spline_branch_add(
+		&LEVEL_DOC_VALUE.spline_branches,
+		LEVEL_DOC_VALUE.splines[:],
+		source_id, anchor_index,
+		new_id, 0,
+		EXT.allocator,
+	); !added {
+		level_spline_clear(&LEVEL_DOC_VALUE.splines, EXT.allocator)
+		LEVEL_DOC_VALUE.splines = make([dynamic]LEVEL_SPLINE, 0, len(before), EXT.allocator)
+		for &spline in before do append(&LEVEL_DOC_VALUE.splines, level_spline_clone(&spline, EXT.allocator))
+		level_spline_free_list(before, EXT.allocator)
+		level_spline_branch_free_list(before_branches, EXT.allocator)
+		return -1, false
+	}
+	new_index = len(LEVEL_DOC_VALUE.splines) - 1
+	after := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_undo_push_spline_snapshot(
+		before, after, before_branches, after_branches, "Branch spline",
+	)
+	level_brush_selection_clear()
+	_ = level_spline_selection_set(new_id, 0)
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
+	return new_index, true
+}
+
+@(private)
+level_spline_branch_connect_selected :: proc() -> bool {
+	source_index, anchor_index, valid := level_spline_single_selected_point()
+	if !valid do return false
+	radius := level_spline_field_f32(LEVEL.spline_branch_radius, 5.0)
+	if !(radius > 0) do radius = 5.0
+	source := &LEVEL_DOC_VALUE.splines[source_index]
+	source_id := source.id
+	source_world := level_spline_point_world(source, source.points[anchor_index])
+	best_spline := -1
+	best_point := -1
+	best_distance := radius + LEVEL_SPLINE_EPSILON
+	for &other, other_index in LEVEL_DOC_VALUE.splines {
+		if other.id == source_id do continue
+		for point, point_index in other.points {
+			if level_spline_branch_duplicate(
+				LEVEL_DOC_VALUE.spline_branches[:],
+				source_id, anchor_index, other.id, point_index,
+			) {
+				continue
+			}
+			world := level_spline_point_world(&other, point)
+			distance := mth.vec3_len(world - source_world)
+			if distance <= best_distance {
+				best_distance = distance
+				best_spline = other_index
+				best_point = point_index
+			}
+		}
+	}
+	if best_spline < 0 || best_point < 0 do return false
+	target_id := LEVEL_DOC_VALUE.splines[best_spline].id
+	target_original_point := LEVEL_DOC_VALUE.splines[best_spline].points[best_point]
+	before := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	if _, added := level_spline_branch_add(
+		&LEVEL_DOC_VALUE.spline_branches,
+		LEVEL_DOC_VALUE.splines[:],
+		source_id, anchor_index,
+		target_id, best_point,
+		EXT.allocator,
+	); !added {
+		level_spline_free_list(before, EXT.allocator)
+		level_spline_branch_free_list(before_branches, EXT.allocator)
+		return false
+	}
+	// branch_add welds `to` onto `from` for kernel callers; for the selected-point
+	// connect action the selected point snaps onto the untouched nearest target.
+	if best_spline >= 0 && best_spline < len(LEVEL_DOC_VALUE.splines) {
+		LEVEL_DOC_VALUE.splines[best_spline].points[best_point] = target_original_point
+		target_world := level_spline_point_world(
+			&LEVEL_DOC_VALUE.splines[best_spline], target_original_point,
+		)
+		if source_now := level_spline_index_by_id(source_id); source_now >= 0 {
+			source_spline := &LEVEL_DOC_VALUE.splines[source_now]
+			if anchor_index >= 0 && anchor_index < len(source_spline.points) {
+				source_spline.points[anchor_index].position =
+					level_spline_position_to_space(source_spline, target_world)
+				level_touch_authoring()
+			}
+		}
+	}
+	after := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_undo_push_spline_snapshot(
+		before, after, before_branches, after_branches, "Connect spline branch",
+	)
+	return true
+}
+
+@(private)
+level_spline_branch_disconnect_selected :: proc() -> bool {
+	source_index, anchor_index, valid := level_spline_single_selected_point()
+	if !valid do return false
+	source_id := LEVEL_DOC_VALUE.splines[source_index].id
+	if level_spline_branch_incident_count(
+		LEVEL_DOC_VALUE.spline_branches[:], source_id, anchor_index,
+	) <= 0 {
+		return false
+	}
+	before := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_spline_branch_remove_incident(
+		&LEVEL_DOC_VALUE.spline_branches, source_id, anchor_index,
+	)
+	after := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_undo_push_spline_snapshot(
+		before, after, before_branches, after_branches, "Disconnect spline point",
+	)
+	return true
+}
+
+@(private)
+level_spline_branch_sync_selected :: proc() -> bool {
+	source_index, anchor_index, valid := level_spline_single_selected_point()
+	if !valid do return false
+	source_id := LEVEL_DOC_VALUE.splines[source_index].id
+	if len(LEVEL_DOC_VALUE.spline_branches) <= 0 do return false
+	before := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	updated := level_spline_branch_propagate(
+		LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+		source_id, anchor_index, nil, false,
+	)
+	if updated <= 0 {
+		level_spline_free_list(before, EXT.allocator)
+		level_spline_branch_free_list(before_branches, EXT.allocator)
+		return false
+	}
+	after := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+	after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	_ = level_undo_push_spline_snapshot(
+		before, after, before_branches, after_branches, "Sync spline network",
+	)
+	return true
+}
+
+@(private)
+level_spline_branch_add_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if _, ok := level_spline_branch_selected(); !ok {
+		level_log("splines: select one spline point to branch from\n", true)
+		return
+	}
+	level_log(fmt.tprintf("splines: branched (%d branches)\n", len(LEVEL_DOC_VALUE.spline_branches)), true)
+}
+
+@(private)
+level_spline_branch_connect_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_branch_connect_selected() {
+		level_log("splines: no other spline point within the branch connect radius\n", true)
+		return
+	}
+	level_log(fmt.tprintf("splines: connected branch (%d branches)\n", len(LEVEL_DOC_VALUE.spline_branches)), true)
+}
+
+@(private)
+level_spline_branch_disconnect_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_branch_disconnect_selected() {
+		level_log("splines: select a linked spline point to disconnect\n", true)
+	}
+}
+
+@(private)
+level_spline_branch_sync_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_spline_branch_sync_selected() {
+		level_log("splines: select a linked spline point to sync its network\n", true)
+	}
+}
+
+@(private)
 level_spline_delete_selected :: proc() -> bool {
 	level_spline_selection_prune()
 	index := level_spline_index_by_id(LEVEL.selected_spline_id)
 	if index < 0 do return false
-	_ = level_undo_push_spline_remove(index)
-	level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
+	spline_id := LEVEL_DOC_VALUE.splines[index].id
+	has_branches := false
+	for branch in LEVEL_DOC_VALUE.spline_branches {
+		if branch.from_spline == spline_id || branch.to_spline == spline_id {
+			has_branches = true
+			break
+		}
+	}
+	if has_branches {
+		before := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		before_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_spline_branch_remove_for_spline(&LEVEL_DOC_VALUE.spline_branches, spline_id)
+		level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
+		after := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_undo_push_spline_snapshot(
+			before, after, before_branches, after_branches, "Delete spline",
+		)
+	} else {
+		_ = level_undo_push_spline_remove(index)
+		level_spline_remove_at(&LEVEL_DOC_VALUE.splines, index, EXT.allocator)
+	}
 	level_spline_selection_clear()
 	LEVEL.hierarchy_selected = -1
 	level_tree_set_selected(LEVEL.hierarchy_tree, -1)
@@ -8446,7 +8999,16 @@ level_spline_snap_selected_point :: proc() -> bool {
 	if index < 0 do return false
 	spline := &LEVEL_DOC_VALUE.splines[index]
 	if level_spline_point_selection_count() <= 0 do return false
-	before := level_spline_clone(spline, EXT.allocator)
+	has_branches := len(LEVEL_DOC_VALUE.spline_branches) > 0
+	before_all: []LEVEL_SPLINE
+	before_branches: []LEVEL_SPLINE_BRANCH
+	before := LEVEL_SPLINE{}
+	if has_branches {
+		before_all = level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		before_branches = level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	} else {
+		before = level_spline_clone(spline, EXT.allocator)
+	}
 	snapped := 0
 	for i in 0 ..< len(spline.points) {
 		if !level_spline_point_selected(i) do continue
@@ -8464,12 +9026,35 @@ level_spline_snap_selected_point :: proc() -> bool {
 		snapped += 1
 	}
 	if snapped == 0 {
-		level_spline_free(&before, EXT.allocator)
+		if has_branches {
+			level_spline_free_list(before_all, EXT.allocator)
+			level_spline_branch_free_list(before_branches, EXT.allocator)
+		} else {
+			level_spline_free(&before, EXT.allocator)
+		}
 		return false
 	}
-	level_touch_authoring()
 	label := snapped > 1 ? "Snap spline points to terrain" : "Snap spline point to terrain"
-	level_spline_push_difference(before, spline, label)
+	if has_branches {
+		spline_id := spline.id
+		moved := make([dynamic]int, 0, snapped, context.temp_allocator)
+		defer delete(moved)
+		for i in 0 ..< len(spline.points) {
+			if level_spline_point_selected(i) do append(&moved, i)
+		}
+		_ = level_spline_branch_propagate(
+			LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+			spline_id, -1, moved[:], false,
+		)
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, label,
+		)
+	} else {
+		level_spline_push_difference(before, spline, label)
+	}
+	level_touch_authoring()
 	return true
 }
 
@@ -8492,7 +9077,16 @@ level_spline_snap_selected_point_to_mesh :: proc() -> bool {
 	if level_spline_point_selection_count() <= 0 do return false
 	radius := level_spline_field_f32(LEVEL.spline_mesh_radius, 1.0)
 	if !(radius > 0) do radius = 1.0
-	before := level_spline_clone(spline, EXT.allocator)
+	has_branches := len(LEVEL_DOC_VALUE.spline_branches) > 0
+	before_all: []LEVEL_SPLINE
+	before_branches: []LEVEL_SPLINE_BRANCH
+	before := LEVEL_SPLINE{}
+	if has_branches {
+		before_all = level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		before_branches = level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+	} else {
+		before = level_spline_clone(spline, EXT.allocator)
+	}
 	snapped := 0
 	for i in 0 ..< len(spline.points) {
 		if !level_spline_point_selected(i) do continue
@@ -8503,11 +9097,34 @@ level_spline_snap_selected_point_to_mesh :: proc() -> bool {
 		}
 	}
 	if snapped == 0 {
-		level_spline_free(&before, EXT.allocator)
+		if has_branches {
+			level_spline_free_list(before_all, EXT.allocator)
+			level_spline_branch_free_list(before_branches, EXT.allocator)
+		} else {
+			level_spline_free(&before, EXT.allocator)
+		}
 		return false
 	}
 	label := snapped > 1 ? "Snap spline points to brush mesh" : "Snap spline point to brush mesh"
-	level_spline_push_difference(before, spline, label)
+	if has_branches {
+		spline_id := spline.id
+		moved := make([dynamic]int, 0, snapped, context.temp_allocator)
+		defer delete(moved)
+		for i in 0 ..< len(spline.points) {
+			if level_spline_point_selected(i) do append(&moved, i)
+		}
+		_ = level_spline_branch_propagate(
+			LEVEL_DOC_VALUE.splines[:], LEVEL_DOC_VALUE.spline_branches[:],
+			spline_id, -1, moved[:], false,
+		)
+		after_all := level_spline_clone_list(LEVEL_DOC_VALUE.splines[:], EXT.allocator)
+		after_branches := level_spline_branch_clone_list(LEVEL_DOC_VALUE.spline_branches[:], EXT.allocator)
+		_ = level_undo_push_spline_snapshot(
+			before_all, after_all, before_branches, after_branches, label,
+		)
+	} else {
+		level_spline_push_difference(before, spline, label)
+	}
 	return true
 }
 
@@ -10205,6 +10822,33 @@ level_sync_spline_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 			level_spline_overlay_line(&count, position - {size, 0, 0}, position + {size, 0, 0}, point_color)
 			level_spline_overlay_line(&count, position - {0, size, 0}, position + {0, size, 0}, point_color)
 			level_spline_overlay_line(&count, position - {0, 0, size}, position + {0, 0, size}, point_color)
+		}
+	}
+
+	branch_color := [4]f32{0.25, 1.8, 0.95, 1}
+	for branch in LEVEL_DOC_VALUE.spline_branches {
+		from_index := level_spline_list_index_by_id(LEVEL_DOC_VALUE.splines[:], branch.from_spline)
+		to_index := level_spline_list_index_by_id(LEVEL_DOC_VALUE.splines[:], branch.to_spline)
+		if from_index < 0 || to_index < 0 do continue
+		if branch.from_point < 0 || branch.from_point >= len(LEVEL_DOC_VALUE.splines[from_index].points) do continue
+		if branch.to_point < 0 || branch.to_point >= len(LEVEL_DOC_VALUE.splines[to_index].points) do continue
+		if level_layer_object_visible(branch.from_spline) {
+			position := level_spline_point_world(
+				&LEVEL_DOC_VALUE.splines[from_index],
+				LEVEL_DOC_VALUE.splines[from_index].points[branch.from_point],
+			)
+			size := f32(0.3)
+			level_spline_overlay_line(&count, position - {size, size, 0}, position + {size, size, 0}, branch_color)
+			level_spline_overlay_line(&count, position - {size, -size, 0}, position + {size, -size, 0}, branch_color)
+		}
+		if level_layer_object_visible(branch.to_spline) {
+			position := level_spline_point_world(
+				&LEVEL_DOC_VALUE.splines[to_index],
+				LEVEL_DOC_VALUE.splines[to_index].points[branch.to_point],
+			)
+			size := f32(0.3)
+			level_spline_overlay_line(&count, position - {size, size, 0}, position + {size, size, 0}, branch_color)
+			level_spline_overlay_line(&count, position - {size, -size, 0}, position + {size, -size, 0}, branch_color)
 		}
 	}
 
