@@ -646,6 +646,11 @@ LEVEL_UI :: struct {
 	pcg_clear_spline:      u64,
 	pcg_graph_status:      u64,
 	pcg_pick_graph:        u64,
+	pcg_param_status:      u64,
+	pcg_param_name_box:    u64,
+	pcg_param_value_box:   u64,
+	pcg_param_set:         u64,
+	pcg_param_reset:       u64,
 	pcg_asset_status:      u64,
 	pcg_add_asset:         u64,
 	pcg_clear_assets:      u64,
@@ -4343,6 +4348,27 @@ level_build_pcg :: proc(parent: u64) {
 		level_pcg_pick_graph_pressed, nil,
 		"Selects the PCG graph file used by the selected generator.",
 	)
+	LEVEL.pcg_param_status = level_label(
+		body, "level.pcg.param_status", "Parameters: select a generator", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.pcg_param_name_box = level_text_box_tip(
+		body, "level.pcg.param_name", "", &LEVEL_FIELD_STYLE, 64,
+		"Graph parameter name declared in .bgraph metadata (parameter:Name).",
+	)
+	LEVEL.pcg_param_value_box = level_text_box_tip(
+		body, "level.pcg.param_value", "", &LEVEL_FIELD_STYLE, 32,
+		"Bounds parameter override value; clamped to the declared range.",
+	)
+	LEVEL.pcg_param_set = level_button_tip(
+		body, "level.pcg.param_set", "Set Parameter", &LEVEL_BUTTON_STYLE,
+		level_pcg_param_set_pressed, nil,
+		"Adds or updates a bounds override for a graph parameter declared in the selected graph.",
+	)
+	LEVEL.pcg_param_reset = level_button_tip(
+		body, "level.pcg.param_reset", "Reset Parameters", &LEVEL_BUTTON_STYLE,
+		level_pcg_param_reset_pressed, nil,
+		"Removes all bounds parameter overrides so the graph defaults apply.",
+	)
 	LEVEL.pcg_asset_status = level_label(
 		body, "level.pcg.asset_status", "Assets: select a generator", &LEVEL_NOTE_STYLE,
 	)
@@ -5268,6 +5294,87 @@ level_pcg_asset_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 }
 
 @(private)
+level_pcg_param_set_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 {
+		level_log("pcg: select a bounds object first\n", reveal = true)
+		return
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	name_buf: [128]u8
+	name := strings.trim_space(level_get_text(LEVEL.pcg_param_name_box, name_buf[:]))
+	if len(name) == 0 {
+		level_log("pcg: enter a graph parameter name first\n", reveal = true)
+		return
+	}
+	value_buf: [64]u8
+	value_text := strings.trim_space(level_get_text(LEVEL.pcg_param_value_box, value_buf[:]))
+	value, parsed := strconv.parse_f32(value_text)
+	if !parsed {
+		level_log("pcg: parameter value must be a number\n", reveal = true)
+		return
+	}
+	cache_index := level_pcg_graph_cache_refresh(generator)
+	if cache_index < 0 {
+		level_log("pcg: graph metadata is unavailable\n", reveal = true)
+		return
+	}
+	defs := LEVEL_PCG_STATE_VALUE.graph_cache[cache_index].parameters[:]
+	if len(defs) == 0 {
+		level_log("pcg: the selected graph declares no parameters\n", reveal = true)
+		return
+	}
+	def_index, clamped, status := level_pcg_parameters_validate(defs, name, value)
+	switch status {
+	case .Unknown:
+		level_log(fmt.tprintf("pcg: unknown graph parameter %s\n", name), reveal = true)
+		return
+	case .Invalid_Value:
+		level_log(fmt.tprintf("pcg: parameter %s has an invalid value\n", name), reveal = true)
+		return
+	case .Ok, .Clamped:
+	}
+	canonical := defs[def_index].name
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	level_pcg_bounds_parameter_set(generator, canonical, clamped, EXT.allocator)
+	level_pcg_push_edit(before, generator, "Set PCG parameter")
+	if status == .Clamped {
+		level_log(fmt.tprintf("pcg: parameter %s clamped to %v\n", canonical, clamped), reveal = true)
+	} else {
+		level_log(fmt.tprintf("pcg: parameter %s = %v\n", canonical, clamped), reveal = true)
+	}
+	_ = level_pcg_evaluate_generator(generator.id, true)
+}
+
+@(private)
+level_pcg_param_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 do return
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	if len(generator.parameters) == 0 {
+		level_log("pcg: no parameter overrides to reset\n", reveal = true)
+		return
+	}
+	before := level_pcg_generator_clone(generator, EXT.allocator)
+	removed := level_pcg_bounds_parameters_reset(generator, EXT.allocator)
+	if removed <= 0 {
+		level_pcg_generator_free(&before, EXT.allocator)
+		return
+	}
+	level_pcg_push_edit(before, generator, "Reset PCG parameters")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+	level_log(fmt.tprintf("pcg: reset %d parameter override(s)\n", removed), reveal = true)
+}
+
+@(private)
 level_pcg_clear_overrides_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
@@ -5417,6 +5524,13 @@ level_sync_pcg_status :: proc() {
 		}
 		level_set_text(LEVEL.pcg_spline_status, "Spline input: select a generator")
 		level_set_text(LEVEL.pcg_graph_status, "Graph: select a generator")
+		level_set_text(LEVEL.pcg_param_status, "Parameters: select a generator")
+		if LEVEL.pcg_param_name_box != 0 do level_set_text(LEVEL.pcg_param_name_box, "")
+		if LEVEL.pcg_param_value_box != 0 do level_set_text(LEVEL.pcg_param_value_box, "")
+		level_set_enabled(LEVEL.pcg_param_name_box, false)
+		level_set_enabled(LEVEL.pcg_param_value_box, false)
+		level_set_enabled(LEVEL.pcg_param_set, false)
+		level_set_enabled(LEVEL.pcg_param_reset, false)
 		level_set_text(LEVEL.pcg_asset_status, "Assets: select a generator")
 		level_set_text(LEVEL.pcg_committed_status, "Committed: none")
 		level_set_enabled(LEVEL.pcg_clear_assets, false)
@@ -5564,7 +5678,41 @@ level_sync_pcg_status :: proc() {
 		}
 	}
 	graph_path := len(generator.graph_path) > 0 ? generator.graph_path : "none"
-	if generator.graph_asset.id != Core.ASSET_INVALID {
+	cache_index := level_pcg_graph_cache_refresh(generator)
+	defs: []formats.PCG_Graph_Parameter
+	if cache_index >= 0 {
+		cache := &LEVEL_PCG_STATE_VALUE.graph_cache[cache_index]
+		if len(cache.parameters) > 0 do defs = cache.parameters[:]
+		if cache.ok {
+			summary := fmt.tprintf(
+				"%s (%d nodes, %d deps)", cache.display_name, cache.node_count, cache.dependency_count,
+			)
+			if len(cache.description) > 0 {
+				summary = fmt.tprintf("%s - %s", summary, cache.description)
+			}
+			if generator.graph_asset.id != Core.ASSET_INVALID {
+				level_set_text(
+					LEVEL.pcg_graph_status,
+					fmt.tprintf(
+						"Graph: %s (#%v v%v) | %s",
+						graph_path, u32(generator.graph_asset.id), generator.graph_version, summary,
+					),
+				)
+			} else {
+				level_set_text(
+					LEVEL.pcg_graph_status,
+					fmt.tprintf("Graph: %s | %s", graph_path, summary),
+				)
+			}
+		} else if generator.graph_asset.id != Core.ASSET_INVALID {
+			level_set_text(
+				LEVEL.pcg_graph_status,
+				fmt.tprintf("Graph: %s (#%v v%v) | unavailable", graph_path, u32(generator.graph_asset.id), generator.graph_version),
+			)
+		} else {
+			level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s | unavailable", graph_path))
+		}
+	} else if generator.graph_asset.id != Core.ASSET_INVALID {
 		level_set_text(
 			LEVEL.pcg_graph_status,
 			fmt.tprintf("Graph: %s (#%v v%v)", graph_path, u32(generator.graph_asset.id), generator.graph_version),
@@ -5572,6 +5720,16 @@ level_sync_pcg_status :: proc() {
 	} else {
 		level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s", graph_path))
 	}
+	if LEVEL.pcg_param_status != 0 {
+		level_set_text(
+			LEVEL.pcg_param_status,
+			level_pcg_parameters_status_text(defs, generator.parameters[:]),
+		)
+	}
+	level_set_enabled(LEVEL.pcg_param_name_box, len(defs) > 0)
+	level_set_enabled(LEVEL.pcg_param_value_box, len(defs) > 0)
+	level_set_enabled(LEVEL.pcg_param_set, len(defs) > 0)
+	level_set_enabled(LEVEL.pcg_param_reset, len(generator.parameters) > 0)
 	if len(generator.assets) == 0 {
 		level_set_text(LEVEL.pcg_asset_status, "Assets: none")
 	} else {

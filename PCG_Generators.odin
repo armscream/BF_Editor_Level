@@ -44,6 +44,7 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	assets:       []LEVEL_PCG_ASSET,
 	asset_metas:  []LEVEL_PCG_ASSET_META,
 	sockets:      []LEVEL_PCG_SOCKET_SNAPSHOT,
+	parameters:   []LEVEL_PCG_PARAMETER_VALUE, // resolved graph parameter values (owned names)
 	source_hash:  u64,
 	graph_hash:   u64,
 }
@@ -62,6 +63,7 @@ LEVEL_PCG_RUNTIME :: struct {
 	previews:       [dynamic]LEVEL_PCG_PREVIEW,
 	ghosts:         [dynamic]LEVEL_PCG_GHOST,
 	ghost_dirty:    [dynamic]LEVEL_PCG_GHOST_DIRTY,
+	graph_cache:    [dynamic]LEVEL_PCG_GRAPH_CACHE,
 	ghost_show_all: bool,
 	jobs:           [dynamic]^LEVEL_PCG_JOB,
 	overlay_active: bool,
@@ -475,6 +477,10 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 	if request.assets != nil do delete(request.assets, allocator)
 	level_pcg_asset_metas_free(request.asset_metas, allocator)
 	level_pcg_socket_snapshots_free(request.sockets, allocator)
+	for &parameter in request.parameters {
+		if len(parameter.name) > 0 do delete(parameter.name, allocator)
+	}
+	if request.parameters != nil do delete(request.parameters, allocator)
 	request^ = {}
 }
 
@@ -518,6 +524,7 @@ level_pcg_state_reset_document :: proc() {
 	for job in LEVEL_PCG_STATE_VALUE.jobs do if job != nil do level_pcg_job_free(job)
 	clear(&LEVEL_PCG_STATE_VALUE.jobs)
 	level_pcg_previews_clear()
+	level_pcg_graph_cache_clear_all()
 	if LEVEL_PCG_STATE_VALUE.previews != nil do delete(LEVEL_PCG_STATE_VALUE.previews)
 	if LEVEL_PCG_STATE_VALUE.ghosts != nil do delete(LEVEL_PCG_STATE_VALUE.ghosts)
 	if LEVEL_PCG_STATE_VALUE.ghost_dirty != nil do delete(LEVEL_PCG_STATE_VALUE.ghost_dirty)
@@ -617,6 +624,10 @@ level_pcg_job_compute_result :: proc(
 		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
 			message = strings.clone("PCG graph file could not be parsed", allocator),
 		})
+		return
+	}
+	if !level_pcg_parameters_bind_graph(&graph, request.parameters, result, allocator) {
+		NG.Graph_Free_Storage(&graph)
 		return
 	}
 	input := LEVEL_PCG_EVAL_INPUT {
@@ -739,6 +750,7 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 	if !graph_info.ok {
 		message := len(graph_info.error) > 0 ? graph_info.error : "PCG graph asset could not be resolved"
 		level_pcg_graph_asset_register(generator, &graph_info)
+		level_pcg_graph_cache_store_failure(generator)
 		level_pcg_graph_asset_info_free(&graph_info, allocator)
 		level_pcg_generator_set_status(generator, .Error, message)
 		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
@@ -748,6 +760,11 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 	level_pcg_graph_asset_register(generator, &graph_info)
 	graph_hash := graph_info.source_hash
 	generator.uses_splat_routing = graph_info.uses_splat_routing
+	level_pcg_graph_cache_store(generator, &graph_info)
+	resolved_parameters := level_pcg_parameters_resolve(
+		graph_info.parameters[:], generator.parameters[:], allocator,
+	)
+	defer level_pcg_parameters_resolved_free(&resolved_parameters, allocator)
 	level_pcg_graph_asset_info_free(&graph_info, allocator)
 
 	data, read_err := os.read_entire_file(resolved, allocator)
@@ -766,6 +783,15 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		have_bounds  = generator.have_bounds,
 		graph_text   = data,
 		graph_hash   = graph_hash,
+	}
+	if len(resolved_parameters.entries) > 0 {
+		request.parameters = make([]LEVEL_PCG_PARAMETER_VALUE, len(resolved_parameters.entries), allocator)
+		for entry, i in resolved_parameters.entries {
+			request.parameters[i] = LEVEL_PCG_PARAMETER_VALUE {
+				name  = strings.clone(entry.name, allocator),
+				value = entry.value,
+			}
+		}
 	}
 	splat_revision := generator.uses_splat_routing ? LEVEL_DOC_VALUE.terrain.splat.revision : u64(0)
 	request.source_hash = level_pcg_generator_source_hash(
@@ -1050,6 +1076,7 @@ level_pcg_delete_selected_generator :: proc() -> bool {
 	}
 	level_pcg_selection_clear()
 	level_pcg_jobs_cancel_for(removed_id)
+	level_pcg_graph_cache_clear(removed_id)
 	level_pcg_preview_remove(removed_id)
 	_ = level_undo_push_pcg_remove(index, removed)
 	return true

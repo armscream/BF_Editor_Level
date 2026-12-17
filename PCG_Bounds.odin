@@ -42,6 +42,7 @@ LEVEL_PCG_GRAPH_ASSET_INFO :: struct {
 	uses_splat_routing: bool,
 	subgraphs:     [dynamic]string, // owned raw references
 	dependencies:  [dynamic]string, // owned asset sources
+	parameters:    [dynamic]formats.PCG_Graph_Parameter, // owned graph parameter definitions
 }
 
 @(private)
@@ -59,6 +60,7 @@ level_pcg_graph_asset_info_free :: proc(
 	if info.subgraphs != nil do delete(info.subgraphs)
 	for value in info.dependencies do delete(value, allocator)
 	if info.dependencies != nil do delete(info.dependencies)
+	level_pcg_parameter_defs_free(&info.parameters, allocator)
 	info^ = {}
 }
 
@@ -607,6 +609,9 @@ level_pcg_graph_info_resolve_recursive :: proc(
 	if len(meta.description) > 0 {
 		info.description = strings.clone(meta.description, allocator)
 	}
+	for parameter in meta.parameters {
+		append(&info.parameters, level_pcg_parameter_def_clone(parameter, allocator))
+	}
 	if !meta.is_pcg {
 		level_pcg_graph_set_info_error(&info, fmt.tprintf("%s is not a PCG graph asset", resolved), allocator)
 		info.ok = false
@@ -716,6 +721,7 @@ level_pcg_generator_set_graph_source :: proc(
 	level_string_own(&record.graph_path, source, allocator)
 	info := level_pcg_graph_asset_sync(record)
 	level_pcg_graph_asset_info_free(&info, EXT.allocator)
+	level_pcg_graph_cache_clear(record.id)
 	record.last_graph_hash = 0
 	level_touch_authoring()
 }
