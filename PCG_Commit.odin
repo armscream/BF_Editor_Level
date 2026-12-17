@@ -25,6 +25,11 @@ LEVEL_PCG_ENTITY_SNAPSHOT :: struct {
 	asset_source: string,
 	has_bounds:  bool,
 	bounds:      mth.AABB,
+	has_physics: bool,
+	physics:     Core.Map_DB_Physics,
+	// Owned compact shape/point copies; valid until the snapshot is freed.
+	physics_shapes: []Core.Map_DB_Physics_Shape,
+	physics_points: [][3]f32,
 }
 
 @(private)
@@ -33,6 +38,7 @@ level_pcg_entity_snapshot_free :: proc(snapshot: ^LEVEL_PCG_ENTITY_SNAPSHOT, all
 	if len(snapshot.name) > 0 do delete(snapshot.name, allocator)
 	if len(snapshot.model_source) > 0 do delete(snapshot.model_source, allocator)
 	if len(snapshot.asset_source) > 0 do delete(snapshot.asset_source, allocator)
+	Core.map_db_physics_shapes_destroy(snapshot.physics_shapes, snapshot.physics_points, allocator)
 	snapshot^ = {}
 }
 
@@ -52,6 +58,12 @@ level_pcg_entity_snapshot_desc :: proc(
 		bounds       = snapshot.bounds,
 		asset_id     = snapshot.asset_id,
 		asset_source = snapshot.asset_source,
+		has_physics  = snapshot.has_physics,
+		physics      = snapshot.physics,
+		physics_shapes      = len(snapshot.physics_shapes) > 0 ? raw_data(snapshot.physics_shapes) : nil,
+		physics_shape_count = u32(len(snapshot.physics_shapes)),
+		physics_points      = len(snapshot.physics_points) > 0 ? raw_data(snapshot.physics_points) : nil,
+		physics_point_count = u32(len(snapshot.physics_points)),
 	}
 }
 
@@ -71,6 +83,14 @@ level_pcg_entity_snapshot_from_desc :: proc(
 		asset_id      = desc.asset_id,
 		has_bounds    = desc.has_bounds,
 		bounds        = desc.bounds,
+		has_physics   = desc.has_physics,
+		physics       = desc.physics,
+	}
+	if desc.has_physics {
+		src := desc
+		snapshot.physics_shapes, snapshot.physics_points = Core.map_db_physics_desc_shapes_clone(&src, allocator)
+		snapshot.physics.shape_count = u16(len(snapshot.physics_shapes))
+		snapshot.physics.shape_offset = 0
 	}
 	if len(desc.name) > 0 do snapshot.name = strings.clone(desc.name, allocator)
 	if len(desc.render_model.source) > 0 {
@@ -96,6 +116,13 @@ level_pcg_entity_snapshot_from_info :: proc(
 		asset_id      = info.asset_id,
 		has_bounds    = info.has_bounds,
 		bounds        = info.bounds_local,
+		has_physics   = info.has_physics,
+		physics       = info.physics,
+	}
+	if info.has_physics {
+		snapshot.physics_shapes, snapshot.physics_points = Core.map_db_physics_shapes_clone(info, allocator)
+		snapshot.physics.shape_count = u16(len(snapshot.physics_shapes))
+		snapshot.physics.shape_offset = 0
 	}
 	if info.name_length > 0 {
 		snapshot.name = strings.clone(string(info.name[:info.name_length]), allocator)

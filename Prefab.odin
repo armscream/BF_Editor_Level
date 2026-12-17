@@ -25,12 +25,16 @@ PREFAB_FILE_VERSION :: u32(PREFAB_FILE_VERSION_MAJOR << 24)
 PREFAB_SECTION_DOC       :: u32(1)
 PREFAB_SECTION_NODES     :: u32(2)
 PREFAB_SECTION_OVERRIDES :: u32(3)
+// Additive physics authoring section (node headers + flat shape/point arrays).
+PREFAB_SECTION_PHYSICS   :: u32(4)
 
 PREFAB_SCHEMA_VERSION :: u32(1)
 PREFAB_NODE_ROOT :: u32(0xFFFF_FFFF)
 PREFAB_MAX_NODES :: u32(1 << 16)
 PREFAB_MAX_OVERRIDES :: u32(1 << 16)
 PREFAB_MAX_DEPTH :: 32
+PREFAB_MAX_PHYSICS_SHAPES :: u32(1 << 16)
+PREFAB_MAX_PHYSICS_POINTS :: u32(1 << 20)
 
 PREFAB_NODE_KIND :: enum u8 {
 	Node,
@@ -54,6 +58,8 @@ PREFAB_NODE :: struct {
 	prefab_source: string, // owned; nested prefab path, relative to this file
 	has_light:     bool,
 	light:         Core.Map_DB_Light,
+	has_physics:   bool,
+	physics:       Core.Map_DB_Physics,
 }
 
 PREFAB_OVERRIDE_KIND :: enum u8 {
@@ -85,6 +91,9 @@ PREFAB :: struct {
 	next_node_id: u64,
 	nodes:        [dynamic]PREFAB_NODE,
 	overrides:    [dynamic]PREFAB_OVERRIDE,
+	// Flat physics authoring arrays referenced by node headers.
+	physics_shapes: [dynamic]Core.Map_DB_Physics_Shape,
+	physics_points: [dynamic][3]f32,
 	allocator:    runtime.Allocator,
 }
 
@@ -128,6 +137,11 @@ PREFAB_FLAT_NODE :: struct {
 	bounds:        mth.AABB,
 	has_light:     bool,
 	light:         Core.Map_DB_Light,
+	has_physics:   bool,
+	physics:       Core.Map_DB_Physics,
+	// Borrowed from the prefab(s) alive during unpack.
+	physics_shapes: []Core.Map_DB_Physics_Shape,
+	physics_points: [][3]f32,
 }
 
 @(private)
@@ -138,13 +152,15 @@ PREFAB_FLATTEN_CONTEXT :: struct {
 	allocator: runtime.Allocator,
 }
 
-prefab_create :: proc(name: string, allocator := context.allocator) -> PREFAB {
+	prefab_create :: proc(name: string, allocator := context.allocator) -> PREFAB {
 	return PREFAB {
 		id = u128(level_id_next()),
 		name = strings.clone(name, allocator),
 		next_node_id = 1,
 		nodes = make([dynamic]PREFAB_NODE, 0, 8, allocator),
 		overrides = make([dynamic]PREFAB_OVERRIDE, 0, 4, allocator),
+		physics_shapes = make([dynamic]Core.Map_DB_Physics_Shape, 0, 4, allocator),
+		physics_points = make([dynamic][3]f32, 0, 4, allocator),
 		allocator = allocator,
 	}
 }
@@ -232,7 +248,63 @@ prefab_destroy :: proc(prefab: ^PREFAB) {
 	for &override in prefab.overrides do prefab_override_free(&override, allocator)
 	delete(prefab.nodes)
 	delete(prefab.overrides)
+	delete(prefab.physics_shapes)
+	delete(prefab.physics_points)
 	prefab^ = {}
+}
+
+@(private)
+prefab_ensure_physics_arrays :: proc(prefab: ^PREFAB) {
+	if prefab.physics_shapes == nil {
+		prefab.physics_shapes = make([dynamic]Core.Map_DB_Physics_Shape, 0, 4, prefab.allocator)
+	}
+	if prefab.physics_points == nil {
+		prefab.physics_points = make([dynamic][3]f32, 0, 4, prefab.allocator)
+	}
+}
+
+// prefab_node_set_physics stores a node's physics authoring header and copies
+// its shapes/points into the prefab's flat arrays.
+prefab_node_set_physics :: proc(
+	prefab: ^PREFAB,
+	node_index: int,
+	physics: Core.Map_DB_Physics,
+	shapes: []Core.Map_DB_Physics_Shape = nil,
+	points: [][3]f32 = nil,
+) -> bool {
+	if prefab == nil || node_index < 0 || node_index >= len(prefab.nodes) do return false
+	if len(shapes) > Core.PHYSICS_MAX_SHAPES_PER_BODY do return false
+	prefab_ensure_physics_arrays(prefab)
+	header := physics
+	if len(shapes) > 0 {
+		for s in shapes {
+			if s.point_count == 0 do continue
+			p_start := int(s.point_offset)
+			p_count := int(s.point_count)
+			if len(points) == 0 || p_start < 0 || p_start + p_count > len(points) do return false
+		}
+		header.shape_offset = u32(len(prefab.physics_shapes))
+		header.shape_count = u16(len(shapes))
+		for s in shapes {
+			shape_copy := s
+			if shape_copy.point_count > 0 {
+				p_start := int(shape_copy.point_offset)
+				p_count := int(shape_copy.point_count)
+				shape_copy.point_offset = u32(len(prefab.physics_points))
+				for i in 0 ..< p_count do append(&prefab.physics_points, points[p_start + i])
+			}
+			append(&prefab.physics_shapes, shape_copy)
+		}
+	} else if header.shape_count > 0 {
+		offset := int(header.shape_offset)
+		count := int(header.shape_count)
+		if offset < 0 || offset + count > len(prefab.physics_shapes) do return false
+	} else {
+		header.shape_offset = 0
+	}
+	prefab.nodes[node_index].has_physics = true
+	prefab.nodes[node_index].physics = header
+	return true
 }
 
 // prefab_add_node appends a node with a fresh prefab-local stable ID. Parent is
@@ -380,6 +452,21 @@ prefab_save :: proc(prefab: ^PREFAB, path: string) -> bool {
 	for &override in prefab.overrides do prefab_write_override(&overrides, &override)
 	level_file_push_section(&sections, PREFAB_SECTION_OVERRIDES, &overrides)
 
+	has_physics := len(prefab.physics_shapes) > 0 || len(prefab.physics_points) > 0
+	if !has_physics {
+		for &node in prefab.nodes {
+			if node.has_physics {
+				has_physics = true
+				break
+			}
+		}
+	}
+	if has_physics {
+		physics_writer: LEVEL_WRITER
+		prefab_write_physics_section(&physics_writer, prefab)
+		level_file_push_section(&sections, PREFAB_SECTION_PHYSICS, &physics_writer)
+	}
+
 	return prefab_write_container(path, &sections, prefab.allocator)
 }
 
@@ -402,6 +489,8 @@ prefab_load :: proc(
 	prefab.allocator = allocator
 	prefab.nodes = make([dynamic]PREFAB_NODE, 0, 8, allocator)
 	prefab.overrides = make([dynamic]PREFAB_OVERRIDE, 0, 4, allocator)
+	prefab.physics_shapes = make([dynamic]Core.Map_DB_Physics_Shape, 0, 4, allocator)
+	prefab.physics_points = make([dynamic][3]f32, 0, 4, allocator)
 	success := false
 	defer if !success do prefab_destroy(&prefab)
 
@@ -455,6 +544,11 @@ prefab_load :: proc(
 			if !override_ok do return {}, false
 			append(&prefab.overrides, override)
 		}
+	}
+
+	if physics_bytes := formats.container_section(&container, PREFAB_SECTION_PHYSICS); physics_bytes != nil {
+		physics_reader := LEVEL_READER{data = physics_bytes}
+		if !prefab_read_physics_section(&physics_reader, &prefab) do return {}, false
 	}
 
 	success = true
@@ -519,6 +613,16 @@ prefab_unpack :: proc(
 			bounds = node.bounds,
 			has_light = node.has_light,
 			light = node.light,
+			has_physics = node.has_physics,
+			physics = node.physics,
+			physics_shapes = len(node.physics_shapes) > 0 ? raw_data(node.physics_shapes) : nil,
+			physics_shape_count = u32(len(node.physics_shapes)),
+			physics_points = len(node.physics_points) > 0 ? raw_data(node.physics_points) : nil,
+			physics_point_count = u32(len(node.physics_points)),
+		}
+		if desc.has_physics {
+			desc.physics.shape_offset = 0
+			desc.physics.shape_count = u16(len(node.physics_shapes))
 		}
 		if node.kind == .Mesh && len(node.asset_source) > 0 {
 			desc.render_model = {source = node.asset_source, has_model = true}
@@ -630,6 +734,7 @@ prefab_flatten :: proc(
 			}
 		}
 
+		flat_has_physics, flat_physics, flat_shapes, flat_points := prefab_flat_physics(prefab, &node)
 		if node.kind == .Prefab_Ref {
 			if len(node.prefab_source) == 0 do return .Missing_Nested
 			// The container keeps the nested prefab node's identity, transform
@@ -641,6 +746,10 @@ prefab_flatten :: proc(
 				kind = .Node,
 				has_transform = has_transform,
 				transform = transform,
+				has_physics = flat_has_physics,
+				physics = flat_physics,
+				physics_shapes = flat_shapes,
+				physics_points = flat_points,
 			})
 			slot_of[index] = container_slot
 
@@ -684,9 +793,196 @@ prefab_flatten :: proc(
 			bounds = bounds,
 			has_light = has_light,
 			light = light,
+			has_physics = flat_has_physics,
+			physics = flat_physics,
+			physics_shapes = flat_shapes,
+			physics_points = flat_points,
 		})
 	}
 	return .None
+}
+
+@(private)
+prefab_flat_physics :: proc(
+	prefab: ^PREFAB,
+	node: ^PREFAB_NODE,
+) -> (
+	has_physics: bool,
+	physics: Core.Map_DB_Physics,
+	shapes: []Core.Map_DB_Physics_Shape,
+	points: [][3]f32,
+) {
+	if prefab == nil || node == nil || !node.has_physics do return
+	has_physics = true
+	physics = node.physics
+	offset := int(physics.shape_offset)
+	count := int(physics.shape_count)
+	if offset >= 0 && count > 0 && offset + count <= len(prefab.physics_shapes) {
+		shapes = prefab.physics_shapes[offset:offset + count]
+	}
+	if len(prefab.physics_points) > 0 do points = prefab.physics_points[:]
+	return
+}
+
+@(private)
+PREFAB_PHYSICS_RECORD :: struct {
+	node_index: u32,
+	physics:    Core.Map_DB_Physics,
+}
+
+@(private)
+prefab_write_physics_section :: proc(w: ^LEVEL_WRITER, prefab: ^PREFAB) {
+	level_writer_u32(w, 1)
+	record_count := 0
+	for &node in prefab.nodes do if node.has_physics do record_count += 1
+	level_writer_u32(w, u32(record_count))
+	for &node, index in prefab.nodes {
+		if !node.has_physics do continue
+		level_writer_u32(w, u32(index))
+		level_writer_u8(w, node.physics.body_type)
+		level_writer_u8(w, node.physics.flags)
+		level_writer_u32(w, node.physics.profile)
+		level_writer_f32(w, node.physics.gravity_scale)
+		level_writer_f32(w, node.physics.linear_damping)
+		level_writer_f32(w, node.physics.angular_damping)
+		level_writer_f32(w, node.physics.mass)
+		level_writer_u32(w, u32(node.physics.shape_count))
+		level_writer_u32(w, node.physics.shape_offset)
+	}
+	level_writer_u32(w, u32(len(prefab.physics_shapes)))
+	for s in prefab.physics_shapes {
+		level_writer_u8(w, s.type)
+		for v in s.local_position do level_writer_f32(w, v)
+		for v in s.local_rotation do level_writer_f32(w, v)
+		for v in s.local_scale do level_writer_f32(w, v)
+		for v in s.params do level_writer_f32(w, v)
+		for v in s.surface do level_writer_f32(w, v)
+		for v in s.filter do level_writer_u64(w, v)
+		level_writer_u32(w, s.flags)
+		level_writer_u32(w, s.point_offset)
+		level_writer_u32(w, s.point_count)
+	}
+	level_writer_u32(w, u32(len(prefab.physics_points)))
+	for p in prefab.physics_points {
+		for v in p do level_writer_f32(w, v)
+	}
+}
+
+@(private)
+prefab_read_physics_section :: proc(
+	r: ^LEVEL_READER,
+	prefab: ^PREFAB,
+) -> bool {
+	version, version_ok := level_reader_u32(r)
+	if !version_ok || version != 1 do return false
+	record_count, record_ok := level_reader_u32(r)
+	if !record_ok || record_count > PREFAB_MAX_NODES do return false
+	records := make([]PREFAB_PHYSICS_RECORD, int(record_count), context.temp_allocator)
+	defer delete(records, context.temp_allocator)
+	for i in 0 ..< int(record_count) {
+		node_index, node_ok := level_reader_u32(r)
+		body_type, body_ok := level_reader_u8(r)
+		flags, flags_ok := level_reader_u8(r)
+		profile, profile_ok := level_reader_u32(r)
+		gravity, gravity_ok := level_reader_f32(r)
+		linear, linear_ok := level_reader_f32(r)
+		angular, angular_ok := level_reader_f32(r)
+		mass, mass_ok := level_reader_f32(r)
+		shape_count, shape_count_ok := level_reader_u32(r)
+		shape_offset, shape_offset_ok := level_reader_u32(r)
+		if !node_ok || !body_ok || !flags_ok || !profile_ok || !gravity_ok ||
+		   !linear_ok || !angular_ok || !mass_ok || !shape_count_ok || !shape_offset_ok {
+			return false
+		}
+		if int(node_index) >= len(prefab.nodes) || body_type > 2 do return false
+		if shape_count > Core.PHYSICS_MAX_SHAPES_PER_BODY do return false
+		records[i] = PREFAB_PHYSICS_RECORD {
+			node_index = node_index,
+			physics = Core.Map_DB_Physics{
+				body_type       = body_type,
+				flags           = flags,
+				profile         = profile,
+				gravity_scale   = gravity,
+				linear_damping  = linear,
+				angular_damping = angular,
+				mass            = mass,
+				shape_count     = u16(shape_count),
+				shape_offset    = shape_offset,
+			},
+		}
+	}
+	shape_count, shape_count_ok := level_reader_u32(r)
+	if !shape_count_ok || shape_count > PREFAB_MAX_PHYSICS_SHAPES do return false
+	for _ in 0 ..< int(shape_count) {
+		s: Core.Map_DB_Physics_Shape
+		type_value, type_ok := level_reader_u8(r)
+		if !type_ok do return false
+		s.type = type_value
+		for &v in s.local_position {
+			value, ok := level_reader_f32(r)
+			if !ok do return false
+			v = value
+		}
+		for &v in s.local_rotation {
+			value, ok := level_reader_f32(r)
+			if !ok do return false
+			v = value
+		}
+		for &v in s.local_scale {
+			value, ok := level_reader_f32(r)
+			if !ok do return false
+			v = value
+		}
+		for &v in s.params {
+			value, ok := level_reader_f32(r)
+			if !ok do return false
+			v = value
+		}
+		for &v in s.surface {
+			value, ok := level_reader_f32(r)
+			if !ok do return false
+			v = value
+		}
+		for &v in s.filter {
+			value, ok := level_reader_u64(r)
+			if !ok do return false
+			v = value
+		}
+		flags_value, flags_ok := level_reader_u32(r)
+		point_offset_value, point_offset_ok := level_reader_u32(r)
+		point_count_value, point_count_ok := level_reader_u32(r)
+		if !flags_ok || !point_offset_ok || !point_count_ok do return false
+		s.flags = flags_value
+		s.point_offset = point_offset_value
+		s.point_count = point_count_value
+		append(&prefab.physics_shapes, s)
+	}
+	point_count, point_count_ok := level_reader_u32(r)
+	if !point_count_ok || point_count > PREFAB_MAX_PHYSICS_POINTS do return false
+	for _ in 0 ..< int(point_count) {
+		p: [3]f32
+		for &v in p {
+			value, ok := level_reader_f32(r)
+			if !ok do return false
+			v = value
+		}
+		append(&prefab.physics_points, p)
+	}
+	for rec in records {
+		offset := int(rec.physics.shape_offset)
+		count := int(rec.physics.shape_count)
+		if offset < 0 || offset + count > len(prefab.physics_shapes) do return false
+		for i in offset ..< offset + count {
+			s := prefab.physics_shapes[i]
+			po := int(s.point_offset)
+			pc := int(s.point_count)
+			if po < 0 || po + pc > len(prefab.physics_points) do return false
+		}
+		node := &prefab.nodes[int(rec.node_index)]
+		node.has_physics = true
+		node.physics = rec.physics
+	}
+	return true
 }
 
 @(private)
