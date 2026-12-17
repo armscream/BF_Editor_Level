@@ -580,6 +580,50 @@ level_pcg_graph_validate :: proc(
 	return report
 }
 
+// level_pcg_validation_issue_label formats one issue with its severity, the
+// node title when the issue names a live node, and its position in the report
+// for the graph panel's validation browser.
+level_pcg_validation_issue_label :: proc(
+	graph: ^NG.Node_Graph,
+	report: ^LEVEL_PCG_VALIDATION_REPORT,
+	index: int,
+	allocator := context.temp_allocator,
+) -> string {
+	if report == nil || index < 0 || index >= len(report.issues) do return ""
+	issue := report.issues[index]
+	severity := issue.severity == .Error ? "Error" : "Warning"
+	builder := strings.builder_make(allocator)
+	if issue.node_index != 0 {
+		title := ""
+		if graph != nil {
+			for &node in graph.nodes {
+				if !node.alive || node.id.index != issue.node_index do continue
+				title = len(node.title) > 0 ? node.title : node.type_name
+				break
+			}
+		}
+		if len(title) > 0 {
+			fmt.sbprintf(
+				&builder, "%s %s (#%v): %s (%d/%d)",
+				severity, title, u64(issue.node_index), issue.message,
+				index + 1, len(report.issues),
+			)
+		} else {
+			fmt.sbprintf(
+				&builder, "%s node #%v: %s (%d/%d)",
+				severity, u64(issue.node_index), issue.message,
+				index + 1, len(report.issues),
+			)
+		}
+	} else {
+		fmt.sbprintf(
+			&builder, "%s: %s (%d/%d)",
+			severity, issue.message, index + 1, len(report.issues),
+		)
+	}
+	return strings.to_string(builder)
+}
+
 level_pcg_graph_validation_summary :: proc(
 	report: ^LEVEL_PCG_VALIDATION_REPORT,
 	allocator := context.temp_allocator,

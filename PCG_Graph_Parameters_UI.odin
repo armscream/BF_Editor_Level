@@ -164,14 +164,16 @@ level_pcg_graph_parameters_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			separation   = 6,
 		},
 	})
-	_ = level_pcg_graph_params_button(
+	open_button := level_pcg_graph_params_button(
 		gui, row, "level.pcg.params.open", "Parameters...", 110,
 		level_pcg_graph_parameters_picker_pressed,
 	)
-	_ = level_pcg_graph_params_button(
+	level_graph_tooltip(open_button, "Create, edit or delete graph parameters.")
+	expose_button := level_pcg_graph_params_button(
 		gui, row, "level.pcg.params.expose", "Expose Config...", 120,
 		level_pcg_graph_parameters_expose_pressed,
 	)
+	level_graph_tooltip(expose_button, "Expose the selected node's config as a graph parameter.")
 	LEVEL_PCG_GRAPH.params_status = level_graph_status_label(
 		gui, row, "level.pcg.params.status", "Parameters: none", 11,
 	)

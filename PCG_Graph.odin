@@ -48,6 +48,25 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	params_original_name: string, // owned
 	params_expose_node: NG.Graph_Node_ID,
 	params_expose_key: string, // owned
+	docs_status: CGUI.Widget_ID,
+	docs_text: string, // owned cache of the last documentation readout
+	validation: LEVEL_PCG_VALIDATION_REPORT,
+	validation_index: int,
+	validation_visible: bool,
+	validation_row: CGUI.Widget_ID,
+	validation_label: CGUI.Widget_ID,
+	validation_prev: CGUI.Widget_ID,
+	validation_next: CGUI.Widget_ID,
+	validation_select: CGUI.Widget_ID,
+	validation_close: CGUI.Widget_ID,
+	info_row1: CGUI.Widget_ID,
+	info_row2: CGUI.Widget_ID,
+	info_name_box: CGUI.Widget_ID,
+	info_version_box: CGUI.Widget_ID,
+	info_desc_box: CGUI.Widget_ID,
+	info_save: CGUI.Widget_ID,
+	info_cancel: CGUI.Widget_ID,
+	info_editing: bool,
 }
 
 @(private)
@@ -71,6 +90,7 @@ level_pcg_graph_free :: proc() {
 	level_string_own(&LEVEL_PCG_GRAPH.path, "", EXT.allocator)
 	for entry in LEVEL_PCG_GRAPH.history do delete(entry, EXT.allocator)
 	if LEVEL_PCG_GRAPH.history != nil do delete(LEVEL_PCG_GRAPH.history)
+	level_pcg_graph_info_ui_free()
 	level_pcg_graph_parameters_free()
 	LEVEL_PCG_GRAPH = {}
 }
@@ -139,13 +159,22 @@ level_pcg_graph_build :: proc "c" (
 	LEVEL_PCG_GRAPH.panel = panel
 
 	root, toolbar := level_graph_make_shell(gui, panel, "level.pcg.root", "level.pcg.toolbar")
-	level_graph_toolbar_button(gui, toolbar, "New", level_pcg_graph_new_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Open...", level_pcg_graph_open_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Back", level_pcg_graph_back_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Inline Subgraph", level_pcg_graph_inline_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Save", level_pcg_graph_save_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Validate", level_pcg_graph_validate_pressed)
-	level_graph_toolbar_button(gui, toolbar, "Splat Mask...", level_pcg_graph_splat_mask_pressed)
+	new_button := level_graph_toolbar_button(gui, toolbar, "New", level_pcg_graph_new_pressed)
+	level_graph_tooltip(new_button, "Start a new PCG graph.")
+	open_button := level_graph_toolbar_button(gui, toolbar, "Open...", level_pcg_graph_open_pressed)
+	level_graph_tooltip(open_button, "Open a .bgraph from assets/graphs/pcg/.")
+	back_button := level_graph_toolbar_button(gui, toolbar, "Back", level_pcg_graph_back_pressed)
+	level_graph_tooltip(back_button, "Return to the previously opened graph or subgraph.")
+	inline_button := level_graph_toolbar_button(gui, toolbar, "Inline Subgraph", level_pcg_graph_inline_pressed)
+	level_graph_tooltip(inline_button, "Replace the selected PCG Subgraph node with its internal nodes and wires.")
+	save_button := level_graph_toolbar_button(gui, toolbar, "Save", level_pcg_graph_save_pressed)
+	level_graph_tooltip(save_button, "Save the graph to its .bgraph file.")
+	validate_button := level_graph_toolbar_button(gui, toolbar, "Validate", level_pcg_graph_validate_pressed)
+	level_graph_tooltip(validate_button, "Validate the graph and browse the reported issues.")
+	info_button := level_graph_toolbar_button(gui, toolbar, "Graph Info...", level_pcg_graph_info_edit_pressed)
+	level_graph_tooltip(info_button, "Edit the graph display name, description and version.")
+	splat_button := level_graph_toolbar_button(gui, toolbar, "Splat Mask...", level_pcg_graph_splat_mask_pressed)
+	level_graph_tooltip(splat_button, "Edit the selected Splat Filter node's layer mask.")
 	if w := level_widgets(); w != nil && w.make_popup_menu != nil {
 		name := "level.pcg.splat.mask"
 		LEVEL_PCG_GRAPH.splat_picker = w.make_popup_menu(
@@ -158,6 +187,7 @@ level_pcg_graph_build :: proc "c" (
 		gui, toolbar, "level.pcg.status", "Editor-time generation only.", 11,
 	)
 	level_pcg_graph_parameters_build(gui, root)
+	level_pcg_graph_info_ui_build(gui, root)
 	LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH.inspector = level_graph_make_canvas(
 		gui, root, "level.pcg.area", "level.pcg.canvas", "level.pcg.inspector", 260,
 	)
@@ -251,7 +281,6 @@ level_pcg_graph_validate_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	report := level_pcg_graph_validate(model, EXT.allocator)
-	defer level_pcg_graph_validation_free(&report, EXT.allocator)
 	level_pcg_graph_set_status(level_pcg_graph_validation_summary(&report))
 	for issue in report.issues {
 		kind := issue.severity == .Error ? "error" : "warning"
@@ -260,6 +289,7 @@ level_pcg_graph_validate_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 			reveal = issue.severity == .Error,
 		)
 	}
+	level_pcg_graph_validation_ui_apply(&report)
 }
 
 @(private)
@@ -513,6 +543,7 @@ level_pcg_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	NG.node_graph_set_kind(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH_KIND)
 	level_pcg_graph_populate_default(LEVEL_PCG_GRAPH.gui)
 	level_pcg_graph_parameters_reset_editor()
+	level_pcg_graph_info_ui_graph_changed()
 	level_pcg_graph_set_status("New PCG graph.")
 }
 
@@ -557,6 +588,7 @@ level_pcg_graph_load_file :: proc(file: string) -> bool {
 	LEVEL_PCG_GRAPH.fitted = false
 	LEVEL_PCG_GRAPH.subgraph_ports_hash = 0
 	level_pcg_graph_parameters_reset_editor()
+	level_pcg_graph_info_ui_graph_changed()
 	summary := level_pcg_subgraph_interface_from_text(string(data))
 	if len(summary) > 0 {
 		level_pcg_graph_set_status(fmt.tprintf("Loaded %s (%s).", filepath.base(file), summary))
@@ -636,6 +668,7 @@ level_pcg_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 level_pcg_graph_step :: proc() {
 	if !LEVEL_PCG_GRAPH.built do return
 	level_pcg_graph_parameters_step()
+	level_pcg_graph_info_ui_step()
 	hash := level_pcg_splat_ports_hash()
 	if hash != LEVEL_PCG_GRAPH.splat_ports_hash {
 		LEVEL_PCG_GRAPH.splat_ports_hash = hash
