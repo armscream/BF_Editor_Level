@@ -281,6 +281,9 @@ level_pcg_graph_validate :: proc(
 			if port.direction != .Input && port.direction != .Both do continue
 			if incoming[LEVEL_PCG_VALIDATION_WIRE_TARGET{node = node.id, port = port.id}] do continue
 			if node.type_name == LEVEL_PCG_PLACE_NODE && port.name == "Points" do continue
+			if node.type_name == LEVEL_PCG_BRANCH_TYPE || node.type_name == LEVEL_PCG_SWITCH_TYPE {
+				continue
+			}
 			if node.type_name == LEVEL_PCG_OUTPUT_TYPE && port.name == "Points" {
 				level_pcg_validation_add(
 					&report, allocator, .Error, node.id.index,
@@ -299,6 +302,64 @@ level_pcg_graph_validate :: proc(
 				&report, allocator, .Warning, node.id.index,
 				"%s input '%s' is not connected", node.type_name, port.name,
 			)
+		}
+	}
+
+	for &node in graph.nodes {
+		if !node.alive || node.kind != .Normal do continue
+		switch node.type_name {
+		case LEVEL_PCG_BRANCH_TYPE:
+			connected := false
+			for &port in node.ports {
+				if !port.alive || !port.visible || port.port_kind != .Data do continue
+				if port.direction != .Input && port.direction != .Both do continue
+				if incoming[LEVEL_PCG_VALIDATION_WIRE_TARGET{node = node.id, port = port.id}] {
+					connected = true
+					break
+				}
+			}
+			if !connected {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Branch has no connected inputs",
+				)
+			}
+		case LEVEL_PCG_SWITCH_TYPE:
+			connected := false
+			for &port in node.ports {
+				if !port.alive || !port.visible || port.port_kind != .Data do continue
+				if port.direction != .Input && port.direction != .Both do continue
+				if incoming[LEVEL_PCG_VALIDATION_WIRE_TARGET{node = node.id, port = port.id}] {
+					connected = true
+					break
+				}
+			}
+			if !connected {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Switch has no connected inputs",
+				)
+			}
+		case LEVEL_PCG_FOR_LOOP_TYPE:
+			_, have_ref := level_pcg_subgraph_config_ref(graph, &node)
+			if !have_ref {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"For Loop needs a Graph asset reference",
+				)
+			}
+			iterations := level_pcg_config_int(graph, &node, LEVEL_PCG_LOOP_ITERATIONS_KEY, 2)
+			if iterations < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"For Loop iterations %d is negative", iterations,
+				)
+			} else if iterations > LEVEL_PCG_LOOP_MAX_ITERATIONS {
+				level_pcg_validation_add(
+					&report, allocator, .Warning, node.id.index,
+					"For Loop iterations %d clamp to %d", iterations, LEVEL_PCG_LOOP_MAX_ITERATIONS,
+				)
+			}
 		}
 	}
 

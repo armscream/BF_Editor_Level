@@ -282,6 +282,7 @@ LEVEL_PCG_EVAL_ENV :: struct {
 	graph_source:    string,
 	subgraph_inputs: []LEVEL_PCG_SUBGRAPH_BINDING,
 	subgraph_stack:  [dynamic]string,
+	loop_iterations_remaining: int,
 }
 
 @(private)
@@ -668,6 +669,9 @@ level_pcg_eval_node_output :: proc(
 ) -> int {
 	if mapped, found := env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = port}]; found {
 		return mapped
+	}
+	if handled, flow_out := level_pcg_eval_control_flow_output(env, node, port, depth); handled {
+		return flow_out
 	}
 	out := level_pcg_eval_node(env, node, depth)
 	if mapped, found := env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = port}]; found {
@@ -1347,6 +1351,7 @@ level_pcg_evaluate_graph :: proc(
 		graph_path      = input.graph_path,
 		graph_source    = input.graph_source,
 		subgraph_stack  = make([dynamic]string, 0, 4, allocator),
+		loop_iterations_remaining = LEVEL_PCG_LOOP_ITERATION_BUDGET,
 	}
 	defer {
 		for &set in env.sets {
@@ -1553,6 +1558,7 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 	level_pcg_register_asset_pipeline_nodes(model)
 	level_pcg_register_library_nodes(model)
 	level_pcg_register_subgraph_nodes(model)
+	level_pcg_register_control_flow_nodes(model)
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},

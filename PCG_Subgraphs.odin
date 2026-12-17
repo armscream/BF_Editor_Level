@@ -171,7 +171,7 @@ level_pcg_subgraph_node_refs_hash :: proc(model: ^NG.Node_Graph) -> u64 {
 	h := level_pcg_hash64(0x5355_4247_5241_5048)
 	for &node in model.nodes {
 		if !node.alive do continue
-		if node.type_name == LEVEL_PCG_SUBGRAPH_TYPE {
+		if node.type_name == LEVEL_PCG_SUBGRAPH_TYPE || node.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
 			ref, _ := level_pcg_subgraph_config_ref(model, &node)
 			for i in 0 ..< len(ref) {
 				h = level_pcg_hash_combine(h, u64(ref[i]))
@@ -214,7 +214,8 @@ level_pcg_subgraph_sync_panel :: proc(model: ^NG.Node_Graph, graph_path: string)
 	if model == nil do return false
 	all_ok := true
 	for &node in model.nodes {
-		if !node.alive || node.type_name != LEVEL_PCG_SUBGRAPH_TYPE do continue
+		if !node.alive do continue
+		if node.type_name != LEVEL_PCG_SUBGRAPH_TYPE && node.type_name != LEVEL_PCG_FOR_LOOP_TYPE do continue
 		if !level_pcg_subgraph_sync_node_ports(model, node.id, graph_path) {
 			all_ok = false
 		}
@@ -361,12 +362,13 @@ level_pcg_subgraph_bind_parameters :: proc(
 	graph: ^NG.Node_Graph,
 	defs: []formats.PCG_Graph_Parameter,
 	env: ^LEVEL_PCG_EVAL_ENV,
+	extras: []LEVEL_PCG_PARAMETER_VALUE = nil,
 ) -> bool {
 	if graph == nil do return false
-	if len(defs) == 0 do return true
-	values := make([]LEVEL_PCG_PARAMETER_VALUE, len(defs), env.allocator)
+	if len(defs) == 0 && len(extras) == 0 do return true
+	values := make([dynamic]LEVEL_PCG_PARAMETER_VALUE, 0, len(defs) + len(extras), env.allocator)
 	defer delete(values)
-	for def, i in defs {
+	for def in defs {
 		lo, hi := level_pcg_parameters_range(
 			def.have_min, def.have_max, def.min_value, def.max_value,
 		)
@@ -380,9 +382,189 @@ level_pcg_subgraph_bind_parameters :: proc(
 			if def.have_min && value < lo do value = lo
 			if def.have_max && value > hi do value = hi
 		}
-		values[i] = LEVEL_PCG_PARAMETER_VALUE{name = def.name, value = value}
+		append(&values, LEVEL_PCG_PARAMETER_VALUE{name = def.name, value = value})
 	}
-	return level_pcg_parameters_bind_graph(graph, values, env.result, env.allocator)
+	for extra in extras {
+		replaced := false
+		for &value in values {
+			if strings.equal_fold(value.name, extra.name) {
+				value.value = extra.value
+				replaced = true
+				break
+			}
+		}
+		if !replaced do append(&values, extra)
+	}
+	return level_pcg_parameters_bind_graph(graph, values[:], env.result, env.allocator)
+}
+
+// level_pcg_subgraph_interface_resolve resolves a subgraph reference against
+// the worker snapshot, rejects cycles/nesting and parses + validates its
+// declared interface. The returned metadata is owned by the caller.
+@(private)
+level_pcg_subgraph_interface_resolve :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	ref: string,
+) -> (entry_index: int, meta: formats.PCG_Graph_Metadata, ok: bool) {
+	entry_index = -1
+	index, found := level_pcg_subgraph_find_entry(env, ref)
+	if !found {
+		level_pcg_eval_diag(env, node, "Subgraph '%s' is missing", ref)
+		return -1, meta, false
+	}
+	entry := env.input.subgraphs[index]
+	identity := level_pcg_subgraph_identity(entry)
+	if len(env.subgraph_stack) >= LEVEL_PCG_SUBGRAPH_NESTING_LIMIT {
+		level_pcg_eval_diag(env, node, "PCG subgraph nesting limit exceeded")
+		return -1, meta, false
+	}
+	if level_pcg_subgraph_same_path(identity, env.graph_path) {
+		level_pcg_eval_diag(env, node, "Subgraph cycle detected at '%s'", ref)
+		return -1, meta, false
+	}
+	for active in env.subgraph_stack {
+		if level_pcg_subgraph_same_path(identity, active) {
+			level_pcg_eval_diag(env, node, "Subgraph cycle detected at '%s'", ref)
+			return -1, meta, false
+		}
+	}
+
+	meta = formats.pcg_graph_metadata_parse(entry.text, env.allocator)
+	if !meta.is_pcg {
+		level_pcg_eval_diag(env, node, "Subgraph '%s' is not a PCG graph asset", ref)
+		return -1, meta, false
+	}
+	for port in meta.inputs {
+		if !level_pcg_subgraph_type_valid(port.type) {
+			level_pcg_eval_diag(
+				env, node, "Subgraph '%s' input '%s' has unknown type '%s'",
+				ref, port.name, port.type,
+			)
+			return -1, meta, false
+		}
+	}
+	for port in meta.outputs {
+		if !level_pcg_subgraph_type_valid(port.type) {
+			level_pcg_eval_diag(
+				env, node, "Subgraph '%s' output '%s' has unknown type '%s'",
+				ref, port.name, port.type,
+			)
+			return -1, meta, false
+		}
+	}
+	if len(meta.outputs) == 0 {
+		level_pcg_eval_diag(env, node, "Subgraph '%s' has no interface outputs", ref)
+		return -1, meta, false
+	}
+	return index, meta, true
+}
+
+// level_pcg_subgraph_eval_inputs evaluates every wired interface input of a
+// subgraph-like node in the parent environment. Binding names borrow from meta.
+@(private)
+level_pcg_subgraph_eval_inputs :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	ref: string,
+	meta: ^formats.PCG_Graph_Metadata,
+	depth: int,
+) -> (bindings: [dynamic]LEVEL_PCG_SUBGRAPH_BINDING, ok: bool) {
+	bindings = make([dynamic]LEVEL_PCG_SUBGRAPH_BINDING, 0, len(meta.inputs), env.allocator)
+	for &port in meta.inputs {
+		parent_port := level_pcg_subgraph_port_of(node, .Input, port.name)
+		if parent_port == nil {
+			level_pcg_eval_diag(
+				env, node, "Subgraph '%s' has no pin for input '%s'", ref, port.name,
+			)
+			return bindings, false
+		}
+		handle := -1
+		wired := false
+		for &wire in env.graph.wires {
+			if !wire.alive || wire.to_node != node.id || wire.to_port != parent_port.id do continue
+			source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+			if source == nil {
+				level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", port.name)
+				return bindings, false
+			}
+			handle = level_pcg_eval_node_output(env, source, wire.from_port, depth + 1)
+			wired = true
+			break
+		}
+		if !wired {
+			level_pcg_eval_diag(
+				env, node, "Subgraph '%s' input '%s' is not connected", ref, port.name,
+			)
+			return bindings, false
+		}
+		append(&bindings, LEVEL_PCG_SUBGRAPH_BINDING{name = port.name, handle = handle})
+	}
+	return bindings, true
+}
+
+@(private)
+LEVEL_PCG_NESTED_ENV_SAVE :: struct {
+	graph:           ^NG.Node_Graph,
+	graph_path:      string,
+	graph_source:    string,
+	memo:            map[NG.Graph_Node_ID]int,
+	output_memo:     map[LEVEL_PCG_OUTPUT_KEY]int,
+	stat_counts:     map[NG.Graph_Node_ID]int,
+	active:          map[NG.Graph_Node_ID]bool,
+	subgraph_inputs: []LEVEL_PCG_SUBGRAPH_BINDING,
+	seed:            u64,
+}
+
+// level_pcg_env_push_nested swaps the evaluator onto a subgraph/loop body graph
+// with fresh memo maps, bound interface inputs and the given seed.
+@(private)
+level_pcg_env_push_nested :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	graph: ^NG.Node_Graph,
+	path, source: string,
+	bindings: []LEVEL_PCG_SUBGRAPH_BINDING,
+	seed: u64,
+) -> LEVEL_PCG_NESTED_ENV_SAVE {
+	saved := LEVEL_PCG_NESTED_ENV_SAVE {
+		graph           = env.graph,
+		graph_path      = env.graph_path,
+		graph_source    = env.graph_source,
+		memo            = env.memo,
+		output_memo     = env.output_memo,
+		stat_counts     = env.stat_counts,
+		active          = env.active,
+		subgraph_inputs = env.subgraph_inputs,
+		seed            = env.input.seed,
+	}
+	env.graph = graph
+	env.graph_path = path
+	env.graph_source = source
+	env.memo = make(map[NG.Graph_Node_ID]int, env.allocator)
+	env.output_memo = make(map[LEVEL_PCG_OUTPUT_KEY]int, env.allocator)
+	env.stat_counts = make(map[NG.Graph_Node_ID]int, env.allocator)
+	env.active = make(map[NG.Graph_Node_ID]bool, env.allocator)
+	env.subgraph_inputs = bindings
+	env.input.seed = seed
+	return saved
+}
+
+@(private)
+level_pcg_env_pop_nested :: proc(env: ^LEVEL_PCG_EVAL_ENV, saved: ^LEVEL_PCG_NESTED_ENV_SAVE) {
+	delete(env.memo)
+	delete(env.output_memo)
+	delete(env.stat_counts)
+	delete(env.active)
+	env.graph = saved.graph
+	env.graph_path = saved.graph_path
+	env.graph_source = saved.graph_source
+	env.memo = saved.memo
+	env.output_memo = saved.output_memo
+	env.stat_counts = saved.stat_counts
+	env.active = saved.active
+	env.subgraph_inputs = saved.subgraph_inputs
+	env.input.seed = saved.seed
+	saved^ = {}
 }
 
 @(private)
@@ -448,88 +630,15 @@ level_pcg_eval_subgraph_node :: proc(
 		level_pcg_eval_diag(env, node, "%s needs a Graph asset reference", node.type_name)
 		return -1
 	}
-	entry_index, found := level_pcg_subgraph_find_entry(env, ref)
-	if !found {
-		level_pcg_eval_diag(env, node, "Subgraph '%s' is missing", ref)
-		return -1
-	}
+	entry_index, meta, resolved := level_pcg_subgraph_interface_resolve(env, node, ref)
+	defer formats.pcg_graph_metadata_destroy(&meta, env.allocator)
+	if !resolved do return -1
 	entry := env.input.subgraphs[entry_index]
 	identity := level_pcg_subgraph_identity(entry)
-	if len(env.subgraph_stack) >= LEVEL_PCG_SUBGRAPH_NESTING_LIMIT {
-		level_pcg_eval_diag(env, node, "PCG subgraph nesting limit exceeded")
-		return -1
-	}
-	if level_pcg_subgraph_same_path(identity, env.graph_path) {
-		level_pcg_eval_diag(env, node, "Subgraph cycle detected at '%s'", ref)
-		return -1
-	}
-	for active in env.subgraph_stack {
-		if level_pcg_subgraph_same_path(identity, active) {
-			level_pcg_eval_diag(env, node, "Subgraph cycle detected at '%s'", ref)
-			return -1
-		}
-	}
 
-	meta := formats.pcg_graph_metadata_parse(entry.text, env.allocator)
-	defer formats.pcg_graph_metadata_destroy(&meta, env.allocator)
-	if !meta.is_pcg {
-		level_pcg_eval_diag(env, node, "Subgraph '%s' is not a PCG graph asset", ref)
-		return -1
-	}
-	for port in meta.inputs {
-		if !level_pcg_subgraph_type_valid(port.type) {
-			level_pcg_eval_diag(
-				env, node, "Subgraph '%s' input '%s' has unknown type '%s'",
-				ref, port.name, port.type,
-			)
-			return -1
-		}
-	}
-	for port in meta.outputs {
-		if !level_pcg_subgraph_type_valid(port.type) {
-			level_pcg_eval_diag(
-				env, node, "Subgraph '%s' output '%s' has unknown type '%s'",
-				ref, port.name, port.type,
-			)
-			return -1
-		}
-	}
-	if len(meta.outputs) == 0 {
-		level_pcg_eval_diag(env, node, "Subgraph '%s' has no interface outputs", ref)
-		return -1
-	}
-
-	bindings := make([dynamic]LEVEL_PCG_SUBGRAPH_BINDING, 0, len(meta.inputs), env.allocator)
+	bindings, bindings_ok := level_pcg_subgraph_eval_inputs(env, node, ref, &meta, depth)
 	defer delete(bindings)
-	for port in meta.inputs {
-		parent_port := level_pcg_subgraph_port_of(node, .Input, port.name)
-		if parent_port == nil {
-			level_pcg_eval_diag(
-				env, node, "Subgraph '%s' has no pin for input '%s'", ref, port.name,
-			)
-			return -1
-		}
-		handle := -1
-		wired := false
-		for &wire in env.graph.wires {
-			if !wire.alive || wire.to_node != node.id || wire.to_port != parent_port.id do continue
-			source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
-			if source == nil {
-				level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", port.name)
-				return -1
-			}
-			handle = level_pcg_eval_node_output(env, source, wire.from_port, depth + 1)
-			wired = true
-			break
-		}
-		if !wired {
-			level_pcg_eval_diag(
-				env, node, "Subgraph '%s' input '%s' is not connected", ref, port.name,
-			)
-			return -1
-		}
-		append(&bindings, LEVEL_PCG_SUBGRAPH_BINDING{name = port.name, handle = handle})
-	}
+	if !bindings_ok do return -1
 
 	nested: NG.Node_Graph
 	NG.Graph_Defaults(&nested)
@@ -544,41 +653,17 @@ level_pcg_eval_subgraph_node :: proc(
 	defer NG.Graph_Free_Storage(&nested)
 	if !level_pcg_subgraph_bind_parameters(&nested, meta.parameters[:], env) do return -1
 
-	saved_graph := env.graph
-	saved_path := env.graph_path
-	saved_source := env.graph_source
-	saved_memo := env.memo
-	saved_output_memo := env.output_memo
-	saved_stat_counts := env.stat_counts
-	saved_active := env.active
-	saved_inputs := env.subgraph_inputs
-	env.graph = &nested
-	env.graph_path = entry.path
-	env.graph_source = len(entry.source) > 0 ? entry.source : entry.path
-	env.memo = make(map[NG.Graph_Node_ID]int, env.allocator)
-	env.output_memo = make(map[LEVEL_PCG_OUTPUT_KEY]int, env.allocator)
-	env.stat_counts = make(map[NG.Graph_Node_ID]int, env.allocator)
-	env.active = make(map[NG.Graph_Node_ID]bool, env.allocator)
-	defer {
-		delete(env.memo)
-		delete(env.output_memo)
-		delete(env.stat_counts)
-		delete(env.active)
-		env.graph = saved_graph
-		env.graph_path = saved_path
-		env.graph_source = saved_source
-		env.memo = saved_memo
-		env.output_memo = saved_output_memo
-		env.stat_counts = saved_stat_counts
-		env.active = saved_active
-		env.subgraph_inputs = saved_inputs
-	}
-	env.subgraph_inputs = bindings[:]
+	saved := level_pcg_env_push_nested(
+		env, &nested, entry.path,
+		len(entry.source) > 0 ? entry.source : entry.path,
+		bindings[:], env.input.seed,
+	)
+	defer level_pcg_env_pop_nested(env, &saved)
 	append(&env.subgraph_stack, identity)
 	defer resize(&env.subgraph_stack, len(env.subgraph_stack) - 1)
 
 	first_set := -1
-	for port in meta.outputs {
+	for &port in meta.outputs {
 		parent_port := level_pcg_subgraph_port_of(node, .Output, port.name)
 		if parent_port == nil {
 			level_pcg_eval_diag(
@@ -595,7 +680,7 @@ level_pcg_eval_subgraph_node :: proc(
 		}
 		set_index := level_pcg_eval_node(env, out_node, depth + 1)
 		if set_index < 0 do return -1
-		saved_output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = parent_port.id}] = set_index
+		env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = parent_port.id}] = set_index
 		if first_set < 0 do first_set = set_index
 	}
 	return first_set

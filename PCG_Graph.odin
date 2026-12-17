@@ -242,7 +242,7 @@ level_pcg_graph_node_double_click :: proc(
 				level_pcg_graph_splat_mask_picker_open()
 				return
 			}
-			if target.type_name == LEVEL_PCG_SUBGRAPH_TYPE {
+			if target.type_name == LEVEL_PCG_SUBGRAPH_TYPE || target.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
 				level_pcg_graph_open_subgraph_node(model, node)
 				return
 			}
