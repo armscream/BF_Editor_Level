@@ -340,6 +340,36 @@ level_pcg_graph_validate :: proc(
 					"Switch has no connected inputs",
 				)
 			}
+		case LEVEL_PCG_SET_ATTRIBUTE_TYPE, LEVEL_PCG_ATTRIBUTE_FILTER_TYPE:
+			name_text, has_name := level_pcg_config_text(graph, &node, "Name")
+			if !has_name || len(strings.trim_space(name_text)) == 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s needs an attribute Name", node.type_name,
+				)
+			}
+			type_text := LEVEL_PCG_ATTRIBUTE_TYPE_FLOAT
+			if text, has_type := level_pcg_config_text(graph, &node, "Type"); has_type {
+				type_text = text
+			}
+			if _, type_ok := level_pcg_attribute_type_parse(type_text); !type_ok {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s has unknown attribute type '%s'", node.type_name, type_text,
+				)
+			}
+			if node.type_name == LEVEL_PCG_ATTRIBUTE_FILTER_TYPE {
+				comparison_text := LEVEL_PCG_ATTRIBUTE_COMPARE_GREATER_EQUAL
+				if text, has_comparison := level_pcg_config_text(graph, &node, "Comparison"); has_comparison {
+					comparison_text = text
+				}
+				if _, comparison_ok := level_pcg_attribute_compare_parse(comparison_text); !comparison_ok {
+					level_pcg_validation_add(
+						&report, allocator, .Error, node.id.index,
+						"%s has unknown comparison '%s'", node.type_name, comparison_text,
+					)
+				}
+			}
 		case LEVEL_PCG_FOR_LOOP_TYPE:
 			_, have_ref := level_pcg_subgraph_config_ref(graph, &node)
 			if !have_ref {

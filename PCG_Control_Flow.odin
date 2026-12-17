@@ -74,6 +74,7 @@ level_pcg_control_flow_record_stat :: proc(
 	node: ^NG.Graph_Node,
 	start: time.Tick,
 	count: int,
+	out_index: int,
 ) {
 	elapsed := f32(time.duration_seconds(time.tick_diff(start, time.tick_now())) * 1000.0)
 	for &stat in env.result.node_stats {
@@ -83,11 +84,18 @@ level_pcg_control_flow_record_stat :: proc(
 			return
 		}
 	}
+	attribute_text: string
+	if out_index >= 0 && out_index < len(env.sets) {
+		attribute_text = level_pcg_attribute_store_summary(
+			&env.attribute_store, env.sets[out_index].points[:], env.allocator,
+		)
+	}
 	append(&env.result.node_stats, LEVEL_PCG_NODE_STAT {
-		node_index   = node.id.index,
-		type_name    = strings.clone(node.type_name, env.allocator),
-		output_count = count,
-		elapsed_ms   = elapsed,
+		node_index     = node.id.index,
+		type_name      = strings.clone(node.type_name, env.allocator),
+		output_count   = count,
+		elapsed_ms     = elapsed,
+		attribute_text = attribute_text,
 	})
 }
 
@@ -327,7 +335,7 @@ level_pcg_eval_control_flow_output :: proc(
 	} else if out >= 0 && out < len(env.sets) {
 		count = len(env.sets[out].points)
 	}
-	level_pcg_control_flow_record_stat(env, node, start, count)
+	level_pcg_control_flow_record_stat(env, node, start, count, out)
 	return true, out
 }
 

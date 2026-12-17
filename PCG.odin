@@ -199,6 +199,7 @@ LEVEL_PCG_REJECT_KIND :: enum u8 {
 	Socket,
 	Density,
 	Overlap,
+	Attribute,
 }
 
 LEVEL_PCG_REJECTED_POINT :: struct {
@@ -226,10 +227,11 @@ LEVEL_PCG_SAMPLER_HINT :: struct {
 LEVEL_PCG_REJECTED_CAP :: 4096
 
 LEVEL_PCG_NODE_STAT :: struct {
-	node_index:  u32,
-	type_name:   string, // owned
-	output_count: int,
-	elapsed_ms:  f32,
+	node_index:     u32,
+	type_name:      string, // owned
+	output_count:   int,
+	elapsed_ms:     f32,
+	attribute_text: string, // owned; attribute schema/sample for the node output
 }
 
 LEVEL_PCG_EVAL_INPUT :: struct {
@@ -249,16 +251,17 @@ LEVEL_PCG_EVAL_INPUT :: struct {
 }
 
 LEVEL_PCG_EVAL_RESULT :: struct {
-	points:       [dynamic]LEVEL_PCG_POINT,
-	bounds:       mth.AABB,
-	have_bounds:  bool,
-	diagnostics:  [dynamic]LEVEL_PCG_DIAGNOSTIC,
-	node_stats:   [dynamic]LEVEL_PCG_NODE_STAT,
-	rejected:     [dynamic]LEVEL_PCG_REJECTED_POINT,
-	samplers:     [dynamic]LEVEL_PCG_SAMPLER_HINT,
-	source_hash:  u64,
-	graph_hash:   u64,
-	ok:           bool,
+	points:          [dynamic]LEVEL_PCG_POINT,
+	bounds:          mth.AABB,
+	have_bounds:     bool,
+	diagnostics:     [dynamic]LEVEL_PCG_DIAGNOSTIC,
+	node_stats:      [dynamic]LEVEL_PCG_NODE_STAT,
+	rejected:        [dynamic]LEVEL_PCG_REJECTED_POINT,
+	samplers:        [dynamic]LEVEL_PCG_SAMPLER_HINT,
+	attribute_store: LEVEL_PCG_ATTRIBUTE_STORE,
+	source_hash:     u64,
+	graph_hash:      u64,
+	ok:              bool,
 }
 
 LEVEL_PCG_OUTPUT_KEY :: struct {
@@ -271,6 +274,7 @@ LEVEL_PCG_EVAL_ENV :: struct {
 	input:           LEVEL_PCG_EVAL_INPUT,
 	allocator:       mem.Allocator,
 	sets:            [dynamic]LEVEL_PCG_POINT_SET,
+	attribute_store: LEVEL_PCG_ATTRIBUTE_STORE,
 	asset_types:     [dynamic]LEVEL_PCG_ASSET_TYPE_VALUE,
 	memo:            map[NG.Graph_Node_ID]int,
 	output_memo:     map[LEVEL_PCG_OUTPUT_KEY]int,
@@ -571,10 +575,12 @@ level_pcg_eval_result_free :: proc(
 	if result.diagnostics != nil do delete(result.diagnostics)
 	for &stat in result.node_stats {
 		if len(stat.type_name) > 0 do delete(stat.type_name, allocator)
+		if len(stat.attribute_text) > 0 do delete(stat.attribute_text, allocator)
 	}
 	if result.node_stats != nil do delete(result.node_stats)
 	if result.rejected != nil do delete(result.rejected)
 	if result.samplers != nil do delete(result.samplers)
+	level_pcg_attribute_store_free(&result.attribute_store, allocator)
 	result^ = {}
 }
 
@@ -710,9 +716,18 @@ level_pcg_eval_node :: proc(
 	start := time.tick_now()
 
 	out := -1
-	if handled, library_out := level_pcg_eval_library_node(env, node, depth); handled {
+	handled := false
+	if library_handled, library_out := level_pcg_eval_library_node(env, node, depth); library_handled {
 		out = library_out
-	} else {
+		handled = true
+	}
+	if !handled {
+		if attribute_handled, attribute_out := level_pcg_eval_attribute_node(env, node, depth); attribute_handled {
+			out = attribute_out
+			handled = true
+		}
+	}
+	if !handled {
 		switch node.type_name {
 		case "Terrain Grid":
 			out = level_pcg_eval_terrain_grid(env, node, depth)
@@ -760,11 +775,18 @@ level_pcg_eval_node :: proc(
 	} else if out >= 0 && out < len(env.sets) {
 		count = len(env.sets[out].points)
 	}
+	attribute_text: string
+	if out >= 0 && out < len(env.sets) {
+		attribute_text = level_pcg_attribute_store_summary(
+			&env.attribute_store, env.sets[out].points[:], env.allocator,
+		)
+	}
 	append(&env.result.node_stats, LEVEL_PCG_NODE_STAT {
-		node_index   = node.id.index,
-		type_name    = strings.clone(node.type_name, env.allocator),
-		output_count = count,
-		elapsed_ms   = elapsed,
+		node_index     = node.id.index,
+		type_name      = strings.clone(node.type_name, env.allocator),
+		output_count   = count,
+		elapsed_ms     = elapsed,
+		attribute_text = attribute_text,
 	})
 	env.memo[node.id] = out
 	return out
@@ -1344,6 +1366,7 @@ level_pcg_evaluate_graph :: proc(
 		allocator       = allocator,
 		result          = &result,
 		sets            = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
+		attribute_store = LEVEL_PCG_ATTRIBUTE_STORE{},
 		memo            = make(map[NG.Graph_Node_ID]int, allocator),
 		output_memo     = make(map[LEVEL_PCG_OUTPUT_KEY]int, allocator),
 		stat_counts     = make(map[NG.Graph_Node_ID]int, allocator),
@@ -1367,7 +1390,9 @@ level_pcg_evaluate_graph :: proc(
 		delete(env.stat_counts)
 		delete(env.active)
 		delete(env.subgraph_stack)
+		level_pcg_attribute_store_free(&env.attribute_store, allocator)
 	}
+	level_pcg_attribute_store_init(&env.attribute_store, allocator)
 	output := level_pcg_eval_output_node(graph)
 	if output == nil {
 		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
@@ -1390,6 +1415,8 @@ level_pcg_evaluate_graph :: proc(
 	// Transfer the output point buffer to the result; the env guard must not free it.
 	result.points = env.sets[out_set].points
 	env.sets[out_set].points = nil
+	result.attribute_store = env.attribute_store
+	env.attribute_store = {}
 	if input.terrain != nil && input.terrain.valid && input.terrain.splat_texels != nil {
 		for &point in result.points {
 			if layer, ok := level_pcg_snapshot_splat_layer(input.terrain, point.position.x, point.position.z); ok {
@@ -1557,6 +1584,7 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 	))
 	level_pcg_register_asset_pipeline_nodes(model)
 	level_pcg_register_library_nodes(model)
+	level_pcg_register_attribute_nodes(model)
 	level_pcg_register_subgraph_nodes(model)
 	level_pcg_register_control_flow_nodes(model)
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",

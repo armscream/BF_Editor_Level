@@ -29,9 +29,10 @@ LEVEL_PCG_PREVIEW :: struct {
 	diagnostics: []LEVEL_PCG_DIAGNOSTIC, // owned messages
 	bounds:      mth.AABB,
 	have_bounds: bool,
-	status:      LEVEL_PCG_STATUS,
-	message:     string, // owned
-	source_hash: u64,
+	status:         LEVEL_PCG_STATUS,
+	message:        string, // owned
+	attribute_text: string, // owned
+	source_hash:    u64,
 }
 
 LEVEL_PCG_JOB_REQUEST :: struct {
@@ -380,6 +381,7 @@ level_pcg_preview_free :: proc(preview: ^LEVEL_PCG_PREVIEW, allocator := EXT.all
 	if preview.samplers != nil do delete(preview.samplers, allocator)
 	for &stat in preview.node_stats {
 		if len(stat.type_name) > 0 do delete(stat.type_name, allocator)
+		if len(stat.attribute_text) > 0 do delete(stat.attribute_text, allocator)
 	}
 	if preview.node_stats != nil do delete(preview.node_stats, allocator)
 	for &diag in preview.diagnostics {
@@ -387,6 +389,7 @@ level_pcg_preview_free :: proc(preview: ^LEVEL_PCG_PREVIEW, allocator := EXT.all
 	}
 	if preview.diagnostics != nil do delete(preview.diagnostics, allocator)
 	if len(preview.message) > 0 do delete(preview.message, allocator)
+	if len(preview.attribute_text) > 0 do delete(preview.attribute_text, allocator)
 	preview^ = {}
 }
 
@@ -403,6 +406,7 @@ level_pcg_preview_set :: proc(
 	samplers: []LEVEL_PCG_SAMPLER_HINT = nil,
 	node_stats: []LEVEL_PCG_NODE_STAT = nil,
 	diagnostics: []LEVEL_PCG_DIAGNOSTIC = nil,
+	attribute_text: string = "",
 ) {
 	level_pcg_state_ensure()
 	index := level_pcg_preview_find(id)
@@ -430,6 +434,7 @@ level_pcg_preview_set :: proc(
 		for stat, i in node_stats {
 			copy_stat := stat
 			if len(stat.type_name) > 0 do copy_stat.type_name = strings.clone(stat.type_name, EXT.allocator)
+			if len(stat.attribute_text) > 0 do copy_stat.attribute_text = strings.clone(stat.attribute_text, EXT.allocator)
 			preview.node_stats[i] = copy_stat
 		}
 	}
@@ -445,6 +450,7 @@ level_pcg_preview_set :: proc(
 	preview.have_bounds = have_bounds
 	preview.status = status
 	if len(message) > 0 do preview.message = strings.clone(message, EXT.allocator)
+	if len(attribute_text) > 0 do preview.attribute_text = strings.clone(attribute_text, EXT.allocator)
 	preview.source_hash = source_hash
 }
 
@@ -464,8 +470,9 @@ level_pcg_preview_debug_text :: proc(
 	stats: []LEVEL_PCG_NODE_STAT,
 	diagnostics: []LEVEL_PCG_DIAGNOSTIC,
 	allocator := context.temp_allocator,
+	attribute_text: string = "",
 ) -> string {
-	if len(stats) == 0 && len(diagnostics) == 0 do return "Nodes: none"
+	if len(stats) == 0 && len(diagnostics) == 0 && len(attribute_text) == 0 do return "Nodes: none"
 	builder := strings.builder_make(allocator)
 	defer strings.builder_destroy(&builder)
 	total_ms := f32(0)
@@ -487,6 +494,9 @@ level_pcg_preview_debug_text :: proc(
 	if len(diagnostics) > 0 {
 		fmt.sbprintf(&builder, " | %d diagnostic(s): %s", len(diagnostics), diagnostics[0].message)
 	}
+	if len(attribute_text) > 0 {
+		fmt.sbprintf(&builder, " | %s", attribute_text)
+	}
 	return strings.clone(strings.to_string(builder), allocator)
 }
 
@@ -495,7 +505,9 @@ level_pcg_preview_debug_text_for :: proc(
 	allocator := context.temp_allocator,
 ) -> string {
 	if preview == nil do return "Nodes: none"
-	return level_pcg_preview_debug_text(preview.node_stats[:], preview.diagnostics[:], allocator)
+	return level_pcg_preview_debug_text(
+		preview.node_stats[:], preview.diagnostics[:], allocator, preview.attribute_text,
+	)
 }
 
 // level_pcg_preview_mark_pending keeps the last completed point set visible
@@ -788,11 +800,18 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 	level_string_own(&generator.status_message, message, EXT.allocator)
 	generator.last_source_hash = result.source_hash
 	if result.graph_hash != 0 do generator.last_graph_hash = result.graph_hash
+	attribute_text := ""
+	if result.ok {
+		attribute_text = level_pcg_attribute_store_summary(
+			&result.attribute_store, result.points[:], EXT.allocator,
+		)
+	}
 	level_pcg_preview_set(
 		id, result.points[:], result.bounds, result.have_bounds,
 		status, message, result.source_hash, result.rejected[:], result.samplers[:],
-		result.node_stats[:], result.diagnostics[:],
+		result.node_stats[:], result.diagnostics[:], attribute_text,
 	)
+	if len(attribute_text) > 0 do delete(attribute_text, EXT.allocator)
 	level_pcg_ghost_rebuild(id)
 	if status == .Ok && result.graph_hash != 0 {
 		if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)

@@ -200,9 +200,16 @@ level_pcg_graph_node_stats_invoke :: proc(
 	}
 	preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
 	if stat, found := level_pcg_preview_node_stat_find(preview.node_stats[:], node.id.index); found {
-		level_pcg_graph_set_status(fmt.tprintf(
-			"Node %s: %d output(s), %.2f ms", node.title, stat.output_count, stat.elapsed_ms,
-		))
+		if len(stat.attribute_text) > 0 {
+			level_pcg_graph_set_status(fmt.tprintf(
+				"Node %s: %d output(s), %.2f ms | %s",
+				node.title, stat.output_count, stat.elapsed_ms, stat.attribute_text,
+			))
+		} else {
+			level_pcg_graph_set_status(fmt.tprintf(
+				"Node %s: %d output(s), %.2f ms", node.title, stat.output_count, stat.elapsed_ms,
+			))
+		}
 	} else {
 		level_pcg_graph_set_status(fmt.tprintf("Node %s: no stats in the last evaluation.", node.title))
 	}
