@@ -38,6 +38,9 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	bounds:       mth.AABB,
 	have_bounds:  bool,
 	graph_text:   []u8,
+	graph_path:   string, // owned resolved path of the main graph
+	graph_source: string, // owned project-relative source of the main graph
+	subgraphs:    []LEVEL_PCG_SUBGRAPH_TEXT,
 	terrain:      LEVEL_PCG_TERRAIN_SNAPSHOT,
 	have_spline:  bool,
 	spline:       LEVEL_SPLINE,
@@ -469,6 +472,9 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 	if request == nil do return
 	allocator := runtime.heap_allocator()
 	if request.graph_text != nil do delete(request.graph_text, allocator)
+	if len(request.graph_path) > 0 do delete(request.graph_path, allocator)
+	if len(request.graph_source) > 0 do delete(request.graph_source, allocator)
+	level_pcg_subgraph_texts_free(request.subgraphs, allocator)
 	level_pcg_terrain_snapshot_free(&request.terrain, allocator)
 	if request.have_spline do level_pcg_spline_snapshot_free(&request.spline, allocator)
 	for &asset in request.assets {
@@ -639,6 +645,10 @@ level_pcg_job_compute_result :: proc(
 		assets       = request.assets,
 		asset_metas  = request.asset_metas,
 		sockets      = request.sockets,
+		parameters   = request.parameters,
+		graph_path   = request.graph_path,
+		graph_source = request.graph_source,
+		subgraphs    = request.subgraphs,
 	}
 	if request.have_spline do input.spline = &request.spline
 	result^ = level_pcg_evaluate_graph(&graph, input, allocator)
@@ -765,11 +775,13 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		graph_info.parameters[:], generator.parameters[:], allocator,
 	)
 	defer level_pcg_parameters_resolved_free(&resolved_parameters, allocator)
+	graph_source := len(graph_info.source) > 0 ? strings.clone(graph_info.source, allocator) : ""
 	level_pcg_graph_asset_info_free(&graph_info, allocator)
 
 	data, read_err := os.read_entire_file(resolved, allocator)
 	if read_err != nil || len(data) == 0 {
 		if data != nil do delete(data, allocator)
+		if len(graph_source) > 0 do delete(graph_source, allocator)
 		level_pcg_generator_set_status(generator, .Error, fmt.tprintf("Could not read %s", resolved))
 		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
 		level_pcg_ghost_rebuild(id)
@@ -782,6 +794,9 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		bounds       = generator.bounds,
 		have_bounds  = generator.have_bounds,
 		graph_text   = data,
+		graph_path   = strings.clone(resolved, allocator),
+		graph_source = graph_source,
+		subgraphs    = level_pcg_subgraphs_collect(resolved, allocator),
 		graph_hash   = graph_hash,
 	}
 	if len(resolved_parameters.entries) > 0 {

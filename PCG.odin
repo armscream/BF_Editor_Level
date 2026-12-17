@@ -240,6 +240,10 @@ LEVEL_PCG_EVAL_INPUT :: struct {
 	assets:       []LEVEL_PCG_ASSET,
 	asset_metas:  []LEVEL_PCG_ASSET_META,
 	sockets:      []LEVEL_PCG_SOCKET_SNAPSHOT,
+	parameters:   []LEVEL_PCG_PARAMETER_VALUE,
+	graph_path:   string,
+	graph_source: string,
+	subgraphs:    []LEVEL_PCG_SUBGRAPH_TEXT,
 }
 
 LEVEL_PCG_EVAL_RESULT :: struct {
@@ -261,17 +265,21 @@ LEVEL_PCG_OUTPUT_KEY :: struct {
 }
 
 LEVEL_PCG_EVAL_ENV :: struct {
-	graph:       ^NG.Node_Graph,
-	input:       LEVEL_PCG_EVAL_INPUT,
-	allocator:   mem.Allocator,
-	sets:        [dynamic]LEVEL_PCG_POINT_SET,
-	asset_types: [dynamic]LEVEL_PCG_ASSET_TYPE_VALUE,
-	memo:        map[NG.Graph_Node_ID]int,
-	output_memo: map[LEVEL_PCG_OUTPUT_KEY]int,
-	stat_counts: map[NG.Graph_Node_ID]int,
-	active:      map[NG.Graph_Node_ID]bool,
-	result:      ^LEVEL_PCG_EVAL_RESULT,
-	calls:       int,
+	graph:           ^NG.Node_Graph,
+	input:           LEVEL_PCG_EVAL_INPUT,
+	allocator:       mem.Allocator,
+	sets:            [dynamic]LEVEL_PCG_POINT_SET,
+	asset_types:     [dynamic]LEVEL_PCG_ASSET_TYPE_VALUE,
+	memo:            map[NG.Graph_Node_ID]int,
+	output_memo:     map[LEVEL_PCG_OUTPUT_KEY]int,
+	stat_counts:     map[NG.Graph_Node_ID]int,
+	active:          map[NG.Graph_Node_ID]bool,
+	result:          ^LEVEL_PCG_EVAL_RESULT,
+	calls:           int,
+	graph_path:      string,
+	graph_source:    string,
+	subgraph_inputs: []LEVEL_PCG_SUBGRAPH_BINDING,
+	subgraph_stack:  [dynamic]string,
 }
 
 @(private)
@@ -723,6 +731,12 @@ level_pcg_eval_node :: proc(
 		out = level_pcg_eval_asset_type_input(env, node, depth)
 	case LEVEL_PCG_PLACE_NODE:
 		out = level_pcg_eval_place(env, node, depth)
+	case LEVEL_PCG_SUBGRAPH_TYPE:
+		out = level_pcg_eval_subgraph_node(env, node, depth)
+	case LEVEL_PCG_SUBGRAPH_INPUT_TYPE:
+		out = level_pcg_eval_subgraph_input_node(env, node)
+	case LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE:
+		out = level_pcg_eval_subgraph_output_node(env, node, depth)
 	case LEVEL_PCG_OUTPUT_TYPE:
 		out = level_pcg_eval_input_set(env, node, "Points", depth)
 	case:
@@ -1281,15 +1295,18 @@ level_pcg_evaluate_graph :: proc(
 		return result
 	}
 	env := LEVEL_PCG_EVAL_ENV {
-		graph     = graph,
-		input     = input,
-		allocator = allocator,
-		result    = &result,
-		sets        = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
-		memo        = make(map[NG.Graph_Node_ID]int, allocator),
-		output_memo = make(map[LEVEL_PCG_OUTPUT_KEY]int, allocator),
-		stat_counts = make(map[NG.Graph_Node_ID]int, allocator),
-		active      = make(map[NG.Graph_Node_ID]bool, allocator),
+		graph           = graph,
+		input           = input,
+		allocator       = allocator,
+		result          = &result,
+		sets            = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
+		memo            = make(map[NG.Graph_Node_ID]int, allocator),
+		output_memo     = make(map[LEVEL_PCG_OUTPUT_KEY]int, allocator),
+		stat_counts     = make(map[NG.Graph_Node_ID]int, allocator),
+		active          = make(map[NG.Graph_Node_ID]bool, allocator),
+		graph_path      = input.graph_path,
+		graph_source    = input.graph_source,
+		subgraph_stack  = make([dynamic]string, 0, 4, allocator),
 	}
 	defer {
 		for &set in env.sets {
@@ -1304,6 +1321,7 @@ level_pcg_evaluate_graph :: proc(
 		delete(env.output_memo)
 		delete(env.stat_counts)
 		delete(env.active)
+		delete(env.subgraph_stack)
 	}
 	output := level_pcg_eval_output_node(graph)
 	if output == nil {
@@ -1490,6 +1508,7 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 		nil,
 	))
 	level_pcg_register_asset_pipeline_nodes(model)
+	level_pcg_register_subgraph_nodes(model)
 	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},

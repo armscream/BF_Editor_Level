@@ -25,10 +25,12 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	built:     bool,
 	fitted:    bool,
 	path:      string, // owned absolute path of the edited graph
+	history:   [dynamic]string, // owned paths for subgraph open/back navigation
 	slayer_node: NG.Graph_Node_ID,
 	splat_node: NG.Graph_Node_ID,
 	splat_picker: u64,
 	splat_ports_hash: u64,
+	subgraph_ports_hash: u64,
 }
 
 @(private)
@@ -50,7 +52,27 @@ LEVEL_PCG_SLAYER_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 @(private)
 level_pcg_graph_free :: proc() {
 	level_string_own(&LEVEL_PCG_GRAPH.path, "", EXT.allocator)
+	for entry in LEVEL_PCG_GRAPH.history do delete(entry, EXT.allocator)
+	if LEVEL_PCG_GRAPH.history != nil do delete(LEVEL_PCG_GRAPH.history)
 	LEVEL_PCG_GRAPH = {}
+}
+
+@(private)
+level_pcg_graph_push_history :: proc(path: string) {
+	if len(path) == 0 do return
+	if LEVEL_PCG_GRAPH.history == nil {
+		LEVEL_PCG_GRAPH.history = make([dynamic]string, 0, 4, EXT.allocator)
+	}
+	append(&LEVEL_PCG_GRAPH.history, strings.clone(path, EXT.allocator))
+}
+
+@(private)
+level_pcg_graph_pop_history :: proc() -> string {
+	if len(LEVEL_PCG_GRAPH.history) == 0 do return ""
+	last := len(LEVEL_PCG_GRAPH.history) - 1
+	path := LEVEL_PCG_GRAPH.history[last]
+	resize(&LEVEL_PCG_GRAPH.history, last)
+	return path
 }
 
 @(private)
@@ -101,6 +123,7 @@ level_pcg_graph_build :: proc "c" (
 	root, toolbar := level_graph_make_shell(gui, panel, "level.pcg.root", "level.pcg.toolbar")
 	level_graph_toolbar_button(gui, toolbar, "New", level_pcg_graph_new_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Open...", level_pcg_graph_open_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Back", level_pcg_graph_back_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Save", level_pcg_graph_save_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Splat Mask...", level_pcg_graph_splat_mask_pressed)
 	if w := level_widgets(); w != nil && w.make_popup_menu != nil {
@@ -148,11 +171,16 @@ level_pcg_graph_node_double_click :: proc(
 ) {
 	context = runtime.default_context()
 	if model := NG.node_graph_model(g, graph); model != nil {
-		if target := NG.Node_Graph_Node_Of(model, node); target != nil &&
-		   target.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
-			LEVEL_PCG_GRAPH.splat_node = node
-			level_pcg_graph_splat_mask_picker_open()
-			return
+		if target := NG.Node_Graph_Node_Of(model, node); target != nil {
+			if target.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
+				LEVEL_PCG_GRAPH.splat_node = node
+				level_pcg_graph_splat_mask_picker_open()
+				return
+			}
+			if target.type_name == LEVEL_PCG_SUBGRAPH_TYPE {
+				level_pcg_graph_open_subgraph_node(model, node)
+				return
+			}
 		}
 	}
 	level_graph_double_click(g, LEVEL_PCG_GRAPH.inspector)
@@ -298,6 +326,8 @@ level_pcg_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	_ = g
 	_ = id
 	if LEVEL_PCG_GRAPH.graph.index == 0 do return
+	for entry in LEVEL_PCG_GRAPH.history do delete(entry, EXT.allocator)
+	clear(&LEVEL_PCG_GRAPH.history)
 	header := fmt.tprintf("graph version=1 kind=\"%s\"\n", LEVEL_PCG_GRAPH_KIND)
 	if !NG.node_graph_load(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, header) do return
 	NG.node_graph_set_kind(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH_KIND)
@@ -328,26 +358,96 @@ level_pcg_graph_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 }
 
 @(private)
+level_pcg_graph_load_file :: proc(file: string) -> bool {
+	gui := LEVEL_PCG_GRAPH.gui
+	if gui == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return false
+	data, read_err := os.read_entire_file(file, EXT.allocator)
+	if read_err != nil {
+		level_log(fmt.tprintf("pcg graph: could not read %s\n", file), reveal = true)
+		return false
+	}
+	defer delete(data, EXT.allocator)
+	if !NG.node_graph_load(gui, LEVEL_PCG_GRAPH.graph, string(data)) {
+		level_log(fmt.tprintf("pcg graph: %s is not a PCG graph\n", file), reveal = true)
+		return false
+	}
+	level_graph_clear_baked_colours(gui, LEVEL_PCG_GRAPH.graph)
+	level_string_own(&LEVEL_PCG_GRAPH.path, file, EXT.allocator)
+	LEVEL_PCG_GRAPH.fitted = false
+	LEVEL_PCG_GRAPH.subgraph_ports_hash = 0
+	summary := level_pcg_subgraph_interface_from_text(string(data))
+	if len(summary) > 0 {
+		level_pcg_graph_set_status(fmt.tprintf("Loaded %s (%s).", filepath.base(file), summary))
+	} else {
+		level_pcg_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))
+	}
+	level_log(fmt.tprintf("pcg graph: loaded %s\n", file), reveal = true)
+	return true
+}
+
+@(private)
+level_pcg_graph_open_file :: proc(file: string, push_history := true) -> bool {
+	if len(file) == 0 do return false
+	if push_history && len(LEVEL_PCG_GRAPH.path) > 0 &&
+	   !level_pcg_same_path(LEVEL_PCG_GRAPH.path, file) {
+		level_pcg_graph_push_history(LEVEL_PCG_GRAPH.path)
+	}
+	if level_pcg_graph_load_file(file) do return true
+	if push_history && len(LEVEL_PCG_GRAPH.history) > 0 {
+		path := level_pcg_graph_pop_history()
+		if len(path) > 0 do delete(path, EXT.allocator)
+	}
+	return false
+}
+
+@(private)
+level_pcg_graph_open_subgraph_node :: proc(model: ^NG.Node_Graph, node_id: NG.Graph_Node_ID) {
+	node := NG.Node_Graph_Node_Of(model, node_id)
+	ref, have_ref := level_pcg_subgraph_config_ref(model, node)
+	if !have_ref {
+		level_pcg_graph_set_status("Set a Graph asset on this subgraph node first.")
+		return
+	}
+	path := level_pcg_graph_resolve_ref(LEVEL_PCG_GRAPH.path, ref, EXT.allocator)
+	if len(path) == 0 {
+		level_pcg_graph_set_status(fmt.tprintf("Subgraph '%s' is missing.", ref))
+		return
+	}
+	defer delete(path, EXT.allocator)
+	if level_pcg_same_path(LEVEL_PCG_GRAPH.path, path) {
+		level_pcg_graph_set_status("That subgraph is already open.")
+		return
+	}
+	if level_pcg_graph_open_file(path) {
+		level_pcg_graph_set_status(fmt.tprintf("Opened subgraph %s.", filepath.base(path)))
+	}
+}
+
+@(private)
+level_pcg_graph_back_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	_ = g
+	_ = id
+	if len(LEVEL_PCG_GRAPH.history) == 0 {
+		level_pcg_graph_set_status("No previous graph.")
+		return
+	}
+	prev := level_pcg_graph_pop_history()
+	if len(prev) == 0 do return
+	if !level_pcg_graph_load_file(prev) {
+		level_pcg_graph_push_history(prev)
+		level_pcg_graph_set_status("Could not open the previous graph.")
+	}
+	delete(prev, EXT.allocator)
+}
+
+@(private)
 level_pcg_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 	context = runtime.default_context()
 	_ = user
 	if path_len == 0 do return
 	file := string(path[:path_len])
-	data, read_err := os.read_entire_file(file, EXT.allocator)
-	if read_err != nil {
-		level_log(fmt.tprintf("pcg graph: could not read %s\n", file), reveal = true)
-		return
-	}
-	defer delete(data, EXT.allocator)
-	if !NG.node_graph_load(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, string(data)) {
-		level_log(fmt.tprintf("pcg graph: %s is not a PCG graph\n", file), reveal = true)
-		return
-	}
-	level_graph_clear_baked_colours(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph)
-	level_string_own(&LEVEL_PCG_GRAPH.path, file, EXT.allocator)
-	LEVEL_PCG_GRAPH.fitted = false
-	level_pcg_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))
-	level_log(fmt.tprintf("pcg graph: loaded %s\n", file), reveal = true)
+	_ = level_pcg_graph_open_file(file)
 }
 
 @(private)
@@ -358,6 +458,15 @@ level_pcg_graph_step :: proc() {
 		LEVEL_PCG_GRAPH.splat_ports_hash = hash
 		if model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
 			level_pcg_splat_sync_route_ports(LEVEL_PCG_GRAPH.gui, model)
+		}
+	}
+	if model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
+		hash := level_pcg_subgraph_node_refs_hash(model)
+		if hash != LEVEL_PCG_GRAPH.subgraph_ports_hash {
+			LEVEL_PCG_GRAPH.subgraph_ports_hash = hash
+			if !level_pcg_subgraph_sync_panel(model, LEVEL_PCG_GRAPH.path) {
+				level_pcg_graph_set_status("Some subgraph assets could not be resolved.")
+			}
 		}
 	}
 	_ = level_graph_panel_step(

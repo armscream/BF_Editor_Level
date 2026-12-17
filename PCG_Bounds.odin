@@ -507,10 +507,12 @@ level_pcg_graph_asset_source :: proc(
 ) -> string {
 	if len(graph_path) == 0 do return ""
 	if root, ok := level_project_root(allocator); ok {
-		if rel, err := filepath.rel(root, graph_path, allocator); err == nil &&
-		   len(rel) > 0 && !strings.has_prefix(rel, "..") && !filepath.is_abs(rel) {
-			delete(root, allocator)
-			return rel
+		if rel, err := filepath.rel(root, graph_path, allocator); err == nil {
+			if len(rel) > 0 && !strings.has_prefix(rel, "..") && !filepath.is_abs(rel) {
+				delete(root, allocator)
+				return rel
+			}
+			delete(rel, allocator)
 		}
 		delete(root, allocator)
 	}
