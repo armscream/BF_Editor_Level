@@ -44,10 +44,20 @@ LEVEL_PCG_COLOUR_ASSET_TYPE :: CGUI.Colour{0.95, 0.72, 0.35, 1}
 LEVEL_PCG_MAX_POINTS :: 16384
 LEVEL_PCG_POINT_SET_CAPACITY :: 64
 LEVEL_PCG_COMMIT_CAP :: 512
+LEVEL_PCG_MAX_GENERATORS :: 256
+LEVEL_PCG_MAX_CLIPBOARD :: 64
 
 LEVEL_PCG_POINT_FLAG :: enum u8 {
 	Pinned,
 	Overridden,
+}
+
+LEVEL_PCG_VARIATION_FLAG :: enum u8 {
+	Verified,
+	Deterministic,
+	Seed_Semantics,
+	Socket_Anchored,
+	Aligned,
 }
 
 LEVEL_PCG_ASSET :: struct {
@@ -92,6 +102,9 @@ LEVEL_PCG_POINT :: struct {
 	seed:       u64,
 	source:     CoreEditor.Level_Object_ID,
 	asset_slot: u32,
+	variant_id: u32,
+	variation_hash: u64,
+	variation_flags: bit_set[LEVEL_PCG_VARIATION_FLAG; u8],
 	attributes: u32,
 	pipeline:   u16,
 	layer:      u8,

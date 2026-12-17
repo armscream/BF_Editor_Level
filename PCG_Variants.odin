@@ -103,3 +103,38 @@ level_pcg_variation_manifest_expand :: proc(
 	}
 	return added, added > 0
 }
+
+// level_pcg_variation_point_verified validates the per-point variation metadata
+// written by variation apply against the generator asset list.
+level_pcg_variation_point_verified :: proc(
+	point: LEVEL_PCG_POINT,
+	assets: []LEVEL_PCG_ASSET,
+) -> bool {
+	if !(.Verified in point.variation_flags) do return false
+	if !(.Deterministic in point.variation_flags) do return false
+	if point.variation_hash == 0 do return false
+	if point.variant_id != point.asset_slot do return false
+	if int(point.variant_id) >= len(assets) do return false
+	return true
+}
+
+// level_pcg_variation_verify_points counts points whose variation metadata is
+// present but fails verification. Points without variation metadata are unvaried
+// and not counted as unverified.
+level_pcg_variation_verify_points :: proc(
+	points: []LEVEL_PCG_POINT,
+	assets: []LEVEL_PCG_ASSET,
+) -> (varied: int, verified: int, unverified: int) {
+	for point in points {
+		has_metadata := .Verified in point.variation_flags ||
+			point.variation_hash != 0 || point.variant_id != 0
+		if !has_metadata do continue
+		varied += 1
+		if level_pcg_variation_point_verified(point, assets) {
+			verified += 1
+		} else {
+			unverified += 1
+		}
+	}
+	return
+}

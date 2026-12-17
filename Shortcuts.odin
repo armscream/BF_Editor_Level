@@ -13,6 +13,8 @@ LEVEL_SHORTCUT_ACTION :: enum u8 {
 	Brush_Tool_Next,
 	Brush_Tool_Prev,
 	Toggle_Grid,
+	PCG_Copy_Bounds,
+	PCG_Paste_Bounds,
 }
 
 @(private)
@@ -47,6 +49,14 @@ LEVEL_EXTRA_HOTKEYS := [?]struct {
 	{
 		"level_terrain_grid_toggle", "Level: Toggle terrain grid", "`",
 		.Toggle_Grid,
+	},
+	{
+		"level_pcg_copy_bounds", "PCG: Copy selected bounds", "Ctrl+Alt+C",
+		.PCG_Copy_Bounds,
+	},
+	{
+		"level_pcg_paste_bounds", "PCG: Paste bounds", "Ctrl+Alt+V",
+		.PCG_Paste_Bounds,
 	},
 }
 
@@ -91,6 +101,10 @@ level_shortcut_action :: proc "c" (user: rawptr, widget: u64) {
 	case .Toggle_Grid:
 		if LEVEL.terrain_grid == 0 do return
 		level_set_checked(LEVEL.terrain_grid, !level_get_checked(LEVEL.terrain_grid))
+	case .PCG_Copy_Bounds:
+		_ = level_pcg_copy_selected_generators()
+	case .PCG_Paste_Bounds:
+		_ = level_pcg_paste_clipboard_generators()
 	}
 }
 

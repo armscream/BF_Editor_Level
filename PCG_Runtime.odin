@@ -62,7 +62,7 @@ level_pcg_bake_partition_result_free :: proc(
 	allocator := context.allocator,
 ) {
 	if result == nil do return
-	if len(result.message) > 0 do delete(result.message, allocator)
+	if len(result.message) > 0 do delete(result.message)
 	if len(result.manifest_path) > 0 do delete(result.manifest_path, allocator)
 	for &batch in result.batches {
 		if len(batch.model_path) > 0 do delete(batch.model_path, allocator)
@@ -80,7 +80,7 @@ level_pcg_partition_result_error :: proc(
 	message: string,
 	allocator: mem.Allocator,
 ) {
-	if len(result.message) > 0 do delete(result.message, allocator)
+	if len(result.message) > 0 do delete(result.message)
 	result.message = strings.clone(message, allocator)
 	result.ok = false
 }
@@ -258,6 +258,8 @@ level_pcg_bake_partitioned :: proc(
 	return result
 }
 
+LEVEL_PCG_RUNTIME_MANIFEST_VERSION :: 1
+
 LEVEL_PCG_RUNTIME_BATCH :: struct {
 	ix:             i32,
 	iz:             i32,
@@ -337,7 +339,7 @@ level_pcg_runtime_manifest_parse :: proc(
 			for token in tokens[1:] {
 				if value, found := level_pcg_runtime_manifest_token_value(token, "version"); found {
 					parsed, parsed_ok := strconv.parse_u64(strings.trim_space(value), 10)
-					if !parsed_ok || parsed == 0 {
+					if !parsed_ok || parsed == 0 || parsed > u64(LEVEL_PCG_RUNTIME_MANIFEST_VERSION) {
 						header_ok = false
 						break
 					}
@@ -454,6 +456,167 @@ level_pcg_runtime_manifest_find_batch :: proc(
 		if entry.ix == ix && entry.iz == iz do return &entry, i
 	}
 	return nil, -1
+}
+
+// Entity-less runtime instance batches --------------------------------------------
+
+// LEVEL_PCG_RUNTIME_INSTANCE is one flattened, entity-less placement record
+// suitable for a GPU instance buffer or ECS batch component.
+LEVEL_PCG_RUNTIME_INSTANCE :: struct {
+	id:             CoreEditor.Level_Object_ID,
+	position:       [3]f32,
+	rotation:       quaternion128,
+	scale:          [3]f32,
+	density:        f32,
+	seed:           u64,
+	asset_slot:     u32,
+	variant_id:     u32,
+	variation_hash: u64,
+	pipeline:       u16,
+	layer:          u8,
+	cell:           LEVEL_PCG_BAKE_PARTITION_CELL,
+}
+
+LEVEL_PCG_RUNTIME_INSTANCE_BATCH :: struct {
+	cell:   LEVEL_PCG_BAKE_PARTITION_CELL,
+	first:  int,
+	count:  int,
+	bounds: mth.AABB,
+}
+
+LEVEL_PCG_RUNTIME_INSTANCES :: struct {
+	cell_size: f32,
+	have_bounds: bool,
+	bounds:      mth.AABB,
+	instances:   [dynamic]LEVEL_PCG_RUNTIME_INSTANCE,
+	batches:     [dynamic]LEVEL_PCG_RUNTIME_INSTANCE_BATCH,
+	index:       map[LEVEL_PCG_BAKE_PARTITION_CELL]int,
+	point_count: int,
+}
+
+level_pcg_runtime_instances_free :: proc(
+	instances: ^LEVEL_PCG_RUNTIME_INSTANCES,
+	allocator := context.allocator,
+) {
+	if instances == nil do return
+	if instances.instances != nil do delete(instances.instances)
+	if instances.batches != nil do delete(instances.batches)
+	if instances.index != nil do delete(instances.index)
+	instances^ = {}
+}
+
+// level_pcg_runtime_instances_build flattens points into deterministic per-cell
+// instance batches ordered by cell (z then x) and original point order.
+level_pcg_runtime_instances_build :: proc(
+	points: []LEVEL_PCG_POINT,
+	cell_size := f32(32),
+	allocator := context.allocator,
+) -> (result: LEVEL_PCG_RUNTIME_INSTANCES) {
+	effective_cell := cell_size > 0 ? cell_size : f32(32)
+	result.cell_size = effective_cell
+	result.instances = make([dynamic]LEVEL_PCG_RUNTIME_INSTANCE, 0, len(points), allocator)
+	result.batches = make([dynamic]LEVEL_PCG_RUNTIME_INSTANCE_BATCH, 0, 4, allocator)
+	result.index = make(map[LEVEL_PCG_BAKE_PARTITION_CELL]int, 16)
+	result.point_count = len(points)
+	if len(points) == 0 do return
+
+	cell_indices := make(map[LEVEL_PCG_BAKE_PARTITION_CELL]int, 16)
+	defer delete(cell_indices)
+	cells := make([dynamic]LEVEL_PCG_BAKE_PARTITION_CELL, 0, 16)
+	defer delete(cells)
+	groups := make([dynamic][dynamic]int, 0, 16)
+	defer {
+		for &group in groups do delete(group)
+		delete(groups)
+	}
+	for point, point_index in points {
+		key := LEVEL_PCG_BAKE_PARTITION_CELL {
+			ix = i32(int(floor_f32(point.position.x / effective_cell))),
+			iz = i32(int(floor_f32(point.position.z / effective_cell))),
+		}
+		group_index, exists := cell_indices[key]
+		if !exists {
+			group_index = len(cells)
+			cell_indices[key] = group_index
+			append(&cells, key)
+			append(&groups, make([dynamic]int, 0, 4, allocator))
+		}
+		append(&groups[group_index], point_index)
+	}
+	slice.sort_by(cells[:], proc(a, b: LEVEL_PCG_BAKE_PARTITION_CELL) -> bool {
+		if a.iz != b.iz do return a.iz < b.iz
+		return a.ix < b.ix
+	})
+	for cell in cells {
+		group_index := cell_indices[cell]
+		batch_index := len(result.batches)
+		first := len(result.instances)
+		bounds: mth.AABB
+		for point_index in groups[group_index] {
+			point := points[point_index]
+			if point_index == groups[group_index][0] {
+				bounds = mth.AABB{min = point.position, max = point.position}
+			} else {
+				for axis in 0 ..< 3 {
+					bounds.min[axis] = min(bounds.min[axis], point.position[axis])
+					bounds.max[axis] = max(bounds.max[axis], point.position[axis])
+				}
+			}
+			append(&result.instances, LEVEL_PCG_RUNTIME_INSTANCE {
+				id             = point.id,
+				position       = point.position,
+				rotation       = point.rotation,
+				scale          = point.scale,
+				density        = point.density,
+				seed           = point.seed,
+				asset_slot     = point.asset_slot,
+				variant_id     = point.variant_id,
+				variation_hash = point.variation_hash,
+				pipeline       = point.pipeline,
+				layer          = point.layer,
+				cell           = cell,
+			})
+		}
+		if len(result.instances) > first {
+			result.index[cell] = batch_index
+			append(&result.batches, LEVEL_PCG_RUNTIME_INSTANCE_BATCH {
+				cell   = cell,
+				first  = first,
+				count  = len(result.instances) - first,
+				bounds = bounds,
+			})
+			if !result.have_bounds {
+				result.bounds = bounds
+				result.have_bounds = true
+			} else {
+				for axis in 0 ..< 3 {
+					result.bounds.min[axis] = min(result.bounds.min[axis], bounds.min[axis])
+					result.bounds.max[axis] = max(result.bounds.max[axis], bounds.max[axis])
+				}
+			}
+		}
+	}
+	return
+}
+
+level_pcg_runtime_instances_find_batch :: proc(
+	instances: ^LEVEL_PCG_RUNTIME_INSTANCES,
+	ix, iz: i32,
+) -> (batch: ^LEVEL_PCG_RUNTIME_INSTANCE_BATCH, batch_index: int) {
+	if instances == nil do return nil, -1
+	cell := LEVEL_PCG_BAKE_PARTITION_CELL{ix, iz}
+	found_index, found := instances.index[cell]
+	if !found || found_index < 0 || found_index >= len(instances.batches) do return nil, -1
+	return &instances.batches[found_index], found_index
+}
+
+level_pcg_runtime_instances_batch_at_position :: proc(
+	instances: ^LEVEL_PCG_RUNTIME_INSTANCES,
+	position: [3]f32,
+) -> (batch: ^LEVEL_PCG_RUNTIME_INSTANCE_BATCH, batch_index: int) {
+	if instances == nil || !(instances.cell_size > 0) do return nil, -1
+	cell := level_pcg_spatial_cell_for_position(position, instances.cell_size)
+	return level_pcg_runtime_instances_find_batch(instances, cell.ix, cell.iz)
 }
 
 @(private)

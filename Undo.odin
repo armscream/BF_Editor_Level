@@ -119,6 +119,22 @@ LEVEL_UNDO_PCG_REMOVE :: struct {
 }
 
 @(private)
+LEVEL_UNDO_PCG_ENTRY :: struct {
+	index:     int,
+	generator: LEVEL_PCG_GENERATOR,
+}
+
+@(private)
+LEVEL_UNDO_PCG_ADD_MANY :: struct {
+	entries: []LEVEL_UNDO_PCG_ENTRY,
+}
+
+@(private)
+LEVEL_UNDO_PCG_REMOVE_MANY :: struct {
+	entries: []LEVEL_UNDO_PCG_ENTRY,
+}
+
+@(private)
 LEVEL_UNDO_PCG_EDIT :: struct {
 	before: LEVEL_PCG_GENERATOR,
 	after:  LEVEL_PCG_GENERATOR,
@@ -231,6 +247,8 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_SPLINE_SNAPSHOT,
 	LEVEL_UNDO_PCG_ADD,
 	LEVEL_UNDO_PCG_REMOVE,
+	LEVEL_UNDO_PCG_ADD_MANY,
+	LEVEL_UNDO_PCG_REMOVE_MANY,
 	LEVEL_UNDO_PCG_EDIT,
 	LEVEL_UNDO_PCG_COMMIT,
 	LEVEL_UNDO_PCG_GROUP,
@@ -346,6 +364,12 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		level_pcg_generator_free(&c.generator, EXT.allocator)
 	case LEVEL_UNDO_PCG_REMOVE:
 		level_pcg_generator_free(&c.generator, EXT.allocator)
+	case LEVEL_UNDO_PCG_ADD_MANY:
+		for &entry in c.entries do level_pcg_generator_free(&entry.generator, EXT.allocator)
+		if c.entries != nil do delete(c.entries, EXT.allocator)
+	case LEVEL_UNDO_PCG_REMOVE_MANY:
+		for &entry in c.entries do level_pcg_generator_free(&entry.generator, EXT.allocator)
+		if c.entries != nil do delete(c.entries, EXT.allocator)
 	case LEVEL_UNDO_PCG_EDIT:
 		level_pcg_generator_free(&c.before, EXT.allocator)
 		level_pcg_generator_free(&c.after, EXT.allocator)
@@ -779,6 +803,31 @@ level_undo_push_pcg_remove :: proc(index: int, generator: LEVEL_PCG_GENERATOR) -
 }
 
 @(private)
+level_undo_push_pcg_add_many :: proc(
+	entries: []LEVEL_UNDO_PCG_ENTRY,
+	label := "Duplicate PCG generators",
+) -> bool {
+	if len(entries) == 0 {
+		if entries != nil do delete(entries, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_ADD_MANY{entries = entries}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_push_pcg_remove_many :: proc(entries: []LEVEL_UNDO_PCG_ENTRY) -> bool {
+	if len(entries) == 0 {
+		if entries != nil do delete(entries, EXT.allocator)
+		return false
+	}
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_PCG_REMOVE_MANY{entries = entries}
+	return level_undo_push(command, "Delete PCG generators")
+}
+
+@(private)
 level_undo_push_pcg_edit :: proc(
 	before: LEVEL_PCG_GENERATOR,
 	after: LEVEL_PCG_GENERATOR,
@@ -1199,6 +1248,25 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 	case LEVEL_UNDO_PCG_REMOVE:
 		index := level_pcg_generator_index_by_id(c.generator.id)
 		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)
+	case LEVEL_UNDO_PCG_ADD_MANY:
+		added := 0
+		for &entry in c.entries {
+			if level_pcg_generator_insert_copy(
+				&LEVEL_DOC_VALUE.generators, entry.index, &entry.generator, EXT.allocator,
+			) {
+				added += 1
+			}
+		}
+		return added > 0
+	case LEVEL_UNDO_PCG_REMOVE_MANY:
+		removed := 0
+		for &entry in c.entries {
+			index := level_pcg_generator_index_by_id(entry.generator.id)
+			if index >= 0 && level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator) {
+				removed += 1
+			}
+		}
+		return removed > 0
 	case LEVEL_UNDO_PCG_EDIT:
 		return level_pcg_generator_replace_with_clone(c.before.id, &c.after)
 	case LEVEL_UNDO_PCG_COMMIT:
@@ -1337,6 +1405,25 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator)
 	case LEVEL_UNDO_PCG_REMOVE:
 		return level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, c.index, &c.generator, EXT.allocator)
+	case LEVEL_UNDO_PCG_ADD_MANY:
+		removed := 0
+		for &entry in c.entries {
+			index := level_pcg_generator_index_by_id(entry.generator.id)
+			if index >= 0 && level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator) {
+				removed += 1
+			}
+		}
+		return removed > 0
+	case LEVEL_UNDO_PCG_REMOVE_MANY:
+		added := 0
+		for &entry in c.entries {
+			if level_pcg_generator_insert_copy(
+				&LEVEL_DOC_VALUE.generators, entry.index, &entry.generator, EXT.allocator,
+			) {
+				added += 1
+			}
+		}
+		return added > 0
 	case LEVEL_UNDO_PCG_EDIT:
 		return level_pcg_generator_replace_with_clone(c.before.id, &c.before)
 	case LEVEL_UNDO_PCG_COMMIT:

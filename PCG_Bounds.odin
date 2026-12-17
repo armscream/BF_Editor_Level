@@ -871,38 +871,144 @@ level_pcg_bounds_place_from_graph :: proc(
 }
 
 @(private)
+level_pcg_offset_generator_copy :: proc(copy: ^LEVEL_PCG_GENERATOR, suffix: string, offset_x: f32) {
+	if copy == nil do return
+	if len(suffix) > 0 && len(copy.name) > 0 {
+		level_string_own(&copy.name, fmt.tprintf("%s%s", copy.name, suffix), EXT.allocator)
+	}
+	if level_pcg_bounds_uses_transform(copy) {
+		copy.transform.position.x += offset_x
+		level_pcg_generator_sync_bounds(copy)
+	} else if copy.have_bounds {
+		copy.bounds.min.x += offset_x
+		copy.bounds.max.x += offset_x
+	}
+}
+
+@(private)
 level_pcg_duplicate_selected_generator :: proc() -> int {
 	if !level_doc_open() do return -1
 	level_pcg_selection_prune()
-	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
-	if index < 0 do return -1
-	source := &LEVEL_DOC_VALUE.generators[index]
-	copy := level_pcg_generator_clone(source, EXT.allocator)
-	copy.id = level_id_next()
-	copy.seed = source.seed + 1
-	if len(source.name) > 0 {
-		level_string_own(&copy.name, fmt.tprintf("%s Copy", source.name), EXT.allocator)
+	source_indices := make([dynamic]int, 0, 4, EXT.allocator)
+	defer delete(source_indices)
+	for generator, index in LEVEL_DOC_VALUE.generators {
+		if level_pcg_generator_is_selected(generator.id) do append(&source_indices, index)
 	}
-	if level_pcg_bounds_uses_transform(&copy) {
-		copy.transform.position.x += 2
-		level_pcg_generator_sync_bounds(&copy)
-	} else if copy.have_bounds {
-		copy.bounds.min.x += 2
-		copy.bounds.max.x += 2
+	if len(source_indices) == 0 do return -1
+	clones := make([dynamic]LEVEL_PCG_GENERATOR, 0, len(source_indices), EXT.allocator)
+	defer {
+		for &copy in clones do level_pcg_generator_free(&copy, EXT.allocator)
+		delete(clones)
 	}
-	new_id := copy.id
-	new_seed := copy.seed
-	insert_index := index + 1
-	if !level_pcg_generator_insert_copy(&LEVEL_DOC_VALUE.generators, insert_index, &copy, EXT.allocator) {
-		level_pcg_generator_free(&copy, EXT.allocator)
+	new_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(source_indices), EXT.allocator)
+	defer delete(new_ids)
+	for source_index in source_indices {
+		source := &LEVEL_DOC_VALUE.generators[source_index]
+		copy := level_pcg_generator_clone(source, EXT.allocator)
+		copy.id = level_id_next()
+		copy.seed = source.seed + 1
+		level_pcg_offset_generator_copy(&copy, " Copy", 2)
+		append(&clones, copy)
+		append(&new_ids, copy.id)
+	}
+	entries := make([]LEVEL_UNDO_PCG_ENTRY, len(source_indices), EXT.allocator)
+	first_insert := -1
+	inserted := 0
+	for &copy, i in clones {
+		insert_index := source_indices[i] + i + 1
+		if !level_pcg_generator_insert_copy(
+			&LEVEL_DOC_VALUE.generators, insert_index, &copy, EXT.allocator,
+		) {
+			continue
+		}
+		if first_insert < 0 do first_insert = insert_index
+		entries[inserted] = LEVEL_UNDO_PCG_ENTRY {
+			index     = insert_index,
+			generator = level_pcg_generator_clone(&LEVEL_DOC_VALUE.generators[insert_index], EXT.allocator),
+		}
+		inserted += 1
+	}
+	if inserted == 0 {
+		delete(entries, EXT.allocator)
 		return -1
 	}
-	level_pcg_generator_free(&copy, EXT.allocator)
-	LEVEL_DOC_VALUE.generators[insert_index].id = new_id
-	LEVEL_DOC_VALUE.generators[insert_index].seed = new_seed
-	level_pcg_selection_set(new_id)
-	_ = level_undo_push_pcg_add(insert_index)
-	return insert_index
+	if inserted != len(entries) do entries = entries[:inserted]
+	level_pcg_selection_clear()
+	for id in new_ids do _ = level_pcg_selection_add(id)
+	_ = level_undo_push_pcg_add_many(entries)
+	return first_insert
+}
+
+// level_pcg_copy_selected_generators snapshots the multi-selection into the
+// runtime clipboard for paste/duplicate across bounds.
+level_pcg_copy_selected_generators :: proc() -> int {
+	if !level_doc_open() do return 0
+	level_pcg_selection_prune()
+	level_pcg_state_ensure()
+	level_pcg_clipboard_clear()
+	clipboard := &LEVEL_PCG_STATE_VALUE.clipboard
+	for &generator in LEVEL_DOC_VALUE.generators {
+		if !level_pcg_generator_is_selected(generator.id) do continue
+		if len(clipboard.entries) >= LEVEL_PCG_MAX_CLIPBOARD do break
+		append(&clipboard.entries, level_pcg_generator_clone(&generator, EXT.allocator))
+	}
+	clipboard.valid = len(clipboard.entries) > 0
+	clipboard.paste_count = 0
+	return len(clipboard.entries)
+}
+
+level_pcg_clipboard_count :: proc() -> int {
+	if !LEVEL_PCG_STATE_VALUE.clipboard.valid do return 0
+	return len(LEVEL_PCG_STATE_VALUE.clipboard.entries)
+}
+
+level_pcg_paste_clipboard_generators :: proc() -> int {
+	if !level_doc_open() do return 0
+	level_pcg_state_ensure()
+	clipboard := &LEVEL_PCG_STATE_VALUE.clipboard
+	if !clipboard.valid || len(clipboard.entries) == 0 do return 0
+	level_pcg_selection_prune()
+	LEVEL_PCG_STATE_VALUE.clipboard.paste_count += 1
+	offset := f32(2 * LEVEL_PCG_STATE_VALUE.clipboard.paste_count)
+	base_index := len(LEVEL_DOC_VALUE.generators)
+	clones := make([dynamic]LEVEL_PCG_GENERATOR, 0, len(clipboard.entries), EXT.allocator)
+	defer {
+		for &copy in clones do level_pcg_generator_free(&copy, EXT.allocator)
+		delete(clones)
+	}
+	new_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(clipboard.entries), EXT.allocator)
+	defer delete(new_ids)
+	for &source in clipboard.entries {
+		copy := level_pcg_generator_clone(&source, EXT.allocator)
+		copy.id = level_id_next()
+		level_pcg_offset_generator_copy(&copy, " Copy", offset)
+		append(&clones, copy)
+		append(&new_ids, copy.id)
+	}
+	entries := make([]LEVEL_UNDO_PCG_ENTRY, len(clones), EXT.allocator)
+	inserted := 0
+	for &copy, i in clones {
+		insert_index := base_index + i
+		if !level_pcg_generator_insert_copy(
+			&LEVEL_DOC_VALUE.generators, insert_index, &copy, EXT.allocator,
+		) {
+			continue
+		}
+		entries[inserted] = LEVEL_UNDO_PCG_ENTRY {
+			index     = insert_index,
+			generator = level_pcg_generator_clone(&LEVEL_DOC_VALUE.generators[insert_index], EXT.allocator),
+		}
+		inserted += 1
+	}
+	if inserted == 0 {
+		delete(entries, EXT.allocator)
+		return 0
+	}
+	if inserted != len(entries) do entries = entries[:inserted]
+	level_pcg_selection_clear()
+	for id in new_ids do _ = level_pcg_selection_add(id)
+	_ = level_undo_push_pcg_add_many(entries)
+	return inserted
 }
 
 // Graph change invalidation -------------------------------------------------------

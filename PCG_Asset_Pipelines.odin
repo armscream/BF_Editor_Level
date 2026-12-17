@@ -645,10 +645,19 @@ level_pcg_variation_apply :: proc(
 	sample_index: u64,
 ) -> (out: LEVEL_PCG_POINT, variant: int, ok: bool) {
 	out = point
-	rng := level_pcg_variation_mix_seed(env, value, point)
+	out.variant_id = 0
+	out.variation_hash = 0
+	out.variation_flags = {}
+	seed_mix := level_pcg_variation_mix_seed(env, value, point)
+	rng := seed_mix
 	chosen := level_pcg_variation_pick_variant(env, value, usable, point, &rng, sample_index)
 	if chosen < 0 || chosen >= len(env.input.assets) do return point, -1, false
 	out.asset_slot = u32(chosen)
+	out.variant_id = u32(chosen)
+	out.variation_hash = level_pcg_hash_combine(seed_mix, u64(chosen))
+	out.variation_flags = {.Verified, .Deterministic}
+	if value.rules.use_foliage_seed_semantics do out.variation_flags += {.Seed_Semantics}
+	if value.rules.align_to_surface do out.variation_flags += {.Aligned}
 	out.seed = level_pcg_hash_combine(
 		point.seed,
 		level_pcg_hash_combine(u64(value.input_node_id.index), value.rules.seed_stream ~ u64(chosen)),
@@ -685,6 +694,7 @@ level_pcg_variation_apply :: proc(
 	if len(value.socket_rule.anchor) > 0 {
 		socket, found := level_pcg_asset_socket_find(env.input.asset_metas, chosen, value.socket_rule.anchor)
 		if !found do return point, chosen, false
+		out.variation_flags += {.Socket_Anchored}
 		socket_rotation := level_pcg_brush_quat_normalize(socket.rotation)
 		anchor_position := out.position
 		anchor_rotation := out.rotation

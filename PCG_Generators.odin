@@ -33,6 +33,7 @@ LEVEL_PCG_PREVIEW :: struct {
 	message:        string, // owned
 	attribute_text:  string, // owned
 	attribute_store: LEVEL_PCG_ATTRIBUTE_STORE,
+	spatial:         LEVEL_PCG_SPATIAL_INDEX,
 	output_type:     string, // owned
 	output_label:    string, // owned
 	output_cap:      int,
@@ -68,6 +69,12 @@ LEVEL_PCG_JOB :: struct {
 	have_result:  bool,
 }
 
+LEVEL_PCG_CLIPBOARD :: struct {
+	entries:     [dynamic]LEVEL_PCG_GENERATOR,
+	valid:       bool,
+	paste_count: int,
+}
+
 LEVEL_PCG_RUNTIME :: struct {
 	initialized:    bool,
 	show_preview:   bool,
@@ -86,6 +93,7 @@ LEVEL_PCG_RUNTIME :: struct {
 	splat_revision_seen:  u64,
 	splat_revision_valid: bool,
 	selected_override_id: CoreEditor.Level_Object_ID,
+	clipboard:            LEVEL_PCG_CLIPBOARD,
 }
 
 LEVEL_PCG_STATE_VALUE: LEVEL_PCG_RUNTIME
@@ -120,6 +128,7 @@ level_pcg_generator_add_default :: proc(
 	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
 	allocator := context.allocator,
 ) -> int {
+	if len(generators^) >= LEVEL_PCG_MAX_GENERATORS do return -1
 	if generators^ == nil {
 		generators^ = make([dynamic]LEVEL_PCG_GENERATOR, 0, 4, allocator)
 	}
@@ -430,6 +439,7 @@ level_pcg_preview_free :: proc(preview: ^LEVEL_PCG_PREVIEW, allocator := EXT.all
 	if len(preview.output_type) > 0 do delete(preview.output_type, allocator)
 	if len(preview.output_label) > 0 do delete(preview.output_label, allocator)
 	level_pcg_attribute_store_free(&preview.attribute_store, allocator)
+	level_pcg_spatial_index_free(&preview.spatial, allocator)
 	preview^ = {}
 }
 
@@ -502,6 +512,11 @@ level_pcg_preview_set :: proc(
 	if len(output_label) > 0 do preview.output_label = strings.clone(output_label, EXT.allocator)
 	preview.output_cap = output_cap
 	preview.source_hash = source_hash
+	if len(preview.points) > 0 {
+		preview.spatial = level_pcg_spatial_index_build(
+			preview.points, LEVEL_PCG_SPATIAL_TILE_SIZE, EXT.allocator,
+		)
+	}
 }
 
 level_pcg_preview_node_stat_find :: proc(
@@ -666,8 +681,19 @@ level_pcg_jobs_cancel_for :: proc(id: CoreEditor.Level_Object_ID) {
 // level_pcg_state_reset_document drops previews and jobs that belonged to the
 // previous document; called from level_doc_reset_layers.
 @(private)
+level_pcg_clipboard_clear :: proc() {
+	clipboard := &LEVEL_PCG_STATE_VALUE.clipboard
+	for &generator in clipboard.entries do level_pcg_generator_free(&generator, EXT.allocator)
+	if clipboard.entries != nil do delete(clipboard.entries)
+	clipboard.entries = nil
+	clipboard.valid = false
+	clipboard.paste_count = 0
+}
+
+@(private)
 level_pcg_state_reset_document :: proc() {
 	level_pcg_selection_clear()
+	level_pcg_clipboard_clear()
 	if !LEVEL_PCG_STATE_VALUE.initialized do return
 	for job in LEVEL_PCG_STATE_VALUE.jobs do if job != nil do level_pcg_job_free(job)
 	clear(&LEVEL_PCG_STATE_VALUE.jobs)
@@ -1238,22 +1264,52 @@ level_pcg_add_default_generator_entry :: proc() -> int {
 }
 
 @(private)
+level_pcg_generator_is_selected :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return level_pcg_selection_has(id) || id == LEVEL.selected_generator_id
+}
+
+@(private)
 level_pcg_delete_selected_generator :: proc() -> bool {
 	if !level_doc_open() do return false
 	level_pcg_selection_prune()
-	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
-	if index < 0 do return false
-	generator := &LEVEL_DOC_VALUE.generators[index]
-	removed := level_pcg_generator_clone(generator, EXT.allocator)
-	removed_id := generator.id
-	if !level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator) {
-		level_pcg_generator_free(&removed, EXT.allocator)
-		return false
+	indices := make([dynamic]int, 0, 4, EXT.allocator)
+	defer delete(indices)
+	ids := make([dynamic]CoreEditor.Level_Object_ID, 0, 4, EXT.allocator)
+	defer delete(ids)
+	for generator, index in LEVEL_DOC_VALUE.generators {
+		if !level_pcg_generator_is_selected(generator.id) do continue
+		append(&indices, index)
+		append(&ids, generator.id)
+	}
+	if len(indices) == 0 do return false
+	entries := make([]LEVEL_UNDO_PCG_ENTRY, len(indices), EXT.allocator)
+	removed_count := 0
+	for k := len(ids) - 1; k >= 0; k -= 1 {
+		id := ids[k]
+		index := level_pcg_generator_index_by_id(id)
+		if index < 0 do continue
+		removed := level_pcg_generator_clone(&LEVEL_DOC_VALUE.generators[index], EXT.allocator)
+		if !level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, EXT.allocator) {
+			level_pcg_generator_free(&removed, EXT.allocator)
+			continue
+		}
+		entries[k] = LEVEL_UNDO_PCG_ENTRY{index = index, generator = removed}
+		removed_count += 1
+		level_pcg_jobs_cancel_for(id)
+		level_pcg_graph_cache_clear(id)
+		level_pcg_preview_remove(id)
 	}
 	level_pcg_selection_clear()
-	level_pcg_jobs_cancel_for(removed_id)
-	level_pcg_graph_cache_clear(removed_id)
-	level_pcg_preview_remove(removed_id)
-	_ = level_undo_push_pcg_remove(index, removed)
+	if removed_count == 0 {
+		delete(entries, EXT.allocator)
+		return false
+	}
+	if removed_count == 1 {
+		entry := entries[0]
+		delete(entries, EXT.allocator)
+		_ = level_undo_push_pcg_remove(entry.index, entry.generator)
+		return true
+	}
+	_ = level_undo_push_pcg_remove_many(entries)
 	return true
 }

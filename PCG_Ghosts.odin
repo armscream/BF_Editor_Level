@@ -46,6 +46,10 @@ LEVEL_PCG_GHOST_STATS :: struct {
 	density_cells:    int,
 	density_shown:    int,
 	density_max:      f32,
+	variation_varied: int,
+	variation_verified: int,
+	variation_unverified: int,
+	spatial_tiles:    int,
 	budget_truncated: bool,
 	counts:           [dynamic]LEVEL_PCG_GHOST_COUNT,   // owned
 	variants:         [dynamic]LEVEL_PCG_GHOST_VARIANT, // owned
@@ -675,6 +679,7 @@ level_pcg_ghost_build_applied :: proc(
 ) {
 	points := preview != nil ? preview.points : nil
 	ghost.stats.points_total = len(points)
+	if preview != nil do ghost.stats.spatial_tiles = len(preview.spatial.tiles)
 	in_bounds_count := 0
 	for point in points {
 		if !level_pcg_ghost_point_in_bounds(record, point.position) {
@@ -684,6 +689,19 @@ level_pcg_ghost_build_applied :: proc(
 		in_bounds_count += 1
 		level_pcg_ghost_stats_count(&ghost.stats, point.pipeline, point.layer)
 		level_pcg_ghost_stats_variant(&ghost.stats, point.asset_slot)
+		variation_metadata := .Verified in point.variation_flags ||
+			point.variation_hash != 0 || point.variant_id != 0
+		if variation_metadata {
+			ghost.stats.variation_varied += 1
+			metadata_ok := .Verified in point.variation_flags &&
+				.Deterministic in point.variation_flags &&
+				point.variation_hash != 0 && point.variant_id == point.asset_slot
+			if metadata_ok {
+				ghost.stats.variation_verified += 1
+			} else {
+				ghost.stats.variation_unverified += 1
+			}
+		}
 	}
 	if .Applied in flags && in_bounds_count > 0 {
 		budget := LEVEL_PCG_GHOST_APPLIED_POINT_BUDGET
@@ -991,6 +1009,15 @@ level_pcg_ghost_stats_text :: proc(stats: ^LEVEL_PCG_GHOST_STATS) -> string {
 	)
 	if stats.density_cells > 0 {
 		fmt.sbprintf(&b, " density:%d/%d cells max %.2f", stats.density_shown, stats.density_cells, stats.density_max)
+	}
+	if stats.variation_varied > 0 {
+		fmt.sbprintf(
+			&b, " variations:%d verified, %d unverified",
+			stats.variation_verified, stats.variation_unverified,
+		)
+	}
+	if stats.spatial_tiles > 0 {
+		fmt.sbprintf(&b, " tiles:%d", stats.spatial_tiles)
 	}
 	if len(stats.counts) > 0 {
 		strings.write_string(&b, " [")
