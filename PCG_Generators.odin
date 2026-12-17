@@ -23,6 +23,8 @@ LEVEL_PCG_MESH_POINT_BUDGET :: 1024
 LEVEL_PCG_PREVIEW :: struct {
 	id:          CoreEditor.Level_Object_ID,
 	points:      []LEVEL_PCG_POINT, // owned
+	rejected:    []LEVEL_PCG_REJECTED_POINT, // owned
+	samplers:    []LEVEL_PCG_SAMPLER_HINT, // owned
 	bounds:      mth.AABB,
 	have_bounds: bool,
 	status:      LEVEL_PCG_STATUS,
@@ -56,6 +58,9 @@ LEVEL_PCG_RUNTIME :: struct {
 	initialized:    bool,
 	show_preview:   bool,
 	previews:       [dynamic]LEVEL_PCG_PREVIEW,
+	ghosts:         [dynamic]LEVEL_PCG_GHOST,
+	ghost_dirty:    [dynamic]LEVEL_PCG_GHOST_DIRTY,
+	ghost_show_all: bool,
 	jobs:           [dynamic]^LEVEL_PCG_JOB,
 	overlay_active: bool,
 	mesh_active:    bool,
@@ -78,6 +83,8 @@ level_pcg_state_ensure :: proc() {
 	LEVEL_PCG_STATE_VALUE.initialized = true
 	LEVEL_PCG_STATE_VALUE.show_preview = true
 	LEVEL_PCG_STATE_VALUE.previews = make([dynamic]LEVEL_PCG_PREVIEW, 0, 4, EXT.allocator)
+	LEVEL_PCG_STATE_VALUE.ghosts = make([dynamic]LEVEL_PCG_GHOST, 0, 4, EXT.allocator)
+	LEVEL_PCG_STATE_VALUE.ghost_dirty = make([dynamic]LEVEL_PCG_GHOST_DIRTY, 0, 4, EXT.allocator)
 	LEVEL_PCG_STATE_VALUE.jobs = make([dynamic]^LEVEL_PCG_JOB, 0, 2, EXT.allocator)
 }
 
@@ -358,6 +365,8 @@ level_pcg_preview_find :: proc(id: CoreEditor.Level_Object_ID) -> int {
 level_pcg_preview_free :: proc(preview: ^LEVEL_PCG_PREVIEW, allocator := EXT.allocator) {
 	if preview == nil do return
 	if preview.points != nil do delete(preview.points, allocator)
+	if preview.rejected != nil do delete(preview.rejected, allocator)
+	if preview.samplers != nil do delete(preview.samplers, allocator)
 	if len(preview.message) > 0 do delete(preview.message, allocator)
 	preview^ = {}
 }
@@ -371,6 +380,8 @@ level_pcg_preview_set :: proc(
 	status: LEVEL_PCG_STATUS,
 	message: string,
 	source_hash: u64,
+	rejected: []LEVEL_PCG_REJECTED_POINT = nil,
+	samplers: []LEVEL_PCG_SAMPLER_HINT = nil,
 ) {
 	level_pcg_state_ensure()
 	index := level_pcg_preview_find(id)
@@ -385,11 +396,34 @@ level_pcg_preview_set :: proc(
 		preview.points = make([]LEVEL_PCG_POINT, len(points), EXT.allocator)
 		copy(preview.points, points)
 	}
+	if len(rejected) > 0 {
+		preview.rejected = make([]LEVEL_PCG_REJECTED_POINT, len(rejected), EXT.allocator)
+		copy(preview.rejected, rejected)
+	}
+	if len(samplers) > 0 {
+		preview.samplers = make([]LEVEL_PCG_SAMPLER_HINT, len(samplers), EXT.allocator)
+		copy(preview.samplers, samplers)
+	}
 	preview.bounds = bounds
 	preview.have_bounds = have_bounds
 	preview.status = status
 	if len(message) > 0 do preview.message = strings.clone(message, EXT.allocator)
 	preview.source_hash = source_hash
+}
+
+// level_pcg_preview_mark_pending keeps the last completed point set visible
+// while a new job runs and marks the preview pending.
+@(private)
+level_pcg_preview_mark_pending :: proc(id: CoreEditor.Level_Object_ID, message: string) {
+	level_pcg_state_ensure()
+	index := level_pcg_preview_find(id)
+	if index < 0 {
+		append(&LEVEL_PCG_STATE_VALUE.previews, LEVEL_PCG_PREVIEW{id = id})
+		index = len(LEVEL_PCG_STATE_VALUE.previews) - 1
+	}
+	preview := &LEVEL_PCG_STATE_VALUE.previews[index]
+	preview.status = .Pending
+	level_string_own(&preview.message, message, EXT.allocator)
 }
 
 @(private)
@@ -399,6 +433,7 @@ level_pcg_preview_remove :: proc(id: CoreEditor.Level_Object_ID) {
 		level_pcg_preview_free(&LEVEL_PCG_STATE_VALUE.previews[index])
 		ordered_remove(&LEVEL_PCG_STATE_VALUE.previews, index)
 	}
+	level_pcg_ghost_remove(id)
 }
 
 @(private)
@@ -408,6 +443,7 @@ level_pcg_previews_clear :: proc() {
 		level_pcg_preview_free(&preview)
 	}
 	clear(&LEVEL_PCG_STATE_VALUE.previews)
+	level_pcg_ghosts_clear()
 }
 
 @(private)
@@ -477,9 +513,14 @@ level_pcg_state_reset_document :: proc() {
 	clear(&LEVEL_PCG_STATE_VALUE.jobs)
 	level_pcg_previews_clear()
 	if LEVEL_PCG_STATE_VALUE.previews != nil do delete(LEVEL_PCG_STATE_VALUE.previews)
+	if LEVEL_PCG_STATE_VALUE.ghosts != nil do delete(LEVEL_PCG_STATE_VALUE.ghosts)
+	if LEVEL_PCG_STATE_VALUE.ghost_dirty != nil do delete(LEVEL_PCG_STATE_VALUE.ghost_dirty)
 	if LEVEL_PCG_STATE_VALUE.jobs != nil do delete(LEVEL_PCG_STATE_VALUE.jobs)
 	LEVEL_PCG_STATE_VALUE.previews = nil
+	LEVEL_PCG_STATE_VALUE.ghosts = nil
+	LEVEL_PCG_STATE_VALUE.ghost_dirty = nil
 	LEVEL_PCG_STATE_VALUE.jobs = nil
+	LEVEL_PCG_STATE_VALUE.ghost_show_all = false
 	if len(LEVEL_PCG_STATE_VALUE.drag_source) > 0 {
 		delete(LEVEL_PCG_STATE_VALUE.drag_source, EXT.allocator)
 	}
@@ -636,8 +677,19 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 	if result.graph_hash != 0 do generator.last_graph_hash = result.graph_hash
 	level_pcg_preview_set(
 		id, result.points[:], result.bounds, result.have_bounds,
-		status, message, result.source_hash,
+		status, message, result.source_hash, result.rejected[:], result.samplers[:],
 	)
+	level_pcg_ghost_rebuild(id)
+	if status == .Ok && result.graph_hash != 0 {
+		if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
+		current_hash := level_pcg_generator_source_hash(
+			generator.seed, generator.bounds, generator.have_bounds, result.graph_hash,
+			level_pcg_bounds_parameter_hash(generator),
+		)
+		// A newer edit landed while the job ran: keep the last result visible as
+		// stale and schedule a debounced re-evaluation.
+		if current_hash != result.source_hash do level_pcg_ghost_mark_dirty(id)
+	}
 	level_touch_authoring()
 }
 
@@ -656,6 +708,8 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		}
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
+	level_pcg_ghost_mark_stale(id)
+	level_pcg_ghost_clear_dirty(id)
 	if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
 	resolved := level_pcg_resolve_graph_path(generator.graph_path, EXT.allocator)
 	if len(resolved) == 0 {
@@ -673,6 +727,7 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		level_pcg_graph_asset_info_free(&graph_info, allocator)
 		level_pcg_generator_set_status(generator, .Error, message)
 		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
+		level_pcg_ghost_rebuild(id)
 		return false
 	}
 	level_pcg_graph_asset_register(generator, &graph_info)
@@ -684,6 +739,7 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		if data != nil do delete(data, allocator)
 		level_pcg_generator_set_status(generator, .Error, fmt.tprintf("Could not read %s", resolved))
 		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
+		level_pcg_ghost_rebuild(id)
 		return false
 	}
 
@@ -736,7 +792,8 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 			if EditorJob.editor_job_start(&job.job, level_pcg_job_run, rawptr(job)) {
 				append(&LEVEL_PCG_STATE_VALUE.jobs, job)
 				level_pcg_generator_set_status(generator, .Pending, "Evaluating...")
-				level_pcg_preview_set(id, nil, {}, false, .Pending, "Evaluating...", request.source_hash)
+				level_pcg_preview_mark_pending(id, "Evaluating...")
+				level_pcg_ghost_mark_stale(id)
 				level_touch_authoring()
 				return true
 			}
@@ -792,7 +849,9 @@ level_pcg_step :: proc(_: rawptr) {
 			}
 		}
 	}
+	level_pcg_ghosts_prune()
 	level_pcg_graph_scan_step()
+	level_pcg_ghost_debounce_step()
 }
 
 @(private)
@@ -804,34 +863,6 @@ level_pcg_overlay_line :: proc(a, b: [3]f32, color: [4]f32, count: ^int) {
 	count^ += 1
 }
 
-@(private)
-level_pcg_mesh_triangle :: proc(a, b, c: [3]f32, color: [4]f32, count: ^int) {
-	if count^ + 3 > LEVEL_PCG_MESH_CAP do return
-	LEVEL_PCG_MESH_VERTS[count^] = Core.Overlay_Line_Vertex{position = a, color = color}
-	count^ += 1
-	LEVEL_PCG_MESH_VERTS[count^] = Core.Overlay_Line_Vertex{position = b, color = color}
-	count^ += 1
-	LEVEL_PCG_MESH_VERTS[count^] = Core.Overlay_Line_Vertex{position = c, color = color}
-	count^ += 1
-}
-
-@(private)
-level_pcg_mesh_marker :: proc(position: [3]f32, size: f32, color: [4]f32, count: ^int) {
-	top := position + {0, size, 0}
-	bottom := position - {0, size, 0}
-	px := position + {size, 0, 0}
-	nx := position - {size, 0, 0}
-	pz := position + {0, 0, size}
-	nz := position - {0, 0, size}
-	level_pcg_mesh_triangle(top, px, pz, color, count)
-	level_pcg_mesh_triangle(top, pz, nx, color, count)
-	level_pcg_mesh_triangle(top, nx, nz, color, count)
-	level_pcg_mesh_triangle(top, nz, px, color, count)
-	level_pcg_mesh_triangle(bottom, pz, px, color, count)
-	level_pcg_mesh_triangle(bottom, nx, pz, color, count)
-	level_pcg_mesh_triangle(bottom, nz, nx, color, count)
-	level_pcg_mesh_triangle(bottom, px, nz, color, count)
-}
 
 @(private)
 level_pcg_clear_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
@@ -846,21 +877,22 @@ level_pcg_clear_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	}
 }
 
-// level_pcg_sync_overlay publishes preview points on line layer 2 and a small
-// point marker mesh on mesh layer 2. Layers 0/1 stay owned by terrain, brushes
-// and splines.
+// level_pcg_sync_overlay publishes ghost buffers on line layer 2 and mesh
+// layer 2. Layers 0/1 stay owned by terrain, brushes and splines.
 @(private)
 level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	if renderer == nil do return
 	if !LEVEL_PCG_STATE_VALUE.initialized ||
 	   !LEVEL_PCG_STATE_VALUE.show_preview ||
-	   (len(LEVEL_PCG_STATE_VALUE.previews) == 0 && !LEVEL_PCG_STATE_VALUE.drag_active) {
+	   (len(LEVEL_PCG_STATE_VALUE.ghosts) == 0 && !LEVEL_PCG_STATE_VALUE.drag_active) {
+		if LEVEL_PCG_STATE_VALUE.initialized && !LEVEL_PCG_STATE_VALUE.show_preview {
+			level_pcg_ghosts_clear()
+		}
 		level_pcg_clear_overlay(renderer)
 		return
 	}
 	line_count := 0
 	mesh_count := 0
-	mesh_points := 0
 	if LEVEL_PCG_STATE_VALUE.drag_active {
 		lo := LEVEL_PCG_STATE_VALUE.drag_bounds.min
 		hi := LEVEL_PCG_STATE_VALUE.drag_bounds.max
@@ -890,40 +922,31 @@ level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 			level_pcg_overlay_line({lo.x, lo.y, z}, {hi.x, lo.y, z}, grid_color, &line_count)
 		}
 	}
-	for &preview in LEVEL_PCG_STATE_VALUE.previews {
-		if !level_layer_object_visible(preview.id) do continue
-		if len(preview.points) == 0 && !preview.have_bounds do continue
-		selected := preview.id == LEVEL.selected_generator_id || level_pcg_selection_has(preview.id)
-		point_color := selected ? [4]f32{2.2, 1.4, 0.35, 1} : [4]f32{0.35, 0.9, 0.55, 1}
-		normal_color := [4]f32{0.35, 0.55, 1.2, 1}
-		bounds_color := selected ? [4]f32{0.9, 0.6, 0.2, 1} : [4]f32{0.25, 0.45, 0.35, 1}
-		if preview.have_bounds {
-			lo := preview.bounds.min
-			hi := preview.bounds.max
-			corners := [8][3]f32{
-				{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z},
-				{lo.x, hi.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, hi.z}, {hi.x, hi.y, hi.z},
-			}
-			edges := [12][2]int{
-				{0, 1}, {0, 2}, {1, 3}, {2, 3},
-				{4, 5}, {4, 6}, {5, 7}, {6, 7},
-				{0, 4}, {1, 5}, {2, 6}, {3, 7},
-			}
-			for edge in edges {
-				level_pcg_overlay_line(corners[edge[0]], corners[edge[1]], bounds_color, &line_count)
-			}
+	for &ghost in LEVEL_PCG_STATE_VALUE.ghosts {
+		if !level_layer_object_visible(ghost.bounds_id) do continue
+		selected := ghost.bounds_id == LEVEL.selected_generator_id ||
+		            level_pcg_selection_has(ghost.bounds_id)
+		include_full := selected || LEVEL_PCG_STATE_VALUE.ghost_show_all
+		for vertex in ghost.bounds_lines {
+			if line_count >= LEVEL_PCG_OVERLAY_CAP do break
+			LEVEL_PCG_OVERLAY_VERTS[line_count] = vertex
+			line_count += 1
 		}
-		for point in preview.points {
-			if line_count + 8 > LEVEL_PCG_OVERLAY_CAP do break
-			p := point.position
-			level_pcg_overlay_line(p - {0.25, 0, 0}, p + {0.25, 0, 0}, point_color, &line_count)
-			level_pcg_overlay_line(p - {0, 0.25, 0}, p + {0, 0.25, 0}, point_color, &line_count)
-			level_pcg_overlay_line(p - {0, 0, 0.25}, p + {0, 0, 0.25}, point_color, &line_count)
-			level_pcg_overlay_line(p, p + point.normal * 0.5, normal_color, &line_count)
-			if mesh_points < LEVEL_PCG_MESH_POINT_BUDGET && mesh_count + 24 <= LEVEL_PCG_MESH_CAP {
-				level_pcg_mesh_marker(p, 0.16, point_color, &mesh_count)
-				mesh_points += 1
-			}
+		if !include_full do continue
+		for vertex in ghost.spacing_lines {
+			if line_count >= LEVEL_PCG_OVERLAY_CAP do break
+			LEVEL_PCG_OVERLAY_VERTS[line_count] = vertex
+			line_count += 1
+		}
+		for vertex in ghost.applied_lines {
+			if line_count >= LEVEL_PCG_OVERLAY_CAP do break
+			LEVEL_PCG_OVERLAY_VERTS[line_count] = vertex
+			line_count += 1
+		}
+		for vertex in ghost.applied_mesh {
+			if mesh_count >= LEVEL_PCG_MESH_CAP do break
+			LEVEL_PCG_MESH_VERTS[mesh_count] = vertex
+			mesh_count += 1
 		}
 	}
 	if line_count > 0 && renderer.overlay_layer_lines_set != nil {

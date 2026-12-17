@@ -557,6 +557,16 @@ LEVEL_UI :: struct {
 	pcg_fields_generator:  CoreEditor.Level_Object_ID,
 	pcg_open_graph:        u64,
 	pcg_preview_check:     u64,
+	pcg_preview_bounds:    u64,
+	pcg_preview_spacing:   u64,
+	pcg_preview_applied:   u64,
+	pcg_preview_excluded:  u64,
+	pcg_preview_density:   u64,
+	pcg_preview_splat:     u64,
+	pcg_preview_generator: CoreEditor.Level_Object_ID,
+	pcg_preview_flags_last: bit_set[LEVEL_PCG_PREVIEW_FLAG; u8],
+	pcg_ghost_all:         u64,
+	pcg_ghost_status:      u64,
 	pcg_spline_status:     u64,
 	pcg_bind_spline:       u64,
 	pcg_clear_spline:      u64,
@@ -4051,7 +4061,38 @@ level_build_pcg :: proc(parent: u64) {
 	LEVEL.pcg_preview_check = level_check_tip(
 		body, "level.pcg.preview", "Show preview", &LEVEL_CHECK_STYLE,
 		LEVEL_PCG_STATE_VALUE.show_preview,
-		"Draws evaluated PCG bounds and points on overlay line layer 2 and marker meshes on mesh layer 2.",
+		"Draws evaluated PCG ghosts on overlay line layer 2 and marker meshes on mesh layer 2.",
+	)
+	LEVEL.pcg_preview_bounds = level_check_tip(
+		body, "level.pcg.preview.bounds", "Bounds ghost", &LEVEL_CHECK_STYLE, true,
+		"Draws the selected bounds shape envelope.",
+	)
+	LEVEL.pcg_preview_spacing = level_check_tip(
+		body, "level.pcg.preview.spacing", "Spacing ghost", &LEVEL_CHECK_STYLE, true,
+		"Draws sampler grid lattice, min-spacing discs and spline sample ticks from sampler metadata.",
+	)
+	LEVEL.pcg_preview_applied = level_check_tip(
+		body, "level.pcg.preview.applied", "Applied ghost", &LEVEL_CHECK_STYLE, true,
+		"Draws ghost placements tinted by pipeline and splat layer.",
+	)
+	LEVEL.pcg_preview_excluded = level_check_tip(
+		body, "level.pcg.preview.excluded", "Excluded marks", &LEVEL_CHECK_STYLE, false,
+		"Draws clipped and rejected points as dim crosses.",
+	)
+	LEVEL.pcg_preview_density = level_check_tip(
+		body, "level.pcg.preview.density", "Density tint", &LEVEL_CHECK_STYLE, false,
+		"Scales applied ghost marker brightness by point density.",
+	)
+	LEVEL.pcg_preview_splat = level_check_tip(
+		body, "level.pcg.preview.splat", "Splat layer tint", &LEVEL_CHECK_STYLE, true,
+		"Keeps applied ghost colors keyed by splat layer and pipeline.",
+	)
+	LEVEL.pcg_ghost_all = level_check_tip(
+		body, "level.pcg.ghost.all", "Show all ghost bounds", &LEVEL_CHECK_STYLE, false,
+		"Draws full spacing and applied ghosts for every visible bounds, not only the selected one (budgeted).",
+	)
+	LEVEL.pcg_ghost_status = level_label(
+		body, "level.pcg.ghost_status", "Ghost: none", &LEVEL_NOTE_STYLE,
 	)
 	LEVEL.pcg_graph_status = level_label(
 		body, "level.pcg.graph_status", "Graph: select a generator", &LEVEL_NOTE_STYLE,
@@ -5095,6 +5136,13 @@ level_sync_pcg_status :: proc() {
 		on := level_get_checked(LEVEL.pcg_preview_check)
 		if on != LEVEL_PCG_STATE_VALUE.show_preview {
 			LEVEL_PCG_STATE_VALUE.show_preview = on
+			if on do level_pcg_ghost_rebuild_all()
+		}
+	}
+	if LEVEL.pcg_ghost_all != 0 {
+		on := level_get_checked(LEVEL.pcg_ghost_all)
+		if on != LEVEL_PCG_STATE_VALUE.ghost_show_all {
+			LEVEL_PCG_STATE_VALUE.ghost_show_all = on
 		}
 	}
 	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
@@ -5133,6 +5181,14 @@ level_sync_pcg_status :: proc() {
 		level_set_enabled(LEVEL.pcg_clear_assets, false)
 		level_set_enabled(LEVEL.pcg_clear_overrides, false)
 		level_set_enabled(LEVEL.pcg_commit, false)
+		for widget in ([6]u64{
+			LEVEL.pcg_preview_bounds, LEVEL.pcg_preview_spacing, LEVEL.pcg_preview_applied,
+			LEVEL.pcg_preview_excluded, LEVEL.pcg_preview_density, LEVEL.pcg_preview_splat,
+		}) {
+			if widget != 0 do level_set_enabled(widget, false)
+		}
+		if LEVEL.pcg_ghost_status != 0 do level_set_text(LEVEL.pcg_ghost_status, "Ghost: none")
+		LEVEL.pcg_preview_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
 		if LEVEL.pcg_name_box != 0 do level_set_text(LEVEL.pcg_name_box, "")
 		if LEVEL.pcg_seed_box != 0 do level_set_text(LEVEL.pcg_seed_box, "")
 		LEVEL.pcg_fields_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
@@ -5222,6 +5278,50 @@ level_sync_pcg_status :: proc() {
 		(generator.output_policy == .Commit_Entities ||
 		generator.output_policy == .Bake_Assets) && len(generator.assets) > 0,
 	)
+	preview_widgets := [6]u64{
+		LEVEL.pcg_preview_bounds, LEVEL.pcg_preview_spacing, LEVEL.pcg_preview_applied,
+		LEVEL.pcg_preview_excluded, LEVEL.pcg_preview_density, LEVEL.pcg_preview_splat,
+	}
+	for widget in preview_widgets do if widget != 0 do level_set_enabled(widget, true)
+	preview_flags := [6]LEVEL_PCG_PREVIEW_FLAG{
+		.Bounds, .Spacing, .Applied, .Excluded, .Density, .Splat_Mask,
+	}
+	flags := generator.preview_flags
+	if LEVEL.pcg_preview_generator != generator.id {
+		LEVEL.pcg_preview_generator = generator.id
+		LEVEL.pcg_preview_flags_last = flags
+		for flag, i in preview_flags {
+			if preview_widgets[i] != 0 do level_set_checked(preview_widgets[i], flag in flags)
+		}
+	} else {
+		wanted := flags
+		changed := false
+		for flag, i in preview_flags {
+			widget := preview_widgets[i]
+			if widget == 0 do continue
+			on := level_get_checked(widget)
+			current := flag in flags
+			last := flag in LEVEL.pcg_preview_flags_last
+			if on != current && on != last {
+				if on {
+					wanted += {flag}
+				} else {
+					wanted -= {flag}
+				}
+				changed = true
+			} else if on != current && on == last {
+				level_set_checked(widget, current)
+			}
+		}
+		LEVEL.pcg_preview_flags_last = wanted
+		if changed {
+			before := level_pcg_generator_clone(generator, EXT.allocator)
+			generator.preview_flags = wanted
+			level_touch_authoring()
+			level_pcg_push_edit(before, generator, "Set PCG preview flags")
+			level_pcg_ghost_rebuild(generator.id)
+		}
+	}
 	graph_path := len(generator.graph_path) > 0 ? generator.graph_path : "none"
 	if generator.graph_asset.id != Core.ASSET_INVALID {
 		level_set_text(
@@ -5269,6 +5369,16 @@ level_sync_pcg_status :: proc() {
 		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts) - %s", label, shape_name, status, points, generator.status_message))
 	} else {
 		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts)", label, shape_name, status, points))
+	}
+	if LEVEL.pcg_ghost_status != 0 {
+		if ghost_index := level_pcg_ghost_find(generator.id); ghost_index >= 0 {
+			ghost := &LEVEL_PCG_STATE_VALUE.ghosts[ghost_index]
+			text := level_pcg_ghost_stats_text(&ghost.stats)
+			if ghost.stale do text = fmt.tprintf("%s (stale)", text)
+			level_set_text(LEVEL.pcg_ghost_status, text)
+		} else {
+			level_set_text(LEVEL.pcg_ghost_status, "Ghost: none")
+		}
 	}
 	spline_id := level_pcg_generator_input_spline_id(generator)
 	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
@@ -6371,6 +6481,7 @@ level_pcg_gizmo_begin :: proc "c" (user: rawptr) {
 	context = runtime.default_context()
 	_ = user
 	LEVEL.pcg_gizmo_dragging = true
+	for id in LEVEL.selected_generator_ids do level_pcg_ghost_set_dragging(id, true)
 	LEVEL.pcg_gizmo_start_pivot = LEVEL.pcg_gizmo_pivot
 	LEVEL.pcg_gizmo_start_rotation = LEVEL.pcg_gizmo_rotation
 	LEVEL.pcg_gizmo_start_scale = LEVEL.pcg_gizmo_scale
@@ -6462,7 +6573,10 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 		generator.have_bounds = true
 		changed = true
 	}
-	if changed do level_touch_authoring()
+	if changed {
+		level_touch_authoring()
+		for id in LEVEL.selected_generator_ids do level_pcg_ghost_mark_dirty(id)
+	}
 }
 
 @(private)
@@ -6470,6 +6584,7 @@ level_pcg_gizmo_end :: proc "c" (user: rawptr) {
 	context = runtime.default_context()
 	_ = user
 	LEVEL.pcg_gizmo_dragging = false
+	for id in LEVEL.selected_generator_ids do level_pcg_ghost_set_dragging(id, false)
 	if len(LEVEL.pcg_gizmo_start_generators) == 0 do return
 
 	before := make([dynamic]LEVEL_PCG_GENERATOR, 0, len(LEVEL.pcg_gizmo_start_generators), EXT.allocator)

@@ -851,8 +851,9 @@ level_pcg_eval_add_sampler :: proc(
 	node: ^NG.Graph_Node,
 	hint: LEVEL_PCG_SAMPLER_HINT,
 ) {
-	hint.node_index = node.id.index
-	append(&env.result.samplers, hint)
+	entry := hint
+	entry.node_index = node.id.index
+	append(&env.result.samplers, entry)
 }
 
 @(private)
