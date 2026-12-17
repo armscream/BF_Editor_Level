@@ -12,6 +12,7 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import CoreSchema "../../Core/Schema"
 import CoreUI "../../Core/UI"
+import CGUI "../../Modules/BF_UI/facade"
 @(private)
 LEVEL_TREE_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
@@ -278,6 +279,7 @@ level_hierarchy_step :: proc() {
 	}
 
 	level_hierarchy_menus_step(tree)
+	level_hierarchy_drag_step(tree)
 
 	ep := EXT.ep
 
@@ -500,6 +502,103 @@ level_hierarchy_step :: proc() {
 		if !level_hierarchy_kind_is_authoring(kind) {
 			LEVEL.hierarchy_selected = -1
 			level_tree_set_selected(tree, -1)
+		}
+	}
+}
+
+@(private)
+level_hierarchy_tree_item_at :: proc(tree: u64, x, y: f32) -> int {
+	ui := EXT.ui
+	if tree == 0 || ui == nil || ui.get_gui == nil || EXT.ui_ctx == nil do return -1
+	gui := cast(^CGUI.GUI)ui.get_gui(ui.instance, EXT.ui_ctx)
+	if gui == nil do return -1
+	handle := CGUI.Widget_ID {
+		index      = u32(tree & 0xFFFF_FFFF),
+		generation = u32(tree >> 32),
+	}
+	return CGUI.Tree_Item_At_Point(gui, handle, x, y)
+}
+
+@(private)
+level_hierarchy_drag_clear :: proc() {
+	LEVEL.hierarchy_drag_pending = false
+	LEVEL.hierarchy_dragging = false
+	LEVEL.hierarchy_drag_entity = 0
+	LEVEL.hierarchy_drag_target = 0
+	LEVEL.hierarchy_drag_has_target = false
+}
+
+@(private)
+level_hierarchy_reparent_entity :: proc(entity, parent: u32) -> bool {
+	if entity == parent do return false
+	info: Core.Map_DB_Entity_Info
+	if Core.engine_mapdb_get_entity(entity, &info).error != .None {
+		level_log("hierarchy: dragged entity no longer exists\n", reveal = true)
+		return false
+	}
+	if info.has_parent && info.parent == parent do return false
+	old_parent := info.parent
+	old_has := info.has_parent
+	if Core.engine_mapdb_get_entity(parent, &info).error != .None do return false
+	result := level_entity_parent_apply(entity, parent, true)
+	if result.error != .None {
+		level_log("hierarchy: reparent failed (self/cycle or stale entity)\n", reveal = true)
+		return false
+	}
+	_ = level_undo_push_entity_parent(
+		entity, old_parent, old_has, parent, true, "Reparent entity",
+	)
+	return true
+}
+
+@(private)
+level_hierarchy_drag_step :: proc(tree: u64) {
+	if LEVEL.hierarchy_tabs != 0 && level_tab_active(LEVEL.hierarchy_tabs) != 1 {
+		level_hierarchy_drag_clear()
+		return
+	}
+	ptr := level_pointer()
+	if !ptr.known {
+		level_hierarchy_drag_clear()
+		return
+	}
+	if ptr.pressed && !ptr.right_pressed && !ptr.right_down &&
+	   (ptr.mods & (CoreUI.UI_MOD_SHIFT | CoreUI.UI_MOD_CTRL)) == 0 {
+		level_hierarchy_drag_clear()
+		row := level_hierarchy_tree_item_at(tree, ptr.x, ptr.y)
+		if row >= 0 && int(row) < len(LEVEL.hierarchy_kinds) &&
+		   LEVEL.hierarchy_kinds[row] == .Entity {
+			LEVEL.hierarchy_drag_pending = true
+			LEVEL.hierarchy_drag_entity = LEVEL.hierarchy_entities[row]
+			LEVEL.hierarchy_drag_start = {ptr.x, ptr.y}
+		}
+	}
+	if !LEVEL.hierarchy_drag_pending && !LEVEL.hierarchy_dragging do return
+	if !ptr.down || ptr.released {
+		target := LEVEL.hierarchy_drag_target
+		has_target := LEVEL.hierarchy_drag_has_target
+		source := LEVEL.hierarchy_drag_entity
+		dropping := LEVEL.hierarchy_dragging
+		level_hierarchy_drag_clear()
+		if dropping && has_target && target != source {
+			_ = level_hierarchy_reparent_entity(source, target)
+		}
+		return
+	}
+	if LEVEL.hierarchy_drag_pending && !LEVEL.hierarchy_dragging {
+		dx := ptr.x - LEVEL.hierarchy_drag_start[0]
+		dy := ptr.y - LEVEL.hierarchy_drag_start[1]
+		if abs(dx) + abs(dy) >= 4 do LEVEL.hierarchy_dragging = true
+	}
+	if LEVEL.hierarchy_dragging {
+		row := level_hierarchy_tree_item_at(tree, ptr.x, ptr.y)
+		if row >= 0 && int(row) < len(LEVEL.hierarchy_kinds) &&
+		   LEVEL.hierarchy_kinds[row] == .Entity {
+			LEVEL.hierarchy_drag_target = LEVEL.hierarchy_entities[row]
+			LEVEL.hierarchy_drag_has_target = true
+		} else {
+			LEVEL.hierarchy_drag_target = 0
+			LEVEL.hierarchy_drag_has_target = false
 		}
 	}
 }
@@ -1721,6 +1820,7 @@ level_hierarchy_free :: proc() {
 	LEVEL.hierarchy_brush_signature = ~u64(0)
 	LEVEL.hierarchy_selection_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1
+	level_hierarchy_drag_clear()
 	LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.brush_detail_count = 0
 }

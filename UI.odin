@@ -382,6 +382,26 @@ LEVEL_PREFAB_OVERRIDE_FIELDS :: struct {
 	scale_row:    u64,
 	scale:        [3]u64,
 	set_transform: u64,
+	bounds_label: u64,
+	bounds_row:   u64,
+	bounds:       [6]u64,
+	set_bounds:   u64,
+	light_label:  u64,
+	light_kind_label: u64,
+	light_kind:   u64,
+	light_color_label: u64,
+	light_color_row: u64,
+	light_color:  [3]u64,
+	light_intensity_label: u64,
+	light_intensity: u64,
+	light_range_label: u64,
+	light_range:  u64,
+	light_cone_label: u64,
+	light_cone_row: u64,
+	light_inner:  u64,
+	light_outer:  u64,
+	light_shadow: u64,
+	set_light:    u64,
 	clear:        u64,
 	prefab:       PREFAB,
 	prefab_valid: bool,
@@ -860,6 +880,12 @@ LEVEL_UI :: struct {
 	// signature that rebuilds the tree when the extent changes.
 	hierarchy_selected_entities: [dynamic]u32,
 	hierarchy_selection_signature: u64,
+	hierarchy_drag_pending: bool,
+	hierarchy_dragging: bool,
+	hierarchy_drag_entity: u32,
+	hierarchy_drag_start: [2]f32,
+	hierarchy_drag_target: u32,
+	hierarchy_drag_has_target: bool,
 
 	// Authoring-object selection (brushes). Independent of the MapDB entity
 	// selection, which the editor owns.
@@ -4189,10 +4215,89 @@ level_build_prefabs :: proc(parent: u64) {
 		level_prefab_override_transform_pressed, nil,
 		"Stores a Transform override for the selected node and rebuilds the instance entities.",
 	)
+	of.bounds_label = level_label_tip(
+		body, "level.prefab.override.bounds.label", "Bounds override (min xyz, max xyz)", &LEVEL_LABEL_STYLE,
+		"Local-space bounds override in metres.",
+	)
+	of.bounds_row = level_hbox(body, "level.prefab.override.bounds.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 6 {
+		of.bounds[i] = level_text_box_tip(
+			of.bounds_row, fmt.tprintf("level.prefab.override.bounds.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			i < 3 ? "Bounds override minimum axis in metres." : "Bounds override maximum axis in metres.",
+		)
+	}
+	of.set_bounds = level_button_tip(
+		body, "level.prefab.override.bounds.set", "Set Bounds Override", &LEVEL_BUTTON_STYLE,
+		level_prefab_override_bounds_pressed, nil,
+		"Stores a Bounds override for the selected node and rebuilds the instance entities.",
+	)
+	of.light_label = level_label_tip(
+		body, "level.prefab.override.light.label", "Light override", &LEVEL_LABEL_STYLE,
+		"Replaces the node's light when this instance is unpacked.",
+	)
+	of.light_kind_label = level_label_tip(
+		body, "level.prefab.override.light.kind.label", "Light kind", &LEVEL_LABEL_STYLE,
+		"Light override kind: Directional, Point or Spot.",
+	)
+	light_kind_items: [3]CoreUI.UI_Widget_String
+	level_combo_items(LEVEL_PREFAB_LIGHT_KIND_NAMES[:], light_kind_items[:])
+	of.light_kind = level_combo(
+		body, "level.prefab.override.light.kind", &LEVEL_CONTROL_STYLE, light_kind_items[:], -1,
+	)
+	level_tip(of.light_kind, "Light override kind: Directional, Point or Spot.")
+	of.light_color_label = level_label_tip(
+		body, "level.prefab.override.light.color.label", "Light colour (r, g, b)", &LEVEL_LABEL_STYLE,
+		"Linear RGB light colour override.",
+	)
+	of.light_color_row = level_hbox(body, "level.prefab.override.light.color.row", &LEVEL_ROW_STYLE)
+	for i in 0 ..< 3 {
+		of.light_color[i] = level_text_box_tip(
+			of.light_color_row, fmt.tprintf("level.prefab.override.light.color.%d", i), "", &LEVEL_FIELD_STYLE, 24,
+			"Linear RGB light colour channel.",
+		)
+	}
+	of.light_intensity_label = level_label_tip(
+		body, "level.prefab.override.light.intensity.label", "Light intensity", &LEVEL_LABEL_STYLE,
+		"Light intensity override; 0 disables the light.",
+	)
+	of.light_intensity = level_text_box_tip(
+		body, "level.prefab.override.light.intensity", "", &LEVEL_FIELD_STYLE, 24,
+		"Light intensity override; 0 disables the light.",
+	)
+	of.light_range_label = level_label_tip(
+		body, "level.prefab.override.light.range.label", "Light range (m)", &LEVEL_LABEL_STYLE,
+		"Point/spot attenuation range in metres; 0 uses the renderer default.",
+	)
+	of.light_range = level_text_box_tip(
+		body, "level.prefab.override.light.range", "", &LEVEL_FIELD_STYLE, 24,
+		"Point/spot attenuation range in metres; 0 uses the renderer default.",
+	)
+	of.light_cone_label = level_label_tip(
+		body, "level.prefab.override.light.cone.label", "Spot cones (inner, outer, radians)", &LEVEL_LABEL_STYLE,
+		"Spot light inner/outer cone half-angles in radians; directional/point ignore them.",
+	)
+	of.light_cone_row = level_hbox(body, "level.prefab.override.light.cone.row", &LEVEL_ROW_STYLE)
+	of.light_inner = level_text_box_tip(
+		of.light_cone_row, "level.prefab.override.light.cone.inner", "", &LEVEL_FIELD_STYLE, 24,
+		"Spot light inner cone half-angle in radians.",
+	)
+	of.light_outer = level_text_box_tip(
+		of.light_cone_row, "level.prefab.override.light.cone.outer", "", &LEVEL_FIELD_STYLE, 24,
+		"Spot light outer cone half-angle in radians; 0 means a full cone.",
+	)
+	of.light_shadow = level_check_tip(
+		body, "level.prefab.override.light.shadow", "Casts shadow", &LEVEL_CHECK_STYLE, false,
+		"Whether the overridden light casts shadows.",
+	)
+	of.set_light = level_button_tip(
+		body, "level.prefab.override.light.set", "Set Light Override", &LEVEL_BUTTON_STYLE,
+		level_prefab_override_light_pressed, nil,
+		"Stores a Light override for the selected node and rebuilds the instance entities.",
+	)
 	of.clear = level_button_tip(
 		body, "level.prefab.override.clear", "Clear Node Overrides", &LEVEL_BUTTON_STYLE,
 		level_prefab_override_clear_pressed, nil,
-		"Removes Name, Asset and Transform overrides for the selected node and rebuilds the instance entities.",
+		"Removes Name, Asset, Transform, Bounds and Light overrides for the selected node and rebuilds the instance entities.",
 	)
 	of.prefab = {}
 	of.prefab_valid = false
@@ -4265,6 +4370,9 @@ level_build_prefabs :: proc(parent: u64) {
 
 @(private)
 PREFAB_AUTHOR_KIND_NAMES := [4]string{"Node", "Mesh", "Light", "Prefab Ref"}
+
+@(private)
+LEVEL_PREFAB_LIGHT_KIND_NAMES := [3]string{"Directional", "Point", "Spot"}
 
 @(private)
 LEVEL_PREFAB_MESH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
@@ -5132,6 +5240,23 @@ level_prefab_override_populate :: proc(
 			transform = instance.overrides[index].transform
 		}
 	}
+	bounds := node.has_bounds ? node.bounds : mth.AABB{}
+	if index := level_prefab_instance_override_index(instance, node.id, .Bounds); index >= 0 {
+		if instance.overrides[index].has_bounds {
+			bounds = instance.overrides[index].bounds
+		}
+	}
+	light := node.has_light ? node.light : Core.Map_DB_Light {
+		kind      = .Point,
+		color     = {1, 1, 1},
+		intensity = 1,
+		range     = 10,
+	}
+	if index := level_prefab_instance_override_index(instance, node.id, .Light); index >= 0 {
+		if instance.overrides[index].has_light {
+			light = instance.overrides[index].light
+		}
+	}
 	level_set_text(of.name_box, name_text)
 	level_set_text(of.asset_box, asset_text)
 	for i in 0 ..< 3 {
@@ -5142,6 +5267,17 @@ level_prefab_override_populate :: proc(
 	for i in 0 ..< 4 {
 		level_set_text(of.rot[i], fmt.tprintf("%.4g", rot[i]))
 	}
+	for i in 0 ..< 3 {
+		level_set_text(of.bounds[i], fmt.tprintf("%.3g", bounds.min[i]))
+		level_set_text(of.bounds[3 + i], fmt.tprintf("%.3g", bounds.max[i]))
+	}
+	level_set_selected(of.light_kind, i32(light.kind))
+	for i in 0 ..< 3 do level_set_text(of.light_color[i], fmt.tprintf("%.3g", light.color[i]))
+	level_set_text(of.light_intensity, fmt.tprintf("%.3g", light.intensity))
+	level_set_text(of.light_range, fmt.tprintf("%.3g", light.range))
+	level_set_text(of.light_inner, fmt.tprintf("%.3g", light.inner_cone))
+	level_set_text(of.light_outer, fmt.tprintf("%.3g", light.outer_cone))
+	level_set_checked(of.light_shadow, light.casts_shadow)
 }
 
 @(private)
@@ -5156,30 +5292,32 @@ level_prefab_override_selected_node :: proc(
 }
 
 @(private)
+level_prefab_override_enable_buttons :: proc(enabled: bool) {
+	of := &LEVEL.prefab_override_fields
+	for widget in ([6]u64{of.set_name, of.set_asset, of.set_transform, of.set_bounds, of.set_light, of.clear}) {
+		if widget != 0 do level_set_enabled(widget, enabled)
+	}
+}
+
+@(private)
 level_sync_prefab_overrides :: proc(instance: ^LEVEL_PREFAB_INSTANCE) {
 	of := &LEVEL.prefab_override_fields
 	if of.status == 0 do return
 	if instance == nil {
 		level_prefab_override_release()
 		level_set_text(of.status, "Overrides: select a prefab instance")
-		for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
-			if widget != 0 do level_set_enabled(widget, false)
-		}
+		level_prefab_override_enable_buttons(false)
 		return
 	}
 	if !level_prefab_override_load(instance) || len(of.prefab.nodes) == 0 {
 		level_set_text(of.status, "Overrides: prefab source unavailable")
-		for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
-			if widget != 0 do level_set_enabled(widget, false)
-		}
+		level_prefab_override_enable_buttons(false)
 		return
 	}
 	node, node_index, ok := level_prefab_override_selected_node(instance)
 	if !ok {
 		level_set_text(of.status, fmt.tprintf("Overrides: %d", len(instance.overrides)))
-		for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
-			if widget != 0 do level_set_enabled(widget, false)
-		}
+		level_prefab_override_enable_buttons(false)
 		return
 	}
 	if of.node_last != i32(node_index) {
@@ -5193,9 +5331,7 @@ level_sync_prefab_overrides :: proc(instance: ^LEVEL_PREFAB_INSTANCE) {
 			level_prefab_instance_label(instance, context.temp_allocator),
 		),
 	)
-	for widget in ([4]u64{of.set_name, of.set_asset, of.set_transform, of.clear}) {
-		if widget != 0 do level_set_enabled(widget, true)
-	}
+	level_prefab_override_enable_buttons(true)
 }
 
 @(private)
@@ -5292,6 +5428,76 @@ level_prefab_override_transform_pressed :: proc "c" (user: rawptr, widget: u64) 
 }
 
 @(private)
+level_prefab_override_bounds_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	node, _, ok := level_prefab_override_selected_node(instance)
+	if !ok do return
+	of := &LEVEL.prefab_override_fields
+	bounds := mth.AABB{}
+	for i in 0 ..< 3 {
+		bounds.min[i] = level_spline_field_f32(of.bounds[i], 0)
+		bounds.max[i] = level_spline_field_f32(of.bounds[3 + i], 0)
+		if bounds.min[i] > bounds.max[i] {
+			lo := bounds.min[i]
+			bounds.min[i] = bounds.max[i]
+			bounds.max[i] = lo
+		}
+	}
+	override := PREFAB_OVERRIDE{
+		node_id    = node.id,
+		kind       = .Bounds,
+		has_bounds = true,
+		bounds     = bounds,
+	}
+	if level_prefab_instance_set_override(instance, override, EXT.allocator) {
+		_ = level_prefab_override_commit(instance, "Override prefab node bounds")
+	}
+}
+
+@(private)
+level_prefab_override_light_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	index := level_prefab_instance_index_by_id(LEVEL.selected_prefab_id)
+	if index < 0 do return
+	instance := &LEVEL_DOC_VALUE.prefabs[index]
+	node, _, ok := level_prefab_override_selected_node(instance)
+	if !ok do return
+	of := &LEVEL.prefab_override_fields
+	kind_index := int(level_get_selected(of.light_kind))
+	if kind_index < 0 || kind_index > 2 do kind_index = 1
+	light := Core.Map_DB_Light {
+		kind      = Core.Map_DB_Light_Kind(kind_index),
+		color     = {1, 1, 1},
+		intensity = 1,
+		range     = 10,
+	}
+	for i in 0 ..< 3 {
+		light.color[i] = level_spline_field_f32(of.light_color[i], light.color[i])
+	}
+	light.intensity = max(level_spline_field_f32(of.light_intensity, light.intensity), 0)
+	light.range = max(level_spline_field_f32(of.light_range, light.range), 0)
+	light.inner_cone = max(level_spline_field_f32(of.light_inner, light.inner_cone), 0)
+	light.outer_cone = max(level_spline_field_f32(of.light_outer, light.outer_cone), 0)
+	light.casts_shadow = level_get_checked(of.light_shadow)
+	override := PREFAB_OVERRIDE{
+		node_id   = node.id,
+		kind      = .Light,
+		has_light = true,
+		light     = light,
+	}
+	if level_prefab_instance_set_override(instance, override, EXT.allocator) {
+		_ = level_prefab_override_commit(instance, "Override prefab node light")
+	}
+}
+
+@(private)
 level_prefab_override_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
@@ -5302,7 +5508,7 @@ level_prefab_override_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
 	node, _, ok := level_prefab_override_selected_node(instance)
 	if !ok do return
 	changed := false
-	for kind in ([3]PREFAB_OVERRIDE_KIND{.Name, .Asset, .Transform}) {
+	for kind in ([5]PREFAB_OVERRIDE_KIND{.Name, .Asset, .Transform, .Bounds, .Light}) {
 		if level_prefab_instance_clear_override(instance, node.id, kind, EXT.allocator) {
 			changed = true
 		}

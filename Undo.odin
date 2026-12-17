@@ -199,6 +199,15 @@ LEVEL_UNDO_LAYERS :: struct {
 }
 
 @(private)
+LEVEL_UNDO_ENTITY_PARENT :: struct {
+	entity_index: u32,
+	old_parent:   u32,
+	old_has:      bool,
+	new_parent:   u32,
+	new_has:      bool,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_TERRAIN_STATE,
@@ -226,6 +235,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_SOCKET_REMOVE,
 	LEVEL_UNDO_SOCKET_EDIT,
 	LEVEL_UNDO_LAYERS,
+	LEVEL_UNDO_ENTITY_PARENT,
 }
 
 @(private)
@@ -366,8 +376,51 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_LAYERS:
 		level_layers_free_list(c.before, EXT.allocator)
 		level_layers_free_list(c.after, EXT.allocator)
+	case LEVEL_UNDO_ENTITY_PARENT:
 	}
 	free(command, EXT.allocator)
+}
+
+@(private)
+LEVEL_ENTITY_PARENT_HOOK :: proc(
+	entity: u32,
+	parent: u32,
+	has_parent: bool,
+) -> Core.Map_DB_Service_Result
+
+@(private)
+LEVEL_ENTITY_PARENT_HOOK_VALUE: LEVEL_ENTITY_PARENT_HOOK
+
+@(private)
+level_entity_parent_apply :: proc(
+	entity: u32,
+	parent: u32,
+	has_parent: bool,
+) -> Core.Map_DB_Service_Result {
+	if hook := LEVEL_ENTITY_PARENT_HOOK_VALUE; hook != nil {
+		return hook(entity, parent, has_parent)
+	}
+	return Core.engine_mapdb_set_entity_parent(entity, parent, has_parent)
+}
+
+@(private)
+level_undo_push_entity_parent :: proc(
+	entity: u32,
+	old_parent: u32,
+	old_has: bool,
+	new_parent: u32,
+	new_has: bool,
+	label := "Reparent entity",
+) -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_ENTITY_PARENT {
+		entity_index = entity,
+		old_parent   = old_parent,
+		old_has      = old_has,
+		new_parent   = new_parent,
+		new_has      = new_has,
+	}
+	return level_undo_push(command, label)
 }
 
 @(private)
@@ -1167,6 +1220,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_socket_replace_with_clone(c.before.id, &c.after)
 	case LEVEL_UNDO_LAYERS:
 		return level_layers_replace_all(c.after)
+	case LEVEL_UNDO_ENTITY_PARENT:
+		return level_entity_parent_apply(c.entity_index, c.new_parent, c.new_has).error == .None
 	}
 	return false
 }
@@ -1301,6 +1356,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_socket_replace_with_clone(c.before.id, &c.before)
 	case LEVEL_UNDO_LAYERS:
 		return level_layers_replace_all(c.before)
+	case LEVEL_UNDO_ENTITY_PARENT:
+		return level_entity_parent_apply(c.entity_index, c.old_parent, c.old_has).error == .None
 	}
 	return false
 }

@@ -901,6 +901,54 @@ test_level_undo_brush_face_extrude_restores_kind :: proc(t: ^testing.T) {
 	testing.expect(t, abs(redone.planes[0].distance) > 1, "extruded plane restored")
 }
 
+@(private)
+TEST_ENTITY_PARENT_CALLS: int
+@(private)
+TEST_ENTITY_PARENT_ENTITY: u32
+@(private)
+TEST_ENTITY_PARENT_PARENT: u32
+@(private)
+TEST_ENTITY_PARENT_HAS: bool
+
+@(private)
+test_entity_parent_hook :: proc(
+	entity: u32,
+	parent: u32,
+	has_parent: bool,
+) -> Core.Map_DB_Service_Result {
+	TEST_ENTITY_PARENT_CALLS += 1
+	TEST_ENTITY_PARENT_ENTITY = entity
+	TEST_ENTITY_PARENT_PARENT = parent
+	TEST_ENTITY_PARENT_HAS = has_parent
+	return {}
+}
+
+@(test)
+test_level_undo_entity_parent :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_hook := LEVEL_ENTITY_PARENT_HOOK_VALUE
+	defer LEVEL_ENTITY_PARENT_HOOK_VALUE = old_hook
+	LEVEL_ENTITY_PARENT_HOOK_VALUE = test_entity_parent_hook
+	TEST_ENTITY_PARENT_CALLS = 0
+
+	testing.expect(t, level_undo_push_entity_parent(7, 1, true, 3, true))
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert reparent")
+	testing.expect_value(t, TEST_ENTITY_PARENT_CALLS, 1)
+	testing.expect_value(t, TEST_ENTITY_PARENT_ENTITY, u32(7))
+	testing.expect_value(t, TEST_ENTITY_PARENT_PARENT, u32(1))
+	testing.expect(t, TEST_ENTITY_PARENT_HAS)
+	testing.expect(t, command.apply(command.user), "redo reparent")
+	testing.expect_value(t, TEST_ENTITY_PARENT_CALLS, 2)
+	testing.expect_value(t, TEST_ENTITY_PARENT_PARENT, u32(3))
+}
+
 @(test)
 test_level_undo_drop_all :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)

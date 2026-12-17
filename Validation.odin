@@ -92,6 +92,11 @@ level_validation_summary :: proc(
 }
 
 @(private)
+level_validation_f32_finite :: proc(v: f32) -> bool {
+	return v == v && abs(v) <= 1e30
+}
+
+@(private)
 level_validation_entity_exists :: proc(entity_index: u32) -> bool {
 	svc := EXT.mapdb
 	if svc == nil || svc.get_entity == nil do return true
@@ -591,6 +596,48 @@ level_validation_check_prefabs :: proc(
 						allocator,
 					)
 					break
+				}
+			}
+			if override.kind == .Bounds && override.has_bounds {
+				valid := true
+				for axis in 0 ..< 3 {
+					lo := override.bounds.min[axis]
+					hi := override.bounds.max[axis]
+					if !level_validation_f32_finite(lo) || !level_validation_f32_finite(hi) || lo > hi {
+						valid = false
+					}
+				}
+				if !valid {
+					level_validation_push(
+						result, .Error, "prefab_override_bounds_invalid",
+						fmt.tprintf(
+							"prefab instance %s Bounds override for node #%v is non-finite or min > max",
+							label, u64(override.node_id),
+						),
+						allocator,
+					)
+				}
+			}
+			if override.kind == .Light && override.has_light {
+				light := override.light
+				valid := level_validation_f32_finite(light.intensity) &&
+					level_validation_f32_finite(light.range) &&
+					level_validation_f32_finite(light.inner_cone) &&
+					level_validation_f32_finite(light.outer_cone) &&
+					light.intensity >= 0 && light.range >= 0 &&
+					light.inner_cone >= 0 && light.outer_cone >= 0
+				for axis in 0 ..< 3 {
+					if !level_validation_f32_finite(light.color[axis]) do valid = false
+				}
+				if !valid {
+					level_validation_push(
+						result, .Error, "prefab_override_light_invalid",
+						fmt.tprintf(
+							"prefab instance %s Light override for node #%v has non-finite or negative values",
+							label, u64(override.node_id),
+						),
+						allocator,
+					)
 				}
 			}
 		}

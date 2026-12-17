@@ -368,6 +368,10 @@ PREFAB_TEST_ENTITY :: struct {
 	has_transform: bool,
 	has_parent:    bool,
 	parent:        u32,
+	has_bounds:    bool,
+	bounds:        mth.AABB,
+	has_light:     bool,
+	light:         Core.Map_DB_Light,
 	alive:         bool,
 }
 
@@ -400,6 +404,10 @@ prefab_test_world_spawn :: proc(
 		has_transform = desc.has_transform,
 		has_parent    = desc.has_parent,
 		parent        = desc.parent,
+		has_bounds    = desc.has_bounds,
+		bounds        = desc.bounds,
+		has_light     = desc.has_light,
+		light         = desc.light,
 		alive         = true,
 	})
 	return {}, index
@@ -746,6 +754,111 @@ test_prefab_instance_local_overrides_apply_persist_and_undo :: proc(t: ^testing.
 			testing.expect_value(t, loaded.overrides[0].node_id, body_node_id)
 			testing.expect_value(t, loaded.overrides[0].kind, PREFAB_OVERRIDE_KIND.Name)
 			testing.expect_value(t, loaded.overrides[0].name, "InstanceBody")
+		}
+	}
+}
+
+@(test)
+test_prefab_instance_bounds_light_overrides_rebuild_persist_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	prefab_path := prefab_test_instance_file(t)
+	defer delete(prefab_path, context.allocator)
+	defer { _ = os.remove(prefab_path) }
+	prefab := prefab_test_build("Instance")
+	defer prefab_destroy(&prefab)
+	body_node_id := prefab.nodes[1].id
+	lamp_node_id := prefab.nodes[2].id
+	testing.expect(t, prefab_save(&prefab, prefab_path), "prefab saves")
+
+	world := PREFAB_TEST_WORLD{}
+	defer prefab_test_world_free(&world)
+	hooks := prefab_test_world_hooks(&world)
+
+	id, placed := level_prefab_instance_place(prefab_path, "Inst", {2, 0, 0}, &hooks)
+	testing.expect(t, placed, "instance places")
+	if !placed do return
+	instance := &LEVEL_DOC_VALUE.prefabs[0]
+	before := level_prefab_instance_clone(instance, EXT.allocator)
+
+	bounds_override := mth.AABB{min = {-3, -1, -2}, max = {3, 1, 2}}
+	light_override := Core.Map_DB_Light {
+		kind = .Spot,
+		color = {0.2, 0.4, 0.6},
+		intensity = 4,
+		range = 12,
+		inner_cone = 0.3,
+		outer_cone = 0.6,
+		casts_shadow = true,
+	}
+	testing.expect(t, level_prefab_instance_set_override(instance, PREFAB_OVERRIDE {
+		node_id = body_node_id, kind = .Bounds, has_bounds = true, bounds = bounds_override,
+	}, EXT.allocator))
+	testing.expect(t, level_prefab_instance_set_override(instance, PREFAB_OVERRIDE {
+		node_id = lamp_node_id, kind = .Light, has_light = true, light = light_override,
+	}, EXT.allocator))
+	testing.expect_value(t, level_prefab_instance_rebuild(instance, &hooks), PREFAB_ERROR.None)
+	body_entity := instance.entities[1].entity_index
+	lamp_entity := instance.entities[2].entity_index
+	if int(body_entity) < len(world.entities) {
+		testing.expect(t, world.entities[body_entity].has_bounds, "bounds override reaches spawned entity")
+		testing.expect_value(t, world.entities[body_entity].bounds.min, bounds_override.min)
+		testing.expect_value(t, world.entities[body_entity].bounds.max, bounds_override.max)
+	}
+	if int(lamp_entity) < len(world.entities) {
+		testing.expect(t, world.entities[lamp_entity].has_light, "light override reaches spawned entity")
+		testing.expect_value(t, world.entities[lamp_entity].light.kind, Core.Map_DB_Light_Kind.Spot)
+		testing.expect_value(t, world.entities[lamp_entity].light.outer_cone, f32(0.6))
+		testing.expect(t, world.entities[lamp_entity].light.casts_shadow)
+	}
+
+	after := level_prefab_instance_clone(instance, EXT.allocator)
+	testing.expect(t, level_undo_push_prefab_edit(before, after, &hooks, "Override prefab node bounds/light"))
+	if len(TEST_UNDO_STACK) != 1 do return
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert bounds/light overrides")
+	instance = &LEVEL_DOC_VALUE.prefabs[level_prefab_instance_index_by_id(id)]
+	testing.expect_value(t, len(instance.overrides), 0)
+	body_entity = instance.entities[1].entity_index
+	lamp_entity = instance.entities[2].entity_index
+	if int(body_entity) < len(world.entities) {
+		testing.expect_value(t, world.entities[body_entity].bounds.min, [3]f32{-1, -1, -1})
+	}
+	if int(lamp_entity) < len(world.entities) {
+		testing.expect_value(t, world.entities[lamp_entity].light.kind, Core.Map_DB_Light_Kind.Point)
+	}
+	testing.expect(t, command.apply(command.user), "redo bounds/light overrides")
+	instance = &LEVEL_DOC_VALUE.prefabs[level_prefab_instance_index_by_id(id)]
+	testing.expect_value(t, len(instance.overrides), 2)
+
+	dir, dir_err := os.temp_directory(context.allocator)
+	if dir_err != nil do testing.fail_now(t, "no temp directory")
+	defer delete(dir, context.allocator)
+	blevel_path, join_err := filepath.join({dir, "bf_prefab_override_bounds_light_test.blevel"}, context.allocator)
+	if join_err != nil do testing.fail_now(t, "could not build blevel path")
+	defer delete(blevel_path, context.allocator)
+	defer { _ = os.remove(blevel_path) }
+	testing.expect(t, level_file_save(blevel_path), "blevel saves")
+	level_doc_reset_layers()
+	LEVEL_DOC_VALUE.open = true
+	testing.expect(t, level_file_load(blevel_path), "blevel loads")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.prefabs), 1)
+	if len(LEVEL_DOC_VALUE.prefabs) == 1 {
+		loaded := &LEVEL_DOC_VALUE.prefabs[0]
+		testing.expect_value(t, len(loaded.overrides), 2)
+		for override in loaded.overrides {
+			if override.kind == .Bounds {
+				testing.expect_value(t, override.bounds.min, bounds_override.min)
+				testing.expect_value(t, override.bounds.max, bounds_override.max)
+			} else if override.kind == .Light {
+				testing.expect_value(t, override.light.kind, Core.Map_DB_Light_Kind.Spot)
+				testing.expect_value(t, override.light.intensity, f32(4))
+				testing.expect(t, override.light.casts_shadow)
+			}
 		}
 	}
 }

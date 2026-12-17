@@ -9,6 +9,7 @@ import "core:sync"
 import "core:testing"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
 
 @(private)
 VALIDATION_TEST_DESC :: struct {
@@ -242,6 +243,19 @@ test_validation_reports_generator_and_prefab_issues :: proc(t: ^testing.T) {
 			scale    = {0, 1, 1},
 		},
 		entities = make([dynamic]LEVEL_PREFAB_INSTANCE_ENTITY, 0, 2, EXT.allocator),
+		overrides = make([dynamic]PREFAB_OVERRIDE, 0, 2, EXT.allocator),
+	})
+	append(&prefabs[0].overrides, PREFAB_OVERRIDE {
+		node_id = 1,
+		kind = .Bounds,
+		has_bounds = true,
+		bounds = mth.AABB{min = {2, 0, 0}, max = {-2, 1, 1}},
+	})
+	append(&prefabs[0].overrides, PREFAB_OVERRIDE {
+		node_id = 2,
+		kind = .Light,
+		has_light = true,
+		light = Core.Map_DB_Light{kind = .Point, color = {1, 1, 1}, intensity = -1, range = 4},
 	})
 	append(&prefabs[0].entities, LEVEL_PREFAB_INSTANCE_ENTITY {
 		stable_id    = CoreEditor.LEVEL_OBJECT_ID_INVALID,
@@ -266,6 +280,8 @@ test_validation_reports_generator_and_prefab_issues :: proc(t: ^testing.T) {
 	testing.expect(t, level_validation_has_code(&result, "prefab_source_missing"), "missing prefab source")
 	testing.expect(t, level_validation_has_code(&result, "prefab_scale_zero"), "zero prefab scale")
 	testing.expect(t, level_validation_has_code(&result, "prefab_entity_id_invalid"), "invalid prefab entity ID")
+	testing.expect(t, level_validation_has_code(&result, "prefab_override_bounds_invalid"), "invalid prefab bounds override")
+	testing.expect(t, level_validation_has_code(&result, "prefab_override_light_invalid"), "invalid prefab light override")
 	testing.expect(t, level_validation_has_code(&result, "prefab_entity_stale"), "stale prefab entity")
 	testing.expect(t, result.error_count >= 8, "errors counted")
 }

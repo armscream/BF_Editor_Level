@@ -198,6 +198,10 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		if restored do level_touch_authoring()
 	}
 
+	if LEVEL.hierarchy_drag_pending || LEVEL.hierarchy_dragging {
+		level_hierarchy_drag_clear()
+	}
+
 	if LEVEL.prefab_gizmo_dragging || LEVEL.prefab_gizmo_before_valid {
 		if LEVEL.prefab_gizmo_before_valid {
 			before := LEVEL.prefab_gizmo_before
