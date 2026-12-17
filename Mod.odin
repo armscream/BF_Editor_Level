@@ -50,6 +50,9 @@ IDENTITY :: Core.Lib_Descriptor {
 }
 // === END MODULE_IDENTITY ===
 
+LEVEL_SOCKETS_TOOL_KEY :: "level_sockets"
+LEVEL_PCG_TOOL_KEY     :: "level_pcg"
+
 // Target_Decl mirrors the manifest target shape (module name + version range).
 @(private)
 Target_Decl :: struct {
@@ -101,9 +104,12 @@ EXT_STATE :: struct {
 	ep:        ^CoreEditor.Editor_Extension_Point,
 	ui_ctx:    rawptr,
 
-	panel:  u64,
-	built:  bool,
-	handle: u64,
+	panel:         u64,
+	panel_sockets: u64,
+	panel_pcg:     u64,
+	built:         bool,
+	state_initialized: bool,
+	handle:        u64,
 
 	dialog_registered:              bool,
 	heightmap_dialog_registered:    bool,
@@ -238,6 +244,33 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Material Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: Sockets")
+	if level_add_tool(
+		LEVEL_SOCKETS_TOOL_KEY, "Sockets", "Sockets", .Top, false, LEVEL_PANEL_MIN_W,
+		level_build_sockets_panel,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the Sockets panel")
+	}
+	log.info("[BF_Editor_Level] activate: PCG")
+	if level_add_tool(
+		LEVEL_PCG_TOOL_KEY, "PCG", "PCG", .Top, false, LEVEL_PANEL_MIN_W,
+		level_build_pcg_panel,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the PCG panel")
+	}
+	log.info("[BF_Editor_Level] activate: Sculpt Inspector tab")
+	if EXT.ep.api_version >= 25 && EXT.ep.add_tool_tab != nil {
+		desc := CoreEditor.Editor_Tool_Tab_Desc {
+			host_key = editor_string("inspector"),
+			key      = editor_string("level_sculpt"),
+			title    = editor_string("Sculpt"),
+			build    = level_build_sculpt_page,
+			user     = rawptr(&EXT),
+		}
+		if EXT.ep.add_tool_tab(EXT.ep, &desc) == 0 {
+			log.warn("[BF_Editor_Level] failed to register the Sculpt inspector page")
+		}
+	}
 	log.info("[BF_Editor_Level] activate: PCG Graph")
 	if level_add_tool(
 		LEVEL_PCG_GRAPH_TOOL_KEY, "PCG Graph", "PCG Graph", .Center, false, 0,
@@ -321,6 +354,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	EXT.built = false
+	EXT.state_initialized = false
 	shared_session_shutdown()
 	level_clear_cancel_handler()
 	level_io_unregister()
@@ -354,6 +388,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_TERRAIN_GRAPH, &EXT.terrain_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_SLAYER, &EXT.slayer_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_SLAYER, &EXT.pcg_slayer_dialog_registered)
+	level_destroy_viewport_icons()
 	level_free_all()
 }
 
@@ -432,8 +467,31 @@ level_remove_dialog :: proc(completion: u64, registered: ^bool) {
 	}
 }
 
+// level_destroy_viewport_icons releases the icon textures while the UI backend
+// is still alive; called from module_deactivate, never from module_unload.
+@(private)
+level_destroy_viewport_icons :: proc() {
+	if EXT.widgets == nil || EXT.ui_ctx == nil do return
+	for i in 0 ..< LEVEL_MODE_COUNT {
+		level_destroy_texture(LEVEL.mode_icon_textures[i])
+		LEVEL.mode_icon_textures[i] = CoreUI.UI_ICON_NONE
+	}
+	for i in 0 ..< LEVEL_SCULPT_TOOL_COUNT {
+		level_destroy_texture(LEVEL.sculpt_icon_textures[i])
+		LEVEL.sculpt_icon_textures[i] = CoreUI.UI_ICON_NONE
+	}
+}
+
 @(private)
 level_free_all :: proc() {
+	LEVEL.viewport_overlay = 0
+	LEVEL.viewport_overlay_ready = false
+	LEVEL.viewport_overlay_shown = false
+	LEVEL.mode_buttons = {}
+	LEVEL.sculpt_tool_buttons = {}
+	LEVEL.sculpt_page = 0
+	EXT.panel_sockets = 0
+	EXT.panel_pcg = 0
 	level_hierarchy_free()
 	level_free_presets()
 	level_free_brush_wire()

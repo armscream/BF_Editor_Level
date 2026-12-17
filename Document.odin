@@ -1508,19 +1508,29 @@ level_image_value :: proc(pixels: []u8, index, bytes_per: int) -> f32 {
 	return f32(pixels[index]) / 255.0
 }
 
-// LEVEL_SCULPT_TOOL is the brush operation one dab applies. Raise/Lower/Stamp/
-// Squash displace the surface; Smooth/Flatten blend toward a computed target.
+// LEVEL_SCULPT_TOOL is the brush operation one dab applies. Displacement
+// tools add to the delta layer; blend tools move heights toward a computed
+// target. The set mirrors the heightfield-friendly Blender sculpt brushes.
 @(private)
 LEVEL_SCULPT_TOOL :: enum u8 {
 	Raise,
 	Lower,
+	DrawSharp,
+	Clay,
+	ClayStrips,
+	Layer,
+	Inflate,
+	Crease,
 	Smooth,
 	Flatten,
+	Scrape,
+	Fill,
+	Pinch,
 	Stamp,
 	Squash,
 }
 
-LEVEL_SCULPT_TOOL_COUNT :: 6
+LEVEL_SCULPT_TOOL_COUNT :: 15
 
 // level_terrain_raycast steps a world-space ray along the heightfield and
 // bisects the first crossing. The direction need not be normalized.

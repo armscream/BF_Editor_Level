@@ -150,7 +150,7 @@ level_socket_edit_release :: proc() {
 
 @(private)
 level_sockets_build :: proc(parent: u64) {
-	body := level_section(parent, .Sockets, false)
+	body := parent
 	LEVEL.socket_status = level_label(
 		body, "level.socket.status", "Sockets: none", &LEVEL_NOTE_STYLE,
 	)

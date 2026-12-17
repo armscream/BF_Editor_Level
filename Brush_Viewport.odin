@@ -467,6 +467,7 @@ level_geometry_viewport_press :: proc "c" (
 	if x < rect[0] || x > rect[0] + rect[2] || y < rect[1] || y > rect[1] + rect[3] {
 		return false
 	}
+	if level_pointer_over_controls(x, y) do return false
 	ptr := level_pointer()
 	if !ptr.known do return false
 

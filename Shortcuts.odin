@@ -83,12 +83,11 @@ level_shortcut_action :: proc "c" (user: rawptr, widget: u64) {
 		delta := action == .Brush_Strength_Up ? f32(0.05) : f32(-0.05)
 		level_set_slider(LEVEL.sculpt_strength.slider, clamp(old + delta, 0.05, 1))
 	case .Brush_Tool_Next, .Brush_Tool_Prev:
-		if LEVEL.sculpt_tool == 0 do return
-		index := int(level_get_selected(LEVEL.sculpt_tool))
+		index := int(LEVEL.sculpt_tool_active)
 		if index < 0 || index >= LEVEL_SCULPT_TOOL_COUNT do index = 0
 		step := action == .Brush_Tool_Next ? 1 : LEVEL_SCULPT_TOOL_COUNT - 1
 		index = (index + step) % LEVEL_SCULPT_TOOL_COUNT
-		level_set_selected(LEVEL.sculpt_tool, i32(index))
+		LEVEL.sculpt_tool_active = LEVEL_SCULPT_TOOL(index)
 	case .Toggle_Grid:
 		if LEVEL.terrain_grid == 0 do return
 		level_set_checked(LEVEL.terrain_grid, !level_get_checked(LEVEL.terrain_grid))

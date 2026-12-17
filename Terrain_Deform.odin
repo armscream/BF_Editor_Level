@@ -247,6 +247,29 @@ terrain_brush_apply :: proc(
 				sign := f32(1)
 				if command.tool == .Lower do sign = -1
 				new_delta += sign * command.strength * weight * softness * noise
+			case .DrawSharp:
+				noise := terrain_brush_noise_mul(command, wx, wz)
+				sharp := weight * weight * weight
+				new_delta += command.strength * sharp * softness * noise
+			case .Clay:
+				noise := terrain_brush_noise_mul(command, wx, wz)
+				shape := clamp(weight * 2.2, 0, 1)
+				new_delta += command.strength * shape * softness * noise
+			case .ClayStrips:
+				noise := terrain_brush_noise_mul(command, wx, wz)
+				period := max(radius * 0.5, 1e-4)
+				stripe := 0.55 + 0.45 * math.sin((wx - wz) * 6.2831853 / period)
+				shape := clamp(weight * 2.2, 0, 1) * stripe
+				new_delta += command.strength * shape * softness * noise
+			case .Layer:
+				noise := terrain_brush_noise_mul(command, wx, wz)
+				edge := clamp((weight - 0.25) / 0.5, 0, 1)
+				shape := edge * edge * (3 - 2 * edge)
+				new_delta += command.strength * shape * softness * noise
+			case .Inflate:
+				noise := terrain_brush_noise_mul(command, wx, wz)
+				shape := weight * (0.5 + 0.5 * weight)
+				new_delta += command.strength * shape * softness * noise
 			case .Stamp:
 				noise := terrain_brush_noise_mul(command, wx, wz)
 				shape := weight * weight
@@ -259,9 +282,28 @@ terrain_brush_apply :: proc(
 				avg := level_terrain_neighbour_average(terrain, x, z)
 				t := blend * weight * softness
 				new_delta = mth.lerp(terrain.heights[index], avg, t) - terrain.base[index]
+			case .Crease:
+				avg := level_terrain_neighbour_average(terrain, x, z)
+				t := blend * weight * weight * weight * softness
+				new_delta = mth.lerp(terrain.heights[index], avg, t) - terrain.base[index]
 			case .Flatten:
 				t := blend * weight * softness
 				new_delta = mth.lerp(terrain.heights[index], target, t) - terrain.base[index]
+			case .Pinch:
+				t := blend * weight * weight * softness
+				new_delta = mth.lerp(terrain.heights[index], target, t) - terrain.base[index]
+			case .Scrape:
+				avg := level_terrain_neighbour_average(terrain, x, z)
+				if terrain.heights[index] > avg {
+					t := blend * weight * softness
+					new_delta = mth.lerp(terrain.heights[index], avg, t) - terrain.base[index]
+				}
+			case .Fill:
+				avg := level_terrain_neighbour_average(terrain, x, z)
+				if terrain.heights[index] < avg {
+					t := blend * weight * softness
+					new_delta = mth.lerp(terrain.heights[index], avg, t) - terrain.base[index]
+				}
 			}
 
 			if terrain_brush_is_displacement(command.tool) {
@@ -292,9 +334,9 @@ terrain_brush_apply :: proc(
 
 terrain_brush_is_displacement :: proc(tool: LEVEL_SCULPT_TOOL) -> bool {
 	switch tool {
-	case .Raise, .Lower, .Stamp, .Squash:
+	case .Raise, .Lower, .DrawSharp, .Clay, .ClayStrips, .Layer, .Inflate, .Stamp, .Squash:
 		return true
-	case .Smooth, .Flatten:
+	case .Crease, .Smooth, .Flatten, .Pinch, .Scrape, .Fill:
 		return false
 	}
 	return false

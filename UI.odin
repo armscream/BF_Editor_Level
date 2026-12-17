@@ -52,33 +52,37 @@ LEVEL_COLUMN_STYLE := CoreUI.UI_Widget_Style {
 	has_separation = true,
 	separation     = 4,
 	min_size       = {LEVEL_CONTENT_MIN_W, 0},
+	shrink_weight  = 1,
 }
 
 @(private)
 LEVEL_LABEL_STYLE := CoreUI.UI_Widget_Style {
-	no_margin    = true,
-	min_size     = {0, 13},
-	size_flags_h = CoreUI.UI_SIZE_FILL,
-	text         = {size = 11, valign = 1, clip = true, overrun = 1},
+	no_margin     = true,
+	min_size      = {0, 13},
+	size_flags_h  = CoreUI.UI_SIZE_FILL,
+	shrink_weight = 1,
+	text          = {size = 11, valign = 1, clip = true, overrun = 1},
 }
 
 @(private)
 LEVEL_NOTE_STYLE := CoreUI.UI_Widget_Style {
-	no_margin    = true,
-	min_size     = {0, 11},
-	size_flags_h = CoreUI.UI_SIZE_FILL,
-	text         = {size = 10, valign = 1, clip = true, overrun = 1},
+	no_margin     = true,
+	min_size      = {0, 11},
+	size_flags_h  = CoreUI.UI_SIZE_FILL,
+	shrink_weight = 1,
+	text          = {size = 10, valign = 1, clip = true, overrun = 1},
 }
 
 // Controls and buttons drop the theme's vertical padding so a row is the text
 // height plus one pixel each side, not a full themed button.
 @(private)
 LEVEL_CONTROL_STYLE := CoreUI.UI_Widget_Style {
-	min_size     = {0, 16},
-	size_flags_h = CoreUI.UI_SIZE_FILL,
-	has_margin   = true,
-	margin       = {4, 1, 4, 1},
-	text         = {size = 11},
+	min_size      = {0, 16},
+	size_flags_h  = CoreUI.UI_SIZE_FILL,
+	shrink_weight = 1,
+	has_margin    = true,
+	margin        = {4, 1, 4, 1},
+	text          = {size = 11, clip = true, overrun = 1},
 }
 
 @(private)
@@ -92,40 +96,45 @@ LEVEL_ROW_STYLE := CoreUI.UI_Widget_Style {
 	separation     = 4,
 	min_size       = {0, 16},
 	size_flags_h   = CoreUI.UI_SIZE_FILL,
+	shrink_weight  = 1,
 }
 
 @(private)
 LEVEL_ROW_BUTTON_STYLE := CoreUI.UI_Widget_Style {
-	min_size     = {0, 16},
-	size_flags_h = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
-	has_margin   = true,
-	margin       = {4, 1, 4, 1},
-	text         = {size = 11, clip = true, overrun = 1},
+	min_size      = {0, 16},
+	size_flags_h  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
+	shrink_weight = 1,
+	has_margin    = true,
+	margin        = {4, 1, 4, 1},
+	text          = {size = 11, align = 1, clip = true, overrun = 1},
 }
 
 @(private)
 LEVEL_FIELD_STYLE := CoreUI.UI_Widget_Style {
-	min_size     = {0, 16},
-	size_flags_h = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
-	has_margin   = true,
-	margin       = {4, 1, 4, 1},
-	text         = {size = 11},
+	min_size      = {0, 16},
+	size_flags_h  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
+	shrink_weight = 1,
+	has_margin    = true,
+	margin        = {4, 1, 4, 1},
+	text          = {size = 11},
 }
 
 @(private)
 LEVEL_ROW_LABEL_STYLE := CoreUI.UI_Widget_Style {
-	no_margin = true,
-	min_size  = {96, 16},
-	text      = {size = 11, valign = 1, clip = true, overrun = 1},
+	no_margin     = true,
+	min_size      = {56, 16},
+	shrink_weight = 1,
+	text          = {size = 11, valign = 1, clip = true, overrun = 1},
 }
 
 @(private)
 LEVEL_CHECK_STYLE := CoreUI.UI_Widget_Style {
-	min_size     = {0, 16},
-	size_flags_h = CoreUI.UI_SIZE_FILL,
-	has_margin   = true,
-	margin       = {0, 0, 0, 0},
-	text         = {size = 11},
+	min_size      = {0, 16},
+	size_flags_h  = CoreUI.UI_SIZE_FILL,
+	shrink_weight = 1,
+	has_margin    = true,
+	margin        = {0, 0, 0, 0},
+	text          = {size = 11, clip = true, overrun = 1},
 }
 
 // A section is a header button plus a body box. Collapsing detaches the body,
@@ -138,6 +147,8 @@ LEVEL_SECTION_STYLE := CoreUI.UI_Widget_Style {
 	no_margin      = true,
 	has_separation = true,
 	separation     = 2,
+	size_flags_h   = CoreUI.UI_SIZE_FILL,
+	shrink_weight  = 1,
 }
 
 @(private)
@@ -146,15 +157,64 @@ LEVEL_BODY_STYLE := CoreUI.UI_Widget_Style {
 	no_margin      = true,
 	has_separation = true,
 	separation     = 4,
+	size_flags_h   = CoreUI.UI_SIZE_FILL,
+	shrink_weight  = 1,
 }
 
 @(private)
 LEVEL_SECTION_HEADER_STYLE := CoreUI.UI_Widget_Style {
-	min_size     = {0, 12},
-	size_flags_h = CoreUI.UI_SIZE_FILL,
-	has_margin   = true,
-	margin       = {4, 0, 4, 0},
-	text         = {size = 10, valign = 1, clip = true, overrun = 1},
+	min_size      = {0, 12},
+	size_flags_h  = CoreUI.UI_SIZE_FILL,
+	shrink_weight = 1,
+	has_margin    = true,
+	margin        = {4, 0, 4, 0},
+	text          = {size = 10, valign = 1, clip = true, overrun = 1},
+}
+
+// Compact horizontal rows used by the Inspector sculpt page: label, control,
+// readout share one line and shrink down to their floors instead of spilling.
+@(private)
+LEVEL_TIGHT_ROW_STYLE := CoreUI.UI_Widget_Style {
+	blank          = true,
+	no_margin      = true,
+	has_separation = true,
+	separation     = 4,
+	min_size       = {0, 18},
+	size_flags_h   = CoreUI.UI_SIZE_FILL,
+	shrink_weight  = 1,
+}
+
+@(private)
+LEVEL_TIGHT_LABEL_STYLE := CoreUI.UI_Widget_Style {
+	no_margin     = true,
+	min_size      = {56, 16},
+	shrink_weight = 1,
+	text          = {size = 10, valign = 1, clip = true, overrun = 1},
+}
+
+@(private)
+LEVEL_TIGHT_CONTROL_STYLE := CoreUI.UI_Widget_Style {
+	min_size      = {48, 16},
+	size_flags_h  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
+	shrink_weight = 1,
+	no_margin     = true,
+}
+
+@(private)
+LEVEL_TIGHT_READOUT_STYLE := CoreUI.UI_Widget_Style {
+	no_margin = true,
+	min_size  = {34, 16},
+	text      = {size = 10, valign = 1, align = 2, clip = true, overrun = 1},
+}
+
+@(private)
+LEVEL_TIGHT_FIELD_STYLE := CoreUI.UI_Widget_Style {
+	min_size      = {48, 16},
+	size_flags_h  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
+	shrink_weight = 1,
+	has_margin    = true,
+	margin        = {2, 0, 2, 0},
+	text          = {size = 10},
 }
 
 LEVEL_SECTION :: enum u8 {
@@ -415,12 +475,26 @@ LEVEL_UI :: struct {
 
 	last_content_w: f32,
 
+	// Standalone Sockets and PCG panels.
+	sockets_scroll:         u64,
+	sockets_column:         u64,
+	sockets_last_content_w: f32,
+	pcg_scroll:             u64,
+	pcg_column:             u64,
+	pcg_last_content_w:     f32,
+
+	// Inspector tab with compact sculpt controls.
+	sculpt_page:         u64,
+	sculpt_scroll:       u64,
+	sculpt_column:       u64,
+	sculpt_last_content_w: f32,
+
 	sections: [LEVEL_SECTION_COUNT]LEVEL_SECTION_STATE,
 
 	// Tool buttons gated by the mode registry (Modes.odin).
 	terrain_shelved: [1]u64,
 	terrain_live:    [18]u64,
-	sculpt_tools:    [22]u64,
+	sculpt_tools:    [21]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
 	geometry_tools:  [2]u64,
@@ -659,11 +733,10 @@ LEVEL_UI :: struct {
 	terrain_material_graph_pick: u64,
 	terrain_material_graph_clear: u64,
 
-	// chunk_wires toggles the chunk grid; the layer preview is always on.
-	chunk_wires: u64,
-
 	// Sculpting: the mode-scoped brush controls and the last viewport hit.
-	sculpt_tool:        u64,
+	sculpt_tool_active: LEVEL_SCULPT_TOOL,
+	sculpt_tool_buttons: [LEVEL_SCULPT_TOOL_COUNT]u64,
+	sculpt_tool_button_last: LEVEL_SCULPT_TOOL,
 	sculpt_radius:      LEVEL_SLIDER,
 	sculpt_strength:    LEVEL_SLIDER,
 	sculpt_falloff:     LEVEL_SLIDER,
@@ -863,6 +936,18 @@ LEVEL_UI :: struct {
 	live_gfx:    Core.Graphics_Settings,
 	gfx_loaded:  bool,
 
+	// Blender-style viewport controls (Modes.odin / Viewport_UI.odin).
+	mode_buttons:        [LEVEL_MODE_COUNT]u64,
+	mode_icon_textures:  [LEVEL_MODE_COUNT]u32,
+	sculpt_icon_textures: [LEVEL_SCULPT_TOOL_COUNT]u32,
+	viewport_overlay:       u64,
+	viewport_overlay_ready: bool,
+	viewport_overlay_shown: bool,
+	mode_bar_rect:       [4]f32,
+	sculpt_bar_rect:     [4]f32,
+	mode_button_last:    LEVEL_MODE,
+	sculpt_button_last:  LEVEL_SCULPT_TOOL,
+
 	// visible mirrors the panel's layout visibility so the step can idle.
 	visible: bool,
 
@@ -996,7 +1081,11 @@ TERRAIN_QUALITY_NAMES := [6]string{
 	"Custom",
 }
 @(private)
-LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{"Raise", "Lower", "Smooth", "Flatten", "Stamp", "Squash"}
+LEVEL_SCULPT_TOOL_NAMES := [LEVEL_SCULPT_TOOL_COUNT]string{
+	"Raise", "Lower", "Draw Sharp", "Clay", "Clay Strips", "Layer",
+	"Inflate", "Crease", "Smooth", "Flatten", "Scrape", "Fill", "Pinch",
+	"Stamp", "Squash",
+}
 
 
 @(private)
@@ -1419,9 +1508,63 @@ level_set_offsets :: proc(widget: u64, offsets: [4]f32) {
 }
 
 @(private)
+level_set_style :: proc(widget: u64, style: ^CoreUI.UI_Widget_Style) {
+	w := level_widgets()
+	if w == nil || w.set_style == nil || widget == 0 do return
+	w.set_style(w.instance, EXT.ui_ctx, widget, style)
+}
+
+@(private)
+level_set_mouse_filter :: proc(widget: u64, filter: CoreUI.UI_Mouse_Filter) {
+	w := level_widgets()
+	if w == nil || w.set_mouse_filter == nil || widget == 0 do return
+	w.set_mouse_filter(w.instance, EXT.ui_ctx, widget, filter)
+}
+
+@(private)
+level_create_texture :: proc(pixels: []u8, width, height: i32) -> u32 {
+	w := level_widgets()
+	if w == nil || w.create_texture == nil do return CoreUI.UI_ICON_NONE
+	if len(pixels) < int(width) * int(height) * 4 do return CoreUI.UI_ICON_NONE
+	return w.create_texture(w.instance, EXT.ui_ctx, raw_data(pixels), width, height)
+}
+
+@(private)
+level_destroy_texture :: proc(texture: u32) {
+	w := level_widgets()
+	if w == nil || w.destroy_texture == nil || texture == CoreUI.UI_ICON_NONE do return
+	w.destroy_texture(w.instance, EXT.ui_ctx, texture)
+}
+
+@(private)
+level_make_texture_rect :: proc(
+	parent: u64, name: string, offsets: [4]f32,
+	style: ^CoreUI.UI_Widget_Style, texture: u32,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_texture_rect == nil do return 0
+	return w.make_texture_rect(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)),
+		offsets, style, texture,
+	)
+}
+
+@(private)
 level_widget_visible :: proc(widget: u64) -> bool {
 	w := level_widgets()
 	if w == nil || w.get_visible == nil || widget == 0 do return false
+	return w.get_visible(w.instance, EXT.ui_ctx, widget)
+}
+
+@(private)
+level_widget_shown :: proc(widget: u64) -> bool {
+	w := level_widgets()
+	if w == nil || widget == 0 do return false
+	if w.get_shown != nil {
+		return w.get_shown(w.instance, EXT.ui_ctx, widget)
+	}
+	if w.get_visible == nil do return false
 	return w.get_visible(w.instance, EXT.ui_ctx, widget)
 }
 
@@ -1666,6 +1809,31 @@ level_slider_row :: proc(
 	slider := level_slider(parent, fmt.tprintf("level.%s", key), &LEVEL_CONTROL_STYLE, &opts_local)
 	readout := level_label(parent, fmt.tprintf("level.%s.value", key), "", &LEVEL_NOTE_STYLE)
 	return LEVEL_SLIDER{slider = slider, readout = readout}
+}
+
+// level_tight_slider_row lays a label, slider and readout on one compact row.
+@(private)
+level_tight_slider_row :: proc(
+	parent: u64, key, label_text: string, opts: CoreUI.UI_Slider_Opts,
+) -> LEVEL_SLIDER {
+	row := level_hbox(parent, fmt.tprintf("level.%s.row", key), &LEVEL_TIGHT_ROW_STYLE)
+	level_label(row, fmt.tprintf("level.%s.label", key), label_text, &LEVEL_TIGHT_LABEL_STYLE)
+	opts_local := opts
+	slider := level_slider(row, fmt.tprintf("level.%s", key), &LEVEL_TIGHT_CONTROL_STYLE, &opts_local)
+	readout := level_label(row, fmt.tprintf("level.%s.value", key), "", &LEVEL_TIGHT_READOUT_STYLE)
+	return LEVEL_SLIDER{slider = slider, readout = readout}
+}
+
+@(private)
+level_tight_field_row :: proc(
+	parent: u64, key, label_text, initial, tip: string, max_length: i32,
+) -> u64 {
+	row := level_hbox(parent, fmt.tprintf("level.%s.row", key), &LEVEL_TIGHT_ROW_STYLE)
+	label := level_label(row, fmt.tprintf("level.%s.label", key), label_text, &LEVEL_TIGHT_LABEL_STYLE)
+	level_tip(label, tip)
+	return level_text_box_tip(
+		row, fmt.tprintf("level.%s.box", key), initial, &LEVEL_TIGHT_FIELD_STYLE, max_length, tip,
+	)
 }
 
 @(private)
@@ -2212,19 +2380,15 @@ level_spline_edit_release :: proc() {
 	}
 }
 
+// level_shared_init resets the shared extension state once, when the first
+// panel content is built. Sockets, PCG and the Inspector sculpt page share the
+// document handles with Level Tools, so later builds must not wipe them.
 @(private)
-level_build_panel :: proc "c" (
-	user: rawptr,
-	panel: u64,
-	ui_ctx: rawptr,
-	widgets: ^CoreUI.UI_Widget_Service,
-) {
-	context = runtime.default_context()
-	EXT.ui_ctx = ui_ctx
-	EXT.widgets = widgets
-	EXT.panel = panel
+level_shared_init :: proc() {
+	if EXT.state_initialized do return
+	EXT.state_initialized = true
 	EXT.built = true
-	log.info("[BF_Editor_Level] build panel: presets")
+	log.info("[BF_Editor_Level] init: presets")
 	level_free_presets()
 	level_hierarchy_free()
 	level_free_brush_wire()
@@ -2240,8 +2404,45 @@ level_build_panel :: proc "c" (
 	LEVEL.hierarchy_selection_signature = ~u64(0)
 	LEVEL.brush_wire_revision = ~u64(0)
 	LEVEL.hierarchy_selected = -1
+	LEVEL.sculpt_tool_active = .Raise
+	LEVEL.sculpt_tool_button_last = .Raise
+	level_modes_init()
 	level_pcg_state_ensure()
 	level_discover_hdr_presets()
+}
+
+// level_build_column creates the standard full-panel scroll + content column.
+// `top` is the dock header inset, or LEVEL_PAD inside a tab page.
+@(private)
+level_build_column :: proc(
+	panel: u64, scroll_name: string, top: f32,
+	scroll: ^u64, column: ^u64, column_name: string,
+) -> bool {
+	s := level_scroll(
+		panel, scroll_name,
+		{LEVEL_PAD, top, -LEVEL_PAD, -LEVEL_PAD},
+		&LEVEL_SCROLL_STYLE,
+	)
+	if s == 0 do return false
+	c := level_vbox(s, column_name, &LEVEL_COLUMN_STYLE)
+	if c == 0 do return false
+	scroll^ = s
+	column^ = c
+	return true
+}
+
+@(private)
+level_build_panel :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^CoreUI.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+	EXT.panel = panel
+	level_shared_init()
 	log.info("[BF_Editor_Level] build panel: widgets")
 
 	// Level Tools and Scene Hierarchy are tabs of one host. The tab container
@@ -2259,33 +2460,18 @@ level_build_panel :: proc "c" (
 	level_build_hierarchy(hierarchy_page)
 	log.info("[BF_Editor_Level] build panel: hierarchy done")
 
-	LEVEL.scroll = level_scroll(
-		level_page, "level.scroll",
-		{LEVEL_PAD, LEVEL_PAD, -LEVEL_PAD, -LEVEL_PAD},
-		&LEVEL_SCROLL_STYLE,
-	)
-	if LEVEL.scroll == 0 do return
-	LEVEL.column = level_vbox(LEVEL.scroll, "level.column", &LEVEL_COLUMN_STYLE)
-	if LEVEL.column == 0 do return
+	if !level_build_column(level_page, "level.scroll", LEVEL_PAD, &LEVEL.scroll, &LEVEL.column, "level.column") {
+		return
+	}
 
-	level_modes_init()
-	level_modes_build(LEVEL.column)
 	log.info("[BF_Editor_Level] build panel: sections")
-	LEVEL.chunk_wires = level_check(
-		LEVEL.column, "level.chunk_wires", "Show chunk grid", &LEVEL_CHECK_STYLE, false,
-	)
-	level_tip(LEVEL.chunk_wires, "Draws the project chunk grid over the viewport.")
 	level_build_hdr(LEVEL.column)
 	level_build_post(LEVEL.column)
-	level_build_chunks(LEVEL.column)
 	level_build_terrain(LEVEL.column)
 	level_build_splat(LEVEL.column)
-	level_build_sculpting(LEVEL.column)
 	level_build_geometry(LEVEL.column)
 	level_build_splines(LEVEL.column)
-	level_build_pcg(LEVEL.column)
 	level_build_prefabs(LEVEL.column)
-	level_sockets_build(LEVEL.column)
 	level_layers_build(LEVEL.column)
 	level_build_validation(LEVEL.column)
 	level_modes_gate()
@@ -2295,7 +2481,72 @@ level_build_panel :: proc "c" (
 
 	level_load_project_fields()
 	level_load_post()
+	level_viewport_controls_build()
 	log.info("[BF_Editor_Level] build panel: done")
+}
+
+@(private)
+level_build_sockets_panel :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^CoreUI.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+	EXT.panel_sockets = panel
+	level_shared_init()
+	if !level_build_column(
+		panel, "level.sockets.scroll", LEVEL_HEADER + LEVEL_PAD,
+		&LEVEL.sockets_scroll, &LEVEL.sockets_column, "level.sockets.column",
+	) {
+		return
+	}
+	level_sockets_build(LEVEL.sockets_column)
+}
+
+@(private)
+level_build_pcg_panel :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^CoreUI.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+	EXT.panel_pcg = panel
+	level_shared_init()
+	if !level_build_column(
+		panel, "level.pcg.scroll", LEVEL_HEADER + LEVEL_PAD,
+		&LEVEL.pcg_scroll, &LEVEL.pcg_column, "level.pcg.column",
+	) {
+		return
+	}
+	level_build_pcg(LEVEL.pcg_column)
+}
+
+@(private)
+level_build_sculpt_page :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^CoreUI.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+	level_shared_init()
+	LEVEL.sculpt_page = panel
+	if !level_build_column(
+		panel, "level.sculpt.scroll", 0,
+		&LEVEL.sculpt_scroll, &LEVEL.sculpt_column, "level.sculpt.column",
+	) {
+		return
+	}
+	level_build_sculpt_inspector(LEVEL.sculpt_column)
+	level_modes_gate()
 }
 
 // level_add_light_pressed authors a light entity at the selected object (or the
@@ -3125,91 +3376,84 @@ level_build_splat :: proc(parent: u64) {
 }
 
 @(private)
-level_build_sculpting :: proc(parent: u64) {
-	body := level_section(parent, .Sculpting, false)
-	LEVEL.sculpt_status = level_label(body, "level.sculpt.status", "", &LEVEL_NOTE_STYLE)
-
+level_build_sculpt_inspector :: proc(parent: u64) {
+	LEVEL.sculpt_status = level_label(parent, "level.sculpt.status", "", &LEVEL_NOTE_STYLE)
 	level_label_tip(
-		body, "level.sculpt.tool.label", "Brush", &LEVEL_LABEL_STYLE,
-		"Raise/Lower move height, Smooth/Flatten blend toward a target, Stamp is a rounded bump, Squash pushes down with a rim.",
+		parent, "level.sculpt.tool.note",
+		"Pick a sculpt tool from the column on the left of the viewport while Sculpt mode is active.",
+		&LEVEL_NOTE_STYLE,
+		"Blender-style brush column. Hotkeys: B / Shift+B cycle tools; 1..5 switch modes.",
 	)
-	items: [LEVEL_SCULPT_TOOL_COUNT]CoreUI.UI_Widget_String
-	level_combo_items(LEVEL_SCULPT_TOOL_NAMES[:], items[:])
-	LEVEL.sculpt_tool = level_combo(
-		body, "level.sculpt.tool", &LEVEL_CONTROL_STYLE, items[:], 0,
-	)
-	level_tip(LEVEL.sculpt_tool, "Raise/Lower/Smooth/Flatten/Stamp/Squash. Left-drag over the terrain to apply.")
 
-	LEVEL.sculpt_radius = level_slider_row(body, "sculpt.radius", "Radius (m)", {1, 64, 8, 0.5})
-	LEVEL.sculpt_strength = level_slider_row(body, "sculpt.strength", "Strength", {0.05, 1, 0.5, 0.05})
-	LEVEL.sculpt_falloff = level_slider_row(body, "sculpt.falloff", "Falloff", {0, 1, 0.6, 0.05})
+	LEVEL.sculpt_radius = level_tight_slider_row(parent, "sculpt.radius", "Radius", {1, 64, 8, 0.5})
+	LEVEL.sculpt_strength = level_tight_slider_row(parent, "sculpt.strength", "Strength", {0.05, 1, 0.5, 0.05})
+	LEVEL.sculpt_falloff = level_tight_slider_row(parent, "sculpt.falloff", "Falloff", {0, 1, 0.6, 0.05})
 	level_tip(LEVEL.sculpt_radius.slider, "Brush radius in metres.")
 	level_tip(
 		LEVEL.sculpt_strength.slider,
-		"Displacement tools use metres per second scaled by radius; Smooth and Flatten use a 0..1 blend.",
+		"Displacement tools use metres per second scaled by radius; blend tools use a 0..1 blend.",
 	)
 	level_tip(LEVEL.sculpt_falloff.slider, "0 is a soft edge, 1 is a hard core.")
 
 	level_label_tip(
-		body, "level.sculpt.noise.label", "Seeded noise", &LEVEL_LABEL_STYLE,
+		parent, "level.sculpt.noise.label", "Seeded noise", &LEVEL_LABEL_STYLE,
 		"Modulates displacement per sample. Amplitude 0 disables noise.",
 	)
-	LEVEL.sculpt_noise_amp = level_slider_row(body, "sculpt.noise.amp", "Noise amplitude", {0, 1, 0, 0.05})
-	LEVEL.sculpt_noise_freq = level_slider_row(body, "sculpt.noise.freq", "Noise frequency", {0.02, 2, 0.25, 0.02})
+	LEVEL.sculpt_noise_amp = level_tight_slider_row(parent, "sculpt.noise.amp", "Amplitude", {0, 1, 0, 0.05})
+	LEVEL.sculpt_noise_freq = level_tight_slider_row(parent, "sculpt.noise.freq", "Frequency", {0.02, 2, 0.25, 0.02})
 	level_tip(LEVEL.sculpt_noise_amp.slider, "Seeded noise amplitude as a fraction of the brush strength (0..1).")
 	level_tip(LEVEL.sculpt_noise_freq.slider, "Noise frequency in world units. Higher values make finer variation.")
-	LEVEL.sculpt_noise_octaves = level_labeled_field(
-		body, "sculpt.noise.octaves", "Noise octaves", "1",
+	LEVEL.sculpt_noise_octaves = level_tight_field_row(
+		parent, "sculpt.noise.octaves", "Octaves", "1",
 		"Noise octave count (1..6). More octaves add detail at half-amplitude steps.", 4,
 	)
-	LEVEL.sculpt_seed = level_labeled_field(
-		body, "sculpt.seed", "Noise seed", "0",
+	LEVEL.sculpt_seed = level_tight_field_row(
+		parent, "sculpt.seed", "Seed", "0",
 		"Seed for the deterministic sculpt noise. Same seed and footprint replays the same dab.", 12,
 	)
 
 	level_label_tip(
-		body, "level.sculpt.rim.label", "Squash rim", &LEVEL_LABEL_STYLE,
+		parent, "level.sculpt.rim.label", "Squash rim", &LEVEL_LABEL_STYLE,
 		"Controls the raised ring around a Squash dab.",
 	)
-	LEVEL.sculpt_rim_offset = level_slider_row(body, "sculpt.rim.offset", "Rim offset", {0, 1, 0.7, 0.05})
-	LEVEL.sculpt_rim_width = level_slider_row(body, "sculpt.rim.width", "Rim width", {0.05, 0.5, 0.2, 0.05})
-	LEVEL.sculpt_rim_gain = level_slider_row(body, "sculpt.rim.gain", "Rim gain", {0, 2, 1, 0.05})
+	LEVEL.sculpt_rim_offset = level_tight_slider_row(parent, "sculpt.rim.offset", "Rim offset", {0, 1, 0.7, 0.05})
+	LEVEL.sculpt_rim_width = level_tight_slider_row(parent, "sculpt.rim.width", "Rim width", {0.05, 0.5, 0.2, 0.05})
+	LEVEL.sculpt_rim_gain = level_tight_slider_row(parent, "sculpt.rim.gain", "Rim gain", {0, 2, 1, 0.05})
 	level_tip(LEVEL.sculpt_rim_offset.slider, "Normalised radius of the Squash rim (0..1).")
 	level_tip(LEVEL.sculpt_rim_width.slider, "Width of the Squash rim in normalised radius units.")
 	level_tip(LEVEL.sculpt_rim_gain.slider, "Strength multiplier of the Squash rim. 0 removes the rim.")
-	LEVEL.sculpt_max_depth = level_slider_row(body, "sculpt.max_depth", "Depth cap (m)", {0, 64, 0, 0.5})
+	LEVEL.sculpt_max_depth = level_tight_slider_row(parent, "sculpt.max_depth", "Depth cap", {0, 64, 0, 0.5})
 	level_tip(
 		LEVEL.sculpt_max_depth.slider,
 		"Maximum absolute deformation in metres for displacement tools. 0 is unbounded; per-layer rules override it.",
 	)
 
-	level_label_tip(
-		body, "level.sculpt.rule.label", "Surface rule", &LEVEL_LABEL_STYLE,
-		"Per-splat-layer deformation gate: softness scales the brush, max depth caps displacement. Rules are saved with the level.",
-	)
+	rule_row := level_hbox(parent, "level.sculpt.rule.row", &LEVEL_TIGHT_ROW_STYLE)
+	rule_label := level_label(rule_row, "level.sculpt.rule.label", "Surface rule", &LEVEL_TIGHT_LABEL_STYLE)
+	level_tip(rule_label, "Per-splat-layer deformation gate: softness scales the brush, max depth caps displacement.")
 	rule_items: [LEVEL_SPLAT_CHANNELS]CoreUI.UI_Widget_String
 	for i in 0 ..< LEVEL_SPLAT_CHANNELS {
 		level_combo_item(fmt.tprintf("Surface %d", i), i, rule_items[:])
 	}
 	LEVEL.sculpt_rule_layer = level_combo(
-		body, "level.sculpt.rule.layer", &LEVEL_CONTROL_STYLE, rule_items[:], 0,
+		rule_row, "level.sculpt.rule.layer", &LEVEL_TIGHT_CONTROL_STYLE, rule_items[:], 0,
 	)
 	level_tip(LEVEL.sculpt_rule_layer, "Splat layer id whose surface rule is edited below (0..3).")
 	LEVEL.sculpt_rule_layer_last = -1
-	LEVEL.sculpt_rule_softness = level_slider_row(body, "sculpt.rule.softness", "Rule softness", {0, 1, 1, 0.05})
-	LEVEL.sculpt_rule_depth = level_slider_row(body, "sculpt.rule.depth", "Rule depth cap (m)", {0, 64, 0, 0.5})
+	LEVEL.sculpt_rule_softness = level_tight_slider_row(parent, "sculpt.rule.softness", "Softness", {0, 1, 1, 0.05})
+	LEVEL.sculpt_rule_depth = level_tight_slider_row(parent, "sculpt.rule.depth", "Rule depth", {0, 64, 0, 0.5})
 	level_tip(LEVEL.sculpt_rule_softness.slider, "0 makes the surface rigid; 1 applies full brush strength.")
 	level_tip(LEVEL.sculpt_rule_depth.slider, "Per-layer maximum deformation in metres. 0 is unbounded.")
 
 	// Micro-decal authoring: a footprint is a normal-depth mark, not geometry.
 	level_label_tip(
-		body, "level.sculpt.decal.label", "Decals", &LEVEL_LABEL_STYLE,
+		parent, "level.sculpt.decal.label", "Decals", &LEVEL_LABEL_STYLE,
 		"Normal-depth footprints and tracks. They shade the terrain surface, never the height field or collider, and are saved in .blevel.",
 	)
-	LEVEL.decal_radius = level_slider_row(body, "sculpt.decal.radius", "Decal radius (m)", {0.05, 16, 0.5, 0.05})
-	LEVEL.decal_depth = level_slider_row(body, "sculpt.decal.depth", "Decal depth", {0, 1, 0.25, 0.05})
-	LEVEL.decal_strength = level_slider_row(body, "sculpt.decal.strength", "Decal strength", {0, 1, 1, 0.05})
-	LEVEL.decal_shoulder = level_slider_row(body, "sculpt.decal.shoulder", "Decal shoulder", {0, 1, 0, 0.05})
+	LEVEL.decal_radius = level_tight_slider_row(parent, "sculpt.decal.radius", "Radius", {0.05, 16, 0.5, 0.05})
+	LEVEL.decal_depth = level_tight_slider_row(parent, "sculpt.decal.depth", "Depth", {0, 1, 0.25, 0.05})
+	LEVEL.decal_strength = level_tight_slider_row(parent, "sculpt.decal.strength", "Strength", {0, 1, 1, 0.05})
+	LEVEL.decal_shoulder = level_tight_slider_row(parent, "sculpt.decal.shoulder", "Shoulder", {0, 1, 0, 0.05})
 	level_tip(LEVEL.decal_radius.slider, "Half-length of a footprint or track mark in metres.")
 	level_tip(LEVEL.decal_depth.slider, "Visual occlusion depth of the mark, 0..1.")
 	level_tip(LEVEL.decal_strength.slider, "Coverage weight of each decal mark, 0..1.")
@@ -3217,23 +3461,23 @@ level_build_sculpting :: proc(parent: u64) {
 		LEVEL.decal_shoulder.slider,
 		"Falloff shape: 0 is a soft smooth falloff, 1 flattens the core and tightens the edge transition.",
 	)
+	decal_row := level_hbox(parent, "level.sculpt.decal.actions", &LEVEL_TIGHT_ROW_STYLE)
 	LEVEL.decal_stamp = level_button_tip(
-		body, "level.sculpt.decal", "Place Footprint Decal", &LEVEL_BUTTON_STYLE,
+		decal_row, "level.sculpt.decal", "Place Decal", &LEVEL_ROW_BUTTON_STYLE,
 		level_decal_stamp_pressed, nil,
 		"Places one footprint decal at the current brush cursor. Hover the terrain first; it changes shading, not height.",
 	)
 	LEVEL.decal_clear = level_button_tip(
-		body, "level.sculpt.decal.clear", "Clear decals", &LEVEL_BUTTON_STYLE,
+		decal_row, "level.sculpt.decal.clear", "Clear", &LEVEL_ROW_BUTTON_STYLE,
 		level_decal_clear_pressed, nil,
 		"Removes every terrain decal. Undoable.",
 	)
 	LEVEL.decal_track = level_check_tip(
-		body, "level.sculpt.decal.track", "Track Drag", &LEVEL_CHECK_STYLE, false,
+		parent, "level.sculpt.decal.track", "Track Drag", &LEVEL_CHECK_STYLE, false,
 		"When enabled, left-dragging over the terrain stamps a connected track of decals instead of sculpting. One undo command per drag.",
 	)
 
 	LEVEL.sculpt_tools = {
-		LEVEL.sculpt_tool,
 		LEVEL.sculpt_radius.slider,
 		LEVEL.sculpt_strength.slider,
 		LEVEL.sculpt_falloff.slider,
@@ -3256,10 +3500,7 @@ level_build_sculpting :: proc(parent: u64) {
 		LEVEL.decal_shoulder.slider,
 		LEVEL.decal_track,
 	}
-	level_label_tip(
-		body, "level.sculpt.note", "Left-drag over the terrain to sculpt; Track Drag stamps decals, or Place Footprint Decal marks one spot.",
-		&LEVEL_NOTE_STYLE, "Requires Sculpt mode and a generated terrain. Sculpt strokes and decals are undoable; decals save in .blevel.",
-	)
+	level_modes_gate()
 }
 
 @(private)
@@ -4000,7 +4241,7 @@ level_build_splines :: proc(parent: u64) {
 @(private)
 level_build_pcg :: proc(parent: u64) {
 	level_pcg_state_ensure()
-	body := level_section(parent, .PCG, false)
+	body := parent
 	LEVEL.pcg_status = level_label(body, "level.pcg.status", "PCG: none", &LEVEL_NOTE_STYLE)
 	level_label_tip(
 		body, "level.pcg.note",
@@ -4696,7 +4937,7 @@ level_validation_pressed :: proc "c" (user: rawptr, widget: u64) {
 	defer level_validation_result_free(&result, EXT.allocator)
 	report := level_validation_report(&result, context.temp_allocator)
 	level_log(report, reveal = len(result.issues) > 0)
-		level_set_text(LEVEL.validation_status, level_validation_summary(&result, context.temp_allocator))
+	level_set_text(LEVEL.validation_status, level_validation_summary(&result, context.temp_allocator))
 }
 
 @(private)
@@ -5879,6 +6120,7 @@ level_step :: proc(_: rawptr) {
 	level_pcg_graph_step()
 	level_script_graph_step()
 	level_splat_step()
+	level_viewport_controls_step()
 	level_sculpt_step()
 	level_sync_overlay()
 	level_decals_sync()
@@ -5902,10 +6144,12 @@ level_step :: proc(_: rawptr) {
 	}
 
 	level_sync_content_width()
+	level_sync_panel_width(LEVEL.sockets_scroll, LEVEL.sockets_column, &LEVEL.sockets_last_content_w)
+	level_sync_panel_width(LEVEL.pcg_scroll, LEVEL.pcg_column, &LEVEL.pcg_last_content_w)
+	level_sync_panel_width(LEVEL.sculpt_scroll, LEVEL.sculpt_column, &LEVEL.sculpt_last_content_w)
 	level_sync_hdr()
 	level_sync_post()
 	level_sync_gfx()
-	level_sync_chunk_bounds()
 	level_sync_terrain_size()
 	level_sync_terrain_fields()
 	level_sync_terrain_regions()
@@ -5941,8 +6185,14 @@ level_step :: proc(_: rawptr) {
 @(private)
 level_visible :: proc() -> bool {
 	w := level_widgets()
-	if w == nil || w.get_visible == nil || EXT.panel == 0 do return true
-	return w.get_visible(w.instance, EXT.ui_ctx, EXT.panel)
+	if w == nil || (w.get_visible == nil && w.get_shown == nil) do return true
+	if EXT.panel == 0 && EXT.panel_sockets == 0 && EXT.panel_pcg == 0 && LEVEL.sculpt_page == 0 {
+		return true
+	}
+	for panel in ([3]u64{EXT.panel, EXT.panel_sockets, EXT.panel_pcg}) {
+		if panel != 0 && level_widget_shown(panel) do return true
+	}
+	return LEVEL.sculpt_page != 0 && level_widget_shown(LEVEL.sculpt_page)
 }
 
 // level_sync_content_width pins the content column to the scroll viewport. A
@@ -5950,11 +6200,17 @@ level_visible :: proc() -> bool {
 // ellipsise inside the dock cell.
 @(private)
 level_sync_content_width :: proc() {
-	if rect, ok := level_rect(LEVEL.scroll); ok {
+	level_sync_panel_width(LEVEL.scroll, LEVEL.column, &LEVEL.last_content_w)
+}
+
+@(private)
+level_sync_panel_width :: proc(scroll, column: u64, last_w: ^f32) {
+	if scroll == 0 || column == 0 do return
+	if rect, ok := level_rect(scroll); ok {
 		width := rect[2] - 16
-		if width > 40 && abs(width - LEVEL.last_content_w) > 1 {
-			level_set_manual_size(LEVEL.column, width, 0)
-			LEVEL.last_content_w = width
+		if width > 40 && abs(width - last_w^) > 1 {
+			level_set_manual_size(column, width, 0)
+			last_w^ = width
 		}
 	}
 }
@@ -10089,8 +10345,6 @@ level_sync_overlay :: proc() {
 	debug_view: Core.Debug_View = .Off
 	if renderer.get_debug_view != nil do debug_view = renderer.get_debug_view()
 
-	show_chunks := LEVEL.chunk_wires == 0 || level_get_checked(LEVEL.chunk_wires)
-
 	terrain := &LEVEL_DOC_VALUE.terrain
 	surface := &LEVEL_DOC_VALUE.surface
 	// has_field is a real authored grid; has_surface also covers a paged tiled
@@ -10112,7 +10366,7 @@ level_sync_overlay :: proc() {
 	level_sync_splat_render(renderer)
 	level_sync_brush_mesh(renderer, has_brushes && show_brush_fill)
 
-	if !show_chunks && !layer_pass {
+	if !layer_pass {
 		level_clear_overlay_lines(renderer)
 		return
 	}
@@ -10120,8 +10374,6 @@ level_sync_overlay :: proc() {
 
 	count := 0
 	brush_color := [4]f32{1.8, 1.0, 0.35, 1.0}
-
-	if show_chunks do level_overlay_chunk_grid(&count, terrain, has_field)
 
 	// The explicit grid checkbox wins in any view; the Wireframe fallback only
 	// draws when the editor toggle is off and the runtime mesh is not drawing
@@ -10594,6 +10846,7 @@ level_pick_terrain :: proc(
 	   ptr.y < rect[1] || ptr.y > rect[1] + rect[3] {
 		return
 	}
+	if level_pointer_over_controls(ptr.x, ptr.y) do return
 	origin, direction, ray_ok := level_pointer_ray(ptr, rect)
 	if !ray_ok do return
 	ok = level_terrain_raycast(terrain, origin, direction, LEVEL_SCULPT_RAY_MAX, &hit)
@@ -10671,7 +10924,7 @@ level_sculpt_step :: proc() {
 	if !LEVEL.sculpt_stroking do level_undo_begin_terrain_stroke()
 	dt := level_stroke_dt(&LEVEL.sculpt_stroking, &LEVEL.sculpt_last_tick)
 
-	tool_index := int(level_get_selected(LEVEL.sculpt_tool))
+	tool_index := int(LEVEL.sculpt_tool_active)
 	if tool_index < 0 || tool_index >= LEVEL_SCULPT_TOOL_COUNT do return
 	tool := LEVEL_SCULPT_TOOL(tool_index)
 	radius := level_get_slider(LEVEL.sculpt_radius.slider)
@@ -10680,11 +10933,10 @@ level_sculpt_step :: proc() {
 	if !(radius > 0) do return
 
 	amount := strength
-	switch tool {
-	case .Raise, .Lower, .Stamp, .Squash:
+	if terrain_brush_is_displacement(tool) {
 		// Metres per second scaled by the brush size, so a wider brush moves more.
 		amount = strength * radius * dt * 1.5
-	case .Smooth, .Flatten:
+	} else {
 		amount = clamp(strength * dt * 6, 0, 1)
 	}
 
@@ -11231,11 +11483,15 @@ level_sync_sculpt_surface_rule :: proc() {
 @(private)
 level_sync_sculpt :: proc() {
 	if LEVEL.sculpt_status != 0 {
-		text := "Brush: move over the terrain"
+		tool_name := "Raise"
+		if i := int(LEVEL.sculpt_tool_active); i >= 0 && i < LEVEL_SCULPT_TOOL_COUNT {
+			tool_name = LEVEL_SCULPT_TOOL_NAMES[i]
+		}
+		text := fmt.tprintf("%s | brush: move over the terrain", tool_name)
 		if LEVEL.sculpt_hit {
 			text = fmt.tprintf(
-				"Brush: %.1f, %.1f  |  height %.2f m",
-				LEVEL.sculpt_point.x, LEVEL.sculpt_point.z, LEVEL.sculpt_point.y,
+				"%s | %.1f, %.1f  |  height %.2f m",
+				tool_name, LEVEL.sculpt_point.x, LEVEL.sculpt_point.z, LEVEL.sculpt_point.y,
 			)
 		}
 		if text != LEVEL.sculpt_status_text {
@@ -11254,6 +11510,10 @@ level_sync_sculpt :: proc() {
 	level_slider_readout(LEVEL.sculpt_max_depth, "%.1f m")
 	level_slider_readout(LEVEL.sculpt_rule_softness, "%.2f")
 	level_slider_readout(LEVEL.sculpt_rule_depth, "%.1f m")
+	level_slider_readout(LEVEL.decal_radius, "%.2f m")
+	level_slider_readout(LEVEL.decal_depth, "%.2f")
+	level_slider_readout(LEVEL.decal_strength, "%.2f")
+	level_slider_readout(LEVEL.decal_shoulder, "%.2f")
 	level_sync_sculpt_surface_rule()
 }
 

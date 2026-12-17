@@ -237,6 +237,54 @@ test_brush_depth_limit_bounds_repeated_digs :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_brush_kernel_extended_sculpt_tools :: proc(t: ^testing.T) {
+	for i in 0 ..< LEVEL_SCULPT_TOOL_COUNT {
+		tool := LEVEL_SCULPT_TOOL(i)
+		displacement := tool != .Crease && tool != .Smooth && tool != .Flatten &&
+			tool != .Pinch && tool != .Scrape && tool != .Fill
+		testing.expect(t, terrain_brush_is_displacement(tool) == displacement, "tool class")
+	}
+
+	flat_tools := [7]LEVEL_SCULPT_TOOL{.DrawSharp, .Clay, .ClayStrips, .Layer, .Inflate, .Stamp, .Squash}
+	for tool in flat_tools {
+		terrain: LEVEL_TERRAIN
+		defer level_terrain_clear(&terrain, context.allocator)
+		testing.expect(t, level_terrain_reserve(&terrain, 24, 1.0, 8.0, {0, 0, 0}), "reserve")
+		result := terrain_brush_apply(&terrain, test_brush_command(tool, {12, 0, 12}, 8, 1, 0, 1))
+		testing.expect(t, result.changed > 0, "displacement tool writes")
+	}
+
+	// DrawSharp concentrates the edit at the centre; Scrape removes bumps and Fill
+	// lifts hollows toward their neighbour average.
+	terrain: LEVEL_TERRAIN
+	defer level_terrain_clear(&terrain, context.allocator)
+	testing.expect(t, level_terrain_reserve(&terrain, 24, 1.0, 8.0, {0, 0, 0}), "reserve")
+	terrain_brush_apply(&terrain, test_brush_command(.DrawSharp, {12, 0, 12}, 8, 1, 0, 1))
+	center, center_ok := level_terrain_height_at(&terrain, 12, 12)
+	edge, edge_ok := level_terrain_height_at(&terrain, 16, 12)
+	testing.expect(t, center_ok && edge_ok, "samples inside")
+	testing.expect(t, center > edge && edge >= 0, "DrawSharp peaks at the centre")
+
+	bump: LEVEL_TERRAIN
+	defer level_terrain_clear(&bump, context.allocator)
+	testing.expect(t, level_terrain_reserve(&bump, 24, 1.0, 8.0, {0, 0, 0}), "reserve bump")
+	terrain_brush_apply(&bump, test_brush_command(.Raise, {12, 0, 12}, 10, 2, 0, 1))
+	before, ok_before := level_terrain_height_at(&bump, 12, 12)
+	terrain_brush_apply(&bump, test_brush_command(.Scrape, {12, 0, 12}, 10, 1, 0, 2))
+	after, ok_after := level_terrain_height_at(&bump, 12, 12)
+	testing.expect(t, ok_before && ok_after && after < before, "Scrape lowers a bump")
+
+	hollow: LEVEL_TERRAIN
+	defer level_terrain_clear(&hollow, context.allocator)
+	testing.expect(t, level_terrain_reserve(&hollow, 24, 1.0, 8.0, {0, 0, 0}), "reserve hollow")
+	terrain_brush_apply(&hollow, test_brush_command(.Lower, {12, 0, 12}, 10, 2, 0, 1))
+	low_before, low_before_ok := level_terrain_height_at(&hollow, 12, 12)
+	terrain_brush_apply(&hollow, test_brush_command(.Fill, {12, 0, 12}, 10, 1, 0, 2))
+	low_after, low_after_ok := level_terrain_height_at(&hollow, 12, 12)
+	testing.expect(t, low_before_ok && low_after_ok && low_after > low_before, "Fill raises a hollow")
+}
+
+@(test)
 test_brush_delta_checkpoint_roundtrip :: proc(t: ^testing.T) {
 	dir, dir_err := os.temp_directory(context.allocator)
 	if dir_err != nil do testing.fail_now(t, "no temp directory")

@@ -30,8 +30,6 @@ LEVEL_MODE_DESC :: struct {
 LEVEL_MODE_REGISTRY :: struct {
 	modes:  [LEVEL_MODE_COUNT]LEVEL_MODE_DESC,
 	active: LEVEL_MODE,
-	combo:  u64,
-	last:   i32, // the combo index last applied, so a poll sees a real change
 	// Splat mode switches the viewport to the Splat Map overlay and restores
 	// the previous view when leaving.
 	splat_view_stash: bool,
@@ -47,12 +45,11 @@ level_modes_init :: proc() {
 		modes = {
 			{label = "Select",   implemented = true},
 			{label = "Terrain",  implemented = true, has_section = true, section = .Terrain},
-			{label = "Sculpt",   implemented = true, has_section = true, section = .Sculpting},
+			{label = "Sculpt",   implemented = true},
 			{label = "Splat",    implemented = true, has_section = true, section = .Splat},
 			{label = "Geometry", implemented = true, has_section = true, section = .Geometry},
 		},
 		active = .Select,
-		last   = 0,
 	}
 }
 
@@ -98,11 +95,11 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 	if LEVEL_MODES.active != mode {
 		prev := LEVEL_MODES.active
 		LEVEL_MODES.active = mode
-		LEVEL_MODES.last = i32(mode)
-		if LEVEL_MODES.combo != 0 do level_set_selected(LEVEL_MODES.combo, i32(mode))
 		level_log(fmt.tprintf("mode: %s\n", d.label))
 		if d.has_section do level_section_set_open(d.section, true)
 		level_mode_view_follow(prev, mode)
+		if mode == .Sculpt do level_select_sculpt_inspector()
+		level_viewport_controls_refresh()
 	}
 	level_modes_gate()
 	return true
@@ -125,25 +122,6 @@ level_mode_gate_group :: proc(ids: []u64, mode: LEVEL_MODE) {
 	for id in ids do level_set_enabled(id, on)
 }
 
-@(private)
-level_modes_build :: proc(parent: u64) {
-	level_label_tip(
-		parent, "level.mode.label", "Mode", &LEVEL_LABEL_STYLE,
-		"Selects the authoring tool. Terrain, Sculpt, Splat and Geometry gate their section's controls while active.",
-	)
-	items: [LEVEL_MODE_COUNT]CoreUI.UI_Widget_String
-	for i in 0 ..< LEVEL_MODE_COUNT {
-		level_combo_item(LEVEL_MODES.modes[i].label, i, items[:])
-	}
-	LEVEL_MODES.combo = level_combo(
-		parent, "level.mode", &LEVEL_CONTROL_STYLE, items[:], i32(LEVEL_MODES.active),
-	)
-	level_tip(
-		LEVEL_MODES.combo,
-		"Select / Terrain / Sculpt / Splat / Geometry. Shortcuts are configurable in Editor Settings.",
-	)
-	LEVEL_MODES.last = i32(LEVEL_MODES.active)
-}
 
 // level_shortcut_mode is the callback every mode hotkey shares. The mode is
 // passed as the user pointer, so one callback serves the whole table.
@@ -212,28 +190,10 @@ level_remove_hotkeys :: proc() {
 	}
 }
 
-// level_modes_step reconciles the combo selection with the registry. A mode that
-// cannot be entered snaps the combo back and logs why, and losing the document
-// drops out of a document mode.
+// level_modes_step keeps the active mode valid when the level document closes.
 @(private)
 level_modes_step :: proc() {
 	if !level_mode_selectable(LEVEL_MODES.active) {
 		level_mode_activate(.Select)
-		LEVEL_MODES.last = i32(LEVEL_MODES.active)
-		if LEVEL_MODES.combo != 0 do level_set_selected(LEVEL_MODES.combo, LEVEL_MODES.last)
-	}
-	if LEVEL_MODES.combo == 0 do return
-
-	selected := level_get_selected(LEVEL_MODES.combo)
-	if selected == LEVEL_MODES.last do return
-	if selected < 0 || int(selected) >= LEVEL_MODE_COUNT {
-		level_set_selected(LEVEL_MODES.combo, LEVEL_MODES.last)
-		return
-	}
-	if level_mode_activate(LEVEL_MODE(selected)) {
-		LEVEL_MODES.last = selected
-	} else {
-		level_set_selected(LEVEL_MODES.combo, i32(LEVEL_MODES.active))
-		LEVEL_MODES.last = i32(LEVEL_MODES.active)
 	}
 }
