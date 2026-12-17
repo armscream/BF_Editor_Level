@@ -620,6 +620,14 @@ level_pcg_graph_info_resolve_recursive :: proc(
 	}
 	for ref in meta.dependencies {
 		level_pcg_graph_push_unique_string(&info.dependencies, ref, allocator)
+		if dep_path := level_pcg_graph_resolve_ref(graph_path, ref, allocator); len(dep_path) > 0 {
+			if dep_data, dep_err := os.read_entire_file(dep_path, allocator); dep_err == nil {
+				dep_hash := level_pcg_hash_bytes(0x5043_4744_4550_0001, dep_data)
+				info.source_hash = level_pcg_hash_combine(info.source_hash, dep_hash)
+				delete(dep_data, allocator)
+			}
+			delete(dep_path, allocator)
+		}
 	}
 	for ref in meta.subgraphs {
 		level_pcg_graph_push_unique_string(&info.subgraphs, ref, allocator)

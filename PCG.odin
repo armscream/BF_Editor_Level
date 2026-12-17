@@ -258,6 +258,7 @@ LEVEL_PCG_EVAL_INPUT :: struct {
 	graph_path:   string,
 	graph_source: string,
 	subgraphs:    []LEVEL_PCG_SUBGRAPH_TEXT,
+	asset_root:   string,
 }
 
 LEVEL_PCG_EVAL_RESULT :: struct {
@@ -1619,6 +1620,7 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 	))
 	level_pcg_register_asset_pipeline_nodes(model)
 	level_pcg_register_library_nodes(model)
+	level_pcg_register_mesh_sampling_nodes(model)
 	level_pcg_register_attribute_nodes(model)
 	level_pcg_register_subgraph_nodes(model)
 	level_pcg_register_control_flow_nodes(model)

@@ -996,6 +996,10 @@ level_pcg_eval_library_node :: proc(
 		return true, level_pcg_eval_copy_transform(env, node, depth)
 	case LEVEL_PCG_SPACING_GUIDE_TYPE:
 		return true, level_pcg_eval_spacing_guide(env, node, depth)
+	case LEVEL_PCG_SURFACE_SAMPLER_TYPE:
+		return true, level_pcg_eval_surface_sampler(env, node, depth)
+	case LEVEL_PCG_MESH_TO_POINTS_TYPE:
+		return true, level_pcg_eval_mesh_to_points(env, node, depth)
 	}
 	return false, -1
 }

@@ -44,6 +44,7 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	graph_path:   string, // owned resolved path of the main graph
 	graph_source: string, // owned project-relative source of the main graph
 	subgraphs:    []LEVEL_PCG_SUBGRAPH_TEXT,
+	asset_root:   string, // owned asset root for node-referenced cooked assets
 	terrain:      LEVEL_PCG_TERRAIN_SNAPSHOT,
 	have_spline:  bool,
 	spline:       LEVEL_SPLINE,
@@ -564,6 +565,7 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 	if request.graph_text != nil do delete(request.graph_text, allocator)
 	if len(request.graph_path) > 0 do delete(request.graph_path, allocator)
 	if len(request.graph_source) > 0 do delete(request.graph_source, allocator)
+	if len(request.asset_root) > 0 do delete(request.asset_root, allocator)
 	level_pcg_subgraph_texts_free(request.subgraphs, allocator)
 	level_pcg_terrain_snapshot_free(&request.terrain, allocator)
 	if request.have_spline do level_pcg_spline_snapshot_free(&request.spline, allocator)
@@ -739,6 +741,7 @@ level_pcg_job_compute_result :: proc(
 		graph_path   = request.graph_path,
 		graph_source = request.graph_source,
 		subgraphs    = request.subgraphs,
+		asset_root   = request.asset_root,
 	}
 	if request.have_spline do input.spline = &request.spline
 	result^ = level_pcg_evaluate_graph(&graph, input, allocator)
@@ -911,6 +914,9 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		generator.seed, generator.bounds, generator.have_bounds, graph_hash,
 		level_pcg_bounds_parameter_hash(generator), splat_revision,
 	)
+	if root, root_ok := level_pcg_bake_root(allocator); root_ok {
+		request.asset_root = root
+	}
 	request.terrain = level_pcg_terrain_snapshot_init(&LEVEL_DOC_VALUE.terrain, allocator)
 	if len(generator.assets) > 0 {
 		request.assets = make([]LEVEL_PCG_ASSET, len(generator.assets), allocator)

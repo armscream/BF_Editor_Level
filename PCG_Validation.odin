@@ -477,6 +477,48 @@ level_pcg_graph_validate :: proc(
 					"Spacing Guide Spacing must be positive",
 				)
 			}
+		case LEVEL_PCG_SURFACE_SAMPLER_TYPE:
+			asset_text, has_asset := level_pcg_config_text(graph, &node, "Asset")
+			if !has_asset || len(strings.trim_space(asset_text)) == 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Surface Sampler needs an Asset source",
+				)
+			}
+			mode := LEVEL_PCG_SURFACE_MODE_COUNT
+			if text, has_mode := level_pcg_config_text(graph, &node, "Mode"); has_mode {
+				trimmed := strings.trim_space(text)
+				if len(trimmed) > 0 do mode = trimmed
+			}
+			if !strings.equal_fold(mode, LEVEL_PCG_SURFACE_MODE_COUNT) &&
+			   !strings.equal_fold(mode, LEVEL_PCG_SURFACE_MODE_SPACING) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Surface Sampler has unknown mode '%s'", mode,
+				)
+			}
+			count := level_pcg_config_int(graph, &node, "Count", 64)
+			if count < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Surface Sampler Count must be positive",
+				)
+			}
+			spacing := level_pcg_config_f32(graph, &node, "Spacing", 1)
+			if !(spacing > 0) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Surface Sampler Spacing must be positive",
+				)
+			}
+		case LEVEL_PCG_MESH_TO_POINTS_TYPE:
+			asset_text, has_asset := level_pcg_config_text(graph, &node, "Asset")
+			if !has_asset || len(strings.trim_space(asset_text)) == 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Mesh to Points needs an Asset source",
+				)
+			}
 		case LEVEL_PCG_FOR_LOOP_TYPE:
 			_, have_ref := level_pcg_subgraph_config_ref(graph, &node)
 			if !have_ref {
