@@ -168,7 +168,7 @@ level_splat_set_layer_name :: proc(splat: ^LEVEL_SPLAT, layer: u32, name: string
 	n := min(len(name), LEVEL_SPLAT_NAME_CAP)
 	for i in 0 ..< n do entry.buf[i] = name[i]
 	entry.len = u8(n)
-	level_touch_authoring()
+	level_splat_touch(splat)
 	return true
 }
 

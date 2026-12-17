@@ -6,6 +6,7 @@ package BF_Editor_Level
 
 import "core:fmt"
 import "core:math"
+import "core:strings"
 import "core:time"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
@@ -852,11 +853,23 @@ level_pcg_ghosts_prune :: proc() {
 @(private)
 level_pcg_ghost_stats_text :: proc(stats: ^LEVEL_PCG_GHOST_STATS) -> string {
 	if stats == nil do return "Ghost: none"
-	text := fmt.tprintf(
-		"Ghost: %d/%d shown, %d clipped, %d rejected, %d spacing%s",
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(
+		&b, "Ghost: %d/%d shown, %d clipped, %d rejected, %d spacing%s",
 		stats.points_shown, stats.points_total, stats.points_clipped,
 		stats.rejected_total, stats.spacing_shown,
 		stats.budget_truncated ? " (budget)" : "",
 	)
-	return text
+	if len(stats.counts) > 0 {
+		strings.write_string(&b, " [")
+		limit := min(len(stats.counts), 8)
+		for entry, i in stats.counts {
+			if i >= limit do break
+			if i > 0 do strings.write_string(&b, ", ")
+			fmt.sbprintf(&b, "p%d/l%d:%d", int(entry.pipeline), int(entry.layer), entry.count)
+		}
+		if len(stats.counts) > limit do fmt.sbprintf(&b, ", +%d", len(stats.counts) - limit)
+		strings.write_string(&b, "]")
+	}
+	return strings.to_string(b)
 }

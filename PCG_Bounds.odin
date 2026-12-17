@@ -39,6 +39,7 @@ LEVEL_PCG_GRAPH_ASSET_INFO :: struct {
 	source_hash:   u64,
 	version:       u32,
 	node_count:    int,
+	uses_splat_routing: bool,
 	subgraphs:     [dynamic]string, // owned raw references
 	dependencies:  [dynamic]string, // owned asset sources
 }
@@ -570,6 +571,7 @@ level_pcg_graph_info_resolve_recursive :: proc(
 		return info
 	}
 	defer delete(data, allocator)
+	info.uses_splat_routing = level_pcg_graph_text_uses_splat_routing(string(data))
 	meta := formats.pcg_graph_metadata_parse(string(data), allocator)
 	defer formats.pcg_graph_metadata_destroy(&meta, allocator)
 	info.is_pcg = meta.is_pcg
@@ -603,6 +605,7 @@ level_pcg_graph_info_resolve_recursive :: proc(
 		child := level_pcg_graph_info_resolve_recursive(child_path, visited, allocator)
 		delete(child_path, allocator)
 		info.source_hash = level_pcg_hash_combine(info.source_hash, child.source_hash)
+		if child.uses_splat_routing do info.uses_splat_routing = true
 		if child.cycle do info.cycle = true
 		if !child.ok && len(info.error) == 0 {
 			info.error = strings.clone(child.error, allocator)

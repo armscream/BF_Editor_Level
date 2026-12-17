@@ -26,6 +26,9 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	fitted:    bool,
 	path:      string, // owned absolute path of the edited graph
 	slayer_node: NG.Graph_Node_ID,
+	splat_node: NG.Graph_Node_ID,
+	splat_picker: u64,
+	splat_ports_hash: u64,
 }
 
 @(private)
@@ -99,6 +102,15 @@ level_pcg_graph_build :: proc "c" (
 	level_graph_toolbar_button(gui, toolbar, "New", level_pcg_graph_new_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Open...", level_pcg_graph_open_pressed)
 	level_graph_toolbar_button(gui, toolbar, "Save", level_pcg_graph_save_pressed)
+	level_graph_toolbar_button(gui, toolbar, "Splat Mask...", level_pcg_graph_splat_mask_pressed)
+	if w := level_widgets(); w != nil && w.make_popup_menu != nil {
+		name := "level.pcg.splat.mask"
+		LEVEL_PCG_GRAPH.splat_picker = w.make_popup_menu(
+			w.instance, EXT.ui_ctx, LEVEL_PCG_GRAPH.panel,
+			raw_data(name), u32(len(name)), &LEVEL_NOTE_STYLE, true,
+			level_pcg_graph_splat_mask_selected, nil,
+		)
+	}
 	LEVEL_PCG_GRAPH.status = level_graph_status_label(
 		gui, toolbar, "level.pcg.status", "Editor-time generation only.", 11,
 	)
@@ -106,6 +118,7 @@ level_pcg_graph_build :: proc "c" (
 		gui, root, "level.pcg.area", "level.pcg.canvas", "level.pcg.inspector", 260,
 	)
 	level_pcg_graph_configure(gui)
+	LEVEL_PCG_GRAPH.splat_ports_hash = 0
 	level_pcg_graph_resolve_path()
 	level_pcg_graph_load_saved()
 	LEVEL_PCG_GRAPH.built = LEVEL_PCG_GRAPH.graph.index != 0
@@ -136,23 +149,9 @@ level_pcg_graph_node_double_click :: proc(
 	context = runtime.default_context()
 	if model := NG.node_graph_model(g, graph); model != nil {
 		if target := NG.Node_Graph_Node_Of(model, node); target != nil &&
-		   target.type_name == "Splat Filter" {
-			LEVEL_PCG_GRAPH.slayer_node = node
-			location := level_dialog_location("assets")
-			if value, found := NG.Graph_Get_Config_Value(
-				model, node, LEVEL_PCG_SPLAT_LAYER_KEY,
-			); found {
-				if source, ok := value.(string); ok && len(source) > 0 && filepath.is_abs(source) {
-					dir := filepath.dir(source)
-					if len(dir) > 0 && os.is_directory(dir) {
-						location = strings.clone_to_cstring(dir, context.temp_allocator)
-					}
-				}
-			}
-			level_dialog_request(
-				LEVEL_DIALOG_PCG_SLAYER, LEVEL_PCG_SLAYER_FILTERS[:], location,
-				"splat layer asset: ",
-			)
+		   target.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
+			LEVEL_PCG_GRAPH.splat_node = node
+			level_pcg_graph_splat_mask_picker_open()
 			return
 		}
 	}
@@ -354,8 +353,179 @@ level_pcg_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 @(private)
 level_pcg_graph_step :: proc() {
 	if !LEVEL_PCG_GRAPH.built do return
+	hash := level_pcg_splat_ports_hash()
+	if hash != LEVEL_PCG_GRAPH.splat_ports_hash {
+		LEVEL_PCG_GRAPH.splat_ports_hash = hash
+		if model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
+			level_pcg_splat_sync_route_ports(LEVEL_PCG_GRAPH.gui, model)
+		}
+	}
 	_ = level_graph_panel_step(
 		LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.panel, LEVEL_PCG_GRAPH.inspector,
 		LEVEL_PCG_GRAPH.graph, &LEVEL_PCG_GRAPH.fitted,
 	)
+}
+
+@(private)
+level_pcg_graph_splat_filter_node :: proc() -> NG.Graph_Node_ID {
+	gui := LEVEL_PCG_GRAPH.gui
+	if gui == nil do return NG.INVALID_GRAPH_NODE_ID
+	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	if model == nil do return NG.INVALID_GRAPH_NODE_ID
+	if node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.splat_node); node != nil &&
+	   node.alive && node.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
+		return node.id
+	}
+	for &node in model.nodes {
+		if node.alive && node.selected && node.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
+			return node.id
+		}
+	}
+	return NG.INVALID_GRAPH_NODE_ID
+}
+
+@(private)
+level_pcg_splat_layers_has :: proc(list, name: string) -> bool {
+	start := 0
+	for i := 0; i <= len(list); i += 1 {
+		if i != len(list) && list[i] != ',' && list[i] != ';' do continue
+		part := strings.trim_space(list[start:i])
+		start = i + 1
+		if len(part) > 0 && strings.equal_fold(part, name) do return true
+	}
+	return false
+}
+
+@(private)
+level_pcg_splat_layers_toggle :: proc(list, name: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	found := false
+	start := 0
+	for i := 0; i <= len(list); i += 1 {
+		if i != len(list) && list[i] != ',' && list[i] != ';' do continue
+		part := strings.trim_space(list[start:i])
+		start = i + 1
+		if len(part) == 0 do continue
+		if strings.equal_fold(part, name) {
+			found = true
+			continue
+		}
+		if strings.builder_len(b) > 0 do strings.write_string(&b, ", ")
+		strings.write_string(&b, part)
+	}
+	if !found {
+		if strings.builder_len(b) > 0 do strings.write_string(&b, ", ")
+		strings.write_string(&b, name)
+	}
+	return strings.to_string(b)
+}
+
+@(private)
+level_pcg_graph_splat_mask_picker_open :: proc() {
+	gui := LEVEL_PCG_GRAPH.gui
+	if gui == nil || LEVEL_PCG_GRAPH.splat_picker == 0 do return
+	node_id := level_pcg_graph_splat_filter_node()
+	if node_id.index == 0 {
+		level_pcg_graph_set_status("Select a Splat Filter node to edit its layer mask.")
+		return
+	}
+	LEVEL_PCG_GRAPH.splat_node = node_id
+	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	node := NG.Node_Graph_Node_Of(model, node_id)
+	if node == nil do return
+	mode, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_MODE_KEY)
+	if len(mode) == 0 do mode = LEVEL_PCG_SPLAT_MODE_SELECTED
+	layers, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_LAYERS_KEY)
+	items := make([dynamic]CoreUI.UI_Menu_Item, 0, 16, context.allocator)
+	defer delete(items)
+	texts := make([dynamic]string, 0, 16, context.allocator)
+	defer {
+		for text in texts do delete(text, context.allocator)
+		delete(texts)
+	}
+	add_item :: proc(
+		items: ^[dynamic]CoreUI.UI_Menu_Item,
+		texts: ^[dynamic]string,
+		text: string,
+		checked: bool,
+	) {
+		owned := strings.clone(text, context.allocator)
+		append(texts, owned)
+		flags: u32 = checked ? CoreUI.UI_MENU_ITEM_CHECKED : 0
+		append(items, CoreUI.UI_Menu_Item{
+			text = raw_data(owned), text_len = u32(len(owned)), flags = flags,
+		})
+	}
+	add_item(&items, &texts, LEVEL_PCG_SPLAT_MODE_ANY,
+		strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_ANY))
+	add_item(&items, &texts, LEVEL_PCG_SPLAT_MODE_SELECTED,
+		strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_SELECTED))
+	add_item(&items, &texts, LEVEL_PCG_SPLAT_MODE_EXCLUDE,
+		strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_EXCLUDE))
+	append(&items, CoreUI.UI_Menu_Item{flags = CoreUI.UI_MENU_ITEM_SEPARATOR})
+	splat := &LEVEL_DOC_VALUE.terrain.splat
+	for layer in u32(1) ..< splat.layer_count {
+		name := level_splat_layer_pin_name(splat, layer)
+		add_item(&items, &texts, name, level_pcg_splat_layers_has(layers, name))
+	}
+	w := level_widgets()
+	if w == nil || w.popup_menu_set_items == nil || w.popup_menu_open == nil do return
+	w.popup_menu_set_items(w.instance, EXT.ui_ctx, LEVEL_PCG_GRAPH.splat_picker, raw_data(items[:]), u32(len(items)))
+	w.popup_menu_open(w.instance, EXT.ui_ctx, LEVEL_PCG_GRAPH.splat_picker)
+}
+
+@(private)
+level_pcg_graph_splat_mask_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
+	context = runtime.default_context()
+	_ = g
+	_ = id
+	level_pcg_graph_splat_mask_picker_open()
+}
+
+@(private)
+level_pcg_graph_splat_mask_selected :: proc "c" (user: rawptr, widget: u64, index: i32) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	gui := LEVEL_PCG_GRAPH.gui
+	if gui == nil do return
+	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.splat_node)
+	if node == nil || !node.alive || node.type_name != LEVEL_PCG_SPLAT_FILTER_TYPE do return
+	node_id := node.id
+	if index < 0 || index == 3 do return
+	if index <= 2 {
+		mode := LEVEL_PCG_SPLAT_MODE_ANY
+		switch index {
+		case 0: mode = LEVEL_PCG_SPLAT_MODE_ANY
+		case 1: mode = LEVEL_PCG_SPLAT_MODE_SELECTED
+		case 2: mode = LEVEL_PCG_SPLAT_MODE_EXCLUDE
+		}
+		NG.node_graph_set_config_value(
+			gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_MODE_KEY, NG.Graph_Value(mode),
+		)
+		level_pcg_graph_set_status(fmt.tprintf("Splat mask mode: %s", mode))
+		_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+		return
+	}
+	splat := &LEVEL_DOC_VALUE.terrain.splat
+	layer := u32(index - 3) // index 4 is material layer 1
+	if layer == 0 || layer >= splat.layer_count do return
+	name := level_splat_layer_pin_name(splat, layer)
+	layers, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_LAYERS_KEY)
+	if len(layers) == 0 do layers = ""
+	next := level_pcg_splat_layers_toggle(layers, name)
+	NG.node_graph_set_config_value(
+		gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_LAYERS_KEY,
+		NG.Graph_Value(next),
+	)
+	mode, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_MODE_KEY)
+	if len(mode) == 0 || strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_ANY) {
+		NG.node_graph_set_config_value(
+			gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_MODE_KEY,
+			NG.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
+		)
+	}
+	level_pcg_graph_set_status(fmt.tprintf("Splat mask layers: %s", next))
+	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 }

@@ -4,7 +4,6 @@
 // node, source and sample identity so worker order cannot change results.
 package BF_Editor_Level
 
-import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -28,6 +27,7 @@ LEVEL_PCG_SPLAT_LAYER_KEY :: "Splat Layer"
 LEVEL_PCG_SPLAT_LAYER_NONE :: "(none)"
 
 LEVEL_PCG_TYPE_POINTS :: "point_set"
+LEVEL_PCG_TYPE_OBJECT_PIPELINE :: "object_pipeline"
 LEVEL_PCG_COLOUR_POINTS :: CGUI.Colour{0.42, 0.82, 0.55, 1}
 
 LEVEL_PCG_MAX_POINTS :: 16384
@@ -159,6 +159,7 @@ LEVEL_PCG_GENERATOR :: struct {
 	last_graph_hash:  u64,
 	last_status:      LEVEL_PCG_STATUS,
 	status_message:   string, // owned
+	uses_splat_routing: bool, // runtime only; not persisted
 }
 
 LEVEL_PCG_BOUNDS :: LEVEL_PCG_GENERATOR
@@ -170,9 +171,12 @@ LEVEL_PCG_TERRAIN_SNAPSHOT :: struct {
 	cell_size:      f32,
 	origin:         [3]f32,
 	heights:        []f32,
-	splat_width:    u32,
-	splat_height:   u32,
-	splat_texels:   []u8,
+	splat_width:       u32,
+	splat_height:      u32,
+	splat_texels:      []u8,
+	splat_layer_count: u32,
+	splat_names:       [LEVEL_SPLAT_MAX_LAYERS]LEVEL_SPLAT_Layer_Name,
+	splat_revision:    u64,
 }
 
 LEVEL_PCG_DIAGNOSTIC :: struct {
@@ -243,15 +247,22 @@ LEVEL_PCG_EVAL_RESULT :: struct {
 	ok:           bool,
 }
 
+LEVEL_PCG_OUTPUT_KEY :: struct {
+	node: NG.Graph_Node_ID,
+	port: NG.Graph_Port_ID,
+}
+
 LEVEL_PCG_EVAL_ENV :: struct {
-	graph:     ^NG.Node_Graph,
-	input:     LEVEL_PCG_EVAL_INPUT,
-	allocator: mem.Allocator,
-	sets:      [dynamic]LEVEL_PCG_POINT_SET,
-	memo:      map[NG.Graph_Node_ID]int,
-	active:    map[NG.Graph_Node_ID]bool,
-	result:    ^LEVEL_PCG_EVAL_RESULT,
-	calls:     int,
+	graph:       ^NG.Node_Graph,
+	input:       LEVEL_PCG_EVAL_INPUT,
+	allocator:   mem.Allocator,
+	sets:        [dynamic]LEVEL_PCG_POINT_SET,
+	memo:        map[NG.Graph_Node_ID]int,
+	output_memo: map[LEVEL_PCG_OUTPUT_KEY]int,
+	stat_counts: map[NG.Graph_Node_ID]int,
+	active:      map[NG.Graph_Node_ID]bool,
+	result:      ^LEVEL_PCG_EVAL_RESULT,
+	calls:       int,
 }
 
 @(private)
@@ -395,6 +406,9 @@ level_pcg_terrain_snapshot_init :: proc(
 		snapshot.splat_texels = make([]u8, len(terrain.splat.texels), allocator)
 		copy(snapshot.splat_texels, terrain.splat.texels)
 	}
+	snapshot.splat_layer_count = terrain.splat.layer_count
+	snapshot.splat_names = terrain.splat.names
+	snapshot.splat_revision = terrain.splat.revision
 	return snapshot
 }
 
@@ -497,6 +511,10 @@ level_pcg_snapshot_splat_layer :: proc(
 	}
 	span := f32(snapshot.cells) * snapshot.cell_size
 	if !(span > 0) do return 0, false
+	if x < snapshot.origin.x || x > snapshot.origin.x + span ||
+	   z < snapshot.origin.z || z > snapshot.origin.z + span {
+		return 0, false
+	}
 	u := clamp((x - snapshot.origin.x) / span, 0, 1)
 	v := clamp((z - snapshot.origin.z) / span, 0, 1)
 	w := int(snapshot.splat_width)
@@ -616,10 +634,27 @@ level_pcg_eval_input_set :: proc(
 			level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", name)
 			return -1
 		}
-		return level_pcg_eval_node(env, source, depth + 1)
+		return level_pcg_eval_node_output(env, source, wire.from_port, depth + 1)
 	}
 	level_pcg_eval_diag(env, node, "%s input '%s' is not connected", node.type_name, name)
 	return -1
+}
+
+@(private)
+level_pcg_eval_node_output :: proc(
+	env: ^LEVEL_PCG_EVAL_ENV,
+	node: ^NG.Graph_Node,
+	port: NG.Graph_Port_ID,
+	depth: int,
+) -> int {
+	if mapped, found := env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = port}]; found {
+		return mapped
+	}
+	out := level_pcg_eval_node(env, node, depth)
+	if mapped, found := env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = port}]; found {
+		return mapped
+	}
+	return out
 }
 
 @(private)
@@ -661,8 +696,10 @@ level_pcg_eval_node :: proc(
 		out = level_pcg_eval_height_filter(env, node, depth)
 	case "Slope Filter":
 		out = level_pcg_eval_slope_filter(env, node, depth)
-	case "Splat Filter":
+	case LEVEL_PCG_SPLAT_FILTER_TYPE:
 		out = level_pcg_eval_splat_filter(env, node, depth)
+	case LEVEL_PCG_SPLAT_ROUTE_TYPE:
+		out = level_pcg_eval_splat_route(env, node, depth)
 	case "Random Transform":
 		out = level_pcg_eval_random_transform(env, node, depth)
 	case "Scatter":
@@ -681,7 +718,11 @@ level_pcg_eval_node :: proc(
 
 	elapsed := f32(time.duration_seconds(time.tick_diff(start, time.tick_now())) * 1000.0)
 	count := 0
-	if out >= 0 && out < len(env.sets) do count = len(env.sets[out].points)
+	if stat_count, has_override := env.stat_counts[node.id]; has_override {
+		count = stat_count
+	} else if out >= 0 && out < len(env.sets) {
+		count = len(env.sets[out].points)
+	}
 	append(&env.result.node_stats, LEVEL_PCG_NODE_STAT {
 		node_index   = node.id.index,
 		type_name    = strings.clone(node.type_name, env.allocator),
@@ -918,56 +959,6 @@ level_pcg_eval_slope_filter :: proc(
 	return level_pcg_eval_copy_filtered(env, source, keep, &cos_limit_ref, .Slope)
 }
 
-@(private)
-level_pcg_eval_splat_filter :: proc(
-	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
-	depth: int,
-) -> int {
-	source := level_pcg_eval_input_set(env, node, "Points", depth)
-	if source < 0 do return -1
-	snapshot := env.input.terrain
-	if snapshot == nil || !snapshot.valid || snapshot.splat_texels == nil {
-		level_pcg_eval_diag(env, node, "Splat Filter needs terrain splat data")
-		return -1
-	}
-	layer_slot: u8
-	layer_source, source_ok := level_pcg_config_text(env.graph, node, LEVEL_PCG_SPLAT_LAYER_KEY)
-	if source_ok && len(layer_source) > 0 && layer_source != LEVEL_PCG_SPLAT_LAYER_NONE {
-		layer_name, name_ok := level_pcg_config_text(env.graph, node, "Layer")
-		if !name_ok || len(layer_name) == 0 || layer_name == LEVEL_PCG_SPLAT_LAYER_NONE {
-			level_pcg_eval_diag(env, node, "Splat Filter needs a layer name from %s", layer_source)
-			return -1
-		}
-		resolved := level_slayer_resolve_path(layer_source, env.allocator)
-		defer delete(resolved, env.allocator)
-		layers, loaded := level_slayer_load(resolved, env.allocator)
-		if !loaded {
-			level_pcg_eval_diag(
-				env, node, "Splat Filter could not load splat layer asset '%s'", layer_source,
-			)
-			return -1
-		}
-		slot, found := level_slayer_find_layer(&layers, layer_name)
-		if !found {
-			level_pcg_eval_diag(
-				env, node, "Splat Filter layer '%s' is missing from %s", layer_name, layer_source,
-			)
-			return -1
-		}
-		layer_slot = slot
-	} else {
-		layer_slot = u8(clamp(level_pcg_config_int(env.graph, node, "Layer", 1), 0, 255))
-	}
-	Filter :: struct { snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHOT, layer: u8 }
-	filter := Filter{snapshot, layer_slot}
-	keep :: proc(point: ^LEVEL_PCG_POINT, user: rawptr) -> bool {
-		f := cast(^Filter)user
-		value, ok := level_pcg_snapshot_splat_layer(f.snapshot, point.position.x, point.position.z)
-		return !ok || value == f.layer
-	}
-	return level_pcg_eval_copy_filtered(env, source, keep, &filter, .Splat)
-}
 
 @(private)
 level_pcg_eval_random_transform :: proc(
@@ -1281,9 +1272,11 @@ level_pcg_evaluate_graph :: proc(
 		input     = input,
 		allocator = allocator,
 		result    = &result,
-		sets      = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
-		memo      = make(map[NG.Graph_Node_ID]int, allocator),
-		active    = make(map[NG.Graph_Node_ID]bool, allocator),
+		sets        = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
+		memo        = make(map[NG.Graph_Node_ID]int, allocator),
+		output_memo = make(map[LEVEL_PCG_OUTPUT_KEY]int, allocator),
+		stat_counts = make(map[NG.Graph_Node_ID]int, allocator),
+		active      = make(map[NG.Graph_Node_ID]bool, allocator),
 	}
 	defer {
 		for &set in env.sets {
@@ -1291,6 +1284,8 @@ level_pcg_evaluate_graph :: proc(
 		}
 		if env.sets != nil do delete(env.sets)
 		delete(env.memo)
+		delete(env.output_memo)
+		delete(env.stat_counts)
 		delete(env.active)
 	}
 	output := level_pcg_eval_output_node(graph)
@@ -1408,19 +1403,30 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 			{key = "Max Degrees", value = NG.Graph_Value(f32(45))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Splat Filter", "Filter",
-		"Keeps points inside one splat layer named by a .slayer asset",
+	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_SPLAT_FILTER_TYPE, "Filter",
+		"Keeps points whose terrain splat layer is in the mask; base means any/unpainted",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
 		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
 		[]NG.Graph_Config_Entry{
 			{
-				key = LEVEL_PCG_SPLAT_LAYER_KEY,
-				value = NG.Graph_Value(LEVEL_PCG_SPLAT_LAYER_NONE),
-				hidden_in_body = true,
+				key = LEVEL_PCG_SPLAT_MODE_KEY,
+				value = NG.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
+				options = LEVEL_PCG_SPLAT_MODE_OPTIONS[:],
 			},
-			{key = "Layer", value = NG.Graph_Value("Layer 1")},
+			{key = LEVEL_PCG_SPLAT_LAYERS_KEY, value = NG.Graph_Value("Layer 1")},
 		},
 	))
+	route_type := lg_type(LEVEL_PCG_SPLAT_ROUTE_TYPE, "Object Pipeline",
+		"Splits placements by terrain splat layer into named outputs with pipeline/layer tags",
+		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]NG.Graph_Port_Desc{
+			level_pcg_splat_port_desc("Base"),
+			level_pcg_splat_port_desc("Layer 1"),
+		},
+		nil,
+	)
+	route_type.configure = level_pcg_splat_route_configure
+	NG.Graph_Register_Type(model, route_type)
 	NG.Graph_Register_Type(model, lg_type("Random Transform", "Transform",
 		"Deterministic per-point jitter, yaw and uniform scale",
 		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
@@ -1483,5 +1489,9 @@ level_pcg_type_compatible :: proc(user_data: rawptr, from_type, to_type: string)
 	_ = user_data
 	if from_type == to_type do return true
 	if from_type == "" || to_type == "" do return true
+	if (from_type == LEVEL_PCG_TYPE_POINTS && to_type == LEVEL_PCG_TYPE_OBJECT_PIPELINE) ||
+	   (from_type == LEVEL_PCG_TYPE_OBJECT_PIPELINE && to_type == LEVEL_PCG_TYPE_POINTS) {
+		return true
+	}
 	return false
 }

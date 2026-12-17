@@ -68,6 +68,8 @@ LEVEL_PCG_RUNTIME :: struct {
 	drag_source:    string, // owned
 	drag_position:  [3]f32,
 	drag_bounds:    mth.AABB,
+	splat_revision_seen:  u64,
+	splat_revision_valid: bool,
 }
 
 LEVEL_PCG_STATE_VALUE: LEVEL_PCG_RUNTIME
@@ -528,6 +530,8 @@ level_pcg_state_reset_document :: proc() {
 	LEVEL_PCG_STATE_VALUE.drag_active = false
 	LEVEL_PCG_STATE_VALUE.overlay_active = false
 	LEVEL_PCG_STATE_VALUE.mesh_active = false
+	LEVEL_PCG_STATE_VALUE.splat_revision_seen = 0
+	LEVEL_PCG_STATE_VALUE.splat_revision_valid = false
 	LEVEL_PCG_STATE_VALUE.initialized = false
 	LEVEL_PCG_STATE_VALUE.show_preview = true
 }
@@ -554,9 +558,11 @@ level_pcg_generator_source_hash :: proc(
 	have_bounds: bool,
 	graph_hash: u64,
 	parameter_hash: u64,
+	splat_revision: u64 = 0,
 ) -> u64 {
 	h := level_pcg_hash_combine(seed ~ 0xCBF2_9CE4_8422_2325, graph_hash)
 	h = level_pcg_hash_combine(h, parameter_hash)
+	if splat_revision != 0 do h = level_pcg_hash_combine(h, splat_revision)
 	if have_bounds {
 		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.x))
 		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.y))
@@ -682,9 +688,10 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 	level_pcg_ghost_rebuild(id)
 	if status == .Ok && result.graph_hash != 0 {
 		if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
+		splat_revision := generator.uses_splat_routing ? LEVEL_DOC_VALUE.terrain.splat.revision : u64(0)
 		current_hash := level_pcg_generator_source_hash(
 			generator.seed, generator.bounds, generator.have_bounds, result.graph_hash,
-			level_pcg_bounds_parameter_hash(generator),
+			level_pcg_bounds_parameter_hash(generator), splat_revision,
 		)
 		// A newer edit landed while the job ran: keep the last result visible as
 		// stale and schedule a debounced re-evaluation.
@@ -732,6 +739,7 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 	}
 	level_pcg_graph_asset_register(generator, &graph_info)
 	graph_hash := graph_info.source_hash
+	generator.uses_splat_routing = graph_info.uses_splat_routing
 	level_pcg_graph_asset_info_free(&graph_info, allocator)
 
 	data, read_err := os.read_entire_file(resolved, allocator)
@@ -751,9 +759,10 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		graph_text   = data,
 		graph_hash   = graph_hash,
 	}
+	splat_revision := generator.uses_splat_routing ? LEVEL_DOC_VALUE.terrain.splat.revision : u64(0)
 	request.source_hash = level_pcg_generator_source_hash(
 		generator.seed, generator.bounds, generator.have_bounds, graph_hash,
-		level_pcg_bounds_parameter_hash(generator),
+		level_pcg_bounds_parameter_hash(generator), splat_revision,
 	)
 	request.terrain = level_pcg_terrain_snapshot_init(&LEVEL_DOC_VALUE.terrain, allocator)
 	if len(generator.assets) > 0 {
@@ -851,7 +860,32 @@ level_pcg_step :: proc(_: rawptr) {
 	}
 	level_pcg_ghosts_prune()
 	level_pcg_graph_scan_step()
+	_ = level_pcg_refresh_splat_changes(true)
 	level_pcg_ghost_debounce_step()
+}
+
+// level_pcg_refresh_splat_changes re-evaluates bounds whose graph uses splat
+// routing after the terrain splat revision moves (paint, layer add/delete/rename).
+@(private)
+level_pcg_refresh_splat_changes :: proc(allow_async := true) -> int {
+	if !LEVEL_DOC_VALUE.open do return 0
+	level_pcg_state_ensure()
+	revision := LEVEL_DOC_VALUE.terrain.splat.revision
+	if !LEVEL_PCG_STATE_VALUE.splat_revision_valid {
+		LEVEL_PCG_STATE_VALUE.splat_revision_valid = true
+		LEVEL_PCG_STATE_VALUE.splat_revision_seen = revision
+		return 0
+	}
+	if revision == LEVEL_PCG_STATE_VALUE.splat_revision_seen do return 0
+	LEVEL_PCG_STATE_VALUE.splat_revision_seen = revision
+	refreshed := 0
+	for i in 0 ..< len(LEVEL_DOC_VALUE.generators) {
+		record := &LEVEL_DOC_VALUE.generators[i]
+		if !record.uses_splat_routing do continue
+		level_pcg_jobs_cancel_for(record.id)
+		if level_pcg_evaluate_generator(record.id, allow_async) do refreshed += 1
+	}
+	return refreshed
 }
 
 @(private)
