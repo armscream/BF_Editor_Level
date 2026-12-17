@@ -541,6 +541,8 @@ LEVEL_UI :: struct {
 	prefab_author_unpack:       u64,
 	validation_status:          u64,
 	validation_run:             u64,
+	validation_build_status:    u64,
+	validation_build:           u64,
 	last_spline_id:        CoreEditor.Level_Object_ID,
 	pcg_status:            u64,
 	pcg_add:               u64,
@@ -1583,7 +1585,7 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 	case .Layers:
 		return "Author editor-only layers with visibility and lock. Assign the selected authoring object and pick layers in Scene Hierarchy."
 	case .Validation:
-		return "Check the level for missing assets, graph files, stale mappings and invalid terrain or spline data. Reports to the terminal."
+		return "Check the level for missing assets, graph files, stale mappings and invalid terrain or spline data, and build cooked level outputs. Reports to the terminal."
 	}
 	return ""
 }
@@ -4623,12 +4625,20 @@ level_build_validation :: proc(parent: u64) {
 		body, "level.validation.note",
 		"Checks missing/failed asset references, graph files, terrain dimensions, degenerate spline segments, generator inputs/mappings and prefab sources. The full report goes to the terminal.",
 		&LEVEL_NOTE_STYLE,
-		"Validation reports issues; there is no level build pipeline yet.",
+		"Build Level validates first, cooks visible brushes to mesh/model and collision hulls, bakes the nav grid and writes a deterministic manifest under levels/<level>/.",
 	)
 	LEVEL.validation_run = level_button_tip(
 		body, "level.validation.run", "Validate Level", &LEVEL_BUTTON_STYLE,
 		level_validation_pressed, nil,
 		"Runs level validation and logs every issue to the terminal.",
+	)
+	LEVEL.validation_build_status = level_label(
+		body, "level.validation.build_status", "Build: not run", &LEVEL_NOTE_STYLE,
+	)
+	LEVEL.validation_build = level_button_tip(
+		body, "level.validation.build", "Build Level", &LEVEL_BUTTON_STYLE,
+		level_build_level_pressed, nil,
+		"Validates, cooks visible brushes and collision hulls, bakes the nav grid and writes levels/<level>/level.bbuild. Fails on validation errors.",
 	)
 }
 
@@ -4645,7 +4655,38 @@ level_validation_pressed :: proc "c" (user: rawptr, widget: u64) {
 	defer level_validation_result_free(&result, EXT.allocator)
 	report := level_validation_report(&result, context.temp_allocator)
 	level_log(report, reveal = len(result.issues) > 0)
-	level_set_text(LEVEL.validation_status, level_validation_summary(&result, context.temp_allocator))
+		level_set_text(LEVEL.validation_status, level_validation_summary(&result, context.temp_allocator))
+}
+
+@(private)
+level_build_level_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !level_doc_open() {
+		level_log("build: open a level first\n", reveal = true)
+		return
+	}
+	result := level_build_document({}, EXT.allocator)
+	defer level_build_result_free(&result, EXT.allocator)
+	if !result.ok {
+		level_log(fmt.tprintf("build: failed: %s\n", result.message), reveal = true)
+		level_set_text(LEVEL.validation_build_status, fmt.tprintf("Build: failed (%s)", result.message))
+		return
+	}
+	level_log(
+		fmt.tprintf(
+			"build: %s -> %s (%d artifact(s), %d brush(es), %d tri, %d hull(s), nav %dx%d %d walkable)\n",
+			result.message, result.output_dir, result.artifact_count, result.brush_count,
+			result.brush_triangle_count, result.collider_hull_count,
+			result.nav_grid_width, result.nav_grid_height, result.nav_walkable_count,
+		),
+		reveal = true,
+	)
+	level_set_text(
+		LEVEL.validation_build_status,
+		fmt.tprintf("%s -> %s", result.message, result.output_dir),
+	)
 }
 
 @(private)
