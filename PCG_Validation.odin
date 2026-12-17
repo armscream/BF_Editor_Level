@@ -179,6 +179,40 @@ level_pcg_graph_validate :: proc(
 		for name in param_names do delete(name, allocator)
 		if param_names != nil do delete(param_names)
 	}
+	param_defs := level_pcg_graph_parameters_read(graph, allocator)
+	defer level_pcg_parameter_defs_free(&param_defs, allocator)
+	if graph.metadata != nil {
+		for key in graph.metadata {
+			if _, is_param := level_pcg_validation_param_prefix(key); !is_param do continue
+			if _, _, ok := level_pcg_graph_parameter_meta_split(key); !ok {
+				level_pcg_validation_add(
+					&report, allocator, .Error, 0,
+					"Graph parameter metadata key '%s' has an empty name", key,
+				)
+			}
+		}
+	}
+	for def in param_defs {
+		if !level_pcg_graph_parameter_name_valid(def.name) {
+			level_pcg_validation_add(
+				&report, allocator, .Error, 0,
+				"Graph parameter '%s' has an invalid name", def.name,
+			)
+		}
+		if !level_pcg_parameter_finite(def.default_value) ||
+		   (def.have_min && !level_pcg_parameter_finite(def.min_value)) ||
+		   (def.have_max && !level_pcg_parameter_finite(def.max_value)) {
+			level_pcg_validation_add(
+				&report, allocator, .Error, 0,
+				"Graph parameter '%s' has a non-finite value", def.name,
+			)
+		} else if def.have_min && def.have_max && def.max_value < def.min_value {
+			level_pcg_validation_add(
+				&report, allocator, .Error, 0,
+				"Graph parameter '%s' has Max below Min", def.name,
+			)
+		}
+	}
 
 	pcg_outputs := 0
 	first_pcg_output: NG.Graph_Node_ID = NG.INVALID_GRAPH_NODE_ID

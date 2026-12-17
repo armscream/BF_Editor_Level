@@ -6,10 +6,30 @@ package BF_Editor_Level
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
+import "core:strconv"
 import "core:strings"
 import CoreEditor "../../Core/Editor"
 import formats "../../Shared/Asset_Formats"
 import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+
+LEVEL_PCG_PARAMETER_NAME_MAX_LEN :: 64
+
+LEVEL_PCG_PARAMETER_EDIT_ERROR :: enum u8 {
+	Ok,
+	No_Graph,
+	Empty_Name,
+	Invalid_Name,
+	Invalid_Value,
+	Invalid_Range,
+	Name_Conflict,
+	Not_Found,
+	Missing_Node,
+	Missing_Config,
+	Read_Only_Config,
+	Unsupported_Config,
+	Config_Bound,
+}
 
 LEVEL_PCG_PARAMETER_VALIDATION :: enum u8 {
 	Ok,
@@ -88,6 +108,398 @@ level_pcg_parameter_defs_free :: proc(
 @(private)
 level_pcg_parameter_finite :: proc(value: f32) -> bool {
 	return value == value && abs(value) <= 1e30
+}
+
+@(private)
+LEVEL_PCG_GRAPH_PARAMETER_FIELD :: enum u8 {
+	Value,
+	Min,
+	Max,
+	Description,
+}
+
+@(private)
+level_pcg_graph_parameter_meta_prefix :: proc(key: string) -> (rest: string, ok: bool) {
+	if len(key) >= 10 && strings.equal_fold(key[:10], "parameter:") do return key[10:], true
+	if len(key) >= 6 && strings.equal_fold(key[:6], "param:") do return key[6:], true
+	return key, false
+}
+
+@(private)
+level_pcg_graph_parameter_meta_split :: proc(
+	key: string,
+) -> (name: string, field: LEVEL_PCG_GRAPH_PARAMETER_FIELD, ok: bool) {
+	rest, is_param := level_pcg_graph_parameter_meta_prefix(key)
+	if !is_param do return "", .Value, false
+	name = rest
+	field = .Value
+	if head, found := level_pcg_validation_strip_suffix_fold(rest, ".description"); found {
+		name = head
+		field = .Description
+	} else if head, found := level_pcg_validation_strip_suffix_fold(rest, ".min"); found {
+		name = head
+		field = .Min
+	} else if head, found := level_pcg_validation_strip_suffix_fold(rest, ".max"); found {
+		name = head
+		field = .Max
+	}
+	name = strings.trim_space(name)
+	if len(name) == 0 do return "", field, false
+	return name, field, true
+}
+
+level_pcg_graph_parameter_name_valid :: proc(name: string) -> bool {
+	clean := strings.trim_space(name)
+	if len(clean) == 0 || len(clean) > LEVEL_PCG_PARAMETER_NAME_MAX_LEN do return false
+	for i := 0; i < len(clean); i += 1 {
+		b := clean[i]
+		if b < 32 || b == 127 do return false
+		switch b {
+		case '.', '$', '{', '}', '=', '"', '\\':
+			return false
+		}
+	}
+	return true
+}
+
+// level_pcg_graph_parameters_read parses the parameter definitions carried by
+// graph metadata. Keys are visited in sorted order so the definitions are
+// deterministic regardless of the metadata map's iteration order.
+level_pcg_graph_parameters_read :: proc(
+	graph: ^NG.Node_Graph,
+	allocator := context.allocator,
+) -> [dynamic]formats.PCG_Graph_Parameter {
+	out: [dynamic]formats.PCG_Graph_Parameter
+	if graph == nil || graph.metadata == nil do return out
+	keys := make([dynamic]string, 0, len(graph.metadata), context.temp_allocator)
+	for key in graph.metadata {
+		if _, _, ok := level_pcg_graph_parameter_meta_split(key); ok do append(&keys, key)
+	}
+	slice.sort(keys[:])
+	for key in keys {
+		name, field, ok := level_pcg_graph_parameter_meta_split(key)
+		if !ok do continue
+		value := graph.metadata[key]
+		index := -1
+		for &def, i in out {
+			if strings.equal_fold(def.name, name) {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			if out == nil do out = make([dynamic]formats.PCG_Graph_Parameter, 0, 4, allocator)
+			append(&out, formats.PCG_Graph_Parameter{name = strings.clone(name, allocator)})
+			index = len(out) - 1
+		}
+		def := &out[index]
+		switch field {
+		case .Value:
+			if parsed, parsed_ok := strconv.parse_f32(strings.trim_space(value)); parsed_ok {
+				def.default_value = parsed
+			}
+		case .Min:
+			if parsed, parsed_ok := strconv.parse_f32(strings.trim_space(value)); parsed_ok {
+				def.min_value = parsed
+				def.have_min = true
+			}
+		case .Max:
+			if parsed, parsed_ok := strconv.parse_f32(strings.trim_space(value)); parsed_ok {
+				def.max_value = parsed
+				def.have_max = true
+			}
+		case .Description:
+			if len(def.description) > 0 do delete(def.description, allocator)
+			def.description = strings.clone(value, allocator)
+		}
+	}
+	return out
+}
+
+@(private)
+level_pcg_graph_parameter_exists :: proc(graph: ^NG.Node_Graph, name: string) -> bool {
+	if graph == nil || graph.metadata == nil do return false
+	clean := strings.trim_space(name)
+	if len(clean) == 0 do return false
+	for key in graph.metadata {
+		parsed, _, ok := level_pcg_graph_parameter_meta_split(key)
+		if ok && strings.equal_fold(parsed, clean) do return true
+	}
+	return false
+}
+
+@(private)
+level_pcg_graph_parameter_meta_delete_named :: proc(graph: ^NG.Node_Graph, name: string) -> bool {
+	if graph == nil || graph.metadata == nil do return false
+	clean := strings.trim_space(name)
+	if len(clean) == 0 do return false
+	keys := make([dynamic]string, 0, 4, context.temp_allocator)
+	for key in graph.metadata {
+		parsed, _, ok := level_pcg_graph_parameter_meta_split(key)
+		if ok && strings.equal_fold(parsed, clean) do append(&keys, key)
+	}
+	removed := false
+	for key in keys {
+		value, found := graph.metadata[key]
+		if !found do continue
+		delete_key(&graph.metadata, key)
+		if len(key) > 0 do delete(key)
+		if len(value) > 0 do delete(value)
+		removed = true
+	}
+	return removed
+}
+
+@(private)
+level_pcg_graph_parameter_ref_name :: proc(text: string) -> (name: string, ok: bool) {
+	trimmed := strings.trim_space(text)
+	if len(trimmed) == 0 || trimmed[0] != '$' do return "", false
+	name = strings.trim_space(trimmed[1:])
+	if len(name) >= 2 && name[0] == '{' && name[len(name) - 1] == '}' {
+		name = strings.trim_space(name[1:len(name) - 1])
+	}
+	if len(name) == 0 do return "", false
+	return name, true
+}
+
+@(private)
+level_pcg_graph_parameter_ref_text :: proc(name: string) -> string {
+	needs_braces := false
+	for i := 0; i < len(name); i += 1 {
+		b := name[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		   (b >= '0' && b <= '9') || b == '_' || b == '-' {
+			continue
+		}
+		needs_braces = true
+		break
+	}
+	if needs_braces {
+		builder := strings.builder_make(context.temp_allocator)
+		strings.write_string(&builder, "${")
+		strings.write_string(&builder, name)
+		strings.write_byte(&builder, '}')
+		return strings.to_string(builder)
+	}
+	return fmt.tprintf("$%s", name)
+}
+
+@(private)
+level_pcg_graph_parameter_rewrite_refs :: proc(
+	graph: ^NG.Node_Graph,
+	old_name, new_name: string,
+) -> int {
+	if graph == nil do return 0
+	ref_text := level_pcg_graph_parameter_ref_text(new_name)
+	count := 0
+	for &node in graph.nodes {
+		if !node.alive do continue
+		for &entry in node.config {
+			text, is_text := entry.value.(string)
+			if !is_text do continue
+			name, ok := level_pcg_graph_parameter_ref_name(text)
+			if !ok || !strings.equal_fold(name, old_name) do continue
+			NG.Graph_Set_Config_Value(graph, node.id, entry.key, NG.Graph_Value(ref_text))
+			count += 1
+		}
+	}
+	return count
+}
+
+// level_pcg_graph_parameter_replace creates or updates a parameter definition
+// in graph metadata. `previous_name` is the existing declared name when
+// editing (or empty for a new parameter); renaming rewrites `$Name` config
+// references to the new canonical name.
+level_pcg_graph_parameter_replace :: proc(
+	graph: ^NG.Node_Graph,
+	previous_name: string,
+	def: formats.PCG_Graph_Parameter,
+) -> LEVEL_PCG_PARAMETER_EDIT_ERROR {
+	if graph == nil do return .No_Graph
+	name := strings.trim_space(def.name)
+	if len(name) == 0 do return .Empty_Name
+	if !level_pcg_graph_parameter_name_valid(name) do return .Invalid_Name
+	if !level_pcg_parameter_finite(def.default_value) do return .Invalid_Value
+	if def.have_min && !level_pcg_parameter_finite(def.min_value) do return .Invalid_Value
+	if def.have_max && !level_pcg_parameter_finite(def.max_value) do return .Invalid_Value
+	if def.have_min && def.have_max && def.max_value < def.min_value do return .Invalid_Range
+	prev := strings.trim_space(previous_name)
+	if len(prev) > 0 && !level_pcg_graph_parameter_exists(graph, prev) do return .Not_Found
+	if graph.metadata != nil {
+		for key in graph.metadata {
+			existing, _, ok := level_pcg_graph_parameter_meta_split(key)
+			if !ok || !strings.equal_fold(existing, name) do continue
+			if len(prev) > 0 && strings.equal_fold(prev, name) do continue
+			if len(prev) == 0 || !strings.equal_fold(prev, existing) do return .Name_Conflict
+		}
+	}
+	if len(prev) > 0 {
+		_ = level_pcg_graph_parameter_meta_delete_named(graph, prev)
+	} else {
+		_ = level_pcg_graph_parameter_meta_delete_named(graph, name)
+	}
+	NG.Graph_Metadata_Set(
+		graph, fmt.tprintf("parameter:%s", name), fmt.tprintf("%v", def.default_value),
+	)
+	if def.have_min {
+		NG.Graph_Metadata_Set(
+			graph, fmt.tprintf("parameter:%s.min", name), fmt.tprintf("%v", def.min_value),
+		)
+	}
+	if def.have_max {
+		NG.Graph_Metadata_Set(
+			graph, fmt.tprintf("parameter:%s.max", name), fmt.tprintf("%v", def.max_value),
+		)
+	}
+	if len(def.description) > 0 {
+		NG.Graph_Metadata_Set(
+			graph, fmt.tprintf("parameter:%s.description", name), def.description,
+		)
+	}
+	if len(prev) > 0 && prev != name {
+		_ = level_pcg_graph_parameter_rewrite_refs(graph, prev, name)
+	}
+	return .Ok
+}
+
+level_pcg_graph_parameter_remove :: proc(graph: ^NG.Node_Graph, name: string) -> bool {
+	if graph == nil do return false
+	clean := strings.trim_space(name)
+	if len(clean) == 0 do return false
+	return level_pcg_graph_parameter_meta_delete_named(graph, clean)
+}
+
+// level_pcg_graph_config_scalar reads a node config constant that can be
+// exposed as a float graph parameter. String configs already bound to `$Name`
+// are rejected rather than rebound twice.
+level_pcg_graph_config_scalar :: proc(
+	graph: ^NG.Node_Graph,
+	node_id: NG.Graph_Node_ID,
+	key: string,
+) -> (value: f32, err: LEVEL_PCG_PARAMETER_EDIT_ERROR) {
+	if graph == nil do return 0, .No_Graph
+	node := NG.Node_Graph_Node_Of(graph, node_id)
+	if node == nil || !node.alive do return 0, .Missing_Node
+	if len(key) == 0 do return 0, .Missing_Config
+	for &entry in node.config {
+		if entry.key != key do continue
+		if entry.read_only do return 0, .Read_Only_Config
+		#partial switch v in entry.value {
+		case bool:
+			return v ? 1 : 0, .Ok
+		case i32:
+			return f32(v), .Ok
+		case f32:
+			if !level_pcg_parameter_finite(v) do return 0, .Invalid_Value
+			return v, .Ok
+		case string:
+			trimmed := strings.trim_space(v)
+			if len(trimmed) > 0 && trimmed[0] == '$' do return 0, .Config_Bound
+			return 0, .Unsupported_Config
+		}
+		return 0, .Unsupported_Config
+	}
+	return 0, .Missing_Config
+}
+
+// level_pcg_graph_parameter_expose declares a new graph parameter from a node
+// config constant and binds that config to `$Name` in one operation.
+level_pcg_graph_parameter_expose :: proc(
+	graph: ^NG.Node_Graph,
+	node_id: NG.Graph_Node_ID,
+	key: string,
+	def: formats.PCG_Graph_Parameter,
+) -> LEVEL_PCG_PARAMETER_EDIT_ERROR {
+	if graph == nil do return .No_Graph
+	node := NG.Node_Graph_Node_Of(graph, node_id)
+	if node == nil || !node.alive do return .Missing_Node
+	if _, scalar_err := level_pcg_graph_config_scalar(graph, node_id, key); scalar_err != .Ok {
+		return scalar_err
+	}
+	if err := level_pcg_graph_parameter_replace(graph, "", def); err != .Ok do return err
+	name := strings.trim_space(def.name)
+	NG.Graph_Set_Config_Value(graph, node_id, key, NG.Graph_Value(level_pcg_graph_parameter_ref_text(name)))
+	return .Ok
+}
+
+level_pcg_graph_parameter_unique_name :: proc(
+	graph: ^NG.Node_Graph,
+	preferred: string,
+	allocator := context.allocator,
+) -> string {
+	raw := strings.trim_space(preferred)
+	if len(raw) == 0 do raw = "Parameter"
+	sanitized := make([dynamic]u8, 0, len(raw), context.temp_allocator)
+	for i := 0; i < len(raw); i += 1 {
+		b := raw[i]
+		bad := b < 32 || b == 127
+		switch b {
+		case '.', '$', '{', '}', '=', '"', '\\':
+			bad = true
+		}
+		if bad {
+			if len(sanitized) == 0 || sanitized[len(sanitized) - 1] != '_' do append(&sanitized, '_')
+		} else {
+			append(&sanitized, b)
+		}
+	}
+	stem := strings.trim_space(string(sanitized[:]))
+	if len(stem) == 0 do stem = "Parameter"
+	if len(stem) > LEVEL_PCG_PARAMETER_NAME_MAX_LEN - 12 {
+		stem = strings.trim_space(stem[:LEVEL_PCG_PARAMETER_NAME_MAX_LEN - 12])
+	}
+	candidate := strings.clone(stem, allocator)
+	if !level_pcg_graph_parameter_exists(graph, candidate) do return candidate
+	delete(candidate, allocator)
+	for suffix := 2; ; suffix += 1 {
+		candidate = fmt.aprintf("%s %d", stem, suffix, allocator = allocator)
+		if !level_pcg_graph_parameter_exists(graph, candidate) do return candidate
+		delete(candidate, allocator)
+	}
+	return strings.clone("", allocator)
+}
+
+level_pcg_graph_parameter_edit_error_text :: proc(
+	err: LEVEL_PCG_PARAMETER_EDIT_ERROR,
+	name := "",
+) -> string {
+	switch err {
+	case .Ok:                  return "ok"
+	case .No_Graph:            return "no PCG graph is open"
+	case .Empty_Name:          return "Parameter name is required"
+	case .Invalid_Name:        return "Parameter names cannot contain . $ { } = quotes or backslashes"
+	case .Invalid_Value:       return fmt.tprintf("Parameter '%s' has a non-finite value", name)
+	case .Invalid_Range:       return fmt.tprintf("Parameter '%s' has Max below Min", name)
+	case .Name_Conflict:       return fmt.tprintf("Parameter '%s' is already declared", name)
+	case .Not_Found:           return fmt.tprintf("Parameter '%s' was not found", name)
+	case .Missing_Node:        return "Select a node to expose a config constant"
+	case .Missing_Config:      return "The selected node has no matching config constant"
+	case .Read_Only_Config:    return "Read-only config constants cannot be exposed"
+	case .Unsupported_Config:  return "Only bool, int and float config constants can be exposed"
+	case .Config_Bound:        return "That config constant is already bound to a graph parameter"
+	}
+	return "unknown parameter edit error"
+}
+
+level_pcg_graph_parameters_summary :: proc(
+	defs: []formats.PCG_Graph_Parameter,
+	allocator := context.temp_allocator,
+) -> string {
+	builder := strings.builder_make(allocator)
+	defer strings.builder_destroy(&builder)
+	if len(defs) == 0 {
+		strings.write_string(&builder, "Parameters: none")
+		return strings.to_string(builder)
+	}
+	fmt.sbprintf(&builder, "Parameters (%d): ", len(defs))
+	shown := min(len(defs), 4)
+	for i in 0 ..< shown {
+		def := defs[i]
+		if i > 0 do strings.write_string(&builder, ", ")
+		fmt.sbprintf(&builder, "%s=%v", def.name, def.default_value)
+	}
+	if len(defs) > shown do strings.write_string(&builder, ", ...")
+	return strings.to_string(builder)
 }
 
 @(private)

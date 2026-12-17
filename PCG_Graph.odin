@@ -31,6 +31,23 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	splat_picker: u64,
 	splat_ports_hash: u64,
 	subgraph_ports_hash: u64,
+	params_status: CGUI.Widget_ID,
+	params_picker: u64,
+	params_config_picker: u64,
+	params_edit_row: CGUI.Widget_ID,
+	params_edit_row2: CGUI.Widget_ID,
+	params_name_box: CGUI.Widget_ID,
+	params_default_box: CGUI.Widget_ID,
+	params_min_box: CGUI.Widget_ID,
+	params_max_box: CGUI.Widget_ID,
+	params_desc_box: CGUI.Widget_ID,
+	params_save: CGUI.Widget_ID,
+	params_delete: CGUI.Widget_ID,
+	params_cancel: CGUI.Widget_ID,
+	params_editing: bool,
+	params_original_name: string, // owned
+	params_expose_node: NG.Graph_Node_ID,
+	params_expose_key: string, // owned
 }
 
 @(private)
@@ -54,6 +71,7 @@ level_pcg_graph_free :: proc() {
 	level_string_own(&LEVEL_PCG_GRAPH.path, "", EXT.allocator)
 	for entry in LEVEL_PCG_GRAPH.history do delete(entry, EXT.allocator)
 	if LEVEL_PCG_GRAPH.history != nil do delete(LEVEL_PCG_GRAPH.history)
+	level_pcg_graph_parameters_free()
 	LEVEL_PCG_GRAPH = {}
 }
 
@@ -139,6 +157,7 @@ level_pcg_graph_build :: proc "c" (
 	LEVEL_PCG_GRAPH.status = level_graph_status_label(
 		gui, toolbar, "level.pcg.status", "Editor-time generation only.", 11,
 	)
+	level_pcg_graph_parameters_build(gui, root)
 	LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH.inspector = level_graph_make_canvas(
 		gui, root, "level.pcg.area", "level.pcg.canvas", "level.pcg.inspector", 260,
 	)
@@ -493,6 +512,7 @@ level_pcg_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	if !NG.node_graph_load(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, header) do return
 	NG.node_graph_set_kind(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH_KIND)
 	level_pcg_graph_populate_default(LEVEL_PCG_GRAPH.gui)
+	level_pcg_graph_parameters_reset_editor()
 	level_pcg_graph_set_status("New PCG graph.")
 }
 
@@ -536,6 +556,7 @@ level_pcg_graph_load_file :: proc(file: string) -> bool {
 	level_string_own(&LEVEL_PCG_GRAPH.path, file, EXT.allocator)
 	LEVEL_PCG_GRAPH.fitted = false
 	LEVEL_PCG_GRAPH.subgraph_ports_hash = 0
+	level_pcg_graph_parameters_reset_editor()
 	summary := level_pcg_subgraph_interface_from_text(string(data))
 	if len(summary) > 0 {
 		level_pcg_graph_set_status(fmt.tprintf("Loaded %s (%s).", filepath.base(file), summary))
@@ -614,6 +635,7 @@ level_pcg_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 @(private)
 level_pcg_graph_step :: proc() {
 	if !LEVEL_PCG_GRAPH.built do return
+	level_pcg_graph_parameters_step()
 	hash := level_pcg_splat_ports_hash()
 	if hash != LEVEL_PCG_GRAPH.splat_ports_hash {
 		LEVEL_PCG_GRAPH.splat_ports_hash = hash
