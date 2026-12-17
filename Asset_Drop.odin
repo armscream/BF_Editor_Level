@@ -5,9 +5,12 @@ package BF_Editor_Level
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import CoreEditor "../../Core/Editor"
+import mth "../../Core/BF_Math"
+import formats "../../Shared/Asset_Formats"
 
 // level_asset_drop_project_source converts an asset-root-relative browser path
 // into the project-relative (or absolute) source stored in prefab instances.
@@ -57,6 +60,76 @@ level_asset_drop_prefab :: proc(
 }
 
 @(private)
+level_pcg_drag_clear :: proc() {
+	if !LEVEL_PCG_STATE_VALUE.initialized do return
+	LEVEL_PCG_STATE_VALUE.drag_active = false
+	if len(LEVEL_PCG_STATE_VALUE.drag_source) > 0 {
+		delete(LEVEL_PCG_STATE_VALUE.drag_source, EXT.allocator)
+	}
+	LEVEL_PCG_STATE_VALUE.drag_source = ""
+}
+
+@(private)
+level_pcg_drag_hover_update :: proc(asset_source: string, position: [3]f32, active: bool) {
+	if !active {
+		level_pcg_drag_clear()
+		return
+	}
+	if len(asset_source) == 0 || !level_doc_open() {
+		level_pcg_drag_clear()
+		return
+	}
+	if !strings.equal_fold(filepath.ext(asset_source), ".bgraph") {
+		level_pcg_drag_clear()
+		return
+	}
+	project_source := level_asset_drop_project_source(asset_source, EXT.allocator)
+	defer delete(project_source, EXT.allocator)
+	resolved := level_pcg_resolve_graph_path(project_source, context.temp_allocator)
+	if len(resolved) == 0 {
+		level_pcg_drag_clear()
+		return
+	}
+	data, read_err := os.read_entire_file(resolved, context.temp_allocator)
+	if read_err != nil || len(data) == 0 {
+		if data != nil do delete(data, context.temp_allocator)
+		level_pcg_drag_clear()
+		return
+	}
+	if !formats.pcg_graph_text_is_pcg(string(data)) {
+		delete(data, context.temp_allocator)
+		level_pcg_drag_clear()
+		return
+	}
+	delete(data, context.temp_allocator)
+	level_pcg_state_ensure()
+	LEVEL_PCG_STATE_VALUE.drag_active = true
+	level_string_own(&LEVEL_PCG_STATE_VALUE.drag_source, project_source, EXT.allocator)
+	LEVEL_PCG_STATE_VALUE.drag_position = position
+	center := [3]f32{position.x, position.y + LEVEL_PCG_BOUNDS_DEFAULT_HALF_Y, position.z}
+	LEVEL_PCG_STATE_VALUE.drag_bounds = mth.AABB{
+		min = {center.x - LEVEL_PCG_BOUNDS_DEFAULT_HALF_X, center.y - LEVEL_PCG_BOUNDS_DEFAULT_HALF_Y, center.z - LEVEL_PCG_BOUNDS_DEFAULT_HALF_Z},
+		max = {center.x + LEVEL_PCG_BOUNDS_DEFAULT_HALF_X, center.y + LEVEL_PCG_BOUNDS_DEFAULT_HALF_Y, center.z + LEVEL_PCG_BOUNDS_DEFAULT_HALF_Z},
+	}
+}
+
+@(private)
+level_asset_drag :: proc "c" (
+	user: rawptr,
+	source: CoreEditor.Editor_String,
+	position: [3]f32,
+	active: bool,
+) {
+	context = runtime.default_context()
+	_ = user
+	if source.len == 0 || source.data == nil {
+		level_pcg_drag_clear()
+		return
+	}
+	level_pcg_drag_hover_update(string(source.data[:source.len]), position, active)
+}
+
+@(private)
 level_asset_drop :: proc "c" (
 	user: rawptr,
 	source: CoreEditor.Editor_String,
@@ -66,6 +139,14 @@ level_asset_drop :: proc "c" (
 	_ = user
 	if source.len == 0 || source.data == nil do return false
 	asset_source := string(source.data[:source.len])
-	if !strings.equal_fold(filepath.ext(asset_source), ".bprefab") do return false
-	return level_asset_drop_prefab(asset_source, position)
+	if strings.equal_fold(filepath.ext(asset_source), ".bprefab") {
+		return level_asset_drop_prefab(asset_source, position)
+	}
+	if strings.equal_fold(filepath.ext(asset_source), ".bgraph") {
+		level_pcg_drag_clear()
+		project_source := level_asset_drop_project_source(asset_source, EXT.allocator)
+		defer delete(project_source, EXT.allocator)
+		return level_pcg_bounds_place_from_graph(project_source, position)
+	}
+	return false
 }

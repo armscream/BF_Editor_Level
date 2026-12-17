@@ -257,12 +257,13 @@ level_socket_owner_transform :: proc(owner: CoreEditor.Level_Object_ID) -> (mth.
 	if index := level_pcg_generator_index_by_id(owner); index >= 0 {
 		generator := &LEVEL_DOC_VALUE.generators[index]
 		position: [3]f32
-		if generator.have_bounds {
-			extent := mth.vec3_sub(generator.bounds.max, generator.bounds.min)
+		if generator.have_bounds || level_pcg_bounds_uses_transform(generator) {
+			world := level_pcg_bounds_world_aabb(generator)
+			extent := mth.vec3_sub(world.max, world.min)
 			position = {
-				generator.bounds.min.x + extent[0] * 0.5,
-				generator.bounds.min.y + extent[1] * 0.5,
-				generator.bounds.min.z + extent[2] * 0.5,
+				world.min.x + extent[0] * 0.5,
+				world.min.y + extent[1] * 0.5,
+				world.min.z + extent[2] * 0.5,
 			}
 		}
 		return mth.mat4_from_trs(position, quaternion(w = 1, x = 0, y = 0, z = 0), {1, 1, 1}), true

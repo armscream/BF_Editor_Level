@@ -73,6 +73,9 @@ LEVEL_FILE_SECTION_PREFAB_OVERRIDES :: u32(21)
 // Spline branch links: stable branch IDs and the two connected spline/point
 // anchors that weld connected spline networks.
 LEVEL_FILE_SECTION_SPLINE_BRANCHES :: u32(22)
+// Additive PCG bounds metadata: shape/local bounds/transform, graph asset
+// reference, instance parameters, preview flags and last graph source hash.
+LEVEL_FILE_SECTION_PCG_BOUNDS :: u32(23)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -86,6 +89,7 @@ LEVEL_FILE_MAX_PCG_INPUTS :: u32(64)
 LEVEL_FILE_MAX_PCG_ASSETS :: u32(64)
 LEVEL_FILE_MAX_PCG_COMMITTED :: u32(4096)
 LEVEL_FILE_MAX_PCG_OVERRIDES :: u32(4096)
+LEVEL_FILE_MAX_PCG_PARAMETERS :: u32(256)
 LEVEL_FILE_MAX_PREFAB_INSTANCES :: u32(1 << 10)
 LEVEL_FILE_MAX_PREFAB_ENTITIES :: u32(1 << 16)
 LEVEL_FILE_MAX_PREFAB_OVERRIDES :: u32(1 << 16)
@@ -554,6 +558,127 @@ level_file_read_pcg_overrides :: proc(
 			}
 			append(&generator.overrides, override)
 		}
+	}
+	return true
+}
+
+@(private)
+level_file_write_pcg_bounds :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
+	level_writer_u32(w, u32(len(generators)))
+	for &generator in generators {
+		level_writer_u64(w, u64(generator.id))
+		level_writer_u64(w, u64(generator.id >> 64))
+		level_writer_u8(w, u8(generator.shape))
+		for value in ([6]f32{
+			generator.local_bounds.min.x, generator.local_bounds.min.y, generator.local_bounds.min.z,
+			generator.local_bounds.max.x, generator.local_bounds.max.y, generator.local_bounds.max.z,
+		}) {
+			level_writer_f32(w, value)
+		}
+		transform := generator.transform
+		level_file_write_map_transform(w, &transform)
+		level_writer_u32(w, u32(generator.graph_asset.id))
+		level_writer_u8(w, u8(generator.graph_asset.type))
+		level_writer_u32(w, u32(len(generator.parameters)))
+		for &parameter in generator.parameters {
+			level_writer_string(w, parameter.name)
+			level_writer_f32(w, parameter.value)
+		}
+		level_writer_u32(w, u32(transmute(u8)generator.preview_flags))
+		for value in generator.shape_params do level_writer_f32(w, value)
+		level_writer_u64(w, generator.last_graph_hash)
+	}
+}
+
+@(private)
+level_file_read_pcg_bounds :: proc(
+	r: ^LEVEL_READER,
+	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(generators^) do return false
+	for &generator in generators^ {
+		id_low, low_ok := level_reader_u64(r)
+		id_high, high_ok := level_reader_u64(r)
+		if !low_ok || !high_ok do return false
+		id := CoreEditor.Level_Object_ID((u128(id_high) << 64) | u128(id_low))
+		if id != generator.id do return false
+		shape, shape_ok := level_reader_u8(r)
+		if !shape_ok || int(shape) > int(LEVEL_PCG_BOUNDS_SHAPE.Terrain_Region) do return false
+		local_bounds: mth.AABB
+		values := [6]^f32{
+			&local_bounds.min.x, &local_bounds.min.y, &local_bounds.min.z,
+			&local_bounds.max.x, &local_bounds.max.y, &local_bounds.max.z,
+		}
+		for target in values {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok do return false
+			target^ = value
+		}
+		transform, transform_ok := level_file_read_map_transform(r)
+		if !transform_ok do return false
+		asset_id, asset_id_ok := level_reader_u32(r)
+		asset_type, asset_type_ok := level_reader_u8(r)
+		if !asset_id_ok || !asset_type_ok || int(asset_type) > int(Core.Asset_Type.PCG_Graph) do return false
+		parameter_count, parameter_ok := level_reader_u32(r)
+		if !parameter_ok || parameter_count > LEVEL_FILE_MAX_PCG_PARAMETERS do return false
+		parameters: [dynamic]LEVEL_PCG_PARAMETER_VALUE
+		if parameter_count > 0 {
+			parameters = make([dynamic]LEVEL_PCG_PARAMETER_VALUE, 0, int(parameter_count), allocator)
+			for _ in 0 ..< int(parameter_count) {
+				name, name_ok := level_reader_string(r, allocator)
+				value, value_ok := level_reader_f32(r)
+				if !name_ok || !value_ok {
+					if len(name) > 0 do delete(name, allocator)
+					for &parameter in parameters {
+						if len(parameter.name) > 0 do delete(parameter.name, allocator)
+					}
+					delete(parameters)
+					return false
+				}
+				append(&parameters, LEVEL_PCG_PARAMETER_VALUE{name = name, value = value})
+			}
+		}
+		preview_flags, flags_ok := level_reader_u32(r)
+		if !flags_ok || preview_flags > 0xFF {
+			for &parameter in parameters {
+				if len(parameter.name) > 0 do delete(parameter.name, allocator)
+			}
+			delete(parameters)
+			return false
+		}
+		shape_params: [3]f32
+		for i in 0 ..< 3 {
+			value, value_ok := level_reader_f32(r)
+			if !value_ok {
+				for &parameter in parameters {
+					if len(parameter.name) > 0 do delete(parameter.name, allocator)
+				}
+				delete(parameters)
+				return false
+			}
+			shape_params[i] = value
+		}
+		last_graph_hash, hash_ok := level_reader_u64(r)
+		if !hash_ok {
+			for &parameter in parameters {
+				if len(parameter.name) > 0 do delete(parameter.name, allocator)
+			}
+			delete(parameters)
+			return false
+		}
+		generator.shape = LEVEL_PCG_BOUNDS_SHAPE(shape)
+		generator.local_bounds = local_bounds
+		generator.transform = transform
+		generator.graph_asset = Core.Asset_Ref{
+			id   = Core.Asset_ID(asset_id),
+			type = Core.Asset_Type(asset_type),
+		}
+		generator.parameters = parameters
+		generator.preview_flags = transmute(bit_set[LEVEL_PCG_PREVIEW_FLAG; u8])u8(preview_flags)
+		generator.shape_params = shape_params
+		generator.last_graph_hash = last_graph_hash
 	}
 	return true
 }
@@ -1861,6 +1986,9 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 			level_file_write_pcg_overrides(&overrides_writer, LEVEL_DOC_VALUE.generators[:])
 			level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_OVERRIDES, &overrides_writer)
 		}
+		bounds_writer: LEVEL_WRITER
+		level_file_write_pcg_bounds(&bounds_writer, LEVEL_DOC_VALUE.generators[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_PCG_BOUNDS, &bounds_writer)
 	}
 
 	if len(LEVEL_DOC_VALUE.prefabs) > 0 {
@@ -2062,6 +2190,20 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_OVERRIDES); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		if !level_file_read_pcg_overrides(&reader, &generators, EXT.allocator) do return false
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_BOUNDS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_pcg_bounds(&reader, &generators, EXT.allocator) do return false
+	}
+	for &generator in generators {
+		level_pcg_generator_migrate_legacy(&generator)
+		if Core.asset_db_is_valid(Core.engine_asset_db()) && len(generator.graph_path) > 0 {
+			info := level_pcg_graph_asset_info_resolve(generator.graph_path, EXT.allocator)
+			if info.ok && info.is_pcg {
+				level_pcg_graph_asset_register(&generator, &info)
+			}
+			level_pcg_graph_asset_info_free(&info, EXT.allocator)
+		}
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PREFABS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

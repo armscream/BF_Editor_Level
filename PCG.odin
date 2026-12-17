@@ -108,23 +108,58 @@ LEVEL_PCG_INPUT_REF :: struct {
 	object_id: CoreEditor.Level_Object_ID,
 }
 
+LEVEL_PCG_BOUNDS_SHAPE :: enum u8 {
+	Box,
+	Sphere,
+	Capsule,
+	Spline,
+	Terrain_Region,
+}
+
+LEVEL_PCG_PREVIEW_FLAG :: enum u8 {
+	Bounds,
+	Spacing,
+	Applied,
+	Excluded,
+	Density,
+	Splat_Mask,
+}
+
+LEVEL_PCG_PARAMETER_VALUE :: struct {
+	name:  string, // owned
+	value: f32,
+}
+
 LEVEL_PCG_GENERATOR :: struct {
 	id:               CoreEditor.Level_Object_ID,
 	name:             string, // owned; empty derives a label from the id
 	graph_path:       string, // owned; relative to the project or absolute
+	graph_asset:      Core.Asset_Ref, // persistent PCG_Graph asset reference
 	graph_version:    u32,
 	input_refs:       [dynamic]LEVEL_PCG_INPUT_REF,
 	assets:           [dynamic]LEVEL_PCG_ASSET, // model references selected per point
 	committed:        [dynamic]LEVEL_PCG_COMMITTED_ENTITY,
 	overrides:        [dynamic]LEVEL_PCG_OVERRIDE,
+	parameters:       [dynamic]LEVEL_PCG_PARAMETER_VALUE,
 	seed:             u64,
+	// Bounds are authored as a shape in local space plus a world transform;
+	// `bounds`/`have_bounds` cache the transformed world AABB for evaluation and
+	// older direct-AABB callers.
+	shape:            LEVEL_PCG_BOUNDS_SHAPE,
+	local_bounds:     mth.AABB,
+	shape_params:     [3]f32, // sphere radius; capsule radius/height; spline width/height
+	transform:        Core.Map_DB_Transform,
 	bounds:           mth.AABB,
 	have_bounds:      bool,
+	preview_flags:    bit_set[LEVEL_PCG_PREVIEW_FLAG; u8],
 	output_policy:    LEVEL_PCG_OUTPUT_POLICY,
 	last_source_hash: u64,
+	last_graph_hash:  u64,
 	last_status:      LEVEL_PCG_STATUS,
 	status_message:   string, // owned
 }
+
+LEVEL_PCG_BOUNDS :: LEVEL_PCG_GENERATOR
 
 LEVEL_PCG_TERRAIN_SNAPSHOT :: struct {
 	valid:          bool,
@@ -167,6 +202,7 @@ LEVEL_PCG_EVAL_RESULT :: struct {
 	diagnostics:  [dynamic]LEVEL_PCG_DIAGNOSTIC,
 	node_stats:   [dynamic]LEVEL_PCG_NODE_STAT,
 	source_hash:  u64,
+	graph_hash:   u64,
 	ok:           bool,
 }
 
@@ -237,6 +273,10 @@ level_pcg_generator_free :: proc(generator: ^LEVEL_PCG_GENERATOR, allocator := c
 	if generator.assets != nil do delete(generator.assets)
 	if generator.committed != nil do delete(generator.committed)
 	if generator.overrides != nil do delete(generator.overrides)
+	for &parameter in generator.parameters {
+		if len(parameter.name) > 0 do delete(parameter.name, allocator)
+	}
+	if generator.parameters != nil do delete(generator.parameters)
 	generator^ = {}
 }
 
@@ -253,6 +293,7 @@ level_pcg_generator_clone :: proc(
 	out.assets = nil
 	out.committed = nil
 	out.overrides = nil
+	out.parameters = nil
 	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
 	if len(src.graph_path) > 0 do out.graph_path = strings.clone(src.graph_path, allocator)
 	if len(src.status_message) > 0 do out.status_message = strings.clone(src.status_message, allocator)
@@ -275,6 +316,14 @@ level_pcg_generator_clone :: proc(
 	if len(src.overrides) > 0 {
 		out.overrides = make([dynamic]LEVEL_PCG_OVERRIDE, 0, len(src.overrides), allocator)
 		for entry in src.overrides do append(&out.overrides, entry)
+	}
+	if len(src.parameters) > 0 {
+		out.parameters = make([dynamic]LEVEL_PCG_PARAMETER_VALUE, 0, len(src.parameters), allocator)
+		for parameter in src.parameters {
+			copy := parameter
+			if len(parameter.name) > 0 do copy.name = strings.clone(parameter.name, allocator)
+			append(&out.parameters, copy)
+		}
 	}
 	return out
 }

@@ -1005,14 +1005,14 @@ level_hierarchy_rebuild :: proc() {
 		for generator in LEVEL_DOC_VALUE.generators {
 			if !level_layer_object_visible(generator.id) do continue
 			label := len(generator.name) > 0 ? strings.clone(generator.name, EXT.allocator) : fmt.aprintf(
-				"Generator #%v", u64(generator.id), allocator = EXT.allocator,
+				"Bounds #%v", u64(generator.id), allocator = EXT.allocator,
 			)
 			if !level_hierarchy_filter_matches(label, filter) {
 				delete(label, EXT.allocator)
 				continue
 			}
 			if group < 0 {
-				group_label := "Generators"
+				group_label := "PCG Bounds"
 				group = level_tree_add(tree, group_label, -1)
 				if group < 0 {
 					delete(label, EXT.allocator)

@@ -250,7 +250,7 @@ level_pcg_generator_label :: proc(
 ) -> string {
 	if generator == nil do return ""
 	if len(generator.name) > 0 do return strings.clone(generator.name, allocator)
-	return fmt.aprintf("Generator #%v", u64(generator.id), allocator = allocator)
+	return fmt.aprintf("Bounds #%v", u64(generator.id), allocator = allocator)
 }
 
 @(private)

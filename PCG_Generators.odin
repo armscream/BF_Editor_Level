@@ -41,6 +41,7 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	spline:       LEVEL_SPLINE,
 	assets:       []LEVEL_PCG_ASSET,
 	source_hash:  u64,
+	graph_hash:   u64,
 }
 
 LEVEL_PCG_JOB :: struct {
@@ -58,6 +59,10 @@ LEVEL_PCG_RUNTIME :: struct {
 	jobs:           [dynamic]^LEVEL_PCG_JOB,
 	overlay_active: bool,
 	mesh_active:    bool,
+	drag_active:    bool,
+	drag_source:    string, // owned
+	drag_position:  [3]f32,
+	drag_bounds:    mth.AABB,
 }
 
 LEVEL_PCG_STATE_VALUE: LEVEL_PCG_RUNTIME
@@ -96,7 +101,9 @@ level_pcg_generator_add_default :: proc(
 	append(generators, LEVEL_PCG_GENERATOR {
 		id            = level_id_next(),
 		graph_path    = strings.clone(LEVEL_PCG_GRAPH_DEFAULT_PATH, allocator),
+		graph_asset   = Core.Asset_Ref{type = .PCG_Graph},
 		graph_version = 1,
+		transform     = level_pcg_bounds_identity_transform(),
 		seed          = 1337,
 		output_policy = .Preview_Only,
 		last_status   = .Idle,
@@ -198,6 +205,8 @@ level_pcg_generator_signature :: proc() -> u64 {
 	for generator in LEVEL_DOC_VALUE.generators {
 		sig = sig * 0x100_0000_01B3 ~ u64(generator.id)
 		sig = sig * 0x100_0000_01B3 ~ u64(generator.last_status)
+		sig = sig * 0x100_0000_01B3 ~ u64(generator.shape)
+		sig = sig * 0x100_0000_01B3 ~ u64(len(generator.name))
 		sig = sig * 0x100_0000_01B3 ~ u64(len(generator.assets))
 		sig = sig * 0x100_0000_01B3 ~ u64(len(generator.committed))
 	}
@@ -471,6 +480,11 @@ level_pcg_state_reset_document :: proc() {
 	if LEVEL_PCG_STATE_VALUE.jobs != nil do delete(LEVEL_PCG_STATE_VALUE.jobs)
 	LEVEL_PCG_STATE_VALUE.previews = nil
 	LEVEL_PCG_STATE_VALUE.jobs = nil
+	if len(LEVEL_PCG_STATE_VALUE.drag_source) > 0 {
+		delete(LEVEL_PCG_STATE_VALUE.drag_source, EXT.allocator)
+	}
+	LEVEL_PCG_STATE_VALUE.drag_source = ""
+	LEVEL_PCG_STATE_VALUE.drag_active = false
 	LEVEL_PCG_STATE_VALUE.overlay_active = false
 	LEVEL_PCG_STATE_VALUE.mesh_active = false
 	LEVEL_PCG_STATE_VALUE.initialized = false
@@ -497,9 +511,11 @@ level_pcg_generator_source_hash :: proc(
 	seed: u64,
 	bounds: mth.AABB,
 	have_bounds: bool,
-	data: []u8,
+	graph_hash: u64,
+	parameter_hash: u64,
 ) -> u64 {
-	h := level_pcg_hash_bytes(seed, data)
+	h := level_pcg_hash_combine(seed ~ 0xCBF2_9CE4_8422_2325, graph_hash)
+	h = level_pcg_hash_combine(h, parameter_hash)
 	if have_bounds {
 		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.x))
 		h = level_pcg_hash_combine(h, u64(transmute(u32)bounds.min.y))
@@ -561,6 +577,7 @@ level_pcg_job_compute_result :: proc(
 	if request.have_spline do input.spline = &request.spline
 	result^ = level_pcg_evaluate_graph(&graph, input, allocator)
 	result.source_hash = request.source_hash
+	result.graph_hash = request.graph_hash
 	NG.Graph_Free_Storage(&graph)
 }
 
@@ -616,6 +633,7 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 	generator.last_status = status
 	level_string_own(&generator.status_message, message, EXT.allocator)
 	generator.last_source_hash = result.source_hash
+	if result.graph_hash != 0 do generator.last_graph_hash = result.graph_hash
 	level_pcg_preview_set(
 		id, result.points[:], result.bounds, result.have_bounds,
 		status, message, result.source_hash,
@@ -638,6 +656,7 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		}
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
+	if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
 	resolved := level_pcg_resolve_graph_path(generator.graph_path, EXT.allocator)
 	if len(resolved) == 0 {
 		level_pcg_generator_set_status(generator, .Error, "Could not resolve the PCG graph path")
@@ -647,6 +666,19 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 	_ = level_pcg_graph_sync_for_evaluation(resolved)
 
 	allocator := runtime.heap_allocator()
+	graph_info := level_pcg_graph_asset_info_resolve(generator.graph_path, allocator)
+	if !graph_info.ok {
+		message := len(graph_info.error) > 0 ? graph_info.error : "PCG graph asset could not be resolved"
+		level_pcg_graph_asset_register(generator, &graph_info)
+		level_pcg_graph_asset_info_free(&graph_info, allocator)
+		level_pcg_generator_set_status(generator, .Error, message)
+		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
+		return false
+	}
+	level_pcg_graph_asset_register(generator, &graph_info)
+	graph_hash := graph_info.source_hash
+	level_pcg_graph_asset_info_free(&graph_info, allocator)
+
 	data, read_err := os.read_entire_file(resolved, allocator)
 	if read_err != nil || len(data) == 0 {
 		if data != nil do delete(data, allocator)
@@ -661,9 +693,11 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		bounds       = generator.bounds,
 		have_bounds  = generator.have_bounds,
 		graph_text   = data,
+		graph_hash   = graph_hash,
 	}
 	request.source_hash = level_pcg_generator_source_hash(
-		generator.seed, generator.bounds, generator.have_bounds, data,
+		generator.seed, generator.bounds, generator.have_bounds, graph_hash,
+		level_pcg_bounds_parameter_hash(generator),
 	)
 	request.terrain = level_pcg_terrain_snapshot_init(&LEVEL_DOC_VALUE.terrain, allocator)
 	if len(generator.assets) > 0 {
@@ -758,6 +792,7 @@ level_pcg_step :: proc(_: rawptr) {
 			}
 		}
 	}
+	level_pcg_graph_scan_step()
 }
 
 @(private)
@@ -819,13 +854,42 @@ level_pcg_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	if renderer == nil do return
 	if !LEVEL_PCG_STATE_VALUE.initialized ||
 	   !LEVEL_PCG_STATE_VALUE.show_preview ||
-	   len(LEVEL_PCG_STATE_VALUE.previews) == 0 {
+	   (len(LEVEL_PCG_STATE_VALUE.previews) == 0 && !LEVEL_PCG_STATE_VALUE.drag_active) {
 		level_pcg_clear_overlay(renderer)
 		return
 	}
 	line_count := 0
 	mesh_count := 0
 	mesh_points := 0
+	if LEVEL_PCG_STATE_VALUE.drag_active {
+		lo := LEVEL_PCG_STATE_VALUE.drag_bounds.min
+		hi := LEVEL_PCG_STATE_VALUE.drag_bounds.max
+		ghost_color := [4]f32{0.55, 0.85, 1.2, 1}
+		corners := [8][3]f32{
+			{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z},
+			{lo.x, hi.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, hi.z}, {hi.x, hi.y, hi.z},
+		}
+		edges := [12][2]int{
+			{0, 1}, {0, 2}, {1, 3}, {2, 3},
+			{4, 5}, {4, 6}, {5, 7}, {6, 7},
+			{0, 4}, {1, 5}, {2, 6}, {3, 7},
+		}
+		for edge in edges {
+			level_pcg_overlay_line(corners[edge[0]], corners[edge[1]], ghost_color, &line_count)
+		}
+		grid_color := [4]f32{0.35, 0.55, 0.85, 1}
+		grid_step := f32(4)
+		lines_x := int((hi.x - lo.x) / grid_step)
+		lines_z := int((hi.z - lo.z) / grid_step)
+		for i in 0 ..< min(lines_x, 32) {
+			x := lo.x + f32(i) * grid_step
+			level_pcg_overlay_line({x, lo.y, lo.z}, {x, lo.y, hi.z}, grid_color, &line_count)
+		}
+		for i in 0 ..< min(lines_z, 32) {
+			z := lo.z + f32(i) * grid_step
+			level_pcg_overlay_line({lo.x, lo.y, z}, {hi.x, lo.y, z}, grid_color, &line_count)
+		}
+	}
 	for &preview in LEVEL_PCG_STATE_VALUE.previews {
 		if !level_layer_object_visible(preview.id) do continue
 		if len(preview.points) == 0 && !preview.have_bounds do continue
@@ -897,7 +961,9 @@ level_pcg_add_default_generator_entry :: proc() -> int {
 	if !level_doc_open() do return -1
 	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, EXT.allocator)
 	if index < 0 do return -1
-	level_pcg_selection_set(LEVEL_DOC_VALUE.generators[index].id)
+	record := &LEVEL_DOC_VALUE.generators[index]
+	level_pcg_bounds_apply_default_box(record, {})
+	level_pcg_selection_set(record.id)
 	_ = level_undo_push_pcg_add(index)
 	return index
 }

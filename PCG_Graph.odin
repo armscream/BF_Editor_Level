@@ -322,7 +322,10 @@ level_pcg_graph_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
 	_ = g
 	_ = id
-	if level_pcg_graph_save() do level_log("pcg graph: saved\n")
+	if level_pcg_graph_save() {
+		level_log("pcg graph: saved\n")
+		_ = level_pcg_refresh_graph_changes(true)
+	}
 }
 
 @(private)

@@ -163,10 +163,12 @@ level_slayer_store_path :: proc(path: string, allocator := context.allocator) ->
 	if len(path) == 0 do return ""
 	if !filepath.is_abs(path) do return strings.clone(path, allocator)
 	if root, ok := level_project_root(allocator); ok {
-		if rel, err := filepath.rel(root, path, allocator); err == nil &&
-		   len(rel) > 0 && !strings.has_prefix(rel, "..") && !filepath.is_abs(rel) {
-			delete(root, allocator)
-			return rel
+		if rel, err := filepath.rel(root, path, allocator); err == nil {
+			if len(rel) > 0 && !strings.has_prefix(rel, "..") && !filepath.is_abs(rel) {
+				delete(root, allocator)
+				return rel
+			}
+			delete(rel, allocator)
 		}
 		delete(root, allocator)
 	}

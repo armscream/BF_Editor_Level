@@ -545,7 +545,14 @@ LEVEL_UI :: struct {
 	pcg_status:            u64,
 	pcg_add:               u64,
 	pcg_delete:            u64,
+	pcg_duplicate:         u64,
 	pcg_evaluate:          u64,
+	pcg_shape:             u64,
+	pcg_shape_last:        i32,
+	pcg_shape_generator:   CoreEditor.Level_Object_ID,
+	pcg_name_box:          u64,
+	pcg_seed_box:          u64,
+	pcg_fields_generator:  CoreEditor.Level_Object_ID,
 	pcg_open_graph:        u64,
 	pcg_preview_check:     u64,
 	pcg_spline_status:     u64,
@@ -3990,20 +3997,50 @@ level_build_pcg :: proc(parent: u64) {
 		"PCG records, model assets and committed entity mappings persist in .blevel. Preview geometry stays separate from committed output.",
 	)
 	LEVEL.pcg_add = level_button_tip(
-		body, "level.pcg.add", "Add Generator", &LEVEL_BUTTON_STYLE,
+		body, "level.pcg.add", "Add Bounds", &LEVEL_BUTTON_STYLE,
 		level_pcg_add_pressed, nil,
-		"Adds a PCG generator record bound to assets/graphs/pcg/pcg.bgraph.",
+		"Adds a PCG bounds object bound to assets/graphs/pcg/pcg.bgraph.",
 	)
 	LEVEL.pcg_delete = level_button_tip(
-		body, "level.pcg.delete", "Delete Generator", &LEVEL_BUTTON_STYLE,
+		body, "level.pcg.delete", "Delete Bounds", &LEVEL_BUTTON_STYLE,
 		level_pcg_delete_pressed, nil,
-		"Deletes the generator selected in Scene Hierarchy.",
+		"Deletes the PCG bounds selected in Scene Hierarchy.",
+	)
+	LEVEL.pcg_duplicate = level_button_tip(
+		body, "level.pcg.duplicate", "Duplicate Bounds", &LEVEL_BUTTON_STYLE,
+		level_pcg_duplicate_pressed, nil,
+		"Duplicates the selected PCG bounds with a new ID and seed offset.",
 	)
 	LEVEL.pcg_evaluate = level_button_tip(
-		body, "level.pcg.evaluate", "Evaluate Generator", &LEVEL_BUTTON_STYLE,
+		body, "level.pcg.evaluate", "Evaluate Bounds", &LEVEL_BUTTON_STYLE,
 		level_pcg_evaluate_pressed, nil,
-		"Evaluates the selected generator's graph on one editor job and updates its preview.",
+		"Evaluates the selected PCG bounds graph on one editor job and updates its preview.",
 	)
+	LEVEL.pcg_name_box = level_text_box_tip(
+		body, "level.pcg.name", "", &LEVEL_FIELD_STYLE, 128,
+		"Display name for the selected PCG bounds.",
+	)
+	LEVEL.pcg_seed_box = level_text_box_tip(
+		body, "level.pcg.seed", "1337", &LEVEL_FIELD_STYLE, 24,
+		"Deterministic seed for the selected PCG bounds.",
+	)
+	level_label_tip(
+		body, "level.pcg.shape.label", "Bounds shape", &LEVEL_NOTE_STYLE,
+		"Box, Sphere, Capsule, Spline or Terrain Region volume used by the graph.",
+	)
+	shape_items: [5]CoreUI.UI_Widget_String
+	level_combo_item("Box", 0, shape_items[:])
+	level_combo_item("Sphere", 1, shape_items[:])
+	level_combo_item("Capsule", 2, shape_items[:])
+	level_combo_item("Spline", 3, shape_items[:])
+	level_combo_item("Terrain Region", 4, shape_items[:])
+	LEVEL.pcg_shape = level_combo(
+		body, "level.pcg.shape", &LEVEL_CONTROL_STYLE, shape_items[:], 0,
+	)
+	level_tip(LEVEL.pcg_shape, "Bounds volume shape. Box uses the local AABB; Sphere/Capsule use shape parameters; Spline/Terrain Region derive their extent from the input.")
+	LEVEL.pcg_shape_last = -1
+	LEVEL.pcg_shape_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.pcg_fields_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	LEVEL.pcg_open_graph = level_button_tip(
 		body, "level.pcg.open_graph", "Open PCG Graph", &LEVEL_BUTTON_STYLE,
 		level_pcg_open_graph_pressed, nil,
@@ -4012,7 +4049,7 @@ level_build_pcg :: proc(parent: u64) {
 	LEVEL.pcg_preview_check = level_check_tip(
 		body, "level.pcg.preview", "Show preview", &LEVEL_CHECK_STYLE,
 		LEVEL_PCG_STATE_VALUE.show_preview,
-		"Draws evaluated generator points and bounds on overlay line layer 2 and marker meshes on mesh layer 2.",
+		"Draws evaluated PCG bounds and points on overlay line layer 2 and marker meshes on mesh layer 2.",
 	)
 	LEVEL.pcg_graph_status = level_label(
 		body, "level.pcg.graph_status", "Graph: select a generator", &LEVEL_NOTE_STYLE,
@@ -4722,10 +4759,22 @@ level_pcg_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = user
 	_ = widget
 	if !level_pcg_delete_selected_generator() {
-		level_log("pcg: select a generator first\n", true)
+		level_log("pcg: select a bounds object first\n", true)
 		return
 	}
-	level_log("pcg: deleted generator\n", true)
+	level_log("pcg: deleted bounds\n", true)
+}
+
+@(private)
+level_pcg_duplicate_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if level_pcg_duplicate_selected_generator() < 0 {
+		level_log("pcg: select a bounds object first\n", true)
+		return
+	}
+	level_log("pcg: duplicated bounds\n", true)
 }
 
 @(private)
@@ -4776,9 +4825,16 @@ level_pcg_push_edit :: proc(before: LEVEL_PCG_GENERATOR, generator: ^LEVEL_PCG_G
 			}
 		}
 	}
+	before_copy := before
+	after_copy := after
 	if same_refs && same_assets && before.id == after.id && before.seed == after.seed &&
 	   before.name == after.name && before.graph_path == after.graph_path &&
-	   before.output_policy == after.output_policy {
+	   before.graph_version == after.graph_version &&
+	   before.graph_asset == after.graph_asset &&
+	   before.preview_flags == after.preview_flags &&
+	   before.output_policy == after.output_policy &&
+	   level_pcg_bounds_record_equal(&before_copy, &after_copy) &&
+	   level_pcg_bounds_parameters_equal(&before_copy, &after_copy) {
 		before_local := before
 		after_local := after
 		level_pcg_generator_free(&before_local, EXT.allocator)
@@ -4862,10 +4918,11 @@ level_pcg_graph_path_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u3
 	generator := &LEVEL_DOC_VALUE.generators[index]
 	before := level_pcg_generator_clone(generator, EXT.allocator)
 	relative := level_pcg_project_relative(string(path[:path_len]))
-	level_string_own(&generator.graph_path, relative, EXT.allocator)
+	level_pcg_generator_set_graph_source(generator, relative, EXT.allocator)
 	delete(relative, EXT.allocator)
-	level_pcg_push_edit(before, generator, "Set PCG graph path")
-	level_log(fmt.tprintf("pcg: graph path set to %s\n", generator.graph_path), reveal = true)
+	level_pcg_push_edit(before, generator, "Set PCG graph source")
+	_ = level_pcg_evaluate_generator(generator.id, true)
+	level_log(fmt.tprintf("pcg: graph source set to %s\n", generator.graph_path), reveal = true)
 }
 
 @(private)
@@ -5018,8 +5075,12 @@ level_sync_pcg_status :: proc() {
 	has_selected := index >= 0
 	level_set_enabled(LEVEL.pcg_add, level_doc_open())
 	level_set_enabled(LEVEL.pcg_delete, has_selected)
+	level_set_enabled(LEVEL.pcg_duplicate, has_selected)
 	level_set_enabled(LEVEL.pcg_evaluate, has_selected)
 	level_set_enabled(LEVEL.pcg_open_graph, EXT.ep != nil)
+	level_set_enabled(LEVEL.pcg_shape, has_selected)
+	level_set_enabled(LEVEL.pcg_name_box, has_selected)
+	level_set_enabled(LEVEL.pcg_seed_box, has_selected)
 	spline_candidate := LEVEL.selected_spline_id
 	if spline_candidate == CoreEditor.LEVEL_OBJECT_ID_INVALID do spline_candidate = LEVEL.last_spline_id
 	level_set_enabled(LEVEL.pcg_bind_spline, has_selected && spline_candidate != CoreEditor.LEVEL_OBJECT_ID_INVALID)
@@ -5046,9 +5107,67 @@ level_sync_pcg_status :: proc() {
 		level_set_enabled(LEVEL.pcg_clear_assets, false)
 		level_set_enabled(LEVEL.pcg_clear_overrides, false)
 		level_set_enabled(LEVEL.pcg_commit, false)
+		if LEVEL.pcg_name_box != 0 do level_set_text(LEVEL.pcg_name_box, "")
+		if LEVEL.pcg_seed_box != 0 do level_set_text(LEVEL.pcg_seed_box, "")
+		LEVEL.pcg_fields_generator = CoreEditor.LEVEL_OBJECT_ID_INVALID
 		return
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
+	if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
+	if LEVEL.pcg_fields_generator != generator.id {
+		LEVEL.pcg_fields_generator = generator.id
+		if LEVEL.pcg_name_box != 0 do level_set_text(LEVEL.pcg_name_box, generator.name)
+		if LEVEL.pcg_seed_box != 0 do level_set_text(LEVEL.pcg_seed_box, fmt.tprintf("%v", generator.seed))
+	} else {
+		focused := level_focused()
+		if LEVEL.pcg_name_box != 0 && focused != LEVEL.pcg_name_box {
+			buf: [256]u8
+			text := strings.trim_space(level_get_text(LEVEL.pcg_name_box, buf[:]))
+			if text != generator.name {
+				before := level_pcg_generator_clone(generator, EXT.allocator)
+				level_string_own(&generator.name, text, EXT.allocator)
+				level_touch_authoring()
+				level_pcg_push_edit(before, generator, "Rename PCG bounds")
+			}
+			level_set_text(LEVEL.pcg_name_box, generator.name)
+		}
+		if LEVEL.pcg_seed_box != 0 && focused != LEVEL.pcg_seed_box {
+			buf: [32]u8
+			text := strings.trim_space(level_get_text(LEVEL.pcg_seed_box, buf[:]))
+			if parsed, parsed_ok := strconv.parse_u64(text); parsed_ok && parsed != generator.seed {
+				before := level_pcg_generator_clone(generator, EXT.allocator)
+				generator.seed = parsed
+				level_touch_authoring()
+				level_pcg_push_edit(before, generator, "Set PCG bounds seed")
+				_ = level_pcg_evaluate_generator(generator.id, true)
+			}
+			level_set_text(LEVEL.pcg_seed_box, fmt.tprintf("%v", generator.seed))
+		}
+	}
+	shape_index := i32(generator.shape)
+	if LEVEL.pcg_shape_generator != generator.id {
+		LEVEL.pcg_shape_generator = generator.id
+		LEVEL.pcg_shape_last = shape_index
+		level_set_selected(LEVEL.pcg_shape, shape_index)
+	} else {
+		selected := level_get_selected(LEVEL.pcg_shape)
+		if selected != LEVEL.pcg_shape_last && selected >= 0 &&
+		   selected <= i32(LEVEL_PCG_BOUNDS_SHAPE.Terrain_Region) {
+			LEVEL.pcg_shape_last = selected
+			next_shape := LEVEL_PCG_BOUNDS_SHAPE(selected)
+			if next_shape != generator.shape {
+				before := level_pcg_generator_clone(generator, EXT.allocator)
+				level_pcg_bounds_set_shape(generator, next_shape)
+				level_touch_authoring()
+				level_pcg_push_edit(before, generator, "Set PCG bounds shape")
+				_ = level_pcg_evaluate_generator(generator.id, true)
+			}
+			shape_index = selected
+		} else if selected != shape_index {
+			LEVEL.pcg_shape_last = shape_index
+			level_set_selected(LEVEL.pcg_shape, shape_index)
+		}
+	}
 	level_set_enabled(LEVEL.pcg_clear_assets, len(generator.assets) > 0)
 	level_set_enabled(LEVEL.pcg_clear_overrides, len(generator.overrides) > 0)
 	policy := i32(generator.output_policy)
@@ -5078,7 +5197,14 @@ level_sync_pcg_status :: proc() {
 		generator.output_policy == .Bake_Assets) && len(generator.assets) > 0,
 	)
 	graph_path := len(generator.graph_path) > 0 ? generator.graph_path : "none"
-	level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s", graph_path))
+	if generator.graph_asset.id != Core.ASSET_INVALID {
+		level_set_text(
+			LEVEL.pcg_graph_status,
+			fmt.tprintf("Graph: %s (#%v v%v)", graph_path, u32(generator.graph_asset.id), generator.graph_version),
+		)
+	} else {
+		level_set_text(LEVEL.pcg_graph_status, fmt.tprintf("Graph: %s", graph_path))
+	}
 	if len(generator.assets) == 0 {
 		level_set_text(LEVEL.pcg_asset_status, "Assets: none")
 	} else {
@@ -5112,10 +5238,11 @@ level_sync_pcg_status :: proc() {
 	}
 	label := len(generator.name) > 0 ? generator.name : fmt.tprintf("#%v", u64(generator.id))
 	status := level_pcg_status_name(generator.last_status)
+	shape_name := level_pcg_bounds_shape_name(generator.shape)
 	if len(generator.status_message) > 0 {
-		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s: %s (%d pts) - %s", label, status, points, generator.status_message))
+		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts) - %s", label, shape_name, status, points, generator.status_message))
 	} else {
-		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s: %s (%d pts)", label, status, points))
+		level_set_text(LEVEL.pcg_status, fmt.tprintf("PCG %s [%s]: %s (%d pts)", label, shape_name, status, points))
 	}
 	spline_id := level_pcg_generator_input_spline_id(generator)
 	if spline_id == CoreEditor.LEVEL_OBJECT_ID_INVALID {
@@ -6195,10 +6322,13 @@ level_pcg_gizmo_pose :: proc() -> (pivot: [3]f32, rotation: quaternion128, ok: b
 		index := level_pcg_generator_index_by_id(id)
 		if index < 0 do continue
 		generator := &LEVEL_DOC_VALUE.generators[index]
+		if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
 		if !generator.have_bounds do continue
+		world := level_pcg_bounds_world_aabb(generator)
+		if !level_pcg_bounds_local_valid(world) do continue
 		for axis in 0 ..< 3 {
-			lo[axis] = min(lo[axis], generator.bounds.min[axis])
-			hi[axis] = max(hi[axis], generator.bounds.max[axis])
+			lo[axis] = min(lo[axis], world.min[axis])
+			hi[axis] = max(hi[axis], world.max[axis])
 		}
 		ok = true
 	}
@@ -6261,29 +6391,45 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 	}
 
 	changed := false
-	for start in LEVEL.pcg_gizmo_start_generators {
+	for &start in LEVEL.pcg_gizmo_start_generators {
 		index := level_pcg_generator_index_by_id(start.id)
 		if index < 0 do continue
 		generator := &LEVEL_DOC_VALUE.generators[index]
-		if !start.have_bounds do continue
-		generator.bounds = level_pcg_generator_bounds_transform(
-			start.bounds, start_pivot, delta, rotation, scale,
-		)
+		if !start.have_bounds && !level_pcg_bounds_uses_transform(&start) do continue
+		if !level_pcg_bounds_gizmo_update(
+			&start, start_pivot, delta, rotation, scale,
+		) {
+			continue
+		}
+		// Copy the transformed state onto the live record (keeping strings/arrays
+		// owned by the document).
+		generator.shape = start.shape
+		generator.local_bounds = start.local_bounds
+		generator.shape_params = start.shape_params
+		generator.transform = start.transform
+		generator.bounds = start.bounds
+		generator.have_bounds = start.have_bounds
 		if len(LEVEL.pcg_gizmo_start_generators) == 1 &&
 		   len(LEVEL.selected_generator_ids) == 1 &&
 		   level_gizmo_translate_only(rotation, scale) {
 			if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
+				world := level_pcg_bounds_world_aabb(generator)
 				centre := [3]f32 {
-					(generator.bounds.min[0] + generator.bounds.max[0]) * 0.5,
-					(generator.bounds.min[1] + generator.bounds.max[1]) * 0.5,
-					(generator.bounds.min[2] + generator.bounds.max[2]) * 0.5,
+					(world.min[0] + world.max[0]) * 0.5,
+					(world.min[1] + world.max[1]) * 0.5,
+					(world.min[2] + world.max[2]) * 0.5,
 				}
 				if adjust, _, snapped := level_socket_snap_point_adjust(
 					centre, LEVEL.selected_generator_ids[:], radius,
 				); snapped {
-					for axis in 0 ..< 3 {
-						generator.bounds.min[axis] += adjust[axis]
-						generator.bounds.max[axis] += adjust[axis]
+					if level_pcg_bounds_uses_transform(generator) {
+						generator.transform.position += adjust
+						level_pcg_generator_sync_bounds(generator)
+					} else {
+						for axis in 0 ..< 3 {
+							generator.bounds.min[axis] += adjust[axis]
+							generator.bounds.max[axis] += adjust[axis]
+						}
 					}
 				}
 			}
@@ -6312,7 +6458,7 @@ level_pcg_gizmo_end :: proc "c" (user: rawptr) {
 		}
 		current := &LEVEL_DOC_VALUE.generators[index]
 		if start.have_bounds == current.have_bounds &&
-		   level_pcg_bounds_equal(start.bounds, current.bounds) {
+		   level_pcg_bounds_record_equal(start, current) {
 			level_pcg_generator_free(start, EXT.allocator)
 			continue
 		}
@@ -6326,7 +6472,10 @@ level_pcg_gizmo_end :: proc "c" (user: rawptr) {
 		delete(after)
 		return
 	}
-	_ = level_undo_push_pcg_group(before[:], after[:], "Transform PCG generators")
+	_ = level_undo_push_pcg_group(before[:], after[:], "Transform PCG bounds")
+	for id in LEVEL.selected_generator_ids {
+		_ = level_pcg_evaluate_generator(id, true)
+	}
 }
 
 @(private)
