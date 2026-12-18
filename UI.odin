@@ -1159,13 +1159,14 @@ AO_NAMES       := [3]string{"Off", "SSAO", "GTAO"}
 @(private)
 SCOPE_MODE_NAMES := [4]string{"Off", "Screen-space", "Auxiliary", "Hybrid"}
 @(private)
-NVG_PRESET_NAMES := [7]string{
+NVG_PRESET_NAMES := [8]string{
 	"Gen 2+ (P43)",
 	"Gen 3 filmed",
 	"Gen 3 filmless",
 	"Gen 3 white",
-	"Legacy P20",
+	"PVS-504 Gen 2 P20",
 	"Gen 3 white (blue)",
+	"PVS-504 Gen 3 upgrade",
 	"Custom",
 }
 @(private)
@@ -3256,7 +3257,7 @@ level_build_optics :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.optics.nvg.label", "NVG / thermal", &LEVEL_LABEL_STYLE)
-	nvg_items: [7]CoreUI.UI_Widget_String
+	nvg_items: [8]CoreUI.UI_Widget_String
 	level_combo_items(NVG_PRESET_NAMES[:], nvg_items[:])
 	LEVEL.nvg_preset_combo = level_combo(
 		body, "level.optics.nvg_preset", &LEVEL_CONTROL_STYLE, nvg_items[:],
