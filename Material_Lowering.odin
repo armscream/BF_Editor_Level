@@ -81,6 +81,7 @@ level_material_graph_to_ir :: proc(
 		emissive       = level_material_ir_input(&ctx, out, "Emissive Colour"),
 		opacity        = level_material_ir_input(&ctx, out, "Opacity"),
 		opacity_mask   = level_material_ir_input(&ctx, out, "Opacity Mask"),
+		temperature    = level_material_ir_input(&ctx, out, "Temperature"),
 	}
 	// The parallax depth is baked into the shader, so it is a scalar config on
 	// the output node rather than a graph expression.

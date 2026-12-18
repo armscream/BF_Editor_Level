@@ -299,9 +299,9 @@ level_material_texture_location :: proc() -> cstring {
 @(private)
 level_material_texture_source :: proc(path: string) -> string {
 	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
-		if rel, err := filepath.rel(ps.asset_root_absolute, path, EXT.allocator);
-		   err == nil && !strings.has_prefix(rel, "..") {
-			return rel
+		if rel, err := filepath.rel(ps.asset_root_absolute, path, EXT.allocator); err == nil {
+			if !strings.has_prefix(rel, "..") do return rel
+			delete(rel, EXT.allocator)
 		}
 	}
 	return strings.clone(path, EXT.allocator)
@@ -901,6 +901,7 @@ level_material_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 		lg_input("Emissive Colour", LEVEL_MATERIAL_VEC3, NG.Graph_Value(CGUI.Vec3{})),
 		lg_input("Opacity", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
 		lg_input("Opacity Mask", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(1))),
+		lg_input("Temperature", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.34))),
 	}
 	NG.Graph_Register_Type(model, lg_type(
 		LEVEL_MATERIAL_GRAPH_OUTPUT, "Output", "The terrain material the level uses",
@@ -1104,6 +1105,7 @@ level_material_graph_load_saved :: proc() {
 // graph. Ports are left alone: removing a stale port would tear down its wires.
 @(private)
 level_material_migrate_config :: proc(model: ^NG.Node_Graph) {
+	added_port := false
 	for &node in model.nodes {
 		if !node.alive do continue
 		index := NG.Graph_Find_Type(model, node.type_name)
@@ -1113,7 +1115,14 @@ level_material_migrate_config :: proc(model: ^NG.Node_Graph) {
 			if _, has := NG.Graph_Get_Config_Value(model, node.id, entry.key); has do continue
 			NG.Graph_Set_Config_Value(model, node.id, entry.key, entry.value)
 		}
+		if node.type_name != LEVEL_MATERIAL_GRAPH_OUTPUT && node.type_name != LEVEL_MATERIAL_PBR_OUTPUT {
+			continue
+		}
+		if level_graph_port_id(model, node.id, "Temperature", .Input).index != 0 do continue
+		NG.Graph_Add_Port(&node, lg_input("Temperature", LEVEL_MATERIAL_FLOAT, NG.Graph_Value(f32(0.34))))
+		added_port = true
 	}
+	if added_port do NG.Graph_Geometry_Invalidate(model)
 }
 
 // level_material_meta_bool reads a graph-level flag; metadata travels in the
@@ -1446,6 +1455,14 @@ level_material_apply_to_terrain :: proc(quiet := false) -> LEVEL_MATERIAL_APPLY 
 		)
 	}
 
+	if renderer.set_terrain_thermal_shader_source != nil {
+		thermal_source := shader_graph.emit_terrain_thermal_fragment(mat, EXT.allocator)
+		defer delete(thermal_source, EXT.allocator)
+		_ = renderer.set_terrain_thermal_shader_source(
+			raw_data(thermal_source), u32(len(thermal_source)),
+		)
+	}
+
 	source := shader_graph.emit_terrain_fragment(mat, EXT.allocator)
 	defer delete(source, EXT.allocator)
 	if !renderer.set_terrain_shader_source(raw_data(source), u32(len(source))) {
@@ -1496,9 +1513,15 @@ level_material_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u3
 		return
 	}
 	level_graph_clear_baked_colours(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph)
+	if model := NG.node_graph_model(LEVEL_MATERIAL.gui, LEVEL_MATERIAL.graph); model != nil {
+		level_material_migrate_config(model)
+	}
 	level_string_own(&LEVEL_MATERIAL.path, file, EXT.allocator)
 	LEVEL_MATERIAL.fitted = false
+	LEVEL_MATERIAL.applied = false
 	LEVEL_MATERIAL.apply_pending = false
+	LEVEL_MATERIAL.restore_attempted = false
+	level_terrain_set_material_graph(&LEVEL_DOC_VALUE.terrain, file, EXT.allocator)
 	level_material_graph_load_settings(LEVEL_MATERIAL.gui)
 	LEVEL_MATERIAL.splat_ports_hash = 0
 	level_material_graph_set_status(fmt.tprintf("Loaded %s.", filepath.base(file)))

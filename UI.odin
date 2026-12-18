@@ -231,8 +231,9 @@ LEVEL_SECTION :: enum u8 {
 	Layers,
 	Sockets,
 	Validation,
+	Optics,
 }
-LEVEL_SECTION_COUNT :: 13
+LEVEL_SECTION_COUNT :: 14
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -958,6 +959,7 @@ LEVEL_UI :: struct {
 	hdr_names:      [dynamic]string,
 	hdr_live:       string,
 	hdr_doc_version: u64,
+	ambient_light:  LEVEL_SLIDER,
 
 	// Project chunks.
 	chunk_box:       u64,
@@ -989,6 +991,33 @@ LEVEL_UI :: struct {
 	project_post: Core.Level_Post_Settings,
 	post_loaded:  bool,
 	post_doc_version: u64,
+
+	// Live scope optics (renderer runtime, not persisted per level yet).
+	scope_mode:            u64,
+	scope_magnification:   LEVEL_SLIDER,
+	scope_nvg_check:       u64,
+	scope_resolution:      LEVEL_SLIDER,
+	scope_lens_radius:     LEVEL_SLIDER,
+	scope_lens_softness:   LEVEL_SLIDER,
+	scope_near_plane:      LEVEL_SLIDER,
+	scope_lens_distortion:      LEVEL_SLIDER,
+	scope_chromatic_aberration: LEVEL_SLIDER,
+	scope_edge_blur:            LEVEL_SLIDER,
+	scope_focus:                LEVEL_SLIDER,
+	scope_vignette:             LEVEL_SLIDER,
+	scope_eye_relief:           LEVEL_SLIDER,
+	scope_parallax:             LEVEL_SLIDER,
+	scope_reticle_brightness:   LEVEL_SLIDER,
+	nvg_preset_combo:    u64,
+	nvg_gain:            LEVEL_SLIDER,
+	thermal_mode_combo:  u64,
+	thermal_polarity_combo: u64,
+	thermal_gain:        LEVEL_SLIDER,
+	thermal_misalignment: LEVEL_SLIDER,
+	scope_settings:        Core.Renderer_Scope_Settings,
+	scope_loaded:          bool,
+	optics_post:           Core.Renderer_Post_Settings,
+	optics_post_loaded:    bool,
 
 	// Graphics-quality controls (specular AA + shadow filtering). These live on
 	// the top-level GPU runtime settings, not the post chain, so they are
@@ -1127,6 +1156,22 @@ EXPOSURE_NAMES := [3]string{"Environment", "Manual", "Auto"}
 TONEMAP_NAMES  := [3]string{"ACES", "Reinhard", "Neutral"}
 @(private)
 AO_NAMES       := [3]string{"Off", "SSAO", "GTAO"}
+@(private)
+SCOPE_MODE_NAMES := [4]string{"Off", "Screen-space", "Auxiliary", "Hybrid"}
+@(private)
+NVG_PRESET_NAMES := [7]string{
+	"Gen 2+ (P43)",
+	"Gen 3 filmed",
+	"Gen 3 filmless",
+	"Gen 3 white",
+	"Legacy P20",
+	"Gen 3 white (blue)",
+	"Custom",
+}
+@(private)
+THERMAL_MODE_NAMES := [4]string{"Off", "Full thermal", "Patrol", "Outline"}
+@(private)
+THERMAL_POLARITY_NAMES := [2]string{"White hot", "Black hot"}
 @(private)
 AA_NAMES       := [7]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "SMAA 1x + depth", "CMAA2"}
 @(private)
@@ -1794,6 +1839,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Layers:      return "Layers"
 	case .Sockets:     return "Sockets"
 	case .Validation:  return "Validation"
+	case .Optics:      return "Optics / NVG"
 	}
 	return ""
 }
@@ -1827,6 +1873,8 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Author editor-only layers with visibility and lock. Assign the selected authoring object and pick layers in Scene Hierarchy."
 	case .Validation:
 		return "Check the level for missing assets, graph files, stale mappings and invalid terrain or spline data, and build cooked level outputs. Reports to the terminal."
+	case .Optics:
+		return "Live scope / night-vision optics settings: hybrid magnification, lens mask and NVG tube inside the scope image."
 	}
 	return ""
 }
@@ -2638,6 +2686,7 @@ level_build_panel :: proc "c" (
 	log.info("[BF_Editor_Level] build panel: sections")
 	level_build_hdr(LEVEL.column)
 	level_build_post(LEVEL.column)
+	level_build_optics(LEVEL.column)
 	level_build_terrain(LEVEL.column)
 	level_build_splat(LEVEL.column)
 	level_build_geometry(LEVEL.column)
@@ -2813,6 +2862,21 @@ level_build_hdr :: proc(parent: u64) {
 	)
 	LEVEL.hdr_note = level_label(body, "level.hdr.note", "", &LEVEL_NOTE_STYLE)
 	level_tip(LEVEL.hdr_note, "The environment source the renderer is actually using.")
+
+	level_label_tip(
+		body, "level.env.ambient.label", "Ambient light", &LEVEL_LABEL_STYLE,
+		"Scales the visible sky, environment IBL and environment-derived key light.",
+	)
+	ambient_value := Core.AMBIENT_LIGHT_DEFAULT
+	if LEVEL.gfx_loaded do ambient_value = LEVEL.live_gfx.ambient_light
+	LEVEL.ambient_light = level_slider_row(
+		body, "env.ambient_light", "Environment intensity",
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = ambient_value, step = 0.01},
+	)
+	level_tip(
+		LEVEL.ambient_light.slider,
+		"Multiplies the sky and environment lighting. Lower it for a night HDR that reads too bright at the calibrated exposure.",
+	)
 
 	level_label_tip(
 		body, "level.lights.label", "Interior lights", &LEVEL_LABEL_STYLE,
@@ -3115,6 +3179,135 @@ level_build_post :: proc(parent: u64) {
 	level_tip(LEVEL.color_tint_b.slider, "Per-channel colour tint / white balance (blue).")
 	level_tip(LEVEL.vignette_intensity.slider, "Corner darkening strength. 0 disables vignetting.")
 	level_tip(LEVEL.vignette_radius.slider, "Normalized distance where the vignette begins (1 is the corner).")
+}
+
+@(private)
+level_build_optics :: proc(parent: u64) {
+	body := level_section(parent, .Optics, false)
+	defaults := Core.renderer_scope_settings_default()
+	LEVEL.scope_settings = defaults
+	LEVEL.scope_loaded = false
+	LEVEL.optics_post_loaded = false
+
+	level_label(body, "level.optics.mode.label", "Scope mode", &LEVEL_LABEL_STYLE)
+	mode_items: [4]CoreUI.UI_Widget_String
+	level_combo_items(SCOPE_MODE_NAMES[:], mode_items[:])
+	LEVEL.scope_mode = level_combo(
+		body, "level.optics.mode", &LEVEL_CONTROL_STYLE, mode_items[:],
+		i32(defaults.mode),
+	)
+
+	LEVEL.scope_magnification = level_slider_row(
+		body, "optics.magnification", "Magnification",
+		CoreUI.UI_Slider_Opts{min = 1, max = 16, value = defaults.magnification, step = 0.1},
+	)
+	LEVEL.scope_nvg_check = level_check(
+		body, "level.optics.nvg", "NVG inside scope", &LEVEL_CHECK_STYLE, defaults.nvg,
+	)
+	LEVEL.scope_resolution = level_slider_row(
+		body, "optics.resolution", "Aux camera resolution (0 = auto)",
+		CoreUI.UI_Slider_Opts{min = 0, max = 2048, value = f32(defaults.resolution), step = 64},
+	)
+	LEVEL.scope_lens_radius = level_slider_row(
+		body, "optics.lens_radius", "Lens radius",
+		CoreUI.UI_Slider_Opts{min = 0.05, max = 1.5, value = defaults.lens_radius, step = 0.005},
+	)
+	LEVEL.scope_lens_softness = level_slider_row(
+		body, "optics.lens_softness", "Lens softness",
+		CoreUI.UI_Slider_Opts{min = 0.001, max = 0.25, value = defaults.lens_softness, step = 0.001},
+	)
+	LEVEL.scope_near_plane = level_slider_row(
+		body, "optics.near_plane", "Aux near plane (m)",
+		CoreUI.UI_Slider_Opts{min = 0, max = 5, value = defaults.aux_near_plane, step = 0.05},
+	)
+
+	level_label(body, "level.optics.lens.label", "Lens optics", &LEVEL_LABEL_STYLE)
+	LEVEL.scope_lens_distortion = level_slider_row(
+		body, "optics.lens_distortion", "Lens distortion",
+		CoreUI.UI_Slider_Opts{min = -0.2, max = 0.4, value = defaults.lens_distortion, step = 0.005},
+	)
+	LEVEL.scope_chromatic_aberration = level_slider_row(
+		body, "optics.chromatic_aberration", "Chromatic aberration",
+		CoreUI.UI_Slider_Opts{min = 0, max = 0.02, value = defaults.chromatic_aberration, step = 0.0002},
+	)
+	LEVEL.scope_edge_blur = level_slider_row(
+		body, "optics.edge_blur", "Edge blur",
+		CoreUI.UI_Slider_Opts{min = 0, max = 0.03, value = defaults.edge_blur, step = 0.0005},
+	)
+	LEVEL.scope_focus = level_slider_row(
+		body, "optics.focus", "Focus blur",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = defaults.focus, step = 0.01},
+	)
+	LEVEL.scope_vignette = level_slider_row(
+		body, "optics.vignette", "Vignette",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = defaults.vignette, step = 0.01},
+	)
+	LEVEL.scope_eye_relief = level_slider_row(
+		body, "optics.eye_relief", "Eye relief shadow",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = defaults.eye_relief, step = 0.01},
+	)
+	LEVEL.scope_parallax = level_slider_row(
+		body, "optics.parallax", "Reticle parallax",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = defaults.parallax, step = 0.01},
+	)
+	LEVEL.scope_reticle_brightness = level_slider_row(
+		body, "optics.reticle_brightness", "Reticle brightness",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = defaults.reticle_brightness, step = 0.01},
+	)
+
+	level_label(body, "level.optics.nvg.label", "NVG / thermal", &LEVEL_LABEL_STYLE)
+	nvg_items: [7]CoreUI.UI_Widget_String
+	level_combo_items(NVG_PRESET_NAMES[:], nvg_items[:])
+	LEVEL.nvg_preset_combo = level_combo(
+		body, "level.optics.nvg_preset", &LEVEL_CONTROL_STYLE, nvg_items[:],
+		i32(Core.NVG_Tube_Preset.Gen3_Filmed),
+	)
+	LEVEL.nvg_gain = level_slider_row(
+		body, "optics.nvg_gain", "NVG gain",
+		CoreUI.UI_Slider_Opts{min = 0, max = 200000, value = 50000, step = 1000},
+	)
+	level_label(body, "level.optics.thermal_mode.label", "Thermal type", &LEVEL_LABEL_STYLE)
+	thermal_items: [4]CoreUI.UI_Widget_String
+	level_combo_items(THERMAL_MODE_NAMES[:], thermal_items[:])
+	LEVEL.thermal_mode_combo = level_combo(
+		body, "level.optics.thermal_mode", &LEVEL_CONTROL_STYLE, thermal_items[:], 0,
+	)
+	level_label(body, "level.optics.thermal_polarity.label", "Thermal polarity", &LEVEL_LABEL_STYLE)
+	polarity_items: [2]CoreUI.UI_Widget_String
+	level_combo_items(THERMAL_POLARITY_NAMES[:], polarity_items[:])
+	LEVEL.thermal_polarity_combo = level_combo(
+		body, "level.optics.thermal_polarity", &LEVEL_CONTROL_STYLE, polarity_items[:], 0,
+	)
+	LEVEL.thermal_gain = level_slider_row(
+		body, "optics.thermal_gain", "Thermal gain",
+		CoreUI.UI_Slider_Opts{min = 0.1, max = 10, value = 1, step = 0.05},
+	)
+	LEVEL.thermal_misalignment = level_slider_row(
+		body, "optics.thermal_misalignment", "Thermal misalignment",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = 0, step = 0.01},
+	)
+
+	level_tip(LEVEL.scope_mode, "Off, screen-space magnification, auxiliary scene view, or hybrid (screen-space below 3x, auxiliary above).")
+	level_tip(LEVEL.scope_magnification.slider, "Optical magnification factor. Hybrid switches to the auxiliary view at 3x and above.")
+	level_tip(LEVEL.scope_nvg_check, "Applies the NVG tube transfer inside the scope image instead of the full screen.")
+	level_tip(LEVEL.scope_resolution.slider, "Auxiliary scope target edge in pixels. 0 picks 256/384/512/768 by magnification.")
+	level_tip(LEVEL.scope_lens_radius.slider, "Radius of the circular scope mask in aspect-corrected normalized coordinates.")
+	level_tip(LEVEL.scope_lens_softness.slider, "Edge feather width of the scope lens mask.")
+	level_tip(LEVEL.scope_near_plane.slider, "Near plane override for the auxiliary view; use it to clear camera-mounted viewmodels.")
+	level_tip(LEVEL.scope_lens_distortion.slider, "Signed radial lens distortion. Positive bows the image like a barrel; 0 is rectilinear.")
+	level_tip(LEVEL.scope_chromatic_aberration.slider, "Radial red/blue fringing near the lens edge.")
+	level_tip(LEVEL.scope_edge_blur.slider, "Field-curvature softness growing toward the edge of the lens.")
+	level_tip(LEVEL.scope_focus.slider, "Global defocus blur. 0 is sharp; higher values model an out-of-focus optic.")
+	level_tip(LEVEL.scope_vignette.slider, "Darkening toward the edge of the lens.")
+	level_tip(LEVEL.scope_eye_relief.slider, "Asymmetric eye-relief shadow inside the eyepiece. The demo shifts it with camera rotation, movement and footsteps.")
+	level_tip(LEVEL.scope_parallax.slider, "Reticle parallax from eye-box motion. The demo drives it from camera rotation, movement and footsteps.")
+	level_tip(LEVEL.scope_reticle_brightness.slider, "Etched reticle brightness. 0 disables the reticle; higher values illuminate it.")
+	level_tip(LEVEL.nvg_preset_combo, "Selects an image-intensifier tube preset. Choosing one applies its parameters and default gain; the gain slider can then be tuned.")
+	level_tip(LEVEL.nvg_gain.slider, "Manual NVG gain. Higher gain lifts shadow detail and clarity up to saturation, while adding scintillation snow and sparse photon speckle; excessive gain degrades the image.")
+	level_tip(LEVEL.thermal_mode_combo, "Thermal presentation: off, full thermal, patrol, or outline.")
+	level_tip(LEVEL.thermal_polarity_combo, "White-hot or black-hot thermal polarity.")
+	level_tip(LEVEL.thermal_gain.slider, "Thermal sensor gain applied to the temperature field.")
+	level_tip(LEVEL.thermal_misalignment.slider, "COTI clamp misalignment: shifts the thermal image against the NV scene at close range and converges at distance.")
 }
 
 @(private)
@@ -6947,6 +7140,8 @@ level_step :: proc(_: rawptr) {
 		if visible {
 			level_load_project_fields()
 			level_load_post()
+			LEVEL.scope_loaded = false
+			LEVEL.optics_post_loaded = false
 			level_refresh_chunk_info()
 		}
 	}
@@ -6963,6 +7158,7 @@ level_step :: proc(_: rawptr) {
 	level_sync_panel_width(LEVEL.sculpt_scroll, LEVEL.sculpt_column, &LEVEL.sculpt_last_content_w)
 	level_sync_hdr()
 	level_sync_post()
+	level_sync_optics()
 	level_sync_gfx()
 	level_sync_terrain_size()
 	level_sync_terrain_fields()
@@ -12743,6 +12939,138 @@ level_sync_post :: proc() {
 	level_sync_post_status(&next)
 }
 
+@(private)
+level_write_optics_readouts :: proc(settings: ^Core.Renderer_Scope_Settings) {
+	level_set_text(LEVEL.scope_magnification.readout, fmt.tprintf("%.1fx", settings.magnification))
+	if settings.resolution == 0 {
+		level_set_text(LEVEL.scope_resolution.readout, "Auto")
+	} else {
+		level_set_text(LEVEL.scope_resolution.readout, fmt.tprintf("%dx%d", settings.resolution, settings.resolution))
+	}
+	level_set_text(LEVEL.scope_lens_radius.readout, fmt.tprintf("%.3f", settings.lens_radius))
+	level_set_text(LEVEL.scope_lens_softness.readout, fmt.tprintf("%.3f", settings.lens_softness))
+	level_set_text(LEVEL.scope_near_plane.readout, fmt.tprintf("%.2f m", settings.aux_near_plane))
+	level_set_text(LEVEL.scope_lens_distortion.readout, fmt.tprintf("%+.3f", settings.lens_distortion))
+	level_set_text(LEVEL.scope_chromatic_aberration.readout, fmt.tprintf("%.4f", settings.chromatic_aberration))
+	level_set_text(LEVEL.scope_edge_blur.readout, fmt.tprintf("%.4f", settings.edge_blur))
+	level_set_text(LEVEL.scope_focus.readout, fmt.tprintf("%.2f", settings.focus))
+	level_set_text(LEVEL.scope_vignette.readout, fmt.tprintf("%.2f", settings.vignette))
+	level_set_text(LEVEL.scope_eye_relief.readout, fmt.tprintf("%.2f", settings.eye_relief))
+	level_set_text(LEVEL.scope_parallax.readout, fmt.tprintf("%.2f", settings.parallax))
+	level_set_text(LEVEL.scope_reticle_brightness.readout, fmt.tprintf("%.2f", settings.reticle_brightness))
+}
+
+@(private)
+level_write_optics_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
+	level_set_text(LEVEL.nvg_gain.readout, fmt.tprintf("%.0f", post.nvg_gain))
+	level_set_text(LEVEL.thermal_gain.readout, fmt.tprintf("%.2f", post.thermal_gain))
+	level_set_text(LEVEL.thermal_misalignment.readout, fmt.tprintf("%.2f", post.thermal_misalignment))
+}
+
+@(private)
+level_push_optics_post :: proc(post: ^Core.Renderer_Post_Settings) {
+	level_set_selected(LEVEL.nvg_preset_combo, i32(post.nvg_preset))
+	level_set_slider(LEVEL.nvg_gain.slider, post.nvg_gain)
+	level_set_selected(LEVEL.thermal_mode_combo, i32(post.thermal_mode))
+	level_set_selected(LEVEL.thermal_polarity_combo, i32(post.thermal_polarity))
+	level_set_slider(LEVEL.thermal_gain.slider, post.thermal_gain)
+	level_set_slider(LEVEL.thermal_misalignment.slider, post.thermal_misalignment)
+	level_write_optics_post_readouts(post)
+}
+
+@(private)
+level_sync_optics :: proc() {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.scope_settings == nil || renderer.set_scope_settings == nil do return
+	if !LEVEL.scope_loaded {
+		cur: Core.Renderer_Scope_Settings
+		renderer.scope_settings(&cur)
+		LEVEL.scope_settings = cur
+		LEVEL.scope_loaded = true
+		level_set_selected(LEVEL.scope_mode, i32(cur.mode))
+		level_set_slider(LEVEL.scope_magnification.slider, cur.magnification)
+		level_set_checked(LEVEL.scope_nvg_check, cur.nvg)
+		level_set_slider(LEVEL.scope_resolution.slider, f32(cur.resolution))
+		level_set_slider(LEVEL.scope_lens_radius.slider, cur.lens_radius)
+		level_set_slider(LEVEL.scope_lens_softness.slider, cur.lens_softness)
+		level_set_slider(LEVEL.scope_near_plane.slider, cur.aux_near_plane)
+		level_set_slider(LEVEL.scope_lens_distortion.slider, cur.lens_distortion)
+		level_set_slider(LEVEL.scope_chromatic_aberration.slider, cur.chromatic_aberration)
+		level_set_slider(LEVEL.scope_edge_blur.slider, cur.edge_blur)
+		level_set_slider(LEVEL.scope_focus.slider, cur.focus)
+		level_set_slider(LEVEL.scope_vignette.slider, cur.vignette)
+		level_set_slider(LEVEL.scope_eye_relief.slider, cur.eye_relief)
+		level_set_slider(LEVEL.scope_parallax.slider, cur.parallax)
+		level_set_slider(LEVEL.scope_reticle_brightness.slider, cur.reticle_brightness)
+		level_write_optics_readouts(&cur)
+	} else {
+		next := LEVEL.scope_settings
+		if idx := level_get_selected(LEVEL.scope_mode); idx >= 0 && idx < i32(len(SCOPE_MODE_NAMES)) {
+			next.mode = Core.Renderer_Scope_Mode(idx)
+		}
+		next.magnification = level_get_slider(LEVEL.scope_magnification.slider)
+		next.nvg = level_get_checked(LEVEL.scope_nvg_check)
+		next.resolution = u32(max(level_get_slider(LEVEL.scope_resolution.slider), 0))
+		next.lens_radius = level_get_slider(LEVEL.scope_lens_radius.slider)
+		next.lens_softness = level_get_slider(LEVEL.scope_lens_softness.slider)
+		next.aux_near_plane = level_get_slider(LEVEL.scope_near_plane.slider)
+		next.lens_distortion = level_get_slider(LEVEL.scope_lens_distortion.slider)
+		next.chromatic_aberration = level_get_slider(LEVEL.scope_chromatic_aberration.slider)
+		next.edge_blur = level_get_slider(LEVEL.scope_edge_blur.slider)
+		next.focus = level_get_slider(LEVEL.scope_focus.slider)
+		next.vignette = level_get_slider(LEVEL.scope_vignette.slider)
+		next.eye_relief = level_get_slider(LEVEL.scope_eye_relief.slider)
+		next.parallax = level_get_slider(LEVEL.scope_parallax.slider)
+		next.reticle_brightness = level_get_slider(LEVEL.scope_reticle_brightness.slider)
+		if next != LEVEL.scope_settings {
+			renderer.set_scope_settings(&next)
+			LEVEL.scope_settings = next
+			level_write_optics_readouts(&next)
+		}
+	}
+
+	if renderer.post_settings == nil || renderer.set_post_settings == nil do return
+	cur_post: Core.Renderer_Post_Settings
+	renderer.post_settings(&cur_post)
+	if !LEVEL.optics_post_loaded {
+		LEVEL.optics_post_loaded = true
+		LEVEL.optics_post = cur_post
+		level_push_optics_post(&cur_post)
+		return
+	}
+
+	next_post := cur_post
+	preset_applied := false
+	if idx := level_get_selected(LEVEL.nvg_preset_combo); idx >= 0 && idx < i32(len(NVG_PRESET_NAMES)) {
+		preset := Core.NVG_Tube_Preset(idx)
+		if preset != cur_post.nvg_preset {
+			if preset == .Custom {
+				next_post.nvg_preset = .Custom
+			} else {
+				Core.nvg_apply_tube_preset(&next_post, preset)
+				level_set_slider(LEVEL.nvg_gain.slider, next_post.nvg_gain)
+				preset_applied = true
+			}
+		}
+	}
+	if !preset_applied {
+		next_post.nvg_gain = level_get_slider(LEVEL.nvg_gain.slider)
+	}
+	if idx := level_get_selected(LEVEL.thermal_mode_combo); idx >= 0 && idx < i32(len(THERMAL_MODE_NAMES)) {
+		next_post.thermal_mode = Core.Thermal_Overlay_Mode(idx)
+	}
+	if idx := level_get_selected(LEVEL.thermal_polarity_combo); idx >= 0 && idx < i32(len(THERMAL_POLARITY_NAMES)) {
+		next_post.thermal_polarity = Core.Thermal_Polarity(idx)
+	}
+	next_post.thermal_gain = level_get_slider(LEVEL.thermal_gain.slider)
+	next_post.thermal_misalignment = level_get_slider(LEVEL.thermal_misalignment.slider)
+	if next_post != cur_post {
+		renderer.set_post_settings(&next_post)
+		LEVEL.optics_post = next_post
+		level_write_optics_post_readouts(&next_post)
+	}
+}
+
 // level_terrain_chunk_edge is the world chunk edge in metres (project
 // Spatial_Settings chunk_size * cell_size), or a preset fallback when unset.
 @(private)
@@ -12765,6 +13093,7 @@ level_terrain_view_readout :: proc(metres: f32) -> string {
 
 @(private)
 level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
+	level_set_slider(LEVEL.ambient_light.slider, g.ambient_light)
 	level_set_slider(LEVEL.gtao_slices.slider, f32(g.gtao_slices))
 	level_set_slider(LEVEL.gtao_steps.slider, f32(g.gtao_steps))
 	level_set_selected(LEVEL.aa_combo, i32(g.aa))
@@ -12785,6 +13114,7 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 
 @(private)
 level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
+	level_set_text(LEVEL.ambient_light.readout, fmt.tprintf("%.2f", g.ambient_light))
 	level_set_text(LEVEL.gtao_slices.readout, fmt.tprintf("%d", g.gtao_slices))
 	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", g.gtao_steps))
 	level_set_text(LEVEL.cmaa2_threshold.readout, fmt.tprintf("%.3f", g.cmaa2_geometry_threshold))
@@ -12823,6 +13153,7 @@ level_sync_gfx :: proc() {
 	}
 
 	next := cur
+	next.ambient_light = level_get_slider(LEVEL.ambient_light.slider)
 	next.gtao_slices = level_round_u32(level_get_slider(LEVEL.gtao_slices.slider))
 	next.gtao_steps = level_round_u32(level_get_slider(LEVEL.gtao_steps.slider))
 	if idx := level_get_selected(LEVEL.aa_combo); idx >= 0 && idx < len(AA_NAMES) {
@@ -13946,6 +14277,7 @@ level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	wrote := level_project_write({
 		set_gfx = true,
+		ambient_light = gfx.ambient_light,
 		aa = gfx.aa,
 		cmaa2_extra_sharpness = gfx.cmaa2_extra_sharpness,
 		cmaa2_geometry_edges = gfx.cmaa2_geometry_edges,
@@ -13984,6 +14316,7 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
 		renderer.graphics_settings(&gfx)
 	}
+	gfx.ambient_light            = ps.renderer_settings.ambient_light
 	gfx.aa                       = ps.renderer_settings.aa
 	gfx.cmaa2_extra_sharpness    = ps.renderer_settings.cmaa2_extra_sharpness
 	gfx.cmaa2_geometry_edges     = ps.renderer_settings.cmaa2_geometry_edges
@@ -14238,6 +14571,7 @@ Level_Project_Patch :: struct {
 
 	// Graphics-quality fields (top-level renderer settings, not the post chain).
 	set_gfx:                  bool,
+	ambient_light:            f32,
 	aa:                       Core.Anti_Aliasing_Mode,
 	cmaa2_extra_sharpness:    bool,
 	cmaa2_geometry_edges:     bool,
@@ -14323,6 +14657,7 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.spatial_settings.cubic      = patch.cubic
 	}
 	if patch.set_gfx {
+		next.renderer_settings.ambient_light            = patch.ambient_light
 		next.renderer_settings.aa                       = patch.aa
 		next.renderer_settings.cmaa2_extra_sharpness    = patch.cmaa2_extra_sharpness
 		next.renderer_settings.cmaa2_geometry_edges     = patch.cmaa2_geometry_edges
