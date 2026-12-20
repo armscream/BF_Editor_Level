@@ -50,8 +50,7 @@ IDENTITY :: Core.Lib_Descriptor {
 }
 // === END MODULE_IDENTITY ===
 
-LEVEL_SOCKETS_TOOL_KEY :: "level_sockets"
-LEVEL_PCG_TOOL_KEY     :: "level_pcg"
+LEVEL_PCG_TOOL_KEY :: "level_pcg"
 
 // Target_Decl mirrors the manifest target shape (module name + version range).
 @(private)
@@ -105,7 +104,6 @@ EXT_STATE :: struct {
 	ui_ctx:    rawptr,
 
 	panel:         u64,
-	panel_sockets: u64,
 	panel_pcg:     u64,
 	built:         bool,
 	state_initialized: bool,
@@ -254,13 +252,6 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		.Center, false, 0, level_material_graph_build,
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Material Graph panel")
-	}
-	log.info("[BF_Editor_Level] activate: Sockets")
-	if level_add_tool(
-		LEVEL_SOCKETS_TOOL_KEY, "Sockets", "Sockets", .Top, false, LEVEL_PANEL_MIN_W,
-		level_build_sockets_panel,
-	) == 0 {
-		log.warn("[BF_Editor_Level] failed to register the Sockets panel")
 	}
 	log.info("[BF_Editor_Level] activate: PCG")
 	if level_add_tool(
@@ -528,7 +519,6 @@ level_free_all :: proc() {
 	LEVEL.mode_buttons = {}
 	LEVEL.sculpt_tool_buttons = {}
 	LEVEL.sculpt_page = 0
-	EXT.panel_sockets = 0
 	EXT.panel_pcg = 0
 	level_hierarchy_free()
 	level_free_presets()

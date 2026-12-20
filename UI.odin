@@ -229,11 +229,10 @@ LEVEL_SECTION :: enum u8 {
 	PCG,
 	Prefabs,
 	Layers,
-	Sockets,
 	Validation,
 	Optics,
 }
-LEVEL_SECTION_COUNT :: 14
+LEVEL_SECTION_COUNT :: 13
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -496,10 +495,7 @@ LEVEL_UI :: struct {
 
 	last_content_w: f32,
 
-	// Standalone Sockets and PCG panels.
-	sockets_scroll:         u64,
-	sockets_column:         u64,
-	sockets_last_content_w: f32,
+	// Standalone PCG panel.
 	pcg_scroll:             u64,
 	pcg_column:             u64,
 	pcg_last_content_w:     f32,
@@ -601,13 +597,6 @@ LEVEL_UI :: struct {
 	hierarchy_layer_signature:  u64,
 	selected_socket_id:         CoreEditor.Level_Object_ID,
 	selected_layer_id:          CoreEditor.Level_Object_ID,
-	socket_status:              u64,
-	socket_add:                 u64,
-	socket_delete:              u64,
-	socket_show_check:          u64,
-	socket_snap_check:          u64,
-	socket_snap_radius:         u64,
-	socket_fields:              LEVEL_SOCKET_FIELDS,
 	layer_status:               u64,
 	layer_add:                  u64,
 	layer_remove:               u64,
@@ -1838,7 +1827,6 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .PCG:         return "PCG"
 	case .Prefabs:     return "Prefabs"
 	case .Layers:      return "Layers"
-	case .Sockets:     return "Sockets"
 	case .Validation:  return "Validation"
 	case .Optics:      return "Optics / NVG"
 	}
@@ -1868,8 +1856,6 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Procedural content generators. Create a generator, edit its PCG graph, and evaluate deterministic preview points on overlay layer 2."
 	case .Prefabs:
 		return "Place .bprefab assets as persisted instances. Instances unpack ordinary MapDB entities and edit their placement transform."
-	case .Sockets:
-		return "Author named socket frames, categories/tags, connection rules and limits. Sockets persist in .blevel and draw on line layer 4."
 	case .Layers:
 		return "Author editor-only layers with visibility and lock. Assign the selected authoring object and pick layers in Scene Hierarchy."
 	case .Validation:
@@ -2410,14 +2396,6 @@ level_prefab_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_S
 	next := level_prefab_instance_gizmo_transform(
 		LEVEL.prefab_gizmo_start_transform, start_pivot, delta, rotation, scale,
 	)
-	if level_gizmo_translate_only(rotation, scale) {
-		if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
-			exclude := [1]CoreEditor.Level_Object_ID{instance.id}
-			if adjust, _, snapped := level_socket_snap_point_adjust(next.position, exclude[:], radius); snapped {
-				for axis in 0 ..< 3 do next.position[axis] += adjust[axis]
-			}
-		}
-	}
 	_ = level_prefab_instance_set_transform(instance, next, nil)
 }
 
@@ -2705,27 +2683,6 @@ level_build_panel :: proc "c" (
 	level_load_post()
 	level_viewport_controls_build()
 	log.info("[BF_Editor_Level] build panel: done")
-}
-
-@(private)
-level_build_sockets_panel :: proc "c" (
-	user: rawptr,
-	panel: u64,
-	ui_ctx: rawptr,
-	widgets: ^CoreUI.UI_Widget_Service,
-) {
-	context = runtime.default_context()
-	EXT.ui_ctx = ui_ctx
-	EXT.widgets = widgets
-	EXT.panel_sockets = panel
-	level_shared_init()
-	if !level_build_column(
-		panel, "level.sockets.scroll", LEVEL_HEADER + LEVEL_PAD,
-		&LEVEL.sockets_scroll, &LEVEL.sockets_column, "level.sockets.column",
-	) {
-		return
-	}
-	level_sockets_build(LEVEL.sockets_column)
 }
 
 @(private)
@@ -7154,7 +7111,6 @@ level_step :: proc(_: rawptr) {
 	}
 
 	level_sync_content_width()
-	level_sync_panel_width(LEVEL.sockets_scroll, LEVEL.sockets_column, &LEVEL.sockets_last_content_w)
 	level_sync_panel_width(LEVEL.pcg_scroll, LEVEL.pcg_column, &LEVEL.pcg_last_content_w)
 	level_sync_panel_width(LEVEL.sculpt_scroll, LEVEL.sculpt_column, &LEVEL.sculpt_last_content_w)
 	level_sync_hdr()
@@ -7175,7 +7131,6 @@ level_step :: proc(_: rawptr) {
 	level_sync_spline_fields()
 	level_sync_pcg_status()
 	level_sync_prefab_status()
-	level_sockets_sync()
 	level_layers_sync()
 	level_sync_sculpt()
 	level_sync_splat_status()
@@ -7195,10 +7150,10 @@ level_step :: proc(_: rawptr) {
 level_visible :: proc() -> bool {
 	w := level_widgets()
 	if w == nil || (w.get_visible == nil && w.get_shown == nil) do return true
-	if EXT.panel == 0 && EXT.panel_sockets == 0 && EXT.panel_pcg == 0 && LEVEL.sculpt_page == 0 {
+	if EXT.panel == 0 && EXT.panel_pcg == 0 && LEVEL.sculpt_page == 0 {
 		return true
 	}
-	for panel in ([3]u64{EXT.panel, EXT.panel_sockets, EXT.panel_pcg}) {
+	for panel in ([2]u64{EXT.panel, EXT.panel_pcg}) {
 		if panel != 0 && level_widget_shown(panel) do return true
 	}
 	return LEVEL.sculpt_page != 0 && level_widget_shown(LEVEL.sculpt_page)
@@ -7574,24 +7529,6 @@ level_spline_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_S
 		LEVEL.spline_gizmo_point_index, LEVEL.spline_gizmo_point_indices[:],
 	)
 
-	single_index := -1
-	if len(LEVEL.spline_gizmo_point_indices) == 1 {
-		single_index = LEVEL.spline_gizmo_point_indices[0]
-	} else if len(LEVEL.spline_gizmo_point_indices) == 0 && LEVEL.spline_gizmo_point_index >= 0 {
-		single_index = LEVEL.spline_gizmo_point_index
-	}
-	if single_index >= 0 && single_index < len(spline.points) &&
-	   level_gizmo_translate_only(rotation, scale) {
-		if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
-			point := &spline.points[single_index]
-			world := level_spline_point_world(spline, point^)
-			exclude := [1]CoreEditor.Level_Object_ID{spline.id}
-			if adjust, _, snapped := level_socket_snap_point_adjust(world, exclude[:], radius); snapped {
-				point.position = level_spline_position_to_space(spline, world + adjust)
-				level_touch_authoring()
-			}
-		}
-	}
 	if LEVEL.spline_gizmo_network {
 		all := LEVEL.spline_gizmo_point_index < 0 &&
 		       len(LEVEL.spline_gizmo_point_indices) == 0
@@ -7764,31 +7701,6 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 		generator.transform = start.transform
 		generator.bounds = start.bounds
 		generator.have_bounds = start.have_bounds
-		if len(LEVEL.pcg_gizmo_start_generators) == 1 &&
-		   len(LEVEL.selected_generator_ids) == 1 &&
-		   level_gizmo_translate_only(rotation, scale) {
-			if enabled, radius := level_socket_gizmo_snap_settings(); enabled {
-				world := level_pcg_bounds_world_aabb(generator)
-				centre := [3]f32 {
-					(world.min[0] + world.max[0]) * 0.5,
-					(world.min[1] + world.max[1]) * 0.5,
-					(world.min[2] + world.max[2]) * 0.5,
-				}
-				if adjust, _, snapped := level_socket_snap_point_adjust(
-					centre, LEVEL.selected_generator_ids[:], radius,
-				); snapped {
-					if level_pcg_bounds_uses_transform(generator) {
-						generator.transform.position += adjust
-						level_pcg_generator_sync_bounds(generator)
-					} else {
-						for axis in 0 ..< 3 {
-							generator.bounds.min[axis] += adjust[axis]
-							generator.bounds.max[axis] += adjust[axis]
-						}
-					}
-				}
-			}
-		}
 		// Carry manual overrides with the bounds transform so their points stay
 		// attached to the same authored bounds while it moves/rotates/scales.
 		if level_pcg_bounds_uses_transform(generator) {

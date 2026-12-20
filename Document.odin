@@ -144,7 +144,6 @@ level_doc_reset_layers :: proc() {
 	level_prefab_gizmo_release()
 	level_prefab_selection_clear()
 	level_prefab_instances_clear(&LEVEL_DOC_VALUE.prefabs, EXT.allocator)
-	level_socket_edit_release()
 	level_socket_selection_clear()
 	level_socket_clear(&LEVEL_DOC_VALUE.sockets, EXT.allocator)
 	level_layer_selection_clear()

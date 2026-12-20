@@ -142,7 +142,6 @@ test_sockets_blevel_roundtrip :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, level_file_save(path), "save")
-	level_socket_edit_release()
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE.open = true
 	testing.expect(t, level_file_load(path), "load")

@@ -1846,7 +1846,6 @@ level_hierarchy_free :: proc() {
 	LEVEL.brush_viewport_start_states = nil
 	level_spline_gizmo_release()
 	level_spline_edit_release()
-	level_socket_edit_release()
 	level_layer_edit_release()
 	level_pcg_gizmo_release()
 	delete(LEVEL.brush_gizmo_start_states)
