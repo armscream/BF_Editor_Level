@@ -5019,14 +5019,14 @@ level_build_prefabs :: proc(parent: u64) {
 	)
 	of.light_kind_label = level_label_tip(
 		body, "level.prefab.override.light.kind.label", "Light kind", &LEVEL_LABEL_STYLE,
-		"Light override kind: Directional, Point or Spot.",
+		"Light override kind: Directional, Point, Spot or Area.",
 	)
-	light_kind_items: [3]CoreUI.UI_Widget_String
+	light_kind_items: [4]CoreUI.UI_Widget_String
 	level_combo_items(LEVEL_PREFAB_LIGHT_KIND_NAMES[:], light_kind_items[:])
 	of.light_kind = level_combo(
 		body, "level.prefab.override.light.kind", &LEVEL_CONTROL_STYLE, light_kind_items[:], -1,
 	)
-	level_tip(of.light_kind, "Light override kind: Directional, Point or Spot.")
+	level_tip(of.light_kind, "Light override kind: Directional, Point, Spot or Area.")
 	of.light_color_label = level_label_tip(
 		body, "level.prefab.override.light.color.label", "Light colour (r, g, b)", &LEVEL_LABEL_STYLE,
 		"Linear RGB light colour override.",
@@ -5154,7 +5154,7 @@ level_build_prefabs :: proc(parent: u64) {
 PREFAB_AUTHOR_KIND_NAMES := [4]string{"Node", "Mesh", "Light", "Prefab Ref"}
 
 @(private)
-LEVEL_PREFAB_LIGHT_KIND_NAMES := [3]string{"Directional", "Point", "Spot"}
+LEVEL_PREFAB_LIGHT_KIND_NAMES := [4]string{"Directional", "Point", "Spot", "Area"}
 
 @(private)
 LEVEL_PREFAB_MESH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
@@ -6978,7 +6978,7 @@ level_prefab_override_light_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if !ok do return
 	of := &LEVEL.prefab_override_fields
 	kind_index := int(level_get_selected(of.light_kind))
-	if kind_index < 0 || kind_index > 2 do kind_index = 1
+	if kind_index < 0 || kind_index > 3 do kind_index = 1
 	light := Core.Map_DB_Light {
 		kind      = Core.Map_DB_Light_Kind(kind_index),
 		color     = {1, 1, 1},
