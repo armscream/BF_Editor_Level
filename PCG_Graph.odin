@@ -13,7 +13,6 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 @(private)
 LEVEL_PCG_GRAPH_UI :: struct {
@@ -26,8 +25,8 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	fitted:    bool,
 	path:      string, // owned absolute path of the edited graph
 	history:   [dynamic]string, // owned paths for subgraph open/back navigation
-	slayer_node: NG.Graph_Node_ID,
-	splat_node: NG.Graph_Node_ID,
+	slayer_node: CGUI.Graph_Node_ID,
+	splat_node: CGUI.Graph_Node_ID,
 	splat_picker: u64,
 	splat_ports_hash: u64,
 	subgraph_ports_hash: u64,
@@ -46,7 +45,7 @@ LEVEL_PCG_GRAPH_UI :: struct {
 	params_cancel: CGUI.Widget_ID,
 	params_editing: bool,
 	params_original_name: string, // owned
-	params_expose_node: NG.Graph_Node_ID,
+	params_expose_node: CGUI.Graph_Node_ID,
 	params_expose_key: string, // owned
 	docs_status: CGUI.Widget_ID,
 	docs_text: string, // owned cache of the last documentation readout
@@ -77,7 +76,7 @@ LEVEL_PCG_GRAPH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 	{name = cstring("PCG graphs"), pattern = cstring("bgraph")},
 	{name = cstring("All files"), pattern = cstring("*")},
 }
-LEVEL_DIALOG_PCG_SLAYER :: u64(0x4C45_5645_4C10)
+LEVEL_DIALOG_PCG_SLAYER :: "level/pcg_slayer"
 
 @(private)
 LEVEL_PCG_SLAYER_FILTERS := [?]CoreEditor.File_Dialog_Filter {
@@ -120,15 +119,7 @@ level_pcg_graph_set_status :: proc(text: string) {
 
 @(private)
 level_pcg_graph_asset_path :: proc(file: string) -> string {
-	root, ok := level_project_root(EXT.allocator)
-	if !ok do return ""
-	defer delete(root, EXT.allocator)
-	dir, dir_err := filepath.join({root, "assets", "graphs", "pcg"}, EXT.allocator)
-	if dir_err != nil do return ""
-	defer delete(dir, EXT.allocator)
-	path, path_err := filepath.join({dir, file}, EXT.allocator)
-	if path_err != nil do return ""
-	return path
+	return CoreEditor.editor_graph_asset_path("pcg", file, EXT.allocator)
 }
 
 @(private)
@@ -202,24 +193,24 @@ level_pcg_graph_build :: proc "c" (
 level_pcg_graph_configure :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_PCG_GRAPH.graph
 	if graph.index == 0 do return
-	model := NG.node_graph_model(gui, graph)
+	model := CGUI.node_graph_model(gui, graph)
 	if model == nil do return
 	level_pcg_register_catalog(model)
 	level_graph_apply_config(
 		gui, graph, LEVEL_PCG_GRAPH_KIND, level_pcg_type_compatible, false,
-		NG.Graph_Callbacks {
+		CGUI.Graph_Callbacks {
 			node_double_click   = level_pcg_graph_node_double_click,
 			wire_connect_failed = level_pcg_graph_wire_connect_failed,
 		},
 	)
-	_ = NG.Graph_Register_Inspector_Action(model, NG.Graph_Inspector_Action {
+	_ = CGUI.Graph_Register_Inspector_Action(model, CGUI.Graph_Inspector_Action {
 		name        = "pcg_node_stats",
 		label       = "Node Stats",
 		description = "Shows evaluation output count and time for the selected node from the active bounds preview",
 		applies     = level_pcg_graph_node_stats_applies,
 		invoke      = level_pcg_graph_node_stats_invoke,
 	})
-	_ = NG.Graph_Register_Inspector_Action(model, NG.Graph_Inspector_Action {
+	_ = CGUI.Graph_Register_Inspector_Action(model, CGUI.Graph_Inspector_Action {
 		name        = "pcg_inline_subgraph",
 		label       = "Inline Subgraph",
 		description = "Replaces the selected PCG Subgraph node with its internal nodes and wires",
@@ -231,7 +222,7 @@ level_pcg_graph_configure :: proc(gui: ^CGUI.GUI) {
 @(private)
 level_pcg_graph_node_stats_applies :: proc(
 	user_data: rawptr,
-	summary: NG.Graph_Selection_Summary,
+	summary: CGUI.Graph_Selection_Summary,
 ) -> bool {
 	_ = user_data
 	return summary.kind == .Node
@@ -242,13 +233,13 @@ level_pcg_graph_node_stats_invoke :: proc(
 	user_data: rawptr,
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	summary: NG.Graph_Selection_Summary,
+	summary: CGUI.Graph_Selection_Summary,
 ) {
 	context = runtime.default_context()
 	_ = user_data
 	_ = summary
-	model := NG.node_graph_model(g, graph)
-	node := NG.Graph_Selected_Node(model)
+	model := CGUI.node_graph_model(g, graph)
+	node := CGUI.Graph_Selected_Node(model)
 	if node == nil do return
 	preview_index := level_pcg_preview_find(LEVEL.selected_generator_id)
 	if preview_index < 0 {
@@ -278,7 +269,7 @@ level_pcg_graph_validate_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	_ = g
 	_ = id
 	if LEVEL_PCG_GRAPH.gui == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return
-	model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	report := level_pcg_graph_validate(model, EXT.allocator)
 	level_pcg_graph_set_status(level_pcg_graph_validation_summary(&report))
@@ -295,47 +286,47 @@ level_pcg_graph_validate_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 @(private)
 level_pcg_graph_inline_applies :: proc(
 	user_data: rawptr,
-	summary: NG.Graph_Selection_Summary,
+	summary: CGUI.Graph_Selection_Summary,
 ) -> bool {
 	_ = user_data
-	return summary.kind == .Node && strings.equal_fold(summary.node_type, LEVEL_PCG_SUBGRAPH_TYPE)
+	return summary.kind == .Node && level_pcg_node_is_subgraph_like(summary.node_type)
 }
 
 @(private)
 level_pcg_graph_inline_selected :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	model: ^NG.Node_Graph,
-	node_id: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node_id: CGUI.Graph_Node_ID,
 ) -> bool {
 	context = runtime.default_context()
 	if g == nil || model == nil || graph.index == 0 do return false
-	node := NG.Node_Graph_Node_Of(model, node_id)
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	if node == nil do return false
 	if node.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
 		level_pcg_graph_set_status("For Loop nodes cannot be inlined; open the subgraph instead.")
 		return false
 	}
-	if node.type_name != LEVEL_PCG_SUBGRAPH_TYPE {
+	if !level_pcg_node_is_subgraph_like(node.type_name) {
 		level_pcg_graph_set_status("Select a PCG Subgraph node to inline.")
 		return false
 	}
-	NG.node_graph_undo_begin(g, graph)
+	CGUI.node_graph_undo_begin(g, graph)
 	result := level_pcg_subgraph_inline_node(model, node_id, LEVEL_PCG_GRAPH.path, EXT.allocator)
 	defer level_pcg_subgraph_inline_result_free(&result, EXT.allocator)
 	if !result.ok {
-		NG.node_graph_undo_cancel(g, graph)
+		CGUI.node_graph_undo_cancel(g, graph)
 		level_pcg_graph_set_status(fmt.tprintf("Inline subgraph: %s", result.message))
 		return false
 	}
-	NG.node_graph_undo_commit(g, graph, "inline subgraph")
-	NG.node_graph_set_style(g, graph, NG.Graph_Style {
+	CGUI.node_graph_undo_commit(g, graph, "inline subgraph")
+	CGUI.node_graph_set_style(g, graph, CGUI.Graph_Style {
 		port_spacing     = 18,
 		pin_font_size    = 10,
 		lod_compact_zoom = 0.45,
 	})
 	LEVEL_PCG_GRAPH.subgraph_ports_hash = 0
-	_ = NG.node_graph_inspector_refresh(g, LEVEL_PCG_GRAPH.inspector)
+	_ = CGUI.node_graph_inspector_refresh(g, LEVEL_PCG_GRAPH.inspector)
 	level_pcg_graph_set_status(result.message)
 	level_log(fmt.tprintf("pcg graph: %s\n", result.message))
 	return true
@@ -346,14 +337,14 @@ level_pcg_graph_inline_invoke :: proc(
 	user_data: rawptr,
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	summary: NG.Graph_Selection_Summary,
+	summary: CGUI.Graph_Selection_Summary,
 ) {
 	context = runtime.default_context()
 	_ = user_data
 	_ = summary
-	model := NG.node_graph_model(g, graph)
+	model := CGUI.node_graph_model(g, graph)
 	if model == nil do return
-	node := NG.Graph_Selected_Node(model)
+	node := CGUI.Graph_Selected_Node(model)
 	if node == nil do return
 	_ = level_pcg_graph_inline_selected(g, graph, model, node.id)
 }
@@ -363,9 +354,9 @@ level_pcg_graph_inline_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
 	_ = id
 	if g == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return
-	model := NG.node_graph_model(g, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(g, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
-	node := NG.Graph_Selected_Node(model)
+	node := CGUI.Graph_Selected_Node(model)
 	if node == nil {
 		level_pcg_graph_set_status("Select a PCG Subgraph node to inline.")
 		return
@@ -377,17 +368,18 @@ level_pcg_graph_inline_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 level_pcg_graph_node_double_click :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	node: NG.Graph_Node_ID,
+	node: CGUI.Graph_Node_ID,
 ) {
 	context = runtime.default_context()
-	if model := NG.node_graph_model(g, graph); model != nil {
-		if target := NG.Node_Graph_Node_Of(model, node); target != nil {
+	if model := CGUI.node_graph_model(g, graph); model != nil {
+		if target := CGUI.Node_Graph_Node_Of(model, node); target != nil {
 			if target.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
 				LEVEL_PCG_GRAPH.splat_node = node
 				level_pcg_graph_splat_mask_picker_open()
 				return
 			}
-			if target.type_name == LEVEL_PCG_SUBGRAPH_TYPE || target.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
+			if level_pcg_node_is_subgraph_like(target.type_name) ||
+			   target.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
 				level_pcg_graph_open_subgraph_node(model, node)
 				return
 			}
@@ -403,20 +395,20 @@ level_pcg_slayer_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 	if path_len == 0 do return
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil || LEVEL_PCG_GRAPH.graph.index == 0 do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
-	node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.slayer_node)
+	node := CGUI.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.slayer_node)
 	if node == nil || node.type_name != "Splat Filter" do return
 	node_id := node.id
 	file := string(path[:path_len])
 	source := level_pcg_project_relative(file)
 	defer delete(source, EXT.allocator)
-	NG.node_graph_set_config_value(
+	CGUI.node_graph_set_config_value(
 		gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_LAYER_KEY,
-		NG.Graph_Value(source),
+		CGUI.Graph_Value(source),
 	)
 	if layers, loaded := level_slayer_load(file, EXT.allocator); loaded {
-		if node = NG.Node_Graph_Node_Of(model, node_id); node != nil {
+		if node = CGUI.Node_Graph_Node_Of(model, node_id); node != nil {
 			current, has_current := level_pcg_config_text(model, node, "Layer")
 			valid := false
 			if has_current {
@@ -428,16 +420,16 @@ level_pcg_slayer_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 					entry := &layers.names[i]
 					n := min(int(entry.len), LEVEL_SPLAT_NAME_CAP)
 					if n == 0 do continue
-					NG.node_graph_set_config_value(
+					CGUI.node_graph_set_config_value(
 						gui, LEVEL_PCG_GRAPH.graph, node_id, "Layer",
-						NG.Graph_Value(string(entry.buf[:n])),
+						CGUI.Graph_Value(string(entry.buf[:n])),
 					)
 					break
 				}
 			}
 		}
 	}
-	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 	level_pcg_graph_set_status(
 		fmt.tprintf("Splat layer asset: %s", filepath.base(source)),
 	)
@@ -447,10 +439,10 @@ level_pcg_slayer_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 level_pcg_graph_wire_connect_failed :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	from_node: NG.Graph_Node_ID,
-	from_port: NG.Graph_Port_ID,
-	to_node: NG.Graph_Node_ID,
-	to_port: NG.Graph_Port_ID,
+	from_node: CGUI.Graph_Node_ID,
+	from_port: CGUI.Graph_Port_ID,
+	to_node: CGUI.Graph_Node_ID,
+	to_port: CGUI.Graph_Port_ID,
 ) {
 	_ = g
 	_ = graph
@@ -464,16 +456,16 @@ level_pcg_graph_wire_connect_failed :: proc(
 @(private)
 level_pcg_graph_connect :: proc(
 	gui: ^CGUI.GUI,
-	from, to: NG.Graph_Node_ID,
+	from, to: CGUI.Graph_Node_ID,
 	from_name, to_name: string,
 ) {
 	graph := LEVEL_PCG_GRAPH.graph
-	model := NG.node_graph_model(gui, graph)
+	model := CGUI.node_graph_model(gui, graph)
 	if model == nil do return
 	from_port := level_graph_port_id(model, from, from_name, .Output)
 	to_port := level_graph_port_id(model, to, to_name, .Input)
 	if from_port.index != 0 && to_port.index != 0 {
-		_ = NG.node_graph_connect(gui, graph, from, from_port, to, to_port)
+		_ = CGUI.node_graph_connect(gui, graph, from, from_port, to, to_port)
 	}
 }
 
@@ -481,8 +473,8 @@ level_pcg_graph_connect :: proc(
 level_pcg_graph_populate_default :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_PCG_GRAPH.graph
 	if graph.index == 0 do return
-	grid := NG.node_graph_add_typed_node(gui, graph, "Terrain Grid", CGUI.Vec2{40, 120})
-	out := NG.node_graph_add_typed_node(gui, graph, LEVEL_PCG_OUTPUT_TYPE, CGUI.Vec2{340, 120})
+	grid := CGUI.node_graph_add_typed_node(gui, graph, "Terrain Grid", CGUI.Vec2{40, 120})
+	out := CGUI.node_graph_add_typed_node(gui, graph, LEVEL_PCG_OUTPUT_TYPE, CGUI.Vec2{340, 120})
 	level_pcg_graph_connect(gui, grid, out, "Points", "Points")
 	LEVEL_PCG_GRAPH.fitted = false
 }
@@ -539,8 +531,8 @@ level_pcg_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	for entry in LEVEL_PCG_GRAPH.history do delete(entry, EXT.allocator)
 	clear(&LEVEL_PCG_GRAPH.history)
 	header := fmt.tprintf("graph version=1 kind=\"%s\"\n", LEVEL_PCG_GRAPH_KIND)
-	if !NG.node_graph_load(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, header) do return
-	NG.node_graph_set_kind(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH_KIND)
+	if !CGUI.node_graph_load(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, header) do return
+	CGUI.node_graph_set_kind(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH_KIND)
 	level_pcg_graph_populate_default(LEVEL_PCG_GRAPH.gui)
 	level_pcg_graph_parameters_reset_editor()
 	level_pcg_graph_info_ui_graph_changed()
@@ -579,7 +571,7 @@ level_pcg_graph_load_file :: proc(file: string) -> bool {
 		return false
 	}
 	defer delete(data, EXT.allocator)
-	if !NG.node_graph_load(gui, LEVEL_PCG_GRAPH.graph, string(data)) {
+	if !CGUI.node_graph_load(gui, LEVEL_PCG_GRAPH.graph, string(data)) {
 		level_log(fmt.tprintf("pcg graph: %s is not a PCG graph\n", file), reveal = true)
 		return false
 	}
@@ -615,8 +607,8 @@ level_pcg_graph_open_file :: proc(file: string, push_history := true) -> bool {
 }
 
 @(private)
-level_pcg_graph_open_subgraph_node :: proc(model: ^NG.Node_Graph, node_id: NG.Graph_Node_ID) {
-	node := NG.Node_Graph_Node_Of(model, node_id)
+level_pcg_graph_open_subgraph_node :: proc(model: ^CGUI.Node_Graph, node_id: CGUI.Graph_Node_ID) {
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	ref, have_ref := level_pcg_subgraph_config_ref(model, node)
 	if !have_ref {
 		level_pcg_graph_set_status("Set a Graph asset on this subgraph node first.")
@@ -672,11 +664,11 @@ level_pcg_graph_step :: proc() {
 	hash := level_pcg_splat_ports_hash()
 	if hash != LEVEL_PCG_GRAPH.splat_ports_hash {
 		LEVEL_PCG_GRAPH.splat_ports_hash = hash
-		if model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
+		if model := CGUI.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
 			level_pcg_splat_sync_route_ports(LEVEL_PCG_GRAPH.gui, model)
 		}
 	}
-	if model := NG.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
+	if model := CGUI.node_graph_model(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.graph); model != nil {
 		hash := level_pcg_subgraph_node_refs_hash(model)
 		if hash != LEVEL_PCG_GRAPH.subgraph_ports_hash {
 			LEVEL_PCG_GRAPH.subgraph_ports_hash = hash
@@ -692,12 +684,12 @@ level_pcg_graph_step :: proc() {
 }
 
 @(private)
-level_pcg_graph_splat_filter_node :: proc() -> NG.Graph_Node_ID {
+level_pcg_graph_splat_filter_node :: proc() -> CGUI.Graph_Node_ID {
 	gui := LEVEL_PCG_GRAPH.gui
-	if gui == nil do return NG.INVALID_GRAPH_NODE_ID
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
-	if model == nil do return NG.INVALID_GRAPH_NODE_ID
-	if node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.splat_node); node != nil &&
+	if gui == nil do return CGUI.INVALID_GRAPH_NODE_ID
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	if model == nil do return CGUI.INVALID_GRAPH_NODE_ID
+	if node := CGUI.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.splat_node); node != nil &&
 	   node.alive && node.type_name == LEVEL_PCG_SPLAT_FILTER_TYPE {
 		return node.id
 	}
@@ -706,7 +698,7 @@ level_pcg_graph_splat_filter_node :: proc() -> NG.Graph_Node_ID {
 			return node.id
 		}
 	}
-	return NG.INVALID_GRAPH_NODE_ID
+	return CGUI.INVALID_GRAPH_NODE_ID
 }
 
 @(private)
@@ -755,8 +747,8 @@ level_pcg_graph_splat_mask_picker_open :: proc() {
 		return
 	}
 	LEVEL_PCG_GRAPH.splat_node = node_id
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
-	node := NG.Node_Graph_Node_Of(model, node_id)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	if node == nil do return
 	mode, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_MODE_KEY)
 	if len(mode) == 0 do mode = LEVEL_PCG_SPLAT_MODE_SELECTED
@@ -800,6 +792,27 @@ level_pcg_graph_splat_mask_picker_open :: proc() {
 }
 
 @(private)
+level_pcg_graph_splat_clear_legacy_keys :: proc(
+	gui: ^CGUI.GUI,
+	graph: CGUI.Widget_ID,
+	node_id: CGUI.Graph_Node_ID,
+) {
+	model := CGUI.node_graph_model(gui, graph)
+	if model == nil do return
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
+	if node == nil do return
+	removed := false
+	for i := len(node.config) - 1; i >= 0; i -= 1 {
+		key := node.config[i].key
+		if key != "Layer" && key != LEVEL_PCG_SPLAT_LAYER_KEY do continue
+		CGUI.Graph_Config_Entry_Free(&node.config[i])
+		ordered_remove(&node.config, i)
+		removed = true
+	}
+	if removed do CGUI.Graph_Geometry_Invalidate(model)
+}
+
+@(private)
 level_pcg_graph_splat_mask_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
 	_ = g
@@ -814,8 +827,8 @@ level_pcg_graph_splat_mask_selected :: proc "c" (user: rawptr, widget: u64, inde
 	_ = widget
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
-	node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.splat_node)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	node := CGUI.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.splat_node)
 	if node == nil || !node.alive || node.type_name != LEVEL_PCG_SPLAT_FILTER_TYPE do return
 	node_id := node.id
 	if index < 0 || index == 3 do return
@@ -826,11 +839,12 @@ level_pcg_graph_splat_mask_selected :: proc "c" (user: rawptr, widget: u64, inde
 		case 1: mode = LEVEL_PCG_SPLAT_MODE_SELECTED
 		case 2: mode = LEVEL_PCG_SPLAT_MODE_EXCLUDE
 		}
-		NG.node_graph_set_config_value(
-			gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_MODE_KEY, NG.Graph_Value(mode),
+		CGUI.node_graph_set_config_value(
+			gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_MODE_KEY, CGUI.Graph_Value(mode),
 		)
+		level_pcg_graph_splat_clear_legacy_keys(gui, LEVEL_PCG_GRAPH.graph, node_id)
 		level_pcg_graph_set_status(fmt.tprintf("Splat mask mode: %s", mode))
-		_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+		_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 		return
 	}
 	splat := &LEVEL_DOC_VALUE.terrain.splat
@@ -840,17 +854,18 @@ level_pcg_graph_splat_mask_selected :: proc "c" (user: rawptr, widget: u64, inde
 	layers, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_LAYERS_KEY)
 	if len(layers) == 0 do layers = ""
 	next := level_pcg_splat_layers_toggle(layers, name)
-	NG.node_graph_set_config_value(
+	CGUI.node_graph_set_config_value(
 		gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_LAYERS_KEY,
-		NG.Graph_Value(next),
+		CGUI.Graph_Value(next),
 	)
+	level_pcg_graph_splat_clear_legacy_keys(gui, LEVEL_PCG_GRAPH.graph, node_id)
 	mode, _ := level_pcg_config_text(model, node, LEVEL_PCG_SPLAT_MODE_KEY)
 	if len(mode) == 0 || strings.equal_fold(mode, LEVEL_PCG_SPLAT_MODE_ANY) {
-		NG.node_graph_set_config_value(
+		CGUI.node_graph_set_config_value(
 			gui, LEVEL_PCG_GRAPH.graph, node_id, LEVEL_PCG_SPLAT_MODE_KEY,
-			NG.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
+			CGUI.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
 		)
 	}
 	level_pcg_graph_set_status(fmt.tprintf("Splat mask layers: %s", next))
-	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 }

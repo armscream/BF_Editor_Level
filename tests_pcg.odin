@@ -14,7 +14,7 @@ import "core:testing"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_test_model :: proc() -> NG.Node_Graph {
@@ -693,6 +693,7 @@ PCG_TEST_ENTITY :: struct {
 	name:         string,
 	source:       string,
 	asset_source: string,
+	archetype:    string,
 	transform:    Core.Map_DB_Transform,
 	alive:        bool,
 }
@@ -706,6 +707,7 @@ pcg_test_commit_fill :: proc(entity: ^PCG_TEST_ENTITY, desc: Core.Map_DB_Entity_
 	if len(entity.name) > 0 do delete(entity.name, EXT.allocator)
 	if len(entity.source) > 0 do delete(entity.source, EXT.allocator)
 	if len(entity.asset_source) > 0 do delete(entity.asset_source, EXT.allocator)
+	if len(entity.archetype) > 0 do delete(entity.archetype, EXT.allocator)
 	entity^ = PCG_TEST_ENTITY {
 		name         = strings.clone(desc.name, EXT.allocator),
 		source       = strings.clone(desc.render_model.source, EXT.allocator),
@@ -756,6 +758,22 @@ pcg_test_commit_set_transform :: proc(
 }
 
 @(private)
+pcg_test_commit_set_archetype :: proc(
+	user: rawptr,
+	entity_index: u32,
+	archetype: string,
+) -> Core.Map_DB_Service_Result {
+	state := cast(^PCG_TEST_COMMIT)user
+	if int(entity_index) >= len(state.entities) || !state.entities[entity_index].alive {
+		return Core.Map_DB_Service_Result{error = .Not_Found}
+	}
+	entity := &state.entities[entity_index]
+	if len(entity.archetype) > 0 do delete(entity.archetype, EXT.allocator)
+	entity.archetype = len(archetype) > 0 ? strings.clone(archetype, EXT.allocator) : ""
+	return {}
+}
+
+@(private)
 pcg_test_commit_get :: proc(
 	user: rawptr,
 	entity_index: u32,
@@ -772,6 +790,8 @@ pcg_test_commit_get :: proc(
 		name_length         = u32(len(entity.name)),
 		asset_source        = raw_data(entity.asset_source),
 		asset_source_length = u32(len(entity.asset_source)),
+		archetype           = raw_data(entity.archetype),
+		archetype_length    = u32(len(entity.archetype)),
 		has_render_model    = true,
 		has_transform       = true,
 		transform           = entity.transform,
@@ -798,6 +818,7 @@ pcg_test_commit_free :: proc(state: ^PCG_TEST_COMMIT) {
 		if len(entity.name) > 0 do delete(entity.name, EXT.allocator)
 		if len(entity.source) > 0 do delete(entity.source, EXT.allocator)
 		if len(entity.asset_source) > 0 do delete(entity.asset_source, EXT.allocator)
+		if len(entity.archetype) > 0 do delete(entity.archetype, EXT.allocator)
 	}
 	delete(state.entities)
 	state.entities = nil

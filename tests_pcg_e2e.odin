@@ -12,7 +12,7 @@ import "core:time"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_e2e_write_graph :: proc(

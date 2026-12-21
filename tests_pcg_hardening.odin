@@ -11,7 +11,7 @@ import "core:time"
 
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(test)
 test_pcg_spatial_index_locality_and_tile_cache :: proc(t: ^testing.T) {

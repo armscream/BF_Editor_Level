@@ -71,7 +71,7 @@ level_register_cancel_handler :: proc() {
 level_clear_cancel_handler :: proc() {
 	ep := EXT.ep
 	if ep == nil || ep.api_version < 18 || ep.set_cancel_handler == nil do return
-	_ = ep.set_cancel_handler(ep.instance, nil, nil)
+	_ = ep.set_cancel_handler(ep.instance, rawptr(&EXT), nil)
 }
 
 @(private)
@@ -118,21 +118,23 @@ level_cancel_action :: proc "c" (user: rawptr) {
 	if !EXT.built do return
 
 	if LEVEL.sculpt_undo_before != nil {
-		terrain := &LEVEL_DOC_VALUE.terrain
-		if terrain.heights != nil && len(terrain.heights) == len(LEVEL.sculpt_undo_before) {
+		terrain := level_terrain_region_by_id(LEVEL.sculpt_undo_region_id)
+		if terrain != nil && terrain.heights != nil &&
+		   len(terrain.heights) == len(LEVEL.sculpt_undo_before) {
 			copy(terrain.heights, LEVEL.sculpt_undo_before)
 			terrain.revision += 1
 			level_touch_authoring()
 		}
 		delete(LEVEL.sculpt_undo_before, EXT.allocator)
 		LEVEL.sculpt_undo_before = nil
+		LEVEL.sculpt_undo_region_id = 0
 		LEVEL.sculpt_stroking = false
 		level_log("sculpt: stroke cancelled\n")
 	}
 
 	if LEVEL.splat_undo_before != nil {
-		terrain := &LEVEL_DOC_VALUE.terrain
-		if terrain.splat.texels != nil &&
+		terrain := level_terrain_region_by_id(LEVEL.splat_undo_region_id)
+		if terrain != nil && terrain.splat.texels != nil &&
 		   len(terrain.splat.texels) == len(LEVEL.splat_undo_before) {
 			copy(terrain.splat.texels, LEVEL.splat_undo_before)
 			terrain.splat.revision += 1
@@ -140,6 +142,7 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		}
 		delete(LEVEL.splat_undo_before, EXT.allocator)
 		LEVEL.splat_undo_before = nil
+		LEVEL.splat_undo_region_id = 0
 		LEVEL.splat_stroking = false
 		level_log("splat: stroke cancelled\n")
 	}

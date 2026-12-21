@@ -9,7 +9,7 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 LEVEL_PCG_SET_ATTRIBUTE_TYPE :: "Set Attribute"
 LEVEL_PCG_ATTRIBUTE_FILTER_TYPE :: "Attribute Filter"
@@ -479,7 +479,7 @@ level_pcg_attribute_random_value :: proc(
 	span := hi - lo
 	switch typ {
 	case .Bool:
-		return level_pcg_rng_unit(rng) < clamp(hi, 0, 1)
+		return lo + span * level_pcg_rng_unit(rng) >= 0.5
 	case .Int:
 		value := f32(lo) + span * level_pcg_rng_unit(rng)
 		return i64(math.floor(f64(value) + 0.5))

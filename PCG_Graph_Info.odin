@@ -7,7 +7,7 @@ package BF_Editor_Level
 import "core:fmt"
 import "core:strconv"
 import "core:strings"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 LEVEL_PCG_GRAPH_INFO_NAME_MAX :: 128
 LEVEL_PCG_GRAPH_INFO_DESC_MAX :: 512

@@ -15,12 +15,12 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import EG "../../Shared/Editor_Graph"
 
 // LEVEL_GRAPH_TOOL_KEY is the editor tool key of the floating graph panel.
 LEVEL_GRAPH_TOOL_KEY :: "level_terrain_graph"
 // LEVEL_DIALOG_GRAPH is the file-dialog completion id for Open.
-LEVEL_DIALOG_GRAPH :: u64(0x4C45_5645_4C03)
+LEVEL_DIALOG_GRAPH :: "level/graph"
 
 LEVEL_GRAPH_KIND :: "Terrain"
 LEVEL_GRAPH_OUTPUT_TYPE :: "Terrain Output"
@@ -55,12 +55,12 @@ LEVEL_GRAPH_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 
 @(private)
 level_graph_unpack :: proc(handle: u64) -> CGUI.Widget_ID {
-	return CGUI.Widget_ID{index = u32(handle & 0xFFFF_FFFF), generation = u32(handle >> 32)}
+	return EG.unpack_widget(handle)
 }
 
 @(private)
 level_graph_pack :: proc(id: CGUI.Widget_ID) -> u64 {
-	return u64(id.index) | (u64(id.generation) << 32)
+	return EG.pack_widget(id)
 }
 
 @(private)
@@ -82,26 +82,7 @@ level_graph_make_shell :: proc(
 	panel: u64,
 	root_name, toolbar_name: string,
 ) -> (root, toolbar: CGUI.Widget_ID) {
-	root = CGUI.Make_VBox(gui, level_graph_unpack(panel), CGUI.Box_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name       = root_name,
-			anchors    = {0, 0, 1, 1},
-			// The panel is a tab of the viewport host, so content starts below
-			// the tab bar above this rect.
-			offsets    = {LEVEL_PAD, LEVEL_PAD, -LEVEL_PAD, -LEVEL_PAD},
-			separation = 6,
-		},
-	})
-	toolbar = CGUI.Make_HBox(gui, root, CGUI.Box_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name         = toolbar_name,
-			size_flags_h = {.Fill},
-			size_flags_v = {.Fill},
-			min_size     = {0, 26},
-			separation   = 6,
-		},
-	})
-	return
+	return EG.make_shell(gui, panel, root_name, toolbar_name, EG.Graph_Shell_Opts{pad = LEVEL_PAD})
 }
 
 @(private)
@@ -111,37 +92,10 @@ level_graph_make_canvas :: proc(
 	area_name, canvas_name, inspector_name: string,
 	inspector_min: f32,
 ) -> (graph, inspector: CGUI.Widget_ID) {
-	area := CGUI.Make_HBox(gui, root, CGUI.Box_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name         = area_name,
-			size_flags_h = {.Fill},
-			size_flags_v = {.Fill, .Expand},
-			separation   = 6,
-		},
-	})
-	graph = NG.Make_Node_Graph(gui, area, NG.Node_Graph_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name         = canvas_name,
-			size_flags_h = {.Fill, .Expand},
-			size_flags_v = {.Fill, .Expand},
-			use_theme    = true,
-		},
-		grid_size  = 20,
-		grid_major = 4,
-	})
-	inspector = NG.Make_Node_Graph_Inspector(gui, area, NG.Node_Graph_Inspector_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name         = inspector_name,
-			min_size     = {inspector_min, 0},
-			size_flags_h = {.Fill},
-			size_flags_v = {.Fill, .Expand},
-			use_theme    = true,
-		},
-		graph       = graph,
-		show_header = true,
-		show_tabs   = true,
-	})
-	return
+	return EG.make_canvas(
+		gui, root, area_name, canvas_name, inspector_name,
+		EG.Graph_Canvas_Opts{canvas_min_w = 0, inspector_min_w = inspector_min, inspector_max_w = 0},
+	)
 }
 
 @(private)
@@ -151,20 +105,7 @@ level_graph_status_label :: proc(
 	name, text: string,
 	size: f32,
 ) -> CGUI.Widget_ID {
-	return CGUI.Make_Label(gui, parent, CGUI.Label_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name         = name,
-			size_flags_h = {.Fill, .Expand},
-			size_flags_v = {.Fill},
-			style        = CGUI.Style{text = CGUI.Text_Style {
-				colour = CGUI.RGBA(0.55, 0.62, 0.72, 1),
-				size   = size,
-				align  = .Right,
-				valign = .Center,
-			}},
-		},
-		text = text,
-	})
+	return EG.status_label(gui, parent, name, text, size, 0)
 }
 
 @(private)
@@ -174,16 +115,7 @@ level_graph_toolbar_button :: proc(
 	text: string,
 	action: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID),
 ) -> CGUI.Widget_ID {
-	return CGUI.Make_Button(gui, parent, CGUI.Button_Opts {
-		Base_Opts = CGUI.Base_Opts {
-			name         = text,
-			min_size     = {0, 22},
-			size_flags_h = {.Fill},
-			use_theme    = true,
-		},
-		text       = text,
-		on_pressed = action,
-	})
+	return EG.toolbar_button(gui, parent, text, action, 0)
 }
 
 @(private)
@@ -240,14 +172,31 @@ level_graph_build :: proc "c" (
 	LEVEL_GRAPH.built = LEVEL_GRAPH.graph.index != 0
 }
 
+// level_pin_type_colour maps a pin type to the UE-style signal colour. An
+// explicit colour (component channels, semantic PBR pins) still wins.
 @(private)
-lg_input :: proc(name, type: string, default: NG.Graph_Value, colour: CGUI.Colour = {}) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_pin_type_colour :: proc(type: string) -> CGUI.Colour {
+	switch type {
+	case "float":          return CGUI.Colour{0.92, 0.92, 0.92, 1}
+	case "vec2":           return CGUI.Colour{0.30, 0.85, 0.85, 1}
+	case "vec3":           return CGUI.Colour{0.95, 0.88, 0.30, 1}
+	case "vec4":           return CGUI.Colour{0.30, 0.85, 0.40, 1}
+	case "texture2d":      return CGUI.Colour{0.25, 0.45, 0.95, 1}
+	case "materialattrs":  return CGUI.Colour{0.75, 0.50, 0.30, 1}
+	}
+	return CGUI.Colour{0.75, 0.75, 0.75, 1}
+}
+
+@(private)
+lg_input :: proc(name, type: string, default: CGUI.Graph_Value, colour: CGUI.Colour = {}) -> CGUI.Graph_Port_Desc {
+	pin_colour := colour
+	if pin_colour == {} do pin_colour = level_pin_type_colour(type)
+	return CGUI.Graph_Port_Desc {
 		name          = name,
 		direction     = .Input,
 		port_kind     = .Data,
 		type          = type,
-		colour        = colour,
+		colour        = pin_colour,
 		capacity      = 1,
 		default_value = default,
 		visible       = true,
@@ -255,13 +204,15 @@ lg_input :: proc(name, type: string, default: NG.Graph_Value, colour: CGUI.Colou
 }
 
 @(private)
-lg_output :: proc(name, type: string, colour: CGUI.Colour = {}) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+lg_output :: proc(name, type: string, colour: CGUI.Colour = {}) -> CGUI.Graph_Port_Desc {
+	pin_colour := colour
+	if pin_colour == {} do pin_colour = level_pin_type_colour(type)
+	return CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = .Output,
 		port_kind = .Data,
 		type      = type,
-		colour    = colour,
+		colour    = pin_colour,
 		capacity  = -1,
 		visible   = true,
 	}
@@ -272,10 +223,10 @@ lg_output :: proc(name, type: string, colour: CGUI.Colour = {}) -> NG.Graph_Port
 @(private)
 lg_type :: proc(
 	name, category, description: string,
-	inputs, outputs: []NG.Graph_Port_Desc,
-	config: []NG.Graph_Config_Entry = nil,
-) -> NG.Graph_Node_Type_Desc {
-	return NG.Graph_Node_Type_Desc {
+	inputs, outputs: []CGUI.Graph_Port_Desc,
+	config: []CGUI.Graph_Config_Entry = nil,
+) -> CGUI.Graph_Node_Type_Desc {
+	return CGUI.Graph_Node_Type_Desc {
 		name        = name,
 		short_title = name,
 		category    = category,
@@ -292,14 +243,14 @@ lg_type :: proc(
 @(private)
 level_graph_double_click :: proc(g: ^CGUI.GUI, inspector: CGUI.Widget_ID) {
 	context = runtime.default_context()
-	if inspector.index != 0 do _ = NG.node_graph_inspector_refresh(g, inspector)
+	if inspector.index != 0 do _ = CGUI.node_graph_inspector_refresh(g, inspector)
 }
 
 @(private)
 level_graph_node_double_click :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	node: NG.Graph_Node_ID,
+	node: CGUI.Graph_Node_ID,
 ) {
 	level_graph_double_click(g, LEVEL_GRAPH.inspector)
 }
@@ -308,10 +259,10 @@ level_graph_node_double_click :: proc(
 level_graph_wire_connect_failed :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	from_node: NG.Graph_Node_ID,
-	from_port: NG.Graph_Port_ID,
-	to_node: NG.Graph_Node_ID,
-	to_port: NG.Graph_Port_ID,
+	from_node: CGUI.Graph_Node_ID,
+	from_port: CGUI.Graph_Port_ID,
+	to_node: CGUI.Graph_Node_ID,
+	to_port: CGUI.Graph_Port_ID,
 ) {
 	context = runtime.default_context()
 	level_graph_set_status("That connection is not allowed.")
@@ -324,33 +275,22 @@ level_graph_apply_config :: proc(
 	kind: string,
 	type_compatible: proc(user_data: rawptr, from_type, to_type: string) -> bool,
 	allow_cycles: bool,
-	callbacks: NG.Graph_Callbacks,
+	callbacks: CGUI.Graph_Callbacks,
 ) {
-	NG.node_graph_set_connection_policy(gui, graph, NG.Graph_Connection_Policy {
-		allow_cycles    = allow_cycles,
-		type_compatible = type_compatible,
-	})
-	NG.node_graph_set_kind(gui, graph, kind)
-	NG.node_graph_set_style(gui, graph, NG.Graph_Style {
-		port_spacing     = 18,
-		pin_font_size    = 10,
-		lod_compact_zoom = 0.45,
-	})
-	NG.node_graph_set_grid(gui, graph, true, 20, 4)
-	NG.node_graph_set_callbacks(gui, graph, callbacks)
+	EG.apply_config(gui, graph, kind, type_compatible, allow_cycles, callbacks)
 }
 
 @(private)
 level_graph_configure :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_GRAPH.graph
 	if graph.index == 0 do return
-	model := NG.node_graph_model(gui, graph)
+	model := CGUI.node_graph_model(gui, graph)
 	if model == nil do return
 
 	level_graph_register_catalog(model)
 	level_graph_apply_config(
 		gui, graph, LEVEL_GRAPH_KIND, level_graph_type_compatible, false,
-		NG.Graph_Callbacks {
+		CGUI.Graph_Callbacks {
 			node_double_click   = level_graph_node_double_click,
 			wire_connect_failed = level_graph_wire_connect_failed,
 		},
@@ -360,144 +300,144 @@ level_graph_configure :: proc(gui: ^CGUI.GUI) {
 // level_graph_register_catalog installs the node types and the kind on the
 // model. It is GUI-free so the evaluation tests can use it on a stack graph.
 @(private)
-level_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
+level_graph_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 	if model == nil do return
 
 	// A vector pin splits into its channels, matching the material graph.
-	NG.Graph_Register_Type_Components(model, LEVEL_GRAPH_VEC2, LEVEL_GRAPH_FLOAT, []string{"X", "Y"})
+	CGUI.Graph_Register_Type_Components(model, LEVEL_GRAPH_VEC2, LEVEL_GRAPH_FLOAT, []string{"X", "Y"})
 
-	NG.Graph_Register_Type(model, lg_type("Constant", "Input", "A constant height value",
+	CGUI.Graph_Register_Type(model, lg_type("Constant", "Input", "A constant height value",
 		nil,
-		[]NG.Graph_Port_Desc{lg_output("Value", LEVEL_GRAPH_FLOAT)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(f32(0.5))}},
+		[]CGUI.Graph_Port_Desc{lg_output("Value", LEVEL_GRAPH_FLOAT)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value(f32(0.5))}},
 	))
-	NG.Graph_Register_Type(model, lg_type("World XZ", "Input", "The sample position in metres",
+	CGUI.Graph_Register_Type(model, lg_type("World XZ", "Input", "The sample position in metres",
 		nil,
-		[]NG.Graph_Port_Desc{lg_output("Position", LEVEL_GRAPH_VEC2)},
+		[]CGUI.Graph_Port_Desc{lg_output("Position", LEVEL_GRAPH_VEC2)},
 	))
-	NG.Graph_Register_Type(model, lg_type("UV", "Input", "The sample position in 0..1",
+	CGUI.Graph_Register_Type(model, lg_type("UV", "Input", "The sample position in 0..1",
 		nil,
-		[]NG.Graph_Port_Desc{lg_output("UV", LEVEL_GRAPH_VEC2)},
+		[]CGUI.Graph_Port_Desc{lg_output("UV", LEVEL_GRAPH_VEC2)},
 	))
 
-	NG.Graph_Register_Type(model, lg_type("Noise", "Terrain", "Value noise at a world position",
-		[]NG.Graph_Port_Desc{
-			lg_input("Position", LEVEL_GRAPH_VEC2, NG.Graph_Value(CGUI.Vec2{})),
+	CGUI.Graph_Register_Type(model, lg_type("Noise", "Terrain", "Value noise at a world position",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Position", LEVEL_GRAPH_VEC2, CGUI.Graph_Value(CGUI.Vec2{})),
 		},
-		[]NG.Graph_Port_Desc{lg_output("Value", LEVEL_GRAPH_FLOAT)},
-		[]NG.Graph_Config_Entry{
-			{key = "scale", value = NG.Graph_Value(f32(4))},
-			{key = "seed", value = NG.Graph_Value(i32(0))},
-		},
-	))
-	NG.Graph_Register_Type(model, lg_type("FBM", "Terrain", "Fractal noise at a world position",
-		[]NG.Graph_Port_Desc{
-			lg_input("Position", LEVEL_GRAPH_VEC2, NG.Graph_Value(CGUI.Vec2{})),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Value", LEVEL_GRAPH_FLOAT)},
-		[]NG.Graph_Config_Entry{
-			{key = "scale", value = NG.Graph_Value(f32(3))},
-			{key = "octaves", value = NG.Graph_Value(i32(4))},
-			{key = "gain", value = NG.Graph_Value(f32(0.5))},
-			{key = "lacunarity", value = NG.Graph_Value(f32(2))},
-			{key = "seed", value = NG.Graph_Value(i32(0))},
+		[]CGUI.Graph_Port_Desc{lg_output("Value", LEVEL_GRAPH_FLOAT)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "scale", value = CGUI.Graph_Value(f32(4))},
+			{key = "seed", value = CGUI.Graph_Value(i32(0))},
 		},
 	))
-
-	NG.Graph_Register_Type(model, lg_type("Add", "Math", "A + B",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
+	CGUI.Graph_Register_Type(model, lg_type("FBM", "Terrain", "Fractal noise at a world position",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Position", LEVEL_GRAPH_VEC2, CGUI.Graph_Value(CGUI.Vec2{})),
 		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Multiply", "Math", "A * B",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
+		[]CGUI.Graph_Port_Desc{lg_output("Value", LEVEL_GRAPH_FLOAT)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "scale", value = CGUI.Graph_Value(f32(3))},
+			{key = "octaves", value = CGUI.Graph_Value(i32(4))},
+			{key = "gain", value = CGUI.Graph_Value(f32(0.5))},
+			{key = "lacunarity", value = CGUI.Graph_Value(f32(2))},
+			{key = "seed", value = CGUI.Graph_Value(i32(0))},
 		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Lerp", "Math", "Blends A and B by T",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
-			lg_input("T", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0.5))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Clamp", "Math", "Limits a value to a range",
-		[]NG.Graph_Port_Desc{
-			lg_input("Value", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("Min", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("Max", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Power", "Math", "Raises a value to an exponent",
-		[]NG.Graph_Port_Desc{
-			lg_input("Value", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("Exponent", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(2))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Subtract", "Math", "A - B",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Divide", "Math", "A / B; a zero divisor yields 0",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Min", "Math", "The smaller of A and B",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Max", "Math", "The larger of A and B",
-		[]NG.Graph_Port_Desc{
-			lg_input("A", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("B", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Abs", "Math", "The absolute value",
-		[]NG.Graph_Port_Desc{
-			lg_input("Value", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("One Minus", "Math", "1 - Value",
-		[]NG.Graph_Port_Desc{
-			lg_input("Value", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
-	))
-	NG.Graph_Register_Type(model, lg_type("Smoothstep", "Math", "A smooth blend from Edge 0 to Edge 1",
-		[]NG.Graph_Port_Desc{
-			lg_input("Edge 0", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
-			lg_input("Edge 1", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(1))),
-			lg_input("Value", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0.5))),
-		},
-		[]NG.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
 	))
 
-	NG.Graph_Register_Type(model, lg_type(LEVEL_GRAPH_OUTPUT_TYPE, "Output", "The heightfield the graph generates",
-		[]NG.Graph_Port_Desc{
-			lg_input("Height", LEVEL_GRAPH_FLOAT, NG.Graph_Value(f32(0))),
+	CGUI.Graph_Register_Type(model, lg_type("Add", "Math", "A + B",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Multiply", "Math", "A * B",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Lerp", "Math", "Blends A and B by T",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+			lg_input("T", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0.5))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Clamp", "Math", "Limits a value to a range",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Value", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("Min", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("Max", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Power", "Math", "Raises a value to an exponent",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Value", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("Exponent", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(2))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Subtract", "Math", "A - B",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Divide", "Math", "A / B; a zero divisor yields 0",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Min", "Math", "The smaller of A and B",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Max", "Math", "The larger of A and B",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("A", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("B", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Abs", "Math", "The absolute value",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Value", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("One Minus", "Math", "1 - Value",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Value", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Smoothstep", "Math", "A smooth blend from Edge 0 to Edge 1",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Edge 0", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
+			lg_input("Edge 1", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(1))),
+			lg_input("Value", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0.5))),
+		},
+		[]CGUI.Graph_Port_Desc{lg_output("Result", LEVEL_GRAPH_FLOAT)},
+	))
+
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_GRAPH_OUTPUT_TYPE, "Output", "The heightfield the graph generates",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Height", LEVEL_GRAPH_FLOAT, CGUI.Graph_Value(f32(0))),
 		},
 		nil,
 	))
 
-	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {
+	CGUI.Graph_Register_Kind(model, CGUI.Graph_Kind_Desc {
 		name        = LEVEL_GRAPH_KIND,
 		description = "Terrain heightfield dataflow",
 		execution   = false,
@@ -516,15 +456,7 @@ level_graph_type_compatible :: proc(user_data: rawptr, from_type, to_type: strin
 // level_graph_asset_path resolves an owned path under assets/graphs/terrain.
 @(private)
 level_graph_asset_path :: proc(file: string) -> string {
-	root, ok := level_project_root(EXT.allocator)
-	if !ok do return ""
-	defer delete(root, EXT.allocator)
-	dir, dir_err := filepath.join({root, "assets", "graphs", "terrain"}, EXT.allocator)
-	if dir_err != nil do return ""
-	defer delete(dir, EXT.allocator)
-	path, path_err := filepath.join({dir, file}, EXT.allocator)
-	if path_err != nil do return ""
-	return path
+	return EG.asset_path("terrain", file, EXT.allocator)
 }
 
 @(private)
@@ -536,42 +468,30 @@ level_graph_resolve_path :: proc() {
 level_graph_populate_default :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_GRAPH.graph
 	if graph.index == 0 do return
-	fbm := NG.node_graph_add_typed_node(gui, graph, "FBM", CGUI.Vec2{40, 120})
-	out := NG.node_graph_add_typed_node(gui, graph, LEVEL_GRAPH_OUTPUT_TYPE, CGUI.Vec2{320, 120})
-	model := NG.node_graph_model(gui, graph)
+	fbm := CGUI.node_graph_add_typed_node(gui, graph, "FBM", CGUI.Vec2{40, 120})
+	out := CGUI.node_graph_add_typed_node(gui, graph, LEVEL_GRAPH_OUTPUT_TYPE, CGUI.Vec2{320, 120})
+	model := CGUI.node_graph_model(gui, graph)
 	from := level_graph_port_id(model, fbm, "Value", .Output)
 	to := level_graph_port_id(model, out, "Height", .Input)
 	if from.index != 0 && to.index != 0 {
-		_ = NG.node_graph_connect(gui, graph, fbm, from, out, to)
+		_ = CGUI.node_graph_connect(gui, graph, fbm, from, out, to)
 	}
 	LEVEL_GRAPH.fitted = false
 }
 
 @(private)
 level_graph_port_id :: proc(
-	model: ^NG.Node_Graph,
-	node_id: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node_id: CGUI.Graph_Node_ID,
 	name: string,
-	direction: NG.Graph_Port_Direction,
-) -> NG.Graph_Port_ID {
-	node := NG.Node_Graph_Node_Of(model, node_id)
-	if node == nil do return NG.INVALID_GRAPH_PORT_ID
-	for &port in node.ports {
-		if !port.alive || port.name != name do continue
-		if direction == .Input && port.direction != .Input && port.direction != .Both do continue
-		if direction == .Output && port.direction != .Output && port.direction != .Both do continue
-		return port.id
-	}
-	return NG.INVALID_GRAPH_PORT_ID
+	direction: CGUI.Graph_Port_Direction,
+) -> CGUI.Graph_Port_ID {
+	return EG.port_id(model, node_id, name, direction)
 }
 
 @(private)
 level_graph_live_nodes :: proc(gui: ^CGUI.GUI, graph: CGUI.Widget_ID) -> int {
-	model := NG.node_graph_model(gui, graph)
-	if model == nil do return 0
-	count := 0
-	for &node in model.nodes do if node.alive do count += 1
-	return count
+	return EG.live_nodes(gui, graph)
 }
 
 // level_graph_clear_baked_colours drops the per-type and per-node colours a
@@ -580,10 +500,7 @@ level_graph_live_nodes :: proc(gui: ^CGUI.GUI, graph: CGUI.Widget_ID) -> int {
 // must not paint the graph grey again.
 @(private)
 level_graph_clear_baked_colours :: proc(gui: ^CGUI.GUI, graph: CGUI.Widget_ID) {
-	model := NG.node_graph_model(gui, graph)
-	if model == nil do return
-	for &node_type in model.types do node_type.colour = {}
-	for &node in model.nodes do node.colour = {}
+	EG.clear_baked_colours(gui, graph)
 }
 
 @(private)
@@ -592,12 +509,7 @@ level_graph_load_path :: proc(
 	graph: CGUI.Widget_ID,
 	path: string,
 ) -> (loaded: bool, read_ok: bool) {
-	data, read_err := os.read_entire_file(path, EXT.allocator)
-	if read_err != nil do return false, false
-	defer delete(data, EXT.allocator)
-	loaded = NG.node_graph_load(gui, graph, string(data))
-	if loaded do level_graph_clear_baked_colours(gui, graph)
-	return
+	return EG.load_path(gui, graph, path, EXT.allocator)
 }
 
 @(private)
@@ -624,22 +536,9 @@ level_graph_write :: proc(
 	status: proc(text: string),
 ) -> bool {
 	if graph.index == 0 || len(path) == 0 do return false
-	text := NG.node_graph_save(gui, graph)
-	if len(text) == 0 do return false
-	defer delete(text)
-
-	if dir := filepath.dir(path); len(dir) > 0 {
-		if mk_err := os.make_directory_all(dir); mk_err != nil {
-			status(fmt.tprintf("Could not create %s.", dir))
-			return false
-		}
-	}
-	if write_err := os.write_entire_file(path, transmute([]byte)text); write_err != nil {
-		status(fmt.tprintf("Could not write the %s.", what))
-		return false
-	}
-	status(fmt.tprintf("Saved %s.", filepath.base(path)))
-	return true
+	ok, message := EG.write_graph(gui, graph, path, what)
+	if len(message) > 0 do status(message)
+	return ok
 }
 
 @(private)
@@ -660,7 +559,7 @@ level_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 		return
 	}
 	defer delete(data, EXT.allocator)
-	if !NG.node_graph_load(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, string(data)) {
+	if !CGUI.node_graph_load(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, string(data)) {
 		level_log(fmt.tprintf("terrain graph: %s is not a terrain graph\n", file), reveal = true)
 		return
 	}
@@ -680,14 +579,14 @@ LEVEL_GRAPH_VALUE :: struct {
 
 @(private)
 LEVEL_GRAPH_ENV :: struct {
-	graph: ^NG.Node_Graph,
+	graph: ^CGUI.Node_Graph,
 	u, v:  f32,
 	x, z:  f32,
 	calls: int,
 }
 
 @(private)
-level_graph_scalar_of :: proc(value: NG.Graph_Value) -> (f32, bool) {
+level_graph_scalar_of :: proc(value: CGUI.Graph_Value) -> (f32, bool) {
 	#partial switch x in value {
 	case f32:  return x, true
 	case i32:  return f32(x), true
@@ -697,7 +596,7 @@ level_graph_scalar_of :: proc(value: NG.Graph_Value) -> (f32, bool) {
 }
 
 @(private)
-level_graph_vec2_of :: proc(value: NG.Graph_Value) -> (CGUI.Vec2, bool) {
+level_graph_vec2_of :: proc(value: CGUI.Graph_Value) -> (CGUI.Vec2, bool) {
 	#partial switch x in value {
 	case CGUI.Vec2: return x, true
 	case f32:       return CGUI.Vec2{x, x}, true
@@ -706,7 +605,7 @@ level_graph_vec2_of :: proc(value: NG.Graph_Value) -> (CGUI.Vec2, bool) {
 }
 
 @(private)
-level_graph_value_of :: proc(value: NG.Graph_Value) -> (out: LEVEL_GRAPH_VALUE, ok: bool) {
+level_graph_value_of :: proc(value: CGUI.Graph_Value) -> (out: LEVEL_GRAPH_VALUE, ok: bool) {
 	if vec, vec_ok := level_graph_vec2_of(value); vec_ok {
 		return LEVEL_GRAPH_VALUE{vec2 = vec, is_vec = true}, true
 	}
@@ -717,7 +616,7 @@ level_graph_value_of :: proc(value: NG.Graph_Value) -> (out: LEVEL_GRAPH_VALUE, 
 }
 
 @(private)
-level_graph_find_output :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
+level_graph_find_output :: proc(graph: ^CGUI.Node_Graph) -> ^CGUI.Graph_Node {
 	for &node in graph.nodes {
 		if node.alive && node.type_name == LEVEL_GRAPH_OUTPUT_TYPE do return &node
 	}
@@ -727,7 +626,7 @@ level_graph_find_output :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
 @(private)
 level_graph_input :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 	depth: int,
 ) -> (LEVEL_GRAPH_VALUE, bool) {
@@ -738,7 +637,7 @@ level_graph_input :: proc(
 		for &wire in env.graph.wires {
 			if !wire.alive do continue
 			if wire.to_node != node.id || wire.to_port != port.id do continue
-			source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+			source := CGUI.Node_Graph_Node_Of(env.graph, wire.from_node)
 			if source == nil do return {}, false
 			return level_graph_eval_node(env, source, depth + 1)
 		}
@@ -751,7 +650,7 @@ level_graph_input :: proc(
 @(private)
 level_graph_input_scalar :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 	depth: int,
 ) -> f32 {
@@ -765,7 +664,7 @@ level_graph_input_scalar :: proc(
 @(private)
 level_graph_input_vec2 :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 	depth: int,
 ) -> CGUI.Vec2 {
@@ -779,7 +678,7 @@ level_graph_input_vec2 :: proc(
 @(private)
 level_graph_inputs_ab :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> (f32, f32) {
 	return level_graph_input_scalar(env, node, "A", depth),
@@ -789,11 +688,11 @@ level_graph_inputs_ab :: proc(
 @(private)
 level_graph_config_scalar :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: f32,
 ) -> f32 {
-	if value, found := NG.Graph_Get_Config_Value(env.graph, node.id, key); found {
+	if value, found := CGUI.Graph_Get_Config_Value(env.graph, node.id, key); found {
 		if scalar, ok := level_graph_scalar_of(value); ok do return scalar
 	}
 	return fallback
@@ -802,11 +701,11 @@ level_graph_config_scalar :: proc(
 @(private)
 level_graph_config_int :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: int,
 ) -> int {
-	if value, found := NG.Graph_Get_Config_Value(env.graph, node.id, key); found {
+	if value, found := CGUI.Graph_Get_Config_Value(env.graph, node.id, key); found {
 		if scalar, ok := level_graph_scalar_of(value); ok do return int(scalar)
 	}
 	return fallback
@@ -815,7 +714,7 @@ level_graph_config_int :: proc(
 @(private)
 level_graph_eval_node :: proc(
 	env: ^LEVEL_GRAPH_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> (out: LEVEL_GRAPH_VALUE, ok: bool) {
 	if node == nil || depth > 64 do return {}, false
@@ -898,7 +797,7 @@ level_graph_eval_node :: proc(
 // level_graph_sample evaluates the output node at one field position. The height
 // is clamped to 0..1 so a runaway math chain cannot leave the terrain's range.
 @(private)
-level_graph_sample :: proc(graph: ^NG.Node_Graph, u, v, x, z: f32) -> (height: f32, ok: bool) {
+level_graph_sample :: proc(graph: ^CGUI.Node_Graph, u, v, x, z: f32) -> (height: f32, ok: bool) {
 	output := level_graph_find_output(graph)
 	if output == nil do return 0, false
 	env := LEVEL_GRAPH_ENV{graph = graph, u = u, v = v, x = x, z = z}
@@ -966,7 +865,7 @@ level_graph_generate :: proc() -> bool {
 		return false
 	}
 	gui := LEVEL_GRAPH.gui
-	graph := NG.node_graph_of(gui, LEVEL_GRAPH.graph)
+	graph := CGUI.node_graph_of(gui, LEVEL_GRAPH.graph)
 	if graph == nil do return false
 	if level_graph_find_output(graph) == nil {
 		level_log("terrain graph: add a Terrain Output node first\n", reveal = true)
@@ -1035,8 +934,8 @@ level_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	context = runtime.default_context()
 	if level_terrain_generation_active() do return
 	if LEVEL_GRAPH.graph.index == 0 do return
-	if !NG.node_graph_load(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, "graph version=1 kind=\"Terrain\"\n") do return
-	NG.node_graph_set_kind(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, LEVEL_GRAPH_KIND)
+	if !CGUI.node_graph_load(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, "graph version=1 kind=\"Terrain\"\n") do return
+	CGUI.node_graph_set_kind(LEVEL_GRAPH.gui, LEVEL_GRAPH.graph, LEVEL_GRAPH_KIND)
 	level_graph_populate_default(LEVEL_GRAPH.gui)
 	level_graph_set_status("New terrain graph.")
 }
@@ -1088,7 +987,7 @@ level_terrain_graph_pressed :: proc(key, label: string) {
 		level_log(fmt.tprintf("terrain: the editor cannot open the %s panel\n", label), reveal = true)
 		return
 	}
-	if !ep.set_tool_visible(ep.instance, editor_string(key), true) {
+	if !ep.set_tool_visible(ep.instance, CoreEditor.editor_string(key), true) {
 		level_log(fmt.tprintf("terrain: the %s graph tool is unavailable\n", label), reveal = true)
 	}
 }
@@ -1102,18 +1001,7 @@ level_graph_panel_step :: proc(
 	inspector, graph: CGUI.Widget_ID,
 	fitted: ^bool,
 ) -> bool {
-	if gui == nil do return false
-	if w := EXT.widgets; w != nil && w.get_visible != nil && panel != 0 {
-		if !w.get_visible(w.instance, EXT.ui_ctx, panel) do return false
-	}
-	if inspector.index != 0 do _ = NG.node_graph_inspector_refresh(gui, inspector)
-	if !fitted^ {
-		if w := CGUI.Widget_Get(gui, graph); w != nil && w.rect.w > 1 {
-			NG.node_graph_fit_view(gui, graph)
-			fitted^ = true
-		}
-	}
-	return true
+	return EG.panel_step(gui, EXT.widgets, EXT.ui_ctx, panel, inspector, graph, fitted)
 }
 
 @(private)

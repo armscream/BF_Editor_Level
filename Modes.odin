@@ -8,6 +8,7 @@ import "base:runtime"
 import "../../Core"
 
 import CoreUI "../../Core/UI"
+import CoreEditor "../../Core/Editor"
 LEVEL_MODE :: enum u8 {
 	Select,
 	Terrain,
@@ -163,9 +164,9 @@ level_register_hotkeys :: proc() {
 	for entry in LEVEL_MODE_HOTKEYS {
 		_ = ep.add_hotkey(
 			ep.instance,
-			editor_string(entry.key),
-			editor_string(entry.label),
-			editor_string(entry.default_spec),
+			CoreEditor.editor_string(entry.key),
+			CoreEditor.editor_string(entry.label),
+			CoreEditor.editor_string(entry.default_spec),
 			level_shortcut_mode,
 			rawptr(uintptr(entry.mode)),
 		)
@@ -173,9 +174,9 @@ level_register_hotkeys :: proc() {
 	for entry in LEVEL_EXTRA_HOTKEYS {
 		_ = ep.add_hotkey(
 			ep.instance,
-			editor_string(entry.key),
-			editor_string(entry.label),
-			editor_string(entry.default_spec),
+			CoreEditor.editor_string(entry.key),
+			CoreEditor.editor_string(entry.label),
+			CoreEditor.editor_string(entry.default_spec),
 			level_shortcut_action,
 			rawptr(uintptr(entry.action)),
 		)
@@ -189,10 +190,10 @@ level_remove_hotkeys :: proc() {
 	ep := EXT.ep
 	if ep == nil || ep.api_version < 13 || ep.remove_hotkey == nil do return
 	for entry in LEVEL_MODE_HOTKEYS {
-		ep.remove_hotkey(ep.instance, editor_string(entry.key))
+		ep.remove_hotkey(ep.instance, CoreEditor.editor_string(entry.key))
 	}
 	for entry in LEVEL_EXTRA_HOTKEYS {
-		ep.remove_hotkey(ep.instance, editor_string(entry.key))
+		ep.remove_hotkey(ep.instance, CoreEditor.editor_string(entry.key))
 	}
 }
 

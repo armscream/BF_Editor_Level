@@ -14,7 +14,7 @@ import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
 import mth "../../Core/BF_Math"
 import EditorJob "../../Core/Editor_Job"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 LEVEL_PCG_OVERLAY_CAP :: 32768
 LEVEL_PCG_MESH_CAP :: 32768
@@ -51,6 +51,7 @@ LEVEL_PCG_JOB_REQUEST :: struct {
 	subgraphs:    []LEVEL_PCG_SUBGRAPH_TEXT,
 	asset_root:   string, // owned asset root for node-referenced cooked assets
 	terrain:      LEVEL_PCG_TERRAIN_SNAPSHOT,
+	nav:          LEVEL_PCG_NAV_SNAPSHOT,
 	have_spline:  bool,
 	spline:       LEVEL_SPLINE,
 	assets:       []LEVEL_PCG_ASSET,
@@ -279,87 +280,59 @@ level_pcg_generator_signature :: proc() -> u64 {
 }
 
 @(private)
+level_pcg_selection_valid :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return level_pcg_generator_index_by_id(id) >= 0 && level_layer_object_selectable(id)
+}
+
+@(private)
 level_pcg_selection_ensure :: proc() {
-	if LEVEL.selected_generator_ids == nil {
-		LEVEL.selected_generator_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
-	}
+	CoreEditor.editor_selection_ensure(&LEVEL.selected_generator_ids, EXT.allocator)
 }
 
 @(private)
 level_pcg_selection_clear :: proc() {
-	clear(&LEVEL.selected_generator_ids)
-	LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	CoreEditor.editor_selection_clear(&LEVEL.selected_generator_ids, &LEVEL.selected_generator_id)
 }
 
 @(private)
 level_pcg_selection_find :: proc(id: CoreEditor.Level_Object_ID) -> int {
-	for existing, i in LEVEL.selected_generator_ids {
-		if existing == id do return i
-	}
-	return -1
+	return CoreEditor.editor_selection_find(LEVEL.selected_generator_ids[:], id)
 }
 
 @(private)
 level_pcg_selection_has :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	return id != CoreEditor.LEVEL_OBJECT_ID_INVALID && level_pcg_selection_find(id) >= 0
+	return CoreEditor.editor_selection_has(LEVEL.selected_generator_ids[:], id)
 }
 
 @(private)
 level_pcg_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_pcg_generator_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
-		level_pcg_selection_clear()
-		return false
-	}
-	level_pcg_selection_ensure()
-	clear(&LEVEL.selected_generator_ids)
-	append(&LEVEL.selected_generator_ids, id)
-	LEVEL.selected_generator_id = id
-	return true
+	return CoreEditor.editor_selection_set(
+		&LEVEL.selected_generator_ids, &LEVEL.selected_generator_id, id,
+		level_pcg_selection_valid, EXT.allocator,
+	)
 }
 
 @(private)
 level_pcg_selection_add :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_pcg_generator_index_by_id(id) < 0 || !level_layer_object_selectable(id) do return false
-	level_pcg_selection_ensure()
-	if !level_pcg_selection_has(id) do append(&LEVEL.selected_generator_ids, id)
-	LEVEL.selected_generator_id = id
-	return true
+	return CoreEditor.editor_selection_add(
+		&LEVEL.selected_generator_ids, &LEVEL.selected_generator_id, id,
+		level_pcg_selection_valid, EXT.allocator,
+	)
 }
 
 @(private)
 level_pcg_selection_toggle :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
-	if index := level_pcg_selection_find(id); index >= 0 {
-		ordered_remove(&LEVEL.selected_generator_ids, index)
-		if LEVEL.selected_generator_id == id {
-			if len(LEVEL.selected_generator_ids) > 0 {
-				LEVEL.selected_generator_id = LEVEL.selected_generator_ids[len(LEVEL.selected_generator_ids) - 1]
-			} else {
-				LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
-			}
-		}
-		return LEVEL.selected_generator_id == id
-	}
-	return level_pcg_selection_add(id)
+	return CoreEditor.editor_selection_toggle(
+		&LEVEL.selected_generator_ids, &LEVEL.selected_generator_id, id,
+		level_pcg_selection_valid, EXT.allocator,
+	)
 }
 
 @(private)
 level_pcg_selection_prune :: proc() {
-	for i := len(LEVEL.selected_generator_ids) - 1; i >= 0; i -= 1 {
-		id := LEVEL.selected_generator_ids[i]
-		if level_pcg_generator_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
-			ordered_remove(&LEVEL.selected_generator_ids, i)
-		}
-	}
-	if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-	   (level_pcg_generator_index_by_id(LEVEL.selected_generator_id) < 0 ||
-	    !level_layer_object_selectable(LEVEL.selected_generator_id)) {
-		LEVEL.selected_generator_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
-	}
-	if LEVEL.selected_generator_id == CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-	   len(LEVEL.selected_generator_ids) > 0 {
-		LEVEL.selected_generator_id = LEVEL.selected_generator_ids[len(LEVEL.selected_generator_ids) - 1]
-	}
+	CoreEditor.editor_selection_prune(
+		&LEVEL.selected_generator_ids, &LEVEL.selected_generator_id, level_pcg_selection_valid,
+	)
 }
 
 @(private)
@@ -632,6 +605,7 @@ level_pcg_request_free :: proc(request: ^LEVEL_PCG_JOB_REQUEST) {
 	if len(request.asset_root) > 0 do delete(request.asset_root, allocator)
 	level_pcg_subgraph_texts_free(request.subgraphs, allocator)
 	level_pcg_terrain_snapshot_free(&request.terrain, allocator)
+	level_pcg_nav_snapshot_free(&request.nav, allocator)
 	if request.have_spline do level_pcg_spline_snapshot_free(&request.spline, allocator)
 	for &asset in request.assets {
 		if len(asset.source) > 0 do delete(asset.source, allocator)
@@ -693,6 +667,10 @@ level_pcg_clipboard_clear :: proc() {
 @(private)
 level_pcg_state_reset_document :: proc() {
 	level_pcg_selection_clear()
+	if LEVEL.selected_generator_ids != nil {
+		delete(LEVEL.selected_generator_ids)
+		LEVEL.selected_generator_ids = nil
+	}
 	level_pcg_clipboard_clear()
 	if !LEVEL_PCG_STATE_VALUE.initialized do return
 	for job in LEVEL_PCG_STATE_VALUE.jobs do if job != nil do level_pcg_job_free(job)
@@ -810,6 +788,7 @@ level_pcg_job_compute_result :: proc(
 		bounds       = request.bounds,
 		have_bounds  = request.have_bounds,
 		terrain      = &request.terrain,
+		nav          = &request.nav,
 		assets       = request.assets,
 		asset_metas  = request.asset_metas,
 		sockets      = request.sockets,
@@ -896,8 +875,12 @@ level_pcg_install_result :: proc(id: CoreEditor.Level_Object_ID, result: ^LEVEL_
 	if status == .Ok && result.graph_hash != 0 {
 		if level_pcg_bounds_uses_transform(generator) do level_pcg_generator_sync_bounds(generator)
 		splat_revision := generator.uses_splat_routing ? LEVEL_DOC_VALUE.terrain.splat.revision : u64(0)
+		current_graph_hash := result.graph_hash
+		current_info := level_pcg_graph_asset_info_resolve(generator.graph_path, EXT.allocator)
+		if current_info.ok && current_info.source_hash != 0 do current_graph_hash = current_info.source_hash
+		level_pcg_graph_asset_info_free(&current_info, EXT.allocator)
 		current_hash := level_pcg_generator_source_hash(
-			generator.seed, generator.bounds, generator.have_bounds, result.graph_hash,
+			generator.seed, generator.bounds, generator.have_bounds, current_graph_hash,
 			level_pcg_bounds_parameter_hash(generator), splat_revision,
 		)
 		// A newer edit landed while the job ran: keep the last result visible as
@@ -916,10 +899,10 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 	level_pcg_state_ensure()
 	index := level_pcg_generator_index_by_id(id)
 	if index < 0 do return false
-	if LEVEL_PCG_STATE_VALUE.jobs != nil {
-		if job := level_pcg_job_find(id); job != nil {
-			if EditorJob.editor_job_running(&job.job) do return false
-		}
+	if allow_async {
+		if level_pcg_job_find(id) != nil do return false
+	} else {
+		level_pcg_jobs_cancel_for(id)
 	}
 	generator := &LEVEL_DOC_VALUE.generators[index]
 	level_pcg_ghost_mark_stale(id)
@@ -939,8 +922,8 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		message := len(graph_info.error) > 0 ? graph_info.error : "PCG graph asset could not be resolved"
 		level_pcg_graph_asset_register(generator, &graph_info)
 		level_pcg_graph_cache_store_failure(generator)
-		level_pcg_graph_asset_info_free(&graph_info, allocator)
 		level_pcg_generator_set_status(generator, .Error, message)
+		level_pcg_graph_asset_info_free(&graph_info, allocator)
 		level_pcg_preview_set(id, nil, {}, false, .Error, generator.status_message, 0)
 		level_pcg_ghost_rebuild(id)
 		return false
@@ -995,6 +978,20 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 		request.asset_root = root
 	}
 	request.terrain = level_pcg_terrain_snapshot_init(&LEVEL_DOC_VALUE.terrain, allocator)
+	uses_nav_sampler := strings.contains(string(request.graph_text), LEVEL_PCG_NAV_MESH_SAMPLER_TYPE)
+	if !uses_nav_sampler {
+		for entry in request.subgraphs {
+			if strings.contains(entry.text, LEVEL_PCG_NAV_MESH_SAMPLER_TYPE) {
+				uses_nav_sampler = true
+				break
+			}
+		}
+	}
+	if uses_nav_sampler && (generator.have_bounds ||
+	   generator.bounds.max.x > generator.bounds.min.x ||
+	   generator.bounds.max.z > generator.bounds.min.z) {
+		request.nav = level_pcg_nav_snapshot_build(generator.bounds, &request.terrain, allocator)
+	}
 	if len(generator.assets) > 0 {
 		request.assets = make([]LEVEL_PCG_ASSET, len(generator.assets), allocator)
 		for asset, i in generator.assets {
@@ -1056,7 +1053,10 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 // level_pcg_step is the .PostUpdate PCG system. It consumes finished generator
 // jobs, cancels jobs whose generator vanished and prunes stale previews.
 @(private)
-level_pcg_step :: proc(_: rawptr) {
+level_pcg_step :: proc "c" (user: rawptr, dt: f32) {
+	context = runtime.default_context()
+	_ = user
+	_ = dt
 	if !LEVEL_PCG_STATE_VALUE.initialized do return
 	if LEVEL_PCG_STATE_VALUE.jobs != nil {
 		for i := len(LEVEL_PCG_STATE_VALUE.jobs) - 1; i >= 0; i -= 1 {
@@ -1293,7 +1293,7 @@ level_pcg_delete_selected_generator :: proc() -> bool {
 			level_pcg_generator_free(&removed, EXT.allocator)
 			continue
 		}
-		entries[k] = LEVEL_UNDO_PCG_ENTRY{index = index, generator = removed}
+		entries[removed_count] = LEVEL_UNDO_PCG_ENTRY{index = index, generator = removed}
 		removed_count += 1
 		level_pcg_jobs_cancel_for(id)
 		level_pcg_graph_cache_clear(id)
@@ -1304,6 +1304,7 @@ level_pcg_delete_selected_generator :: proc() -> bool {
 		delete(entries, EXT.allocator)
 		return false
 	}
+	if removed_count != len(entries) do entries = entries[:removed_count]
 	if removed_count == 1 {
 		entry := entries[0]
 		delete(entries, EXT.allocator)

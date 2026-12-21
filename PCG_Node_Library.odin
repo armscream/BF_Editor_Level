@@ -12,7 +12,7 @@ import "core:strings"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 LEVEL_PCG_VOLUME_GRID_TYPE :: "Volume Grid"
 LEVEL_PCG_LEVEL_SOCKETS_TYPE :: "Level Sockets"

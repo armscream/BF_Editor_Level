@@ -11,7 +11,7 @@ import "core:testing"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_gap_test_write_btex :: proc(t: ^testing.T, path: string) -> bool {

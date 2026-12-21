@@ -13,7 +13,6 @@ package BF_Editor_Level
 import "core:strconv"
 import "core:strings"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 import shader_graph "../../Shared/Shader_Graph"
 
 LEVEL_MATERIAL_IR_DEPTH_MAX :: 64
@@ -23,20 +22,21 @@ LEVEL_MATERIAL_IR_DEPTH_MAX :: 64
 // materialise the sample once (see Emit_Ctx in Shader_Graph/emit.odin).
 @(private)
 Level_IR_Key :: struct {
-	node: NG.Graph_Node_ID,
-	port: NG.Graph_Port_ID,
+	node: CGUI.Graph_Node_ID,
+	port: CGUI.Graph_Port_ID,
 }
 
 @(private)
 Level_IR_Ctx :: struct {
-	b:        ^shader_graph.Builder,
-	model:    ^NG.Node_Graph,
-	samplers: ^[dynamic]shader_graph.Sampler,
-	features: shader_graph.Features,
-	triplanar: bool,
-	depth:    int,
-	failed:   bool,
-	memo:     map[Level_IR_Key]^shader_graph.Expr,
+	b:          ^shader_graph.Builder,
+	model:      ^CGUI.Node_Graph,
+	samplers:   ^[dynamic]shader_graph.Sampler,
+	features:   shader_graph.Features,
+	triplanar:  bool,
+	depth:      int,
+	failed:     bool,
+	memo:       map[Level_IR_Key]^shader_graph.Expr,
+	attributes: ^CGUI.Graph_Node,
 }
 
 // level_material_graph_to_ir lowers the graph's output sinks. It prefers the
@@ -45,7 +45,7 @@ Level_IR_Ctx :: struct {
 // returned so the caller can report which part is unsupported).
 @(private)
 level_material_graph_to_ir :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	b: ^shader_graph.Builder,
 ) -> (mat: ^shader_graph.Material, ok: bool) {
 	if model == nil || b == nil do return nil, false
@@ -62,26 +62,30 @@ level_material_graph_to_ir :: proc(
 	// The output's triplanar switch projects unconnected texture samplers along
 	// the world axes, so cliffs do not stretch the material.
 	ctx.triplanar = level_material_config_bool(&ctx, out, LEVEL_MATERIAL_TRIPLANAR_KEY)
+	ctx.attributes = level_material_attribute_source(&ctx, out)
 
 	mat = new(shader_graph.Material, b.alloc)
+	pbr_sink := out.type_name == LEVEL_MATERIAL_PBR_OUTPUT
+	transparent := pbr_sink && level_material_config_bool(&ctx, out, LEVEL_MATERIAL_TRANSPARENT_KEY)
+	double_sided := pbr_sink && level_material_config_bool(&ctx, out, LEVEL_MATERIAL_DOUBLE_SIDED_KEY)
 	mat.bucket = shader_graph.Bucket {
-		domain         = .Terrain,
-		material_class = .Opaque,
-		cull           = .None,
+		domain         = pbr_sink ? .Geometry : .Terrain,
+		material_class = transparent ? .Transparent : .Opaque,
+		cull           = pbr_sink && !double_sided ? .Back : .None,
 	}
 	mat.surface = shader_graph.Surface {
-		base_colour    = level_material_ir_input(&ctx, out, "Base Colour"),
-		metallic       = level_material_ir_input(&ctx, out, "Metallic"),
-		ao             = level_material_ir_input(&ctx, out, "AO"),
-		normal_tangent = level_material_ir_input(&ctx, out, "Normal Tangent"),
-		specular       = level_material_ir_input(&ctx, out, "Specular"),
-		roughness      = level_material_ir_input(&ctx, out, "Roughness"),
-		anisotropy     = level_material_ir_input(&ctx, out, "Anisotropy"),
+		base_colour    = level_material_ir_output_channel(&ctx, out, "Base Colour"),
+		metallic       = level_material_ir_output_channel(&ctx, out, "Metallic"),
+		ao             = level_material_ir_output_channel(&ctx, out, "AO"),
+		normal_tangent = level_material_ir_output_channel(&ctx, out, "Normal Tangent"),
+		specular       = level_material_ir_output_channel(&ctx, out, "Specular"),
+		roughness      = level_material_ir_output_channel(&ctx, out, "Roughness"),
+		anisotropy     = level_material_ir_output_channel(&ctx, out, "Anisotropy"),
 		pom            = level_material_ir_pom(&ctx, out),
-		emissive       = level_material_ir_input(&ctx, out, "Emissive Colour"),
-		opacity        = level_material_ir_input(&ctx, out, "Opacity"),
-		opacity_mask   = level_material_ir_input(&ctx, out, "Opacity Mask"),
-		temperature    = level_material_ir_input(&ctx, out, "Temperature"),
+		emissive       = level_material_ir_output_channel(&ctx, out, "Emissive Colour"),
+		opacity        = level_material_ir_output_channel(&ctx, out, "Opacity"),
+		opacity_mask   = level_material_ir_output_channel(&ctx, out, "Opacity Mask"),
+		temperature    = level_material_ir_output_channel(&ctx, out, "Temperature"),
 	}
 	// The parallax depth is baked into the shader, so it is a scalar config on
 	// the output node rather than a graph expression.
@@ -92,6 +96,11 @@ level_material_graph_to_ir :: proc(
 		&ctx, out, LEVEL_MATERIAL_ALPHA_CUTOFF_KEY, LEVEL_MATERIAL_ALPHA_CUTOFF_DEFAULT,
 	)
 	mat.features = level_material_derive_features(&ctx, out)
+	if strings.equal_fold(
+		level_material_config_string(&ctx, out, LEVEL_MATERIAL_SHADING_MODEL_KEY), "Unlit",
+	) {
+		mat.features |= {.Unlit}
+	}
 	// A triplanar normal is already world-space; key it so the emitter skips the
 	// tangent TBN instead of re-rotating it on slopes.
 	if level_material_expr_has(mat.surface.normal_tangent, .Triplanar_Normal) {
@@ -108,14 +117,19 @@ level_material_graph_to_ir :: proc(
 @(private)
 level_material_derive_features :: proc(
 	ctx: ^Level_IR_Ctx,
-	out: ^NG.Graph_Node,
+	out: ^CGUI.Graph_Node,
 ) -> shader_graph.Features {
 	features := ctx.features
 	if ctx.triplanar do features |= {.Triplanar}
-	if level_material_port_connected(ctx, out, "Normal Tangent") do features |= {.Normal_Map}
-	if level_material_port_connected(ctx, out, "Emissive Colour") do features |= {.Emissive}
-	if level_material_port_connected(ctx, out, "POM/SPOM") do features |= {.POM}
-	if level_material_port_connected(ctx, out, "Opacity Mask") do features |= {.Alpha_Test}
+	if level_material_output_connected(ctx, out, "Normal Tangent") do features |= {.Normal_Map}
+	if level_material_output_connected(ctx, out, "Emissive Colour") do features |= {.Emissive}
+	if level_material_output_connected(ctx, out, "POM/SPOM") do features |= {.POM}
+	if level_material_output_connected(ctx, out, "Opacity Mask") do features |= {.Alpha_Test}
+	if out.type_name == LEVEL_MATERIAL_PBR_OUTPUT &&
+	   (level_material_config_bool(ctx, out, LEVEL_MATERIAL_TRANSPARENT_KEY) ||
+	    level_material_output_connected(ctx, out, "Opacity")) {
+		features |= {.Alpha_Blend}
+	}
 	// A splat sampler changes how layer masks are resolved even though it lowers
 	// to a neutral value today; the editor places with it, so key it.
 	for &node in ctx.model.nodes {
@@ -130,16 +144,61 @@ level_material_derive_features :: proc(
 @(private)
 level_material_port_connected :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 ) -> bool {
 	port := level_graph_port_id(ctx.model, node.id, name, .Input)
 	if port.index == 0 do return false
-	return NG.Graph_Wire_Into(ctx.model, node.id, port).index != 0
+	return CGUI.Graph_Wire_Into(ctx.model, node.id, port).index != 0
+}
+
+// level_material_attribute_source resolves the Make Material Attributes node
+// feeding the output's Material Attributes pin, if any. The Make node's inputs
+// then act as fallback channels for the output's individual pins.
+@(private)
+level_material_attribute_source :: proc(
+	ctx: ^Level_IR_Ctx,
+	out: ^CGUI.Graph_Node,
+) -> ^CGUI.Graph_Node {
+	port := level_graph_port_id(ctx.model, out.id, "Material Attributes", .Input)
+	if port.index == 0 do return nil
+	wire_id := CGUI.Graph_Wire_Into(ctx.model, out.id, port)
+	if wire_id.index == 0 do return nil
+	wire := CGUI.Node_Graph_Wire_Of(ctx.model, wire_id)
+	if wire == nil do return nil
+	src := CGUI.Node_Graph_Node_Of(ctx.model, wire.from_node)
+	if src != nil && src.type_name == "Make Material Attributes" do return src
+	return nil
 }
 
 @(private)
-level_material_find_output :: proc(model: ^NG.Node_Graph) -> ^NG.Graph_Node {
+level_material_output_connected :: proc(
+	ctx: ^Level_IR_Ctx,
+	out: ^CGUI.Graph_Node,
+	name: string,
+) -> bool {
+	if level_material_port_connected(ctx, out, name) do return true
+	if ctx.attributes != nil && level_material_port_connected(ctx, ctx.attributes, name) do return true
+	return false
+}
+
+@(private)
+level_material_ir_output_channel :: proc(
+	ctx: ^Level_IR_Ctx,
+	out: ^CGUI.Graph_Node,
+	name: string,
+) -> ^shader_graph.Expr {
+	if level_material_port_connected(ctx, out, name) {
+		return level_material_ir_input(ctx, out, name)
+	}
+	if ctx.attributes != nil {
+		return level_material_ir_input(ctx, ctx.attributes, name)
+	}
+	return level_material_ir_input(ctx, out, name)
+}
+
+@(private)
+level_material_find_output :: proc(model: ^CGUI.Node_Graph) -> ^CGUI.Graph_Node {
 	if model == nil do return nil
 	for &node in model.nodes {
 		if node.alive && node.type_name == LEVEL_MATERIAL_GRAPH_OUTPUT do return &node
@@ -156,16 +215,26 @@ level_material_find_output :: proc(model: ^NG.Node_Graph) -> ^NG.Graph_Node {
 @(private)
 level_material_ir_input :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 ) -> ^shader_graph.Expr {
 	port := level_graph_port_id(ctx.model, node.id, name, .Input)
-	if port.index == 0 do return level_material_ir_default(ctx, node, NG.INVALID_GRAPH_PORT_ID)
+	if port.index == 0 do return level_material_ir_default(ctx, node, CGUI.INVALID_GRAPH_PORT_ID)
 
-	wire_id := NG.Graph_Wire_Into(ctx.model, node.id, port)
+	wire_id := CGUI.Graph_Wire_Into(ctx.model, node.id, port)
 	if wire_id.index != 0 {
-		wire := NG.Node_Graph_Wire_Of(ctx.model, wire_id)
-		if wire != nil do return level_material_ir_output(ctx, wire.from_node, wire.from_port)
+		wire := CGUI.Node_Graph_Wire_Of(ctx.model, wire_id)
+		if wire != nil {
+			expr := level_material_ir_output(ctx, wire.from_node, wire.from_port)
+			// Implicit pin conversion: scalar replicates, wider vectors truncate.
+			if desc := CGUI.Node_Graph_Port_Of(ctx.model, node.id, port); desc != nil {
+				switch desc.type {
+				case LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_VEC2, LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_VEC4:
+					expr = level_material_ir_coerce(ctx, expr, desc.type)
+				}
+			}
+			return expr
+		}
 	}
 
 	if expr, composed := level_material_ir_components(ctx, node, port); composed {
@@ -179,10 +248,10 @@ level_material_ir_input :: proc(
 @(private)
 level_material_ir_components :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
-	port_id: NG.Graph_Port_ID,
+	node: ^CGUI.Graph_Node,
+	port_id: CGUI.Graph_Port_ID,
 ) -> (^shader_graph.Expr, bool) {
-	parent := NG.Node_Graph_Port_Of(ctx.model, node.id, port_id)
+	parent := CGUI.Node_Graph_Port_Of(ctx.model, node.id, port_id)
 	if parent == nil || parent.type != "vec3" do return nil, false
 
 	defaults: [3]f32
@@ -195,7 +264,7 @@ level_material_ir_components :: proc(
 	wired := false
 	for i in 0 ..< 3 {
 		components[i] = shader_graph.f32_expr(ctx.b, defaults[i])
-		component_port: ^NG.Graph_Port = nil
+		component_port: ^CGUI.Graph_Port = nil
 		for &candidate in node.ports {
 			if !candidate.alive || candidate.direction != .Input do continue
 			if candidate.component_of != port_id || candidate.component != i32(i) do continue
@@ -204,16 +273,16 @@ level_material_ir_components :: proc(
 		}
 		if component_port == nil do continue
 
-		wire_id := NG.Graph_Wire_Into(ctx.model, node.id, component_port.id)
+		wire_id := CGUI.Graph_Wire_Into(ctx.model, node.id, component_port.id)
 		if wire_id.index == 0 do continue
-		wire := NG.Node_Graph_Wire_Of(ctx.model, wire_id)
+		wire := CGUI.Node_Graph_Wire_Of(ctx.model, wire_id)
 		if wire == nil do continue
 
 		// The source pin may itself be a split channel (a texture RGB's X/Y/Z).
 		// Lower the parent vector, then take the requested channel. Split RGBA
 		// already selects its channel by port name, so it is left alone.
-		src_node := NG.Node_Graph_Node_Of(ctx.model, wire.from_node)
-		src_port := NG.Node_Graph_Port_Of(ctx.model, wire.from_node, wire.from_port)
+		src_node := CGUI.Node_Graph_Node_Of(ctx.model, wire.from_node)
+		src_port := CGUI.Node_Graph_Port_Of(ctx.model, wire.from_node, wire.from_port)
 		if src_port != nil && src_port.component >= 0 && src_node != nil &&
 		   src_node.type_name != "Split RGBA" {
 			vector := level_material_ir_output(ctx, wire.from_node, src_port.component_of)
@@ -231,16 +300,16 @@ level_material_ir_components :: proc(
 // unconnected port's default is 0, but a non-nil expression would still emit
 // the full height march and its extra texture work.
 @(private)
-level_material_ir_pom :: proc(ctx: ^Level_IR_Ctx, node: ^NG.Graph_Node) -> ^shader_graph.Expr {
-	if !level_material_port_connected(ctx, node, "POM/SPOM") do return nil
-	return level_material_ir_input(ctx, node, "POM/SPOM")
+level_material_ir_pom :: proc(ctx: ^Level_IR_Ctx, node: ^CGUI.Graph_Node) -> ^shader_graph.Expr {
+	if !level_material_output_connected(ctx, node, "POM/SPOM") do return nil
+	return level_material_ir_output_channel(ctx, node, "POM/SPOM")
 }
 
 @(private)
 level_material_ir_output :: proc(
 	ctx: ^Level_IR_Ctx,
-	node_id: NG.Graph_Node_ID,
-	port_id: NG.Graph_Port_ID,
+	node_id: CGUI.Graph_Node_ID,
+	port_id: CGUI.Graph_Port_ID,
 ) -> ^shader_graph.Expr {
 	key := Level_IR_Key{node = node_id, port = port_id}
 	if cached, ok := ctx.memo[key]; ok do return cached
@@ -255,8 +324,8 @@ level_material_ir_output :: proc(
 @(private)
 level_material_ir_texture_channel :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
-	port: ^NG.Graph_Port,
+	node: ^CGUI.Graph_Node,
+	port: ^CGUI.Graph_Port,
 ) -> (^shader_graph.Expr, bool) {
 	if node == nil || port == nil {return nil, false}
 	if port.name != "RGB" && port.name != "A" {return nil, false}
@@ -271,16 +340,38 @@ level_material_ir_texture_channel :: proc(
 
 // level_material_ir_sampler_sample lowers a Texture Sampler to its full RGBA
 // sample once per node, so its RGB and A outputs share one texture fetch.
+// level_material_sampler_path resolves the texture source for a sampler: the
+// Tex pin's Texture Object when wired, otherwise the node's own config.
+@(private)
+level_material_sampler_path :: proc(ctx: ^Level_IR_Ctx, node: ^CGUI.Graph_Node) -> string {
+	path := level_material_config_string(ctx, node, LEVEL_MATERIAL_TEXTURE_KEY)
+	tex_port := level_graph_port_id(ctx.model, node.id, "Tex", .Input)
+	if tex_port.index != 0 {
+		wire_id := CGUI.Graph_Wire_Into(ctx.model, node.id, tex_port)
+		if wire_id.index != 0 {
+			wire := CGUI.Node_Graph_Wire_Of(ctx.model, wire_id)
+			if wire != nil {
+				src := CGUI.Node_Graph_Node_Of(ctx.model, wire.from_node)
+				if src != nil && (src.type_name == "Texture Object" || src.type_name == "Texture Object Parameter") {
+					other := level_material_config_string(ctx, src, LEVEL_MATERIAL_TEXTURE_KEY)
+					if len(other) > 0 && other != LEVEL_MATERIAL_TEXTURE_NONE do path = other
+				}
+			}
+		}
+	}
+	return path
+}
+
 @(private)
 level_material_ir_sampler_sample :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 ) -> ^shader_graph.Expr {
-	key := Level_IR_Key{node = node.id, port = NG.INVALID_GRAPH_PORT_ID}
+	key := Level_IR_Key{node = node.id, port = CGUI.INVALID_GRAPH_PORT_ID}
 	if cached, ok := ctx.memo[key]; ok do return cached
 	b := ctx.b
 	sample: ^shader_graph.Expr
-	path := level_material_config_string(ctx, node, LEVEL_MATERIAL_TEXTURE_KEY)
+	path := level_material_sampler_path(ctx, node)
 	if len(path) == 0 || path == LEVEL_MATERIAL_TEXTURE_NONE {
 		// An unconfigured sampler is a neutral placeholder so a default graph
 		// still compiles; only a real texture needs descriptor binding.
@@ -322,22 +413,22 @@ level_material_ir_sampler_sample :: proc(
 @(private)
 level_material_ir_reroute :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
-	port: ^NG.Graph_Port,
+	node: ^CGUI.Graph_Node,
+	port: ^CGUI.Graph_Port,
 ) -> ^shader_graph.Expr {
 	inputs: [8]^shader_graph.Expr
 	count := 0
 	for &candidate in node.ports {
 		if !candidate.alive || candidate.direction == .Output do continue
-		wire_id := NG.Graph_Wire_Into(ctx.model, node.id, candidate.id)
+		wire_id := CGUI.Graph_Wire_Into(ctx.model, node.id, candidate.id)
 		if wire_id.index == 0 do continue
-		wire := NG.Node_Graph_Wire_Of(ctx.model, wire_id)
+		wire := CGUI.Node_Graph_Wire_Of(ctx.model, wire_id)
 		if wire == nil do continue
 		if count < len(inputs) do inputs[count] = level_material_ir_output(ctx, wire.from_node, wire.from_port)
 		count += 1
 	}
 	if count == 0 || inputs[0] == nil {
-		return level_material_ir_default(ctx, node, port != nil ? port.id : NG.INVALID_GRAPH_PORT_ID)
+		return level_material_ir_default(ctx, node, port != nil ? port.id : CGUI.INVALID_GRAPH_PORT_ID)
 	}
 	if node.kind != .Reroute_Convert do return inputs[0]
 
@@ -379,6 +470,17 @@ level_material_ir_coerce :: proc(
 			return shader_graph.swizzle(b, source, "xyz")
 		}
 		return source
+	case "vec4":
+		#partial switch source.type {
+		case .F32:
+			return shader_graph.splat(b, source, .Vec4)
+		case .Vec3:
+			return shader_graph.append_expr(b, source, shader_graph.f32_expr(b, 1))
+		case .Vec2:
+			zeros := shader_graph.val(b, .Vec2, {0, 0, 0, 0})
+			return shader_graph.append_expr(b, source, zeros)
+		}
+		return source
 	}
 	return source
 }
@@ -408,13 +510,13 @@ level_material_ir_combine :: proc(
 @(private)
 level_material_ir_output_uncached :: proc(
 	ctx: ^Level_IR_Ctx,
-	node_id: NG.Graph_Node_ID,
-	port_id: NG.Graph_Port_ID,
+	node_id: CGUI.Graph_Node_ID,
+	port_id: CGUI.Graph_Port_ID,
 ) -> ^shader_graph.Expr {
 	b := ctx.b
-	node := NG.Node_Graph_Node_Of(ctx.model, node_id)
+	node := CGUI.Node_Graph_Node_Of(ctx.model, node_id)
 	if node == nil do return shader_graph.f32_expr(b, 0)
-	port := NG.Node_Graph_Port_Of(ctx.model, node_id, port_id)
+	port := CGUI.Node_Graph_Port_Of(ctx.model, node_id, port_id)
 
 	ctx.depth += 1
 	defer ctx.depth -= 1
@@ -442,7 +544,7 @@ level_material_ir_output_uncached :: proc(
 		return shader_graph.f32_expr(b, level_material_config_f32(ctx, node, "value", 0.5))
 
 	case "Colour":
-		if value, has := NG.Graph_Get_Config_Value(ctx.model, node.id, "value"); has {
+		if value, has := CGUI.Graph_Get_Config_Value(ctx.model, node.id, "value"); has {
 			#partial switch c in value {
 			case CGUI.Colour:
 				return shader_graph.vec3_expr(b, c.r, c.g, c.b)
@@ -469,8 +571,8 @@ level_material_ir_output_uncached :: proc(
 	case "Terrain Slope":
 		return shader_graph.input(b, .Terrain_Slope)
 
-	case "Texture Sampler":
-		// The sampler exposes RGB and A only; both read the same RGBA sample.
+	case "Texture Sampler", "Texture Sample Parameter 2D":
+		// RGBA returns the full sample; RGB and A share the same fetch.
 		sample := level_material_ir_sampler_sample(ctx, node)
 		if port != nil {
 			switch port.name {
@@ -736,6 +838,7 @@ level_material_ir_output_uncached :: proc(
 		return shader_graph.f32_expr(b, 0)
 
 	case:
+		if expr, handled := level_material_ir_extended(ctx, node, port); handled do return expr
 		ctx.failed = true
 		return shader_graph.f32_expr(b, 0)
 	}
@@ -745,7 +848,7 @@ level_material_ir_output_uncached :: proc(
 // material layer id. Live pins use the layer's display name; legacy saved
 // graphs with "Layer N" labels still resolve by number.
 @(private)
-level_material_splat_layer_for_pin :: proc(port: ^NG.Graph_Port) -> u8 {
+level_material_splat_layer_for_pin :: proc(port: ^CGUI.Graph_Port) -> u8 {
 	if port == nil do return 1
 	splat := &LEVEL_DOC_VALUE.terrain.splat
 	labels := level_splat_pin_labels(splat, level_material_splat_layer_count())
@@ -762,12 +865,12 @@ level_material_splat_layer_for_pin :: proc(port: ^NG.Graph_Port) -> u8 {
 @(private)
 level_material_ir_default :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
-	port_id: NG.Graph_Port_ID,
+	node: ^CGUI.Graph_Node,
+	port_id: CGUI.Graph_Port_ID,
 ) -> ^shader_graph.Expr {
 	b := ctx.b
 	if port_id.index == 0 do return shader_graph.f32_expr(b, 0)
-	port := NG.Node_Graph_Port_Of(ctx.model, node.id, port_id)
+	port := CGUI.Node_Graph_Port_Of(ctx.model, node.id, port_id)
 	if port == nil do return shader_graph.f32_expr(b, 0)
 
 	#partial switch value in port.default_value {
@@ -797,11 +900,11 @@ level_material_ir_default :: proc(
 @(private)
 level_material_config_f32 :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: f32,
 ) -> f32 {
-	if value, has := NG.Graph_Get_Config_Value(ctx.model, node.id, key); has {
+	if value, has := CGUI.Graph_Get_Config_Value(ctx.model, node.id, key); has {
 		if v, ok := value.(f32); ok do return v
 		if v, ok := value.(i32); ok do return f32(v)
 	}
@@ -811,10 +914,10 @@ level_material_config_f32 :: proc(
 @(private)
 level_material_config_string :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	key: string,
 ) -> string {
-	if value, has := NG.Graph_Get_Config_Value(ctx.model, node.id, key); has {
+	if value, has := CGUI.Graph_Get_Config_Value(ctx.model, node.id, key); has {
 		if v, ok := value.(string); ok do return v
 	}
 	return ""
@@ -823,11 +926,11 @@ level_material_config_string :: proc(
 @(private)
 level_material_config_int :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: int,
 ) -> int {
-	if value, has := NG.Graph_Get_Config_Value(ctx.model, node.id, key); has {
+	if value, has := CGUI.Graph_Get_Config_Value(ctx.model, node.id, key); has {
 		if v, ok := value.(i32); ok do return int(v)
 		if v, ok := value.(f32); ok do return int(v)
 	}
@@ -837,11 +940,11 @@ level_material_config_int :: proc(
 @(private)
 level_material_config_bool :: proc(
 	ctx: ^Level_IR_Ctx,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback := false,
 ) -> bool {
-	if value, has := NG.Graph_Get_Config_Value(ctx.model, node.id, key); has {
+	if value, has := CGUI.Graph_Get_Config_Value(ctx.model, node.id, key); has {
 		if v, ok := value.(bool); ok do return v
 	}
 	return fallback

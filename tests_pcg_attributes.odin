@@ -8,7 +8,7 @@ import "core:testing"
 
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_attr_test_eval :: proc(graph: ^NG.Node_Graph) -> LEVEL_PCG_EVAL_RESULT {

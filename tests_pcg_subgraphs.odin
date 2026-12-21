@@ -9,7 +9,7 @@ import "core:testing"
 
 import CoreEditor "../../Core/Editor"
 import formats "../../Shared/Asset_Formats"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_sub_test_child_text :: proc(t: ^testing.T) -> string {

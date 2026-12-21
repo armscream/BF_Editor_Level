@@ -12,10 +12,9 @@ import "core:path/filepath"
 import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 LEVEL_SCRIPT_GRAPH_TOOL_KEY :: "level_script_graph"
-LEVEL_DIALOG_SCRIPT_GRAPH :: u64(0x4C45_5645_4C11)
+LEVEL_DIALOG_SCRIPT_GRAPH :: "level/script_graph"
 LEVEL_SCRIPT_GRAPH_KIND :: "Script"
 LEVEL_SCRIPT_GRAPH_FILE :: "script.bgraph"
 
@@ -133,15 +132,7 @@ level_script_graph_set_status :: proc(text: string) {
 
 @(private)
 level_script_graph_asset_path :: proc(file: string) -> string {
-	root, ok := level_project_root(EXT.allocator)
-	if !ok do return ""
-	defer delete(root, EXT.allocator)
-	dir, dir_err := filepath.join({root, "assets", "graphs", "script"}, EXT.allocator)
-	if dir_err != nil do return ""
-	defer delete(dir, EXT.allocator)
-	path, path_err := filepath.join({dir, file}, EXT.allocator)
-	if path_err != nil do return ""
-	return path
+	return CoreEditor.editor_graph_asset_path("script", file, EXT.allocator)
 }
 
 @(private)
@@ -191,12 +182,12 @@ level_script_graph_build :: proc "c" (
 level_script_graph_configure :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_SCRIPT.graph
 	if graph.index == 0 do return
-	model := NG.node_graph_model(gui, graph)
+	model := CGUI.node_graph_model(gui, graph)
 	if model == nil do return
 	level_script_graph_register_catalog(model)
 	level_graph_apply_config(
 		gui, graph, LEVEL_SCRIPT_GRAPH_KIND, level_script_type_compatible, true,
-		NG.Graph_Callbacks {
+		CGUI.Graph_Callbacks {
 			node_double_click   = level_script_graph_node_double_click,
 			wire_connect_failed = level_script_graph_wire_connect_failed,
 		},
@@ -207,7 +198,7 @@ level_script_graph_configure :: proc(gui: ^CGUI.GUI) {
 level_script_graph_node_double_click :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	node: NG.Graph_Node_ID,
+	node: CGUI.Graph_Node_ID,
 ) {
 	context = runtime.default_context()
 	_ = graph
@@ -219,10 +210,10 @@ level_script_graph_node_double_click :: proc(
 level_script_graph_wire_connect_failed :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	from_node: NG.Graph_Node_ID,
-	from_port: NG.Graph_Port_ID,
-	to_node: NG.Graph_Node_ID,
-	to_port: NG.Graph_Port_ID,
+	from_node: CGUI.Graph_Node_ID,
+	from_port: CGUI.Graph_Port_ID,
+	to_node: CGUI.Graph_Node_ID,
+	to_port: CGUI.Graph_Port_ID,
 ) {
 	context = runtime.default_context()
 	_ = g
@@ -237,16 +228,16 @@ level_script_graph_wire_connect_failed :: proc(
 @(private)
 level_script_graph_connect :: proc(
 	gui: ^CGUI.GUI,
-	from, to: NG.Graph_Node_ID,
+	from, to: CGUI.Graph_Node_ID,
 	from_name, to_name: string,
 ) {
 	graph := LEVEL_SCRIPT.graph
-	model := NG.node_graph_model(gui, graph)
+	model := CGUI.node_graph_model(gui, graph)
 	if model == nil do return
 	from_port := level_graph_port_id(model, from, from_name, .Output)
 	to_port := level_graph_port_id(model, to, to_name, .Input)
 	if from_port.index != 0 && to_port.index != 0 {
-		_ = NG.node_graph_connect(gui, graph, from, from_port, to, to_port)
+		_ = CGUI.node_graph_connect(gui, graph, from, from_port, to, to_port)
 	}
 }
 
@@ -254,11 +245,11 @@ level_script_graph_connect :: proc(
 level_script_graph_populate_default :: proc(gui: ^CGUI.GUI) {
 	graph := LEVEL_SCRIPT.graph
 	if graph.index == 0 do return
-	entry := NG.node_graph_add_typed_node(gui, graph, "On Begin Play", CGUI.Vec2{40, 120})
-	log := NG.node_graph_add_typed_node(gui, graph, "Log", CGUI.Vec2{340, 120})
-	message := NG.node_graph_add_typed_node(gui, graph, "String Input", CGUI.Vec2{40, 260})
-	if model := NG.node_graph_model(gui, graph); model != nil && message.index != 0 {
-		NG.Graph_Set_Config_Value(model, message, "value", NG.Graph_Value("Hello from script"))
+	entry := CGUI.node_graph_add_typed_node(gui, graph, "On Begin Play", CGUI.Vec2{40, 120})
+	log := CGUI.node_graph_add_typed_node(gui, graph, "Log", CGUI.Vec2{340, 120})
+	message := CGUI.node_graph_add_typed_node(gui, graph, "String Input", CGUI.Vec2{40, 260})
+	if model := CGUI.node_graph_model(gui, graph); model != nil && message.index != 0 {
+		CGUI.Graph_Set_Config_Value(model, message, "value", CGUI.Graph_Value("Hello from script"))
 	}
 	level_script_graph_connect(gui, entry, log, "Exec", "Exec")
 	level_script_graph_connect(gui, message, log, "Value", "Value")
@@ -294,8 +285,8 @@ level_script_graph_new_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	_ = id
 	if LEVEL_SCRIPT.graph.index == 0 do return
 	header := fmt.tprintf("graph version=1 kind=\"%s\"\n", LEVEL_SCRIPT_GRAPH_KIND)
-	if !NG.node_graph_load(LEVEL_SCRIPT.gui, LEVEL_SCRIPT.graph, header) do return
-	NG.node_graph_set_kind(LEVEL_SCRIPT.gui, LEVEL_SCRIPT.graph, LEVEL_SCRIPT_GRAPH_KIND)
+	if !CGUI.node_graph_load(LEVEL_SCRIPT.gui, LEVEL_SCRIPT.graph, header) do return
+	CGUI.node_graph_set_kind(LEVEL_SCRIPT.gui, LEVEL_SCRIPT.graph, LEVEL_SCRIPT_GRAPH_KIND)
 	level_script_graph_populate_default(LEVEL_SCRIPT.gui)
 	level_script_graph_set_status("New script graph.")
 }
@@ -331,7 +322,7 @@ level_script_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32)
 		return
 	}
 	defer delete(data, EXT.allocator)
-	if !NG.node_graph_load(LEVEL_SCRIPT.gui, LEVEL_SCRIPT.graph, string(data)) {
+	if !CGUI.node_graph_load(LEVEL_SCRIPT.gui, LEVEL_SCRIPT.graph, string(data)) {
 		level_log(fmt.tprintf("script graph: %s is not a script graph\n", file), reveal = true)
 		return
 	}
@@ -352,8 +343,8 @@ level_script_graph_step :: proc() {
 }
 
 @(private)
-level_script_data_in :: proc(name, type: string) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_script_data_in :: proc(name, type: string) -> CGUI.Graph_Port_Desc {
+	return CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = .Input,
 		port_kind = .Data,
@@ -364,8 +355,8 @@ level_script_data_in :: proc(name, type: string) -> NG.Graph_Port_Desc {
 }
 
 @(private)
-level_script_data_out :: proc(name, type: string) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_script_data_out :: proc(name, type: string) -> CGUI.Graph_Port_Desc {
+	return CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = .Output,
 		port_kind = .Data,
@@ -376,8 +367,8 @@ level_script_data_out :: proc(name, type: string) -> NG.Graph_Port_Desc {
 }
 
 @(private)
-level_script_exec_in :: proc(name: string) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_script_exec_in :: proc(name: string) -> CGUI.Graph_Port_Desc {
+	return CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = .Input,
 		port_kind = .Exec,
@@ -388,8 +379,8 @@ level_script_exec_in :: proc(name: string) -> NG.Graph_Port_Desc {
 }
 
 @(private)
-level_script_exec_out :: proc(name: string) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_script_exec_out :: proc(name: string) -> CGUI.Graph_Port_Desc {
+	return CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = .Output,
 		port_kind = .Exec,
@@ -400,50 +391,50 @@ level_script_exec_out :: proc(name: string) -> NG.Graph_Port_Desc {
 }
 
 @(private)
-LEVEL_SCRIPT_TYPED_CONFIG := [?]NG.Graph_Config_Entry{
-	{key = "name", value = NG.Graph_Value("value")},
-	{key = "type", value = NG.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
+LEVEL_SCRIPT_TYPED_CONFIG := [?]CGUI.Graph_Config_Entry{
+	{key = "name", value = CGUI.Graph_Value("value")},
+	{key = "type", value = CGUI.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
 }
 
 @(private)
-level_script_typed_config :: proc() -> []NG.Graph_Config_Entry {
+level_script_typed_config :: proc() -> []CGUI.Graph_Config_Entry {
 	return LEVEL_SCRIPT_TYPED_CONFIG[:]
 }
 
 @(private)
 level_script_register :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	allowed: ^[dynamic]string,
-	desc: NG.Graph_Node_Type_Desc,
+	desc: CGUI.Graph_Node_Type_Desc,
 ) {
-	if NG.Graph_Register_Type(model, desc) >= 0 do append(allowed, desc.name)
+	if CGUI.Graph_Register_Type(model, desc) >= 0 do append(allowed, desc.name)
 }
 
 @(private)
 level_script_register_unary_math :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	allowed: ^[dynamic]string,
 	name, description: string,
 ) {
 	level_script_register(model, allowed, lg_type(name, "Math", description,
-		[]NG.Graph_Port_Desc{level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	))
 }
 
 @(private)
 level_script_register_binary_math :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	allowed: ^[dynamic]string,
 	name, description: string,
-	policy: NG.Graph_Port_Policy = {},
+	policy: CGUI.Graph_Port_Policy = {},
 ) {
 	node_type := lg_type(name, "Math", description,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	)
 	node_type.policy = policy
 	level_script_register(model, allowed, node_type)
@@ -451,54 +442,54 @@ level_script_register_binary_math :: proc(
 
 @(private)
 level_script_register_ternary_math :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	allowed: ^[dynamic]string,
 	name, description: string,
 ) {
 	level_script_register(model, allowed, lg_type(name, "Math", description,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("C", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	))
 }
 
 @(private)
 level_script_register_bool_binary :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	allowed: ^[dynamic]string,
 	name, description: string,
 ) {
 	level_script_register(model, allowed, lg_type(name, "Logic", description,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_BOOL),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_BOOL),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_BOOL)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_BOOL)},
 	))
 }
 
 @(private)
 level_script_register_float_compare :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	allowed: ^[dynamic]string,
 	name, description: string,
 ) {
 	level_script_register(model, allowed, lg_type(name, "Logic", description,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_BOOL)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_BOOL)},
 	))
 }
 
 // level_script_graph_register_catalog installs the Script catalog and kind. It
 // is GUI-free so the tests can exercise it on a stack graph.
 @(private)
-level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
+level_script_graph_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 	if model == nil do return
 	allowed: [dynamic]string
 	defer delete(allowed)
@@ -507,11 +498,11 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	level_script_register(model, &allowed, lg_type("On Begin Play", "Entry",
 		"Runs once when the script instance starts",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 	))
 	tick := lg_type("On Tick", "Entry", "Runs every tick",
 		nil,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Exec"),
 			level_script_data_out("Delta Seconds", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
@@ -520,45 +511,45 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	level_script_register(model, &allowed, lg_type("On Event", "Entry",
 		"Runs when the named event fires",
 		nil,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Exec"),
 			level_script_data_out("Event", LEVEL_SCRIPT_TYPE_STRING),
 		},
-		[]NG.Graph_Config_Entry{
-			{key = "event", value = NG.Graph_Value("")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "event", value = CGUI.Graph_Value("")},
 		},
 	))
 	level_script_register(model, &allowed, lg_type("On Interact", "Entry",
 		"Runs when the script entity is interacted with",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 	))
 	level_script_register(model, &allowed, lg_type("Run Once", "Entry",
 		"Runs only the first time the entry executes",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 	))
 
 	// Flow.
 	level_script_register(model, &allowed, lg_type("Branch", "Flow",
 		"Chooses one of two execution paths",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Condition", LEVEL_SCRIPT_TYPE_BOOL),
 		},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("True"),
 			level_script_exec_out("False"),
 		},
 	))
 	sequence := lg_type("Sequence", "Flow", "Runs every execution path in order",
-		[]NG.Graph_Port_Desc{level_script_exec_in("Exec")},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{level_script_exec_in("Exec")},
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Exec 1"),
 			level_script_exec_out("Exec 2"),
 		},
 	)
-	sequence.policy = NG.Graph_Port_Policy {
+	sequence.policy = CGUI.Graph_Port_Policy {
 		add_outputs = true,
 		max_outputs = 8,
 		output_prefix = "Exec",
@@ -566,45 +557,45 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	level_script_register(model, &allowed, sequence)
 	level_script_register(model, &allowed, lg_type("Do Once", "Flow",
 		"Runs its output only on the first execution",
-		[]NG.Graph_Port_Desc{level_script_exec_in("Exec")},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_in("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 	))
 	level_script_register(model, &allowed, lg_type("Gate", "Flow",
 		"Runs its output while the gate is open",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Open", LEVEL_SCRIPT_TYPE_BOOL),
 		},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 	))
 	level_script_register(model, &allowed, lg_type("Flip Flop", "Flow",
 		"Alternates between two execution paths",
-		[]NG.Graph_Port_Desc{level_script_exec_in("Exec")},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{level_script_exec_in("Exec")},
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("A"),
 			level_script_exec_out("B"),
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Multi Gate", "Flow",
 		"Runs every gate that has been opened",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Open 1", LEVEL_SCRIPT_TYPE_BOOL),
 			level_script_data_in("Open 2", LEVEL_SCRIPT_TYPE_BOOL),
 		},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Out 1"),
 			level_script_exec_out("Out 2"),
 		},
 	))
 	level_script_register(model, &allowed, lg_type("For Loop", "Loop",
 		"Runs its body for every value of the range",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Start", LEVEL_SCRIPT_TYPE_INT),
 			level_script_data_in("End", LEVEL_SCRIPT_TYPE_INT),
 		},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Body"),
 			level_script_exec_out("Completed"),
 			level_script_data_out("Index", LEVEL_SCRIPT_TYPE_INT),
@@ -612,53 +603,53 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	))
 	level_script_register(model, &allowed, lg_type("While Loop", "Loop",
 		"Runs its body while the condition holds",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Condition", LEVEL_SCRIPT_TYPE_BOOL),
 		},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Body"),
 			level_script_exec_out("Completed"),
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Return", "Flow",
 		"Stops the current execution",
-		[]NG.Graph_Port_Desc{level_script_exec_in("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_in("Exec")},
 		nil,
 	))
 	level_script_register(model, &allowed, lg_type("Pass Through", "Flow",
 		"Forwards a value unchanged",
-		[]NG.Graph_Port_Desc{level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
-		[]NG.Graph_Config_Entry{
-			{key = "type", value = NG.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "type", value = CGUI.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
 		},
 	))
 
 	// Variables.
 	level_script_register(model, &allowed, lg_type("Set Variable", "Variable",
 		"Stores a value in a graph variable",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 		level_script_typed_config(),
 	))
 	level_script_register(model, &allowed, lg_type("Get Variable", "Variable",
 		"Reads a value from a graph variable",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
 		level_script_typed_config(),
 	))
 	level_script_register(model, &allowed, lg_type("Variable Input", "Input",
 		"A named value whose type can be chosen",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
-		[]NG.Graph_Config_Entry{
-			{key = "name", value = NG.Graph_Value("value")},
-			{key = "type", value = NG.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
-			{key = "value", value = NG.Graph_Value(f32(0))},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "name", value = CGUI.Graph_Value("value")},
+			{key = "type", value = CGUI.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
+			{key = "value", value = CGUI.Graph_Value(f32(0))},
 		},
 	))
 
@@ -666,44 +657,44 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	level_script_register(model, &allowed, lg_type("Float Input", "Input",
 		"A constant float value",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(f32(0))}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value(f32(0))}},
 	))
 	level_script_register(model, &allowed, lg_type("Integer Input", "Input",
 		"A constant integer value",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_INT)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(i32(0))}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_INT)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value(i32(0))}},
 	))
 	level_script_register(model, &allowed, lg_type("Boolean Input", "Input",
 		"A constant boolean value",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_BOOL)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(false)}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_BOOL)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value(false)}},
 	))
 	level_script_register(model, &allowed, lg_type("Vector2 Input", "Input",
 		"A constant two-dimensional vector",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_VEC2)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(CGUI.Vec2{})}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_VEC2)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value(CGUI.Vec2{})}},
 	))
 	level_script_register(model, &allowed, lg_type("Vector3 Input", "Input",
 		"A constant three-dimensional vector",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_VEC3)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value(CGUI.Vec3{})}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value(CGUI.Vec3{})}},
 	))
 	level_script_register(model, &allowed, lg_type("String Input", "Input",
 		"A constant text value",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_STRING)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value("")}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_STRING)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value("")}},
 	))
 	level_script_register(model, &allowed, lg_type("Text", "Input",
 		"A constant text value",
 		nil,
-		[]NG.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_STRING)},
-		[]NG.Graph_Config_Entry{{key = "value", value = NG.Graph_Value("")}},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Value", LEVEL_SCRIPT_TYPE_STRING)},
+		[]CGUI.Graph_Config_Entry{{key = "value", value = CGUI.Graph_Value("")}},
 	))
 
 	// Math.
@@ -712,7 +703,7 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	}
 	level_script_register_binary_math(
 		model, &allowed, "Add", "Adds two values",
-		NG.Graph_Port_Policy{add_inputs = true, max_inputs = 8, input_prefix = "Input"},
+		CGUI.Graph_Port_Policy{add_inputs = true, max_inputs = 8, input_prefix = "Input"},
 	)
 	for def in LEVEL_SCRIPT_MATH_BINARY {
 		level_script_register_binary_math(model, &allowed, def.name, def.description)
@@ -727,52 +718,52 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	}
 	level_script_register(model, &allowed, lg_type("Not", "Logic",
 		"Inverts a boolean",
-		[]NG.Graph_Port_Desc{level_script_data_in("Value", LEVEL_SCRIPT_TYPE_BOOL)},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_BOOL)},
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Value", LEVEL_SCRIPT_TYPE_BOOL)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_BOOL)},
 	))
 	for def in LEVEL_SCRIPT_LOGIC_COMPARE {
 		level_script_register_float_compare(model, &allowed, def.name, def.description)
 	}
 	level_script_register(model, &allowed, lg_type("Select", "Logic",
 		"Chooses one of two values",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("Condition", LEVEL_SCRIPT_TYPE_BOOL),
 			level_script_data_in("True", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("False", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	))
 
 	// Vectors.
 	level_script_register(model, &allowed, lg_type("Make Vector2", "Vector",
 		"Builds a two-dimensional vector",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("X", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("Y", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Vector", LEVEL_SCRIPT_TYPE_VEC2)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Vector", LEVEL_SCRIPT_TYPE_VEC2)},
 	))
 	level_script_register(model, &allowed, lg_type("Break Vector2", "Vector",
 		"Splits a two-dimensional vector",
-		[]NG.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC2)},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC2)},
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_out("X", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_out("Y", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Make Vector3", "Vector",
 		"Builds a three-dimensional vector",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("X", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("Y", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_in("Z", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
 	))
 	level_script_register(model, &allowed, lg_type("Break Vector3", "Vector",
 		"Splits a three-dimensional vector",
-		[]NG.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_out("X", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_out("Y", LEVEL_SCRIPT_TYPE_FLOAT),
 			level_script_data_out("Z", LEVEL_SCRIPT_TYPE_FLOAT),
@@ -780,145 +771,145 @@ level_script_graph_register_catalog :: proc(model: ^NG.Node_Graph) {
 	))
 	for def in LEVEL_SCRIPT_VECTOR_BINARY {
 		level_script_register(model, &allowed, lg_type(def.name, "Vector", def.description,
-			[]NG.Graph_Port_Desc{
+			[]CGUI.Graph_Port_Desc{
 				level_script_data_in("A", LEVEL_SCRIPT_TYPE_VEC3),
 				level_script_data_in("B", LEVEL_SCRIPT_TYPE_VEC3),
 			},
-			[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
+			[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
 		))
 	}
 	level_script_register(model, &allowed, lg_type("Vector Scale", "Vector",
 		"Scales a vector",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("Scale", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
 	))
 	level_script_register(model, &allowed, lg_type("Dot", "Vector",
 		"The dot product of two vectors",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_VEC3),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	))
 	level_script_register(model, &allowed, lg_type("Cross", "Vector",
 		"The cross product of two vectors",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_VEC3),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
 	))
 	level_script_register(model, &allowed, lg_type("Distance", "Vector",
 		"The distance between two vectors",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_data_in("A", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("B", LEVEL_SCRIPT_TYPE_VEC3),
 		},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	))
 	level_script_register(model, &allowed, lg_type("Length", "Vector",
 		"The length of a vector",
-		[]NG.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_FLOAT)},
 	))
 	level_script_register(model, &allowed, lg_type("Normalize", "Vector",
 		"The unit vector",
-		[]NG.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
-		[]NG.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{level_script_data_in("Vector", LEVEL_SCRIPT_TYPE_VEC3)},
+		[]CGUI.Graph_Port_Desc{level_script_data_out("Result", LEVEL_SCRIPT_TYPE_VEC3)},
 	))
 
 	// Output.
 	level_script_register(model, &allowed, lg_type("Output", "Output",
 		"The result of the graph",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
 		nil,
-		[]NG.Graph_Config_Entry{
-			{key = "type", value = NG.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
-			{key = "result", value = NG.Graph_Value(f32(0)), read_only = true},
+		[]CGUI.Graph_Config_Entry{
+			{key = "type", value = CGUI.Graph_Value(LEVEL_SCRIPT_TYPE_FLOAT), options = LEVEL_SCRIPT_TYPES[:]},
+			{key = "result", value = CGUI.Graph_Value(f32(0)), read_only = true},
 		},
 	))
 
 	// v1 host effects.
 	level_script_register(model, &allowed, lg_type("Log", "Host",
 		"Writes a value to the log through the host API",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Value", LEVEL_SCRIPT_TYPE_STRING),
 		},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
-		[]NG.Graph_Config_Entry{
-			{key = "type", value = NG.Graph_Value(LEVEL_SCRIPT_TYPE_STRING), options = LEVEL_SCRIPT_TYPES[:]},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "type", value = CGUI.Graph_Value(LEVEL_SCRIPT_TYPE_STRING), options = LEVEL_SCRIPT_TYPES[:]},
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Get Transform", "Host",
 		"Reads the target entity transform",
-		[]NG.Graph_Port_Desc{level_script_exec_in("Exec")},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{level_script_exec_in("Exec")},
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Exec"),
 			level_script_data_out("Position", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_out("Rotation", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_out("Scale", LEVEL_SCRIPT_TYPE_VEC3),
 		},
-		[]NG.Graph_Config_Entry{
-			{key = "Target", value = NG.Graph_Value("self")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Target", value = CGUI.Graph_Value("self")},
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Set Transform", "Host",
 		"Writes the target entity transform",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Position", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("Rotation", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("Scale", LEVEL_SCRIPT_TYPE_VEC3),
 		},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
-		[]NG.Graph_Config_Entry{
-			{key = "Target", value = NG.Graph_Value("self")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Target", value = CGUI.Graph_Value("self")},
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Spawn Entity", "Host",
 		"Spawns an entity from an asset through the host API",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Position", LEVEL_SCRIPT_TYPE_VEC3),
 			level_script_data_in("Rotation", LEVEL_SCRIPT_TYPE_VEC3),
 		},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_out("Exec"),
 			level_script_data_out("Entity", LEVEL_SCRIPT_TYPE_INT),
 		},
-		[]NG.Graph_Config_Entry{
-			{key = "Asset", value = NG.Graph_Value("")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Asset", value = CGUI.Graph_Value("")},
 		},
 	))
 	level_script_register(model, &allowed, lg_type("Destroy Entity", "Host",
 		"Destroys an entity through the host API",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Entity", LEVEL_SCRIPT_TYPE_INT),
 		},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
 	))
 	level_script_register(model, &allowed, lg_type("Set Material Parameter", "Host",
 		"Sets a material parameter through the host API",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_script_exec_in("Exec"),
 			level_script_data_in("Value", LEVEL_SCRIPT_TYPE_FLOAT),
 		},
-		[]NG.Graph_Port_Desc{level_script_exec_out("Exec")},
-		[]NG.Graph_Config_Entry{
-			{key = "Target", value = NG.Graph_Value("self")},
-			{key = "Parameter", value = NG.Graph_Value("Parameter")},
+		[]CGUI.Graph_Port_Desc{level_script_exec_out("Exec")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Target", value = CGUI.Graph_Value("self")},
+			{key = "Parameter", value = CGUI.Graph_Value("Parameter")},
 		},
 	))
 
-	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {
+	CGUI.Graph_Register_Kind(model, CGUI.Graph_Kind_Desc {
 		name          = LEVEL_SCRIPT_GRAPH_KIND,
 		description   = "Gameplay script execution graph",
 		execution     = true,

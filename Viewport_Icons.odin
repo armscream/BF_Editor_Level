@@ -37,7 +37,7 @@ level_icon_provider :: proc "c" (
 			kind     = LEVEL_ICON_KIND_SPLINE,
 			selected = LEVEL.selected_spline_id == spline.id,
 			id       = spline.id,
-			label    = editor_string(label),
+			label    = CoreEditor.editor_string(label),
 		}
 		count += 1
 	}
@@ -62,7 +62,7 @@ level_icon_provider :: proc "c" (
 			kind     = LEVEL_ICON_KIND_GENERATOR,
 			selected = level_pcg_selection_has(generator.id),
 			id       = generator.id,
-			label    = editor_string(label),
+			label    = CoreEditor.editor_string(label),
 		}
 		count += 1
 	}

@@ -6,7 +6,6 @@ package BF_Editor_Level
 
 import "core:strings"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 LEVEL_PCG_SPLAT_FILTER_TYPE :: "Splat Filter"
 LEVEL_PCG_SPLAT_ROUTE_TYPE :: "Splat Layer Route"
@@ -98,7 +97,7 @@ level_pcg_splat_snapshot_has_texels :: proc(snapshot: ^LEVEL_PCG_TERRAIN_SNAPSHO
 @(private)
 level_pcg_splat_parse_layer_list :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	text: string,
 	mask: ^LEVEL_PCG_SPLAT_LAYER_MASK,
 ) {
@@ -126,12 +125,22 @@ level_pcg_splat_parse_layer_list :: proc(
 @(private)
 level_pcg_splat_mask_from_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	mask: ^LEVEL_PCG_SPLAT_LAYER_MASK,
 ) -> bool {
 	// Legacy single-layer graphs keep working until they are re-authored with
-	// Mode/Layers.
-	if raw, found := NG.Graph_Get_Config_Value(env.graph, node.id, "Layer"); found {
+	// Mode/Layers. Nodes carry default Mode/Layers config entries, so only treat
+	// the canonical pair as authored when it differs from those defaults.
+	has_canonical := false
+	if text, found := level_pcg_config_text(env.graph, node, LEVEL_PCG_SPLAT_MODE_KEY); found &&
+	   !strings.equal_fold(strings.trim_space(text), LEVEL_PCG_SPLAT_MODE_SELECTED) {
+		has_canonical = true
+	}
+	if text, found := level_pcg_config_text(env.graph, node, LEVEL_PCG_SPLAT_LAYERS_KEY); found &&
+	   strings.trim_space(text) != "Layer 1" {
+		has_canonical = true
+	}
+	if raw, found := CGUI.Graph_Get_Config_Value(env.graph, node.id, "Layer"); found && !has_canonical {
 		#partial switch value in raw {
 		case string:
 			name := strings.trim_space(value)
@@ -225,7 +234,7 @@ level_pcg_splat_mask_from_node :: proc(
 @(private)
 level_pcg_eval_splat_filter :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -256,7 +265,7 @@ level_pcg_eval_splat_filter :: proc(
 
 @(private)
 LEVEL_PCG_ROUTE_OUTPUT :: struct {
-	port_id:    NG.Graph_Port_ID,
+	port_id:    CGUI.Graph_Port_ID,
 	layer:      u8,
 	pipeline:   u16,
 	set_index:  int,
@@ -265,7 +274,7 @@ LEVEL_PCG_ROUTE_OUTPUT :: struct {
 @(private)
 level_pcg_eval_splat_route :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -339,22 +348,22 @@ level_pcg_eval_splat_route :: proc(
 }
 
 @(private)
-level_pcg_splat_input_desc :: proc(name: string) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_pcg_splat_input_desc :: proc(name: string) -> CGUI.Graph_Port_Desc {
+	return CGUI.Graph_Port_Desc {
 		name          = name,
 		direction     = .Input,
 		port_kind     = .Data,
 		type          = LEVEL_PCG_TYPE_POINTS,
 		colour        = LEVEL_PCG_COLOUR_POINTS,
 		capacity      = 1,
-		default_value = NG.Graph_Value(f32(0)),
+		default_value = CGUI.Graph_Value(f32(0)),
 		visible       = true,
 	}
 }
 
 @(private)
-level_pcg_splat_port_desc :: proc(name: string) -> NG.Graph_Port_Desc {
-	return NG.Graph_Port_Desc {
+level_pcg_splat_port_desc :: proc(name: string) -> CGUI.Graph_Port_Desc {
+	return CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = .Output,
 		port_kind = .Data,
@@ -366,9 +375,9 @@ level_pcg_splat_port_desc :: proc(name: string) -> NG.Graph_Port_Desc {
 }
 
 @(private)
-level_pcg_splat_route_set_ports :: proc(model: ^NG.Node_Graph, node_id: NG.Graph_Node_ID) {
+level_pcg_splat_route_set_ports :: proc(model: ^CGUI.Node_Graph, node_id: CGUI.Graph_Node_ID) {
 	if model == nil do return
-	descs := make([dynamic]NG.Graph_Port_Desc, 0, 8, context.temp_allocator)
+	descs := make([dynamic]CGUI.Graph_Port_Desc, 0, 8, context.temp_allocator)
 	append(&descs, level_pcg_splat_input_desc("Points"))
 	append(&descs, level_pcg_splat_port_desc("Base"))
 	count := int(LEVEL_DOC_VALUE.terrain.splat.layer_count) - 1
@@ -379,16 +388,50 @@ level_pcg_splat_route_set_ports :: proc(model: ^NG.Node_Graph, node_id: NG.Graph
 		label := i < len(labels) ? labels[i] : "Layer 1"
 		append(&descs, level_pcg_splat_port_desc(label))
 	}
-	NG.Graph_Set_Ports(model, node_id, descs[:])
+	// When the pin structure is unchanged (for example a layer rename), update
+	// names in place so connected wires survive. Graph_Set_Ports releases any
+	// port whose name no longer matches.
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
+	if node != nil {
+		alive_count := 0
+		for &port in node.ports do if port.alive do alive_count += 1
+		if alive_count == len(descs) {
+			matches := true
+			port_index := 0
+			for &port in node.ports {
+				if !port.alive do continue
+				desc := descs[port_index]
+				if port.direction != desc.direction || port.port_kind != desc.port_kind {
+					matches = false
+					break
+				}
+				port_index += 1
+			}
+			if matches {
+				port_index = 0
+				for &port in node.ports {
+					if !port.alive do continue
+					desc := descs[port_index]
+					if port.name != desc.name {
+						_ = CGUI.Graph_Set_Port_Properties(model, node_id, port.id, desc.name, desc.type)
+					}
+					port_index += 1
+				}
+				CGUI.Graph_Geometry_Invalidate(model)
+				return
+			}
+		}
+	}
+	CGUI.Graph_Set_Ports(model, node_id, descs[:])
 }
 
 @(private)
 level_pcg_splat_route_configure :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	node: NG.Graph_Node_ID,
+	node: CGUI.Graph_Node_ID,
 ) {
-	model := NG.node_graph_model(g, graph)
+	model := CGUI.node_graph_model(g, graph)
 	if model == nil do return
 	level_pcg_splat_route_set_ports(model, node)
 }
@@ -403,7 +446,8 @@ level_pcg_graph_text_uses_splat_routing :: proc(text: string) -> bool {
 		i = j + 1
 		if !strings.has_prefix(line, "node ") do continue
 		if strings.contains(line, "type=\"Splat Filter\"") ||
-		   strings.contains(line, "type=\"Splat Layer Route\"") {
+		   strings.contains(line, "type=\"Splat Layer Route\"") ||
+		   strings.contains(line, "type=\"Layer Mask\"") {
 			return true
 		}
 	}
@@ -429,7 +473,7 @@ level_pcg_splat_ports_hash :: proc() -> u64 {
 }
 
 @(private)
-level_pcg_splat_sync_route_ports :: proc(gui: ^CGUI.GUI, model: ^NG.Node_Graph) {
+level_pcg_splat_sync_route_ports :: proc(gui: ^CGUI.GUI, model: ^CGUI.Node_Graph) {
 	if gui == nil || model == nil do return
 	for &node in model.nodes {
 		if !node.alive || node.type_name != LEVEL_PCG_SPLAT_ROUTE_TYPE do continue

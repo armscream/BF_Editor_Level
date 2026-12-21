@@ -8,7 +8,7 @@ import "core:strings"
 import "core:testing"
 
 import formats "../../Shared/Asset_Formats"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(test)
 test_pcg_graph_info_metadata_round_trip :: proc(t: ^testing.T) {

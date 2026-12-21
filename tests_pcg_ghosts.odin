@@ -15,7 +15,7 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import EditorJob "../../Core/Editor_Job"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_ghost_test_write_graph :: proc(
@@ -266,7 +266,7 @@ test_pcg_ghost_tints_budget_and_no_mutation :: proc(t: ^testing.T) {
 	level_pcg_generator_set_graph_source(record, graph_path, context.allocator)
 	record.bounds = mth.AABB{min = {0, 0, 0}, max = {39, 4, 39}}
 	record.have_bounds = true
-	record.preview_flags = {.Applied}
+	record.preview_flags = {.Applied, .Splat_Mask}
 	append(&record.committed, LEVEL_PCG_COMMITTED_ENTITY{
 		stable_id = CoreEditor.Level_Object_ID(0xCAFE),
 		entity_index = 7,
@@ -399,7 +399,7 @@ test_pcg_ghost_drag_debounce_and_cleanup :: proc(t: ^testing.T) {
 	time.sleep(150 * time.Millisecond)
 	level_pcg_ghost_debounce_step()
 	for _ in 0 ..< 100 {
-		level_pcg_step(nil)
+		level_pcg_step(nil, 0)
 		ghost_index = level_pcg_ghost_find(id)
 		if ghost_index >= 0 && !LEVEL_PCG_STATE_VALUE.ghosts[ghost_index].stale do break
 		if job := level_pcg_job_find(id); job == nil || !EditorJob.editor_job_running(&job.job) do break
@@ -418,7 +418,7 @@ test_pcg_ghost_drag_debounce_and_cleanup :: proc(t: ^testing.T) {
 	}
 
 	level_pcg_generator_remove_at(&LEVEL_DOC_VALUE.generators, index, context.allocator)
-	level_pcg_step(nil)
+	level_pcg_step(nil, 0)
 	testing.expect_value(t, level_pcg_ghost_find(id), -1)
 	testing.expect_value(t, len(LEVEL_PCG_STATE_VALUE.ghosts), 0)
 	level_pcg_ghosts_clear()

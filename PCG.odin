@@ -13,12 +13,11 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 LEVEL_PCG_GRAPH_TOOL_KEY :: "level_pcg_graph"
-LEVEL_DIALOG_PCG_GRAPH :: u64(0x4C45_5645_4C07)
-LEVEL_DIALOG_PCG_GRAPH_PATH :: u64(0x4C45_5645_4C08)
-LEVEL_DIALOG_PCG_ASSET :: u64(0x4C45_5645_4C09)
+LEVEL_DIALOG_PCG_GRAPH :: "level/pcg_graph"
+LEVEL_DIALOG_PCG_GRAPH_PATH :: "level/pcg_graph_path"
+LEVEL_DIALOG_PCG_ASSET :: "level/pcg_asset"
 LEVEL_PCG_GRAPH_KIND :: "PCG"
 LEVEL_PCG_OUTPUT_TYPE :: "PCG Output"
 LEVEL_PCG_PLACEMENT_OUTPUT_TYPE :: "Placement Output"
@@ -79,6 +78,7 @@ LEVEL_PCG_OVERRIDE :: struct {
 	position:       [3]f32,
 	rotation:       quaternion128,
 	scale:          [3]f32,
+	has_transform:  bool,
 	has_asset_slot: bool,
 	asset_slot:     u32,
 }
@@ -90,7 +90,12 @@ LEVEL_PCG_COMMIT_HOOKS :: struct {
 	remove:        proc(user: rawptr, entity_index: u32) -> Core.Map_DB_Service_Result,
 	get:           proc(user: rawptr, entity_index: u32, out: ^Core.Map_DB_Entity_Info) -> Core.Map_DB_Service_Result,
 	set_transform: proc(user: rawptr, entity_index: u32, transform: Core.Map_DB_Transform) -> Core.Map_DB_Service_Result,
+	// set_archetype is optional for legacy tests; commit requires it when a
+	// spawned point carries an Entity Spawner archetype.
+	set_archetype: proc(user: rawptr, entity_index: u32, archetype: string) -> Core.Map_DB_Service_Result,
 }
+
+LEVEL_PCG_POINT_ARCHETYPE_CAP :: 40
 
 LEVEL_PCG_POINT :: struct {
 	id:         CoreEditor.Level_Object_ID,
@@ -109,10 +114,40 @@ LEVEL_PCG_POINT :: struct {
 	pipeline:   u16,
 	layer:      u8,
 	flags:      bit_set[LEVEL_PCG_POINT_FLAG; u8],
+	// Optional Entity Spawner archetype copied by value so points survive
+	// previews, loops and worker results without per-point string ownership.
+	spawn_archetype:     [LEVEL_PCG_POINT_ARCHETYPE_CAP]u8,
+	spawn_archetype_len: u8,
+}
+
+LEVEL_PCG_VALUE_KIND :: enum u8 {
+	Points,
+	Param,
+}
+
+LEVEL_PCG_PARAM_KIND :: enum u8 {
+	Int,
+	Float,
+	Bool,
+	Vec3,
+	String,
+}
+
+// LEVEL_PCG_PARAM_VALUE is the non-spatial Attribute Set / Param payload carried
+// by Param pins. Strings stored in an eval set are owned by the env allocator.
+LEVEL_PCG_PARAM_VALUE :: struct {
+	kind:         LEVEL_PCG_PARAM_KIND,
+	int_value:    i64,
+	float_value:  f32,
+	bool_value:   bool,
+	vec3_value:   [3]f32,
+	string_value: string,
 }
 
 LEVEL_PCG_POINT_SET :: struct {
+	kind:   LEVEL_PCG_VALUE_KIND,
 	points: [dynamic]LEVEL_PCG_POINT,
+	param:  LEVEL_PCG_PARAM_VALUE,
 }
 
 LEVEL_PCG_OUTPUT_POLICY :: enum u8 {
@@ -209,6 +244,19 @@ LEVEL_PCG_TERRAIN_SNAPSHOT :: struct {
 	splat_revision:    u64,
 }
 
+// LEVEL_PCG_NAV_SNAPSHOT is the bounded walkable grid sampled from the active
+// nav mesh on the main thread before an evaluation job starts. Workers sample
+// it without touching the live Core nav service.
+LEVEL_PCG_NAV_SNAPSHOT :: struct {
+	valid:     bool,
+	origin:    [3]f32, // world position of sample (0, 0)
+	cell_size: f32,    // sample spacing after any budget coarsening
+	width:     int,
+	height:    int,
+	walkable:  []u8,   // owned; 1 = walkable cell
+	heights:   []f32,  // owned; world Y per sample
+}
+
 LEVEL_PCG_DIAGNOSTIC :: struct {
 	node_index: u32,
 	message:    string, // owned
@@ -230,6 +278,8 @@ LEVEL_PCG_REJECT_KIND :: enum u8 {
 	Tag,
 	Transform,
 	Texture,
+	Range,
+	Selection,
 }
 
 LEVEL_PCG_REJECTED_POINT :: struct {
@@ -276,6 +326,7 @@ LEVEL_PCG_EVAL_INPUT :: struct {
 	bounds:       mth.AABB,
 	have_bounds:  bool,
 	terrain:      ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	nav:          ^LEVEL_PCG_NAV_SNAPSHOT,
 	spline:       ^LEVEL_SPLINE,
 	assets:       []LEVEL_PCG_ASSET,
 	asset_metas:  []LEVEL_PCG_ASSET_META,
@@ -305,21 +356,21 @@ LEVEL_PCG_EVAL_RESULT :: struct {
 }
 
 LEVEL_PCG_OUTPUT_KEY :: struct {
-	node: NG.Graph_Node_ID,
-	port: NG.Graph_Port_ID,
+	node: CGUI.Graph_Node_ID,
+	port: CGUI.Graph_Port_ID,
 }
 
 LEVEL_PCG_EVAL_ENV :: struct {
-	graph:           ^NG.Node_Graph,
+	graph:           ^CGUI.Node_Graph,
 	input:           LEVEL_PCG_EVAL_INPUT,
 	allocator:       mem.Allocator,
 	sets:            [dynamic]LEVEL_PCG_POINT_SET,
 	attribute_store: LEVEL_PCG_ATTRIBUTE_STORE,
 	asset_types:     [dynamic]LEVEL_PCG_ASSET_TYPE_VALUE,
-	memo:            map[NG.Graph_Node_ID]int,
+	memo:            map[CGUI.Graph_Node_ID]int,
 	output_memo:     map[LEVEL_PCG_OUTPUT_KEY]int,
-	stat_counts:     map[NG.Graph_Node_ID]int,
-	active:          map[NG.Graph_Node_ID]bool,
+	stat_counts:     map[CGUI.Graph_Node_ID]int,
+	active:          map[CGUI.Graph_Node_ID]bool,
 	result:          ^LEVEL_PCG_EVAL_RESULT,
 	calls:           int,
 	graph_path:      string,
@@ -593,7 +644,7 @@ level_pcg_snapshot_splat_layer :: proc(
 @(private)
 level_pcg_eval_diag :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	format: string,
 	args: ..any,
 ) {
@@ -630,12 +681,12 @@ level_pcg_eval_result_free :: proc(
 
 @(private)
 level_pcg_config_f32 :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: f32,
 ) -> f32 {
-	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+	if value, found := CGUI.Graph_Get_Config_Value(graph, node.id, key); found {
 		if scalar, ok := level_graph_scalar_of(value); ok do return scalar
 	}
 	return fallback
@@ -643,12 +694,12 @@ level_pcg_config_f32 :: proc(
 
 @(private)
 level_pcg_config_int :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: int,
 ) -> int {
-	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+	if value, found := CGUI.Graph_Get_Config_Value(graph, node.id, key); found {
 		if scalar, ok := level_graph_scalar_of(value); ok do return int(scalar)
 	}
 	return fallback
@@ -656,18 +707,18 @@ level_pcg_config_int :: proc(
 
 @(private)
 level_pcg_config_text :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 	key: string,
 ) -> (string, bool) {
-	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+	if value, found := CGUI.Graph_Get_Config_Value(graph, node.id, key); found {
 		if text, ok := value.(string); ok do return text, true
 	}
 	return "", false
 }
 
 @(private)
-level_pcg_input_port :: proc(node: ^NG.Graph_Node, name: string) -> ^NG.Graph_Port {
+level_pcg_input_port :: proc(node: ^CGUI.Graph_Node, name: string) -> ^CGUI.Graph_Port {
 	for &port in node.ports {
 		if !port.alive || port.name != name do continue
 		if port.direction != .Input && port.direction != .Both do continue
@@ -687,7 +738,7 @@ level_pcg_env_new_set :: proc(env: ^LEVEL_PCG_EVAL_ENV) -> int {
 @(private)
 level_pcg_eval_input_set :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 	depth: int,
 ) -> int {
@@ -699,7 +750,7 @@ level_pcg_eval_input_set :: proc(
 	for &wire in env.graph.wires {
 		if !wire.alive do continue
 		if wire.to_node != node.id || wire.to_port != port.id do continue
-		source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+		source := CGUI.Node_Graph_Node_Of(env.graph, wire.from_node)
 		if source == nil {
 			level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", name)
 			return -1
@@ -713,8 +764,8 @@ level_pcg_eval_input_set :: proc(
 @(private)
 level_pcg_eval_node_output :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
-	port: NG.Graph_Port_ID,
+	node: ^CGUI.Graph_Node,
+	port: CGUI.Graph_Port_ID,
 	depth: int,
 ) -> int {
 	if mapped, found := env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = port}]; found {
@@ -738,7 +789,7 @@ level_pcg_bounds_valid :: proc(bounds: mth.AABB) -> bool {
 @(private)
 level_pcg_eval_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	if node == nil || depth > 64 {
@@ -772,6 +823,12 @@ level_pcg_eval_node :: proc(
 		}
 	}
 	if !handled {
+		if ue5_handled, ue5_out := level_pcg_eval_ue5_node(env, node, depth); ue5_handled {
+			out = ue5_out
+			handled = true
+		}
+	}
+	if !handled {
 		switch node.type_name {
 		case "Terrain Grid":
 			out = level_pcg_eval_terrain_grid(env, node, depth)
@@ -781,7 +838,7 @@ level_pcg_eval_node :: proc(
 			out = level_pcg_eval_height_filter(env, node, depth)
 		case "Slope Filter":
 			out = level_pcg_eval_slope_filter(env, node, depth)
-		case LEVEL_PCG_SPLAT_FILTER_TYPE:
+		case LEVEL_PCG_SPLAT_FILTER_TYPE, LEVEL_PCG_DATA_LAYER_FILTER_TYPE:
 			out = level_pcg_eval_splat_filter(env, node, depth)
 		case LEVEL_PCG_SPLAT_ROUTE_TYPE:
 			out = level_pcg_eval_splat_route(env, node, depth)
@@ -799,7 +856,7 @@ level_pcg_eval_node :: proc(
 			out = level_pcg_eval_asset_type_input(env, node, depth)
 		case LEVEL_PCG_PLACE_NODE:
 			out = level_pcg_eval_place(env, node, depth)
-		case LEVEL_PCG_SUBGRAPH_TYPE:
+		case LEVEL_PCG_SUBGRAPH_TYPE, LEVEL_PCG_BLUEPRINT_TYPE, LEVEL_PCG_BLUEPRINT_ALIAS_TYPE:
 			out = level_pcg_eval_subgraph_node(env, node, depth)
 		case LEVEL_PCG_SUBGRAPH_INPUT_TYPE:
 			out = level_pcg_eval_subgraph_input_node(env, node)
@@ -824,7 +881,7 @@ level_pcg_eval_node :: proc(
 		count = len(env.sets[out].points)
 	}
 	attribute_text: string
-	if out >= 0 && out < len(env.sets) {
+	if out >= 0 && out < len(env.sets) && env.sets[out].kind == .Points {
 		attribute_text = level_pcg_attribute_store_summary(
 			&env.attribute_store, env.sets[out].points[:], env.allocator,
 		)
@@ -843,7 +900,7 @@ level_pcg_eval_node :: proc(
 @(private)
 level_pcg_eval_terrain_grid :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	_ = depth
@@ -928,7 +985,7 @@ level_pcg_eval_terrain_grid :: proc(
 @(private)
 level_pcg_eval_spline_points :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	_ = depth
@@ -1013,7 +1070,7 @@ level_pcg_eval_record_rejected :: proc(
 @(private)
 level_pcg_eval_add_sampler :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	hint: LEVEL_PCG_SAMPLER_HINT,
 ) {
 	entry := hint
@@ -1045,7 +1102,7 @@ level_pcg_eval_copy_filtered :: proc(
 @(private)
 level_pcg_eval_height_filter :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -1065,7 +1122,7 @@ level_pcg_eval_height_filter :: proc(
 @(private)
 level_pcg_eval_slope_filter :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -1087,7 +1144,7 @@ level_pcg_eval_slope_filter :: proc(
 @(private)
 level_pcg_eval_random_transform :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -1186,7 +1243,7 @@ level_pcg_spacing_insert :: proc(
 @(private)
 level_pcg_eval_scatter :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	_ = depth
@@ -1267,7 +1324,7 @@ level_pcg_eval_scatter :: proc(
 @(private)
 level_pcg_eval_spacing_filter :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -1308,7 +1365,7 @@ level_pcg_eval_spacing_filter :: proc(
 @(private)
 level_pcg_eval_probability_filter :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -1329,7 +1386,7 @@ level_pcg_eval_probability_filter :: proc(
 @(private)
 level_pcg_eval_asset_selection :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	source := level_pcg_eval_input_set(env, node, "Points", depth)
@@ -1379,7 +1436,7 @@ level_pcg_node_is_output :: proc(type_name: string) -> bool {
 }
 
 @(private)
-level_pcg_eval_output_node :: proc(graph: ^NG.Node_Graph) -> ^NG.Graph_Node {
+level_pcg_eval_output_node :: proc(graph: ^CGUI.Node_Graph) -> ^CGUI.Graph_Node {
 	for &node in graph.nodes {
 		if !node.alive do continue
 		if level_pcg_node_is_output(node.type_name) do return &node
@@ -1396,15 +1453,15 @@ level_pcg_eval_check_wire_types :: proc(env: ^LEVEL_PCG_EVAL_ENV) -> bool {
 	ok := true
 	for &wire in env.graph.wires {
 		if !wire.alive do continue
-		from_node := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
-		to_node := NG.Node_Graph_Node_Of(env.graph, wire.to_node)
+		from_node := CGUI.Node_Graph_Node_Of(env.graph, wire.from_node)
+		to_node := CGUI.Node_Graph_Node_Of(env.graph, wire.to_node)
 		if from_node == nil || to_node == nil do continue
-		from_type := NG.Graph_Effective_Port_Type(env.graph, wire.from_node, wire.from_port)
-		to_type := NG.Graph_Effective_Port_Type(env.graph, wire.to_node, wire.to_port)
+		from_type := CGUI.Graph_Effective_Port_Type(env.graph, wire.from_node, wire.from_port)
+		to_type := CGUI.Graph_Effective_Port_Type(env.graph, wire.to_node, wire.to_port)
 		if len(from_type) == 0 || len(to_type) == 0 do continue
 		if level_pcg_type_compatible(nil, from_type, to_type) do continue
-		from_port := NG.Node_Graph_Port_Of(env.graph, wire.from_node, wire.from_port)
-		to_port := NG.Node_Graph_Port_Of(env.graph, wire.to_node, wire.to_port)
+		from_port := CGUI.Node_Graph_Port_Of(env.graph, wire.from_node, wire.from_port)
+		to_port := CGUI.Node_Graph_Port_Of(env.graph, wire.to_node, wire.to_port)
 		from_port_name := from_port != nil ? from_port.name : "?"
 		to_port_name := to_port != nil ? to_port.name : "?"
 		append(&env.result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
@@ -1424,7 +1481,7 @@ level_pcg_eval_check_wire_types :: proc(env: ^LEVEL_PCG_EVAL_ENV) -> bool {
 // level_pcg_evaluate_graph evaluates the graph into an owned point set.
 @(private)
 level_pcg_evaluate_graph :: proc(
-	graph: ^NG.Node_Graph,
+	graph: ^CGUI.Node_Graph,
 	input: LEVEL_PCG_EVAL_INPUT,
 	allocator := context.allocator,
 ) -> LEVEL_PCG_EVAL_RESULT {
@@ -1442,10 +1499,10 @@ level_pcg_evaluate_graph :: proc(
 		result          = &result,
 		sets            = make([dynamic]LEVEL_PCG_POINT_SET, 0, 8, allocator),
 		attribute_store = LEVEL_PCG_ATTRIBUTE_STORE{},
-		memo            = make(map[NG.Graph_Node_ID]int, allocator),
+		memo            = make(map[CGUI.Graph_Node_ID]int, allocator),
 		output_memo     = make(map[LEVEL_PCG_OUTPUT_KEY]int, allocator),
-		stat_counts     = make(map[NG.Graph_Node_ID]int, allocator),
-		active          = make(map[NG.Graph_Node_ID]bool, allocator),
+		stat_counts     = make(map[CGUI.Graph_Node_ID]int, allocator),
+		active          = make(map[CGUI.Graph_Node_ID]bool, allocator),
 		graph_path      = input.graph_path,
 		graph_source    = input.graph_source,
 		subgraph_stack  = make([dynamic]string, 0, 4, allocator),
@@ -1454,6 +1511,9 @@ level_pcg_evaluate_graph :: proc(
 	defer {
 		for &set in env.sets {
 			if set.points != nil do delete(set.points)
+			if set.kind == .Param && len(set.param.string_value) > 0 {
+				delete(set.param.string_value, env.allocator)
+			}
 		}
 		if env.sets != nil do delete(env.sets)
 		for &value in env.asset_types {
@@ -1501,6 +1561,13 @@ level_pcg_evaluate_graph :: proc(
 		}
 		return result
 	}
+	if env.sets[out_set].kind != .Points {
+		append(&result.diagnostics, LEVEL_PCG_DIAGNOSTIC {
+			node_index = output.id.index,
+			message = strings.clone("PCG Output node expects spatial point data, got Param", allocator),
+		})
+		return result
+	}
 	// Transfer the output point buffer to the result; the env guard must not free it.
 	result.points = env.sets[out_set].points
 	env.sets[out_set].points = nil
@@ -1539,24 +1606,24 @@ level_pcg_evaluate_graph :: proc(
 }
 
 @(private)
-level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
+level_pcg_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 	if model == nil do return
 	point_type := LEVEL_PCG_TYPE_POINTS
 	point_colour := LEVEL_PCG_COLOUR_POINTS
-	pcg_input :: proc(name, type: string, colour: CGUI.Colour) -> NG.Graph_Port_Desc {
-		return NG.Graph_Port_Desc {
+	pcg_input :: proc(name, type: string, colour: CGUI.Colour) -> CGUI.Graph_Port_Desc {
+		return CGUI.Graph_Port_Desc {
 			name          = name,
 			direction     = .Input,
 			port_kind     = .Data,
 			type          = type,
 			colour        = colour,
 			capacity      = 1,
-			default_value = NG.Graph_Value(f32(0)),
+			default_value = CGUI.Graph_Value(f32(0)),
 			visible       = true,
 		}
 	}
-	pcg_output :: proc(name, type: string, colour: CGUI.Colour) -> NG.Graph_Port_Desc {
-		return NG.Graph_Port_Desc {
+	pcg_output :: proc(name, type: string, colour: CGUI.Colour) -> CGUI.Graph_Port_Desc {
+		return CGUI.Graph_Port_Desc {
 			name      = name,
 			direction = .Output,
 			port_kind = .Data,
@@ -1566,114 +1633,114 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 			visible   = true,
 		}
 	}
-	NG.Graph_Register_Type(model, lg_type("Terrain Grid", "Sampling",
+	CGUI.Graph_Register_Type(model, lg_type("Terrain Grid", "Sampling",
 		"Deterministic grid over the generator bounds or terrain surface",
 		nil,
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Spacing", value = NG.Graph_Value(f32(4))},
-			{key = "Jitter", value = NG.Graph_Value(f32(0))},
-			{key = "Seed", value = NG.Graph_Value(i32(0))},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Spacing", value = CGUI.Graph_Value(f32(4))},
+			{key = "Jitter", value = CGUI.Graph_Value(f32(0))},
+			{key = "Seed", value = CGUI.Graph_Value(i32(0))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Spline Points", "Sampling",
+	CGUI.Graph_Register_Type(model, lg_type("Spline Points", "Sampling",
 		"Evenly spaced points along the generator's spline input by distance or count",
 		nil,
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
 			{
-				key = "Mode", value = NG.Graph_Value(LEVEL_PCG_SPLINE_MODE_DISTANCE),
+				key = "Mode", value = CGUI.Graph_Value(LEVEL_PCG_SPLINE_MODE_DISTANCE),
 				options = LEVEL_PCG_SPLINE_MODES[:],
 			},
-			{key = "Spacing", value = NG.Graph_Value(f32(2))},
-			{key = "Count", value = NG.Graph_Value(i32(16))},
-			{key = "Seed", value = NG.Graph_Value(i32(0))},
+			{key = "Spacing", value = CGUI.Graph_Value(f32(2))},
+			{key = "Count", value = CGUI.Graph_Value(i32(16))},
+			{key = "Seed", value = CGUI.Graph_Value(i32(0))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Height Filter", "Filter",
+	CGUI.Graph_Register_Type(model, lg_type("Height Filter", "Filter",
 		"Keeps points inside a world-space Y range",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Min", value = NG.Graph_Value(f32(-10000))},
-			{key = "Max", value = NG.Graph_Value(f32(10000))},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Min", value = CGUI.Graph_Value(f32(-10000))},
+			{key = "Max", value = CGUI.Graph_Value(f32(10000))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Slope Filter", "Filter",
+	CGUI.Graph_Register_Type(model, lg_type("Slope Filter", "Filter",
 		"Keeps points whose surface normal is steeper than the limit",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Max Degrees", value = NG.Graph_Value(f32(45))},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Max Degrees", value = CGUI.Graph_Value(f32(45))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_SPLAT_FILTER_TYPE, "Filter",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_SPLAT_FILTER_TYPE, "Filter",
 		"Keeps points whose terrain splat layer is in the mask; base means any/unpainted",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
 			{
 				key = LEVEL_PCG_SPLAT_MODE_KEY,
-				value = NG.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
+				value = CGUI.Graph_Value(LEVEL_PCG_SPLAT_MODE_SELECTED),
 				options = LEVEL_PCG_SPLAT_MODE_OPTIONS[:],
 			},
-			{key = LEVEL_PCG_SPLAT_LAYERS_KEY, value = NG.Graph_Value("Layer 1")},
+			{key = LEVEL_PCG_SPLAT_LAYERS_KEY, value = CGUI.Graph_Value("Layer 1")},
 		},
 	))
 	route_type := lg_type(LEVEL_PCG_SPLAT_ROUTE_TYPE, "Object Pipeline",
 		"Splits placements by terrain splat layer into named outputs with pipeline/layer tags",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{
 			level_pcg_splat_port_desc("Base"),
 			level_pcg_splat_port_desc("Layer 1"),
 		},
 		nil,
 	)
 	route_type.configure = level_pcg_splat_route_configure
-	NG.Graph_Register_Type(model, route_type)
-	NG.Graph_Register_Type(model, lg_type("Random Transform", "Transform",
+	CGUI.Graph_Register_Type(model, route_type)
+	CGUI.Graph_Register_Type(model, lg_type("Random Transform", "Transform",
 		"Deterministic per-point jitter, yaw and uniform scale",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Jitter X", value = NG.Graph_Value(f32(0))},
-			{key = "Jitter Y", value = NG.Graph_Value(f32(0))},
-			{key = "Jitter Z", value = NG.Graph_Value(f32(0))},
-			{key = "Yaw Range", value = NG.Graph_Value(f32(0))},
-			{key = "Scale Min", value = NG.Graph_Value(f32(1))},
-			{key = "Scale Max", value = NG.Graph_Value(f32(1))},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Jitter X", value = CGUI.Graph_Value(f32(0))},
+			{key = "Jitter Y", value = CGUI.Graph_Value(f32(0))},
+			{key = "Jitter Z", value = CGUI.Graph_Value(f32(0))},
+			{key = "Yaw Range", value = CGUI.Graph_Value(f32(0))},
+			{key = "Scale Min", value = CGUI.Graph_Value(f32(1))},
+			{key = "Scale Max", value = CGUI.Graph_Value(f32(1))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Scatter", "Sampling",
+	CGUI.Graph_Register_Type(model, lg_type("Scatter", "Sampling",
 		"Deterministic dart-throwing scatter over bounds or terrain with a minimum spacing",
 		nil,
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Count", value = NG.Graph_Value(i32(64))},
-			{key = "Min Spacing", value = NG.Graph_Value(f32(1))},
-			{key = "Seed", value = NG.Graph_Value(i32(0))},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Count", value = CGUI.Graph_Value(i32(64))},
+			{key = "Min Spacing", value = CGUI.Graph_Value(f32(1))},
+			{key = "Seed", value = CGUI.Graph_Value(i32(0))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Spacing Filter", "Filter",
+	CGUI.Graph_Register_Type(model, lg_type("Spacing Filter", "Filter",
 		"Keeps points at least Min Distance apart, in deterministic input order",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Min Distance", value = NG.Graph_Value(f32(1))},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Min Distance", value = CGUI.Graph_Value(f32(1))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Probability Filter", "Filter",
+	CGUI.Graph_Register_Type(model, lg_type("Probability Filter", "Filter",
 		"Keeps each point with a deterministic per-point probability",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
-		[]NG.Graph_Config_Entry{
-			{key = "Keep Probability", value = NG.Graph_Value(f32(1))},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Keep Probability", value = CGUI.Graph_Value(f32(1))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type("Asset Selection", "Distribution",
+	CGUI.Graph_Register_Type(model, lg_type("Asset Selection", "Distribution",
 		"Assigns each point one of the generator's model assets by weight",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
-		[]NG.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_output("Points", point_type, point_colour)},
 		nil,
 	))
 	level_pcg_register_asset_pipeline_nodes(model)
@@ -1682,35 +1749,37 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 	level_pcg_register_attribute_nodes(model)
 	level_pcg_register_subgraph_nodes(model)
 	level_pcg_register_control_flow_nodes(model)
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
+	level_pcg_register_ue5_nodes(model)
+	level_pcg_register_data_layer_nodes(model)
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_OUTPUT_TYPE, "Output",
 		"The point set the generator previews or commits",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
 		nil,
 	))
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_PLACEMENT_OUTPUT_TYPE, "Output",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_PLACEMENT_OUTPUT_TYPE, "Output",
 		"Object-pipeline placement output the generator previews or commits",
-		[]NG.Graph_Port_Desc{pcg_input("Placements", LEVEL_PCG_TYPE_OBJECT_PIPELINE, LEVEL_PCG_COLOUR_POINTS)},
+		[]CGUI.Graph_Port_Desc{pcg_input("Placements", LEVEL_PCG_TYPE_OBJECT_PIPELINE, LEVEL_PCG_COLOUR_POINTS)},
 		nil,
 	))
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_COMMIT_OUTPUT_TYPE, "Output",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_COMMIT_OUTPUT_TYPE, "Output",
 		"Commits the connected point set as bounded MapDB entities when the bounds policy allows it",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
 		nil,
-		[]NG.Graph_Config_Entry{
-			{key = "Name Prefix", value = NG.Graph_Value("")},
-			{key = "Max Entities", value = NG.Graph_Value(i32(0))},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Name Prefix", value = CGUI.Graph_Value("")},
+			{key = "Max Entities", value = CGUI.Graph_Value(i32(0))},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_BAKE_OUTPUT_TYPE, "Output",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_BAKE_OUTPUT_TYPE, "Output",
 		"Bakes the connected point set into a cooked asset when the bounds policy allows it",
-		[]NG.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
+		[]CGUI.Graph_Port_Desc{pcg_input("Points", point_type, point_colour)},
 		nil,
-		[]NG.Graph_Config_Entry{
-			{key = "Model Name", value = NG.Graph_Value("")},
-			{key = "Max Points", value = NG.Graph_Value(i32(0))},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Model Name", value = CGUI.Graph_Value("")},
+			{key = "Max Points", value = CGUI.Graph_Value(i32(0))},
 		},
 	))
-	NG.Graph_Register_Kind(model, NG.Graph_Kind_Desc {
+	CGUI.Graph_Register_Kind(model, CGUI.Graph_Kind_Desc {
 		name        = LEVEL_PCG_GRAPH_KIND,
 		description = "Procedural content generation point graph",
 		execution   = false,
@@ -1718,14 +1787,14 @@ level_pcg_register_catalog :: proc(model: ^NG.Node_Graph) {
 }
 
 @(private)
+// level_pcg_type_compatible checks that a source pin's data type mask intersects
+// the target pin's allowed type mask, matching EPCGDataType bitmask semantics.
 level_pcg_type_compatible :: proc(user_data: rawptr, from_type, to_type: string) -> bool {
 	_ = user_data
 	if from_type == to_type do return true
 	if from_type == "" || to_type == "" do return true
-	if from_type == LEVEL_PCG_TYPE_ASSET_TYPE || to_type == LEVEL_PCG_TYPE_ASSET_TYPE do return false
-	if (from_type == LEVEL_PCG_TYPE_POINTS && to_type == LEVEL_PCG_TYPE_OBJECT_PIPELINE) ||
-	   (from_type == LEVEL_PCG_TYPE_OBJECT_PIPELINE && to_type == LEVEL_PCG_TYPE_POINTS) {
-		return true
-	}
-	return false
+	from_mask, from_ok := level_pcg_data_type_from_label(from_type)
+	to_mask, to_ok := level_pcg_data_type_from_label(to_type)
+	if !from_ok || !to_ok do return false
+	return (from_mask & to_mask) != 0
 }

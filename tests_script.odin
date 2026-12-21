@@ -3,7 +3,7 @@
 package BF_Editor_Level
 
 import "core:testing"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 test_script_model :: proc() -> NG.Node_Graph {

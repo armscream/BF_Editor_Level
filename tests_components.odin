@@ -9,20 +9,19 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 import shader_graph "../../Shared/Shader_Graph"
 
 @(private)
-test_component_model :: proc() -> NG.Node_Graph {
-	model: NG.Node_Graph
-	NG.Graph_Defaults(&model)
+test_component_model :: proc() -> CGUI.Node_Graph {
+	model: CGUI.Node_Graph
+	CGUI.Graph_Defaults(&model)
 	level_material_graph_register_catalog(&model)
 	return model
 }
 
 @(private)
-test_component_port :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID, name: string) -> ^NG.Graph_Port {
-	ptr := NG.Node_Graph_Node_Of(model, node)
+test_component_port :: proc(model: ^CGUI.Node_Graph, node: CGUI.Graph_Node_ID, name: string) -> ^CGUI.Graph_Port {
+	ptr := CGUI.Node_Graph_Node_Of(model, node)
 	if ptr == nil do return nil
 	for &port in ptr.ports {
 		if port.alive && port.name == name do return &port
@@ -34,8 +33,8 @@ test_component_port :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID, name:
 // happens to share its label (Split RGBA exposes R as an output, and its RGBA
 // input also gets an R component pin; a texture node exposes a real A too).
 @(private)
-test_output_port :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID, name: string) -> ^NG.Graph_Port {
-	ptr := NG.Node_Graph_Node_Of(model, node)
+test_output_port :: proc(model: ^CGUI.Node_Graph, node: CGUI.Graph_Node_ID, name: string) -> ^CGUI.Graph_Port {
+	ptr := CGUI.Node_Graph_Node_Of(model, node)
 	if ptr == nil do return nil
 	for &port in ptr.ports {
 		if port.alive && port.direction == .Output && port.component_of.index == 0 && port.name == name {
@@ -60,13 +59,13 @@ test_pin_value_type :: proc(type: string) -> (shader_graph.Value_Type, bool) {
 // test_output_component finds a channel pin of a named vector output.
 @(private)
 test_output_component :: proc(
-	model: ^NG.Node_Graph,
-	node: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node: CGUI.Graph_Node_ID,
 	parent_name, component_name: string,
-) -> ^NG.Graph_Port {
+) -> ^CGUI.Graph_Port {
 	parent := test_output_port(model, node, parent_name)
 	if parent == nil do return nil
-	ptr := NG.Node_Graph_Node_Of(model, node)
+	ptr := CGUI.Node_Graph_Node_Of(model, node)
 	if ptr == nil do return nil
 	for &port in ptr.ports {
 		if port.alive && port.component_of == parent.id && port.name == component_name {return &port}
@@ -79,7 +78,7 @@ test_material_pins_split_into_components :: proc(t: ^testing.T) {
 	model := test_component_model()
 	defer level_material_test_clear(&model)
 
-	node := NG.Graph_Add_Typed_Node(&model, "Normal Map", {0, 0})
+	node := CGUI.Graph_Add_Typed_Node(&model, "Normal Map", {0, 0})
 	testing.expect(t, node.index != 0, "the normal map node should exist")
 
 	group := test_component_port(&model, node, "RGBA")
@@ -95,7 +94,7 @@ test_material_pins_split_into_components :: proc(t: ^testing.T) {
 		testing.expect_value(t, child.type, LEVEL_MATERIAL_FLOAT)
 		testing.expect(t, child.component_of == group.id, "the channel belongs to RGBA")
 		testing.expect_value(t, child.component, i32(i))
-		testing.expect_value(t, NG.Graph_Port_Label(&model, node, child.id), name)
+		testing.expect_value(t, CGUI.Graph_Port_Label(&model, node, child.id), name)
 		// The channel keeps its own wire colour, so an RGBA wire reads apart.
 		testing.expect_value(t, child.colour, LEVEL_MATERIAL_CHANNEL_COLOURS[i])
 	}
@@ -106,7 +105,7 @@ test_material_pbr_pins_keep_semantic_colours :: proc(t: ^testing.T) {
 	model := test_component_model()
 	defer level_material_test_clear(&model)
 
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_PBR_OUTPUT, {0, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_PBR_OUTPUT, {0, 0})
 	normal := test_component_port(&model, out, "Normal Tangent")
 	testing.expect(t, normal != nil, "the output takes Normal Tangent")
 	if normal != nil do testing.expect_value(t, normal.colour, LEVEL_MATERIAL_NORMAL_COLOUR)
@@ -123,22 +122,22 @@ test_material_components_round_trip :: proc(t: ^testing.T) {
 	model := test_component_model()
 	defer level_material_test_clear(&model)
 
-	node := NG.Graph_Add_Typed_Node(&model, "Normal Map", {0, 0})
+	node := CGUI.Graph_Add_Typed_Node(&model, "Normal Map", {0, 0})
 	group := test_component_port(&model, node, "RGBA")
 	testing.expect(t, group != nil, "the normal map takes RGBA")
 	if group == nil do return
 
-	text := NG.Graph_Save(&model, true)
+	text := CGUI.Graph_Save(&model, true)
 	defer delete(text)
 	loaded := test_component_model()
 	defer level_material_test_clear(&loaded)
-	testing.expect(t, NG.Graph_Load_Into(&loaded, text, true), "the saved text should load")
+	testing.expect(t, CGUI.Graph_Load_Into(&loaded, text, true), "the saved text should load")
 
-	ptr := NG.Node_Graph_Node_Of(&loaded, node)
+	ptr := CGUI.Node_Graph_Node_Of(&loaded, node)
 	testing.expect(t, ptr != nil, "the node should load")
 	if ptr == nil do return
 
-	parent: NG.Graph_Port_ID
+	parent: CGUI.Graph_Port_ID
 	for &port in ptr.ports {
 		if port.alive && port.name == "RGBA" do parent = port.id
 	}
@@ -156,8 +155,8 @@ test_material_component_wires_to_scalar_input :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	source := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {0, 0})
-	multiply := NG.Graph_Add_Typed_Node(&model, "Multiply", {200, 0})
+	source := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {0, 0})
+	multiply := CGUI.Graph_Add_Typed_Node(&model, "Multiply", {200, 0})
 	red := test_component_port(&model, source, "R")
 	testing.expect(t, red != nil, "the variation exposes R")
 	if red == nil do return
@@ -165,7 +164,7 @@ test_material_component_wires_to_scalar_input :: proc(t: ^testing.T) {
 	testing.expect(t, a != nil, "Multiply takes A")
 	if a == nil do return
 
-	wire := NG.Graph_Connect(&model, source, red.id, multiply, a.id, {})
+	wire := CGUI.Graph_Connect(&model, source, red.id, multiply, a.id, {})
 	testing.expect(t, wire.index != 0, "R connects to a scalar input")
 }
 
@@ -179,11 +178,11 @@ test_terrain_graph_component_wired_texture_reaches_base_colour :: proc(t: ^testi
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/test.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/test.btex"),
 	)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, base != nil, "the output has Base Colour")
@@ -198,7 +197,7 @@ test_terrain_graph_component_wired_texture_reaches_base_colour :: proc(t: ^testi
 		src := test_output_component(&model, sampler, "RGB", src_name)
 		testing.expectf(t, src != nil, "the sampler RGB exposes %s", src_name)
 		if src == nil do continue
-		wire := NG.Graph_Connect(&model, sampler, src.id, out, dst.id, {})
+		wire := CGUI.Graph_Connect(&model, sampler, src.id, out, dst.id, {})
 		testing.expectf(t, wire.index != 0, "wire %s -> %s", src_name, dst_name)
 	}
 
@@ -239,36 +238,36 @@ model := test_component_model()
 defer level_material_test_clear(&model)
 model.policy.type_compatible = level_material_type_compatible
 
-sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-NG.Graph_Set_Config_Value(
-	&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+CGUI.Graph_Set_Config_Value(
+	&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 )
-variation := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {200, 0})
-split := NG.Graph_Add_Typed_Node(&model, "Split RGBA", {400, 0})
-out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {600, 0})
+variation := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {200, 0})
+split := CGUI.Graph_Add_Typed_Node(&model, "Split RGBA", {400, 0})
+out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {600, 0})
 
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	variation_texture := test_component_port(&model, variation, "Texture")
 	testing.expect(t, sampler_rgb != nil && variation_texture != nil)
 	if sampler_rgb == nil || variation_texture == nil do return
-	testing.expect_value(t, NG.Graph_Connect(&model, sampler, sampler_rgb.id, variation, variation_texture.id, {}).index != 0, true)
+	testing.expect_value(t, CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, variation, variation_texture.id, {}).index != 0, true)
 
 	variation_rgba := test_component_port(&model, variation, "RGBA")
 	split_rgba := test_component_port(&model, split, "RGBA")
 	testing.expect(t, variation_rgba != nil && split_rgba != nil)
 	if variation_rgba != nil && split_rgba != nil {
-		testing.expect_value(t, NG.Graph_Connect(&model, variation, variation_rgba.id, split, split_rgba.id, {}).index != 0, true)
+		testing.expect_value(t, CGUI.Graph_Connect(&model, variation, variation_rgba.id, split, split_rgba.id, {}).index != 0, true)
 	}
 	split_r := test_output_port(&model, split, "R")
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, split_r != nil && roughness != nil)
 	if split_r != nil && roughness != nil {
-		testing.expect_value(t, NG.Graph_Connect(&model, split, split_r.id, out, roughness.id, {}).index != 0, true)
+		testing.expect_value(t, CGUI.Graph_Connect(&model, split, split_r.id, out, roughness.id, {}).index != 0, true)
 	}
 	variation_normal := test_component_port(&model, variation, "Normal")
 	normal_tangent := test_component_port(&model, out, "Normal Tangent")
 	if variation_normal != nil && normal_tangent != nil {
-		NG.Graph_Connect(&model, variation, variation_normal.id, out, normal_tangent.id, {})
+		CGUI.Graph_Connect(&model, variation, variation_normal.id, out, normal_tangent.id, {})
 	}
 
 b: shader_graph.Builder
@@ -310,33 +309,33 @@ test_texture_variation_config_and_no_prototype_grid :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	variation := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {200, 0})
-	NG.Graph_Set_Config_Value(&model, variation, "Cells", NG.Graph_Value(f32(3)))
-	NG.Graph_Set_Config_Value(&model, variation, "Strength", NG.Graph_Value(f32(0.25)))
-	NG.Graph_Set_Config_Value(&model, variation, "Seed", NG.Graph_Value(f32(7)))
-	NG.Graph_Set_Config_Value(
-		&model, variation, LEVEL_MATERIAL_VARIATION_KEY, NG.Graph_Value("Stochastic"),
+	variation := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {200, 0})
+	CGUI.Graph_Set_Config_Value(&model, variation, "Cells", CGUI.Graph_Value(f32(3)))
+	CGUI.Graph_Set_Config_Value(&model, variation, "Strength", CGUI.Graph_Value(f32(0.25)))
+	CGUI.Graph_Set_Config_Value(&model, variation, "Seed", CGUI.Graph_Value(f32(7)))
+	CGUI.Graph_Set_Config_Value(
+		&model, variation, LEVEL_MATERIAL_VARIATION_KEY, CGUI.Graph_Value("Stochastic"),
 	)
-	NG.Graph_Set_Config_Value(
-		&model, variation, LEVEL_MATERIAL_VARIATION_GRID_KEY, NG.Graph_Value("Hexagon"),
+	CGUI.Graph_Set_Config_Value(
+		&model, variation, LEVEL_MATERIAL_VARIATION_GRID_KEY, CGUI.Graph_Value("Hexagon"),
 	)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
 
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	variation_texture := test_component_port(&model, variation, "Texture")
 	testing.expect(t, sampler_rgb != nil && variation_texture != nil)
 	if sampler_rgb == nil || variation_texture == nil do return
-	NG.Graph_Connect(&model, sampler, sampler_rgb.id, variation, variation_texture.id, {})
+	CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, variation, variation_texture.id, {})
 
 	variation_rgb := test_output_port(&model, variation, "RGB")
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, variation_rgb != nil && base != nil)
 	if variation_rgb == nil || base == nil do return
-	NG.Graph_Connect(&model, variation, variation_rgb.id, out, base.id, {})
+	CGUI.Graph_Connect(&model, variation, variation_rgb.id, out, base.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -370,20 +369,20 @@ test_texture_sampler_scale_reaches_uv :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
 	scale := test_component_port(&model, sampler, "Scale")
 	testing.expect(t, scale != nil, "the sampler exposes a Scale input")
-	if scale != nil {scale.default_value = NG.Graph_Value(f32(4))}
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	if scale != nil {scale.default_value = CGUI.Graph_Value(f32(4))}
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, sampler_rgb != nil && base != nil)
 	if sampler_rgb == nil || base == nil do return
-	NG.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
+	CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -411,19 +410,19 @@ test_reroute_forwards_material_value :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {500, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {500, 0})
 
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, sampler_rgb != nil && base != nil)
 	if sampler_rgb == nil || base == nil do return
-	wire := NG.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
+	wire := CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
 	testing.expect(t, wire.index != 0)
-	reroute := NG.Graph_Insert_Reroute_On_Wire(&model, wire, {250, 0})
+	reroute := CGUI.Graph_Insert_Reroute_On_Wire(&model, wire, {250, 0})
 	testing.expect(t, reroute.index != 0, "a reroute is inserted")
 
 	b: shader_graph.Builder
@@ -448,24 +447,24 @@ test_texture_sampler_scale_wire_reaches_uv :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	constant := NG.Graph_Add_Typed_Node(&model, "Constant", {0, 200})
-	NG.Graph_Set_Config_Value(&model, constant, "value", NG.Graph_Value(f32(3)))
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+	constant := CGUI.Graph_Add_Typed_Node(&model, "Constant", {0, 200})
+	CGUI.Graph_Set_Config_Value(&model, constant, "value", CGUI.Graph_Value(f32(3)))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
 
 	value := test_output_port(&model, constant, "Value")
 	scale := test_component_port(&model, sampler, "Scale")
 	testing.expect(t, value != nil && scale != nil)
 	if value == nil || scale == nil do return
-	NG.Graph_Connect(&model, constant, value.id, sampler, scale.id, {})
+	CGUI.Graph_Connect(&model, constant, value.id, sampler, scale.id, {})
 
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	base := test_component_port(&model, out, "Base Colour")
 	if sampler_rgb == nil || base == nil do return
-	NG.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
+	CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -489,12 +488,12 @@ test_reroute_conversion_coerces_type :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	constant := NG.Graph_Add_Typed_Node(&model, "Constant", {0, 0})
-	NG.Graph_Set_Config_Value(&model, constant, "value", NG.Graph_Value(f32(2)))
-	reroute := NG.Graph_Add_Reroute_Dot(&model, {150, 0})
+	constant := CGUI.Graph_Add_Typed_Node(&model, "Constant", {0, 0})
+	CGUI.Graph_Set_Config_Value(&model, constant, "value", CGUI.Graph_Value(f32(2)))
+	reroute := CGUI.Graph_Add_Reroute_Dot(&model, {150, 0})
 	testing.expect(t, reroute.index != 0)
-	testing.expect(t, NG.Graph_Set_Reroute_Conversion(&model, reroute, "float", "vec3"))
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+	testing.expect(t, CGUI.Graph_Set_Reroute_Conversion(&model, reroute, "float", "vec3"))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
 
 	value := test_output_port(&model, constant, "Value")
 	in1 := test_component_port(&model, reroute, "In 1")
@@ -502,8 +501,8 @@ test_reroute_conversion_coerces_type :: proc(t: ^testing.T) {
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, value != nil && in1 != nil && reroute_out != nil && base != nil)
 	if value == nil || in1 == nil || reroute_out == nil || base == nil do return
-	NG.Graph_Connect(&model, constant, value.id, reroute, in1.id, {})
-	NG.Graph_Connect(&model, reroute, reroute_out.id, out, base.id, {})
+	CGUI.Graph_Connect(&model, constant, value.id, reroute, in1.id, {})
+	CGUI.Graph_Connect(&model, reroute, reroute_out.id, out, base.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -523,11 +522,11 @@ test_reroute_conversion_exposes_split_pins :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	colour := NG.Graph_Add_Typed_Node(&model, "Colour", {0, 0})
-	reroute := NG.Graph_Add_Reroute_Dot(&model, {150, 0})
+	colour := CGUI.Graph_Add_Typed_Node(&model, "Colour", {0, 0})
+	reroute := CGUI.Graph_Add_Reroute_Dot(&model, {150, 0})
 	testing.expect(t, reroute.index != 0)
-	testing.expect(t, NG.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+	testing.expect(t, CGUI.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
 
 	x := test_output_component(&model, reroute, "Out", "X")
 	y := test_output_component(&model, reroute, "Out", "Y")
@@ -539,8 +538,8 @@ test_reroute_conversion_exposes_split_pins :: proc(t: ^testing.T) {
 	rough := test_component_port(&model, out, "Roughness")
 	testing.expect(t, colour_out != nil && in1 != nil && rough != nil && x != nil)
 	if colour_out == nil || in1 == nil || rough == nil || x == nil do return
-	NG.Graph_Connect(&model, colour, colour_out.id, reroute, in1.id, {})
-	NG.Graph_Connect(&model, reroute, x.id, out, rough.id, {})
+	CGUI.Graph_Connect(&model, colour, colour_out.id, reroute, in1.id, {})
+	CGUI.Graph_Connect(&model, reroute, x.id, out, rough.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -561,15 +560,15 @@ test_height_blend_lowering :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	hb := NG.Graph_Add_Typed_Node(&model, "Height Blend", {0, 0})
-	NG.Graph_Set_Config_Value(&model, hb, "Contrast", NG.Graph_Value(f32(2)))
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	hb := CGUI.Graph_Add_Typed_Node(&model, "Height Blend", {0, 0})
+	CGUI.Graph_Set_Config_Value(&model, hb, "Contrast", CGUI.Graph_Value(f32(2)))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	colour := test_output_port(&model, hb, "Colour")
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, colour != nil && base != nil)
 	if colour != nil && base != nil {
-		NG.Graph_Connect(&model, hb, colour.id, out, base.id, {})
+		CGUI.Graph_Connect(&model, hb, colour.id, out, base.id, {})
 	}
 
 	b: shader_graph.Builder
@@ -593,14 +592,14 @@ test_splat_map_layer_lowers_to_splat_layer :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	splat := CGUI.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	layer_pin := test_output_port(&model, splat, "Layer 1")
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, layer_pin != nil && roughness != nil)
 	if layer_pin == nil || roughness == nil do return
-	NG.Graph_Connect(&model, splat, layer_pin.id, out, roughness.id, {})
+	CGUI.Graph_Connect(&model, splat, layer_pin.id, out, roughness.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -622,17 +621,17 @@ test_split_rgba_channel_mapping :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	tri := NG.Graph_Add_Typed_Node(&model, "Triplanar Texture", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, tri, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/weights.btex"),
+	tri := CGUI.Graph_Add_Typed_Node(&model, "Triplanar Texture", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, tri, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/weights.btex"),
 	)
-	split := NG.Graph_Add_Typed_Node(&model, "Split RGBA", {200, 0})
+	split := CGUI.Graph_Add_Typed_Node(&model, "Split RGBA", {200, 0})
 
 	rgba := test_output_port(&model, tri, "RGBA")
 	split_in := test_component_port(&model, split, "RGBA")
 	testing.expect(t, rgba != nil && split_in != nil)
 	if rgba == nil || split_in == nil do return
-	NG.Graph_Connect(&model, tri, rgba.id, split, split_in.id, {})
+	CGUI.Graph_Connect(&model, tri, rgba.id, split, split_in.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -664,16 +663,16 @@ test_texture_variation_outputs_resolve :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	variation := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {200, 0})
+	variation := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_VARIATION_TYPE, {200, 0})
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	variation_texture := test_component_port(&model, variation, "Texture")
 	testing.expect(t, sampler_rgb != nil && variation_texture != nil)
 	if sampler_rgb == nil || variation_texture == nil do return
-	NG.Graph_Connect(&model, sampler, sampler_rgb.id, variation, variation_texture.id, {})
+	CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, variation, variation_texture.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -721,14 +720,14 @@ test_terrain_slope_lowers_as_scalar :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	slope := NG.Graph_Add_Typed_Node(&model, "Terrain Slope", {0, 0})
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	slope := CGUI.Graph_Add_Typed_Node(&model, "Terrain Slope", {0, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	slope_out := test_output_port(&model, slope, "Slope")
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, slope_out != nil && roughness != nil)
 	if slope_out == nil || roughness == nil do return
-	NG.Graph_Connect(&model, slope, slope_out.id, out, roughness.id, {})
+	CGUI.Graph_Connect(&model, slope, slope_out.id, out, roughness.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -753,8 +752,8 @@ test_material_vector_pins_fold_by_default :: proc(t: ^testing.T) {
 	model := test_component_model()
 	defer level_material_test_clear(&model)
 
-	node := NG.Graph_Add_Typed_Node(&model, "Normal Map", {0, 0})
-	ptr := NG.Node_Graph_Node_Of(&model, node)
+	node := CGUI.Graph_Add_Typed_Node(&model, "Normal Map", {0, 0})
+	ptr := CGUI.Node_Graph_Node_Of(&model, node)
 	testing.expect(t, ptr != nil, "the normal map node should exist")
 	if ptr == nil do return
 	group := test_component_port(&model, node, "RGBA")
@@ -763,18 +762,18 @@ test_material_vector_pins_fold_by_default :: proc(t: ^testing.T) {
 	if group == nil || red == nil do return
 
 	// Folded: the vector pin shows, its channels do not.
-	testing.expect(t, NG.Graph_Port_Shown(&model, ptr, group), "a folded vector pin shows")
-	testing.expect(t, !NG.Graph_Port_Shown(&model, ptr, red), "a folded channel pin hides")
+	testing.expect(t, CGUI.Graph_Port_Shown(&model, ptr, group), "a folded vector pin shows")
+	testing.expect(t, !CGUI.Graph_Port_Shown(&model, ptr, red), "a folded channel pin hides")
 
 	// Unfolded: the channels show and the vector pin yields.
-	testing.expect(t, NG.Graph_Set_Components_Expanded(&model, node, group.id, true))
-	testing.expect(t, !NG.Graph_Port_Shown(&model, ptr, group), "an unfolded vector pin hides")
-	testing.expect(t, NG.Graph_Port_Shown(&model, ptr, red), "an unfolded channel pin shows")
+	testing.expect(t, CGUI.Graph_Set_Components_Expanded(&model, node, group.id, true))
+	testing.expect(t, !CGUI.Graph_Port_Shown(&model, ptr, group), "an unfolded vector pin hides")
+	testing.expect(t, CGUI.Graph_Port_Shown(&model, ptr, red), "an unfolded channel pin shows")
 
 	// Folding through a channel pin restores the single vector pin.
-	testing.expect(t, NG.Graph_Toggle_Components_Expanded(&model, node, red.id))
-	testing.expect(t, NG.Graph_Port_Shown(&model, ptr, group), "folding restores the vector pin")
-	testing.expect(t, !NG.Graph_Port_Shown(&model, ptr, red), "folding hides the channel")
+	testing.expect(t, CGUI.Graph_Toggle_Components_Expanded(&model, node, red.id))
+	testing.expect(t, CGUI.Graph_Port_Shown(&model, ptr, group), "folding restores the vector pin")
+	testing.expect(t, !CGUI.Graph_Port_Shown(&model, ptr, red), "folding hides the channel")
 }
 
 // A texture node's explicit RGB and A outputs lower from the same sample: RGB is
@@ -785,11 +784,11 @@ test_texture_sampler_rgb_and_alpha_outputs_lower :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/dirt.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/dirt.btex"),
 	)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	rgb := test_output_port(&model, sampler, "RGB")
 	alpha := test_output_port(&model, sampler, "A")
@@ -805,8 +804,8 @@ test_texture_sampler_rgb_and_alpha_outputs_lower :: proc(t: ^testing.T) {
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, base != nil && roughness != nil)
 	if base == nil || roughness == nil do return
-	testing.expect_value(t, NG.Graph_Connect(&model, sampler, rgb.id, out, base.id, {}).index != 0, true)
-	testing.expect_value(t, NG.Graph_Connect(&model, sampler, alpha.id, out, roughness.id, {}).index != 0, true)
+	testing.expect_value(t, CGUI.Graph_Connect(&model, sampler, rgb.id, out, base.id, {}).index != 0, true)
+	testing.expect_value(t, CGUI.Graph_Connect(&model, sampler, alpha.id, out, roughness.id, {}).index != 0, true)
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -832,9 +831,9 @@ test_pom_depth_config_reaches_material :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {0, 0})
-	height := NG.Graph_Add_Typed_Node(&model, "Constant", {-200, 0})
-	NG.Graph_Set_Config_Value(&model, height, "value", NG.Graph_Value(f32(0.5)))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {0, 0})
+	height := CGUI.Graph_Add_Typed_Node(&model, "Constant", {-200, 0})
+	CGUI.Graph_Set_Config_Value(&model, height, "value", CGUI.Graph_Value(f32(0.5)))
 
 	// An unwired output uses the emitter default.
 	b: shader_graph.Builder
@@ -850,9 +849,9 @@ test_pom_depth_config_reaches_material :: proc(t: ^testing.T) {
 	pom := test_component_port(&model, out, "POM/SPOM")
 	testing.expect(t, from != nil && pom != nil)
 	if from == nil || pom == nil do return
-	NG.Graph_Connect(&model, height, from.id, out, pom.id, {})
-	NG.Graph_Set_Config_Value(
-		&model, out, LEVEL_MATERIAL_POM_DEPTH_KEY, NG.Graph_Value(f32(0.123)),
+	CGUI.Graph_Connect(&model, height, from.id, out, pom.id, {})
+	CGUI.Graph_Set_Config_Value(
+		&model, out, LEVEL_MATERIAL_POM_DEPTH_KEY, CGUI.Graph_Value(f32(0.123)),
 	)
 
 	b2: shader_graph.Builder
@@ -874,9 +873,9 @@ test_reroute_conversion_split_default_and_clear :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	reroute := NG.Graph_Add_Reroute_Dot(&model, {150, 0})
+	reroute := CGUI.Graph_Add_Reroute_Dot(&model, {150, 0})
 	testing.expect(t, reroute.index != 0)
-	testing.expect(t, NG.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
+	testing.expect(t, CGUI.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
 
 	out := test_output_port(&model, reroute, "Out")
 	x := test_output_component(&model, reroute, "Out", "X")
@@ -884,21 +883,21 @@ test_reroute_conversion_split_default_and_clear :: proc(t: ^testing.T) {
 	if out == nil || x == nil do return
 	testing.expect(t, out.components_expanded, "the output starts split")
 
-	node := NG.Node_Graph_Node_Of(&model, reroute)
+	node := CGUI.Node_Graph_Node_Of(&model, reroute)
 	testing.expect(t, node != nil)
-	if node != nil do testing.expect(t, NG.Graph_Port_Shown(&model, node, x), "the X channel shows")
+	if node != nil do testing.expect(t, CGUI.Graph_Port_Shown(&model, node, x), "the X channel shows")
 
 	// A wire from a channel survives the clear by moving to the pin that stays.
-	out_node := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+	out_node := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
 	rough := test_component_port(&model, out_node, "Roughness")
 	testing.expect(t, rough != nil)
-	if rough != nil do NG.Graph_Connect(&model, reroute, x.id, out_node, rough.id, {})
+	if rough != nil do CGUI.Graph_Connect(&model, reroute, x.id, out_node, rough.id, {})
 
-	testing.expect(t, NG.Graph_Clear_Reroute_Conversion(&model, reroute))
-	node = NG.Node_Graph_Node_Of(&model, reroute)
+	testing.expect(t, CGUI.Graph_Clear_Reroute_Conversion(&model, reroute))
+	node = CGUI.Node_Graph_Node_Of(&model, reroute)
 	testing.expect(t, node != nil)
 	if node == nil do return
-	testing.expect_value(t, node.kind, NG.Graph_Node_Kind.Reroute_Dot)
+	testing.expect_value(t, node.kind, CGUI.Graph_Node_Kind.Reroute_Dot)
 	for &port in node.ports {
 		testing.expect(t, port.component_of.index == 0, "no channel pin outlives the conversion")
 	}
@@ -917,17 +916,17 @@ test_reroute_conversion_rebuilds_channels :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	reroute := NG.Graph_Add_Reroute_Dot(&model, {150, 0})
+	reroute := CGUI.Graph_Add_Reroute_Dot(&model, {150, 0})
 	testing.expect(t, reroute.index != 0)
-	testing.expect(t, NG.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
+	testing.expect(t, CGUI.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
 	testing.expect(t, test_output_component(&model, reroute, "Out", "Z") == nil)
 
-	testing.expect(t, NG.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec3"))
+	testing.expect(t, CGUI.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec3"))
 	z := test_output_component(&model, reroute, "Out", "Z")
 	testing.expect(t, z != nil, "the third channel arrives")
 
 	out := test_output_port(&model, reroute, "Out")
-	node := NG.Node_Graph_Node_Of(&model, reroute)
+	node := CGUI.Node_Graph_Node_Of(&model, reroute)
 	if out == nil || node == nil do return
 	count := 0
 	for &port in node.ports {
@@ -944,44 +943,44 @@ test_reroute_inspector_offers_conversion :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	reroute := NG.Graph_Add_Reroute_Dot(&model, {150, 0})
-	node := NG.Node_Graph_Node_Of(&model, reroute)
+	reroute := CGUI.Graph_Add_Reroute_Dot(&model, {150, 0})
+	node := CGUI.Node_Graph_Node_Of(&model, reroute)
 	testing.expect(t, node != nil)
 	if node == nil do return
 	node.selected = true
 
 	has_inputs, has_output, has_split, has_clear := false, false, false, false
-	desc := NG.Graph_Inspector_Build(&model)
+	desc := CGUI.Graph_Inspector_Build(&model)
 	for tab in desc.tabs {
 		for section in tab.sections {
 			for field in section.fields {
 				#partial switch field.source {
-				case NG.Graph_Inspector_Source.Reroute_Inputs: has_inputs = true
-				case NG.Graph_Inspector_Source.Reroute_Output: has_output = true
-				case NG.Graph_Inspector_Source.Reroute_Split: has_split = true
-				case NG.Graph_Inspector_Source.Reroute_Clear: has_clear = true
+				case CGUI.Graph_Inspector_Source.Reroute_Inputs: has_inputs = true
+				case CGUI.Graph_Inspector_Source.Reroute_Output: has_output = true
+				case CGUI.Graph_Inspector_Source.Reroute_Split: has_split = true
+				case CGUI.Graph_Inspector_Source.Reroute_Clear: has_clear = true
 				}
 			}
 		}
 	}
-	NG.Graph_Inspector_Free(&desc)
+	CGUI.Graph_Inspector_Free(&desc)
 	testing.expect(t, has_inputs && has_output, "a dot can be given types")
 	testing.expect(t, !has_split && !has_clear, "a dot has nothing to split or clear")
 
-	testing.expect(t, NG.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
+	testing.expect(t, CGUI.Graph_Set_Reroute_Conversion(&model, reroute, "vec3", "vec2"))
 	has_split, has_clear = false, false
-	desc = NG.Graph_Inspector_Build(&model)
+	desc = CGUI.Graph_Inspector_Build(&model)
 	for tab in desc.tabs {
 		for section in tab.sections {
 			for field in section.fields {
 				#partial switch field.source {
-				case NG.Graph_Inspector_Source.Reroute_Split: has_split = true
-				case NG.Graph_Inspector_Source.Reroute_Clear: has_clear = true
+				case CGUI.Graph_Inspector_Source.Reroute_Split: has_split = true
+				case CGUI.Graph_Inspector_Source.Reroute_Clear: has_clear = true
 				}
 			}
 		}
 	}
-	NG.Graph_Inspector_Free(&desc)
+	CGUI.Graph_Inspector_Free(&desc)
 	testing.expect(t, has_split && has_clear, "a conversion can be split or cleared")
 }
 
@@ -993,18 +992,18 @@ test_output_triplanar_toggle_projects_texture_samplers :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
-	NG.Graph_Set_Config_Value(&model, out, LEVEL_MATERIAL_TRIPLANAR_KEY, NG.Graph_Value(true))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	CGUI.Graph_Set_Config_Value(&model, out, LEVEL_MATERIAL_TRIPLANAR_KEY, CGUI.Graph_Value(true))
 
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, sampler_rgb != nil && base != nil)
 	if sampler_rgb == nil || base == nil do return
-	NG.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
+	CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1033,25 +1032,25 @@ test_output_triplanar_leaves_explicit_uvs_alone :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	sampler := NG.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	uv := NG.Graph_Add_Typed_Node(&model, "Texture Coordinates", {0, -120})
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
-	NG.Graph_Set_Config_Value(&model, out, LEVEL_MATERIAL_TRIPLANAR_KEY, NG.Graph_Value(true))
+	uv := CGUI.Graph_Add_Typed_Node(&model, "Texture Coordinates", {0, -120})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	CGUI.Graph_Set_Config_Value(&model, out, LEVEL_MATERIAL_TRIPLANAR_KEY, CGUI.Graph_Value(true))
 
 	uv_out := test_output_port(&model, uv, "UV")
 	sampler_uv := test_component_port(&model, sampler, "UV")
 	testing.expect(t, uv_out != nil && sampler_uv != nil)
 	if uv_out != nil && sampler_uv != nil {
-		NG.Graph_Connect(&model, uv, uv_out.id, sampler, sampler_uv.id, {})
+		CGUI.Graph_Connect(&model, uv, uv_out.id, sampler, sampler_uv.id, {})
 	}
 	sampler_rgb := test_output_port(&model, sampler, "RGB")
 	base := test_component_port(&model, out, "Base Colour")
 	testing.expect(t, sampler_rgb != nil && base != nil)
 	if sampler_rgb == nil || base == nil do return
-	NG.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
+	CGUI.Graph_Connect(&model, sampler, sampler_rgb.id, out, base.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1089,7 +1088,7 @@ test_expr_signature :: proc(sig: ^strings.Builder, e: ^shader_graph.Expr) {
 // test_outputs_signature lowers every top-level output of `node` into one
 // fingerprint. The caller owns the returned string.
 @(private)
-test_outputs_signature :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID) -> string {
+test_outputs_signature :: proc(model: ^CGUI.Node_Graph, node: CGUI.Graph_Node_ID) -> string {
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
 	defer shader_graph.builder_destroy(&b)
@@ -1103,13 +1102,19 @@ test_outputs_signature :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID) ->
 	}
 
 	sig := strings.builder_make()
-	ptr := NG.Node_Graph_Node_Of(model, node)
+	ptr := CGUI.Node_Graph_Node_Of(model, node)
 	if ptr != nil {
 		for &port in ptr.ports {
 			if !port.alive || port.direction != .Output || port.component_of.index != 0 do continue
 			test_expr_signature(&sig, level_material_ir_output(&ctx, node, port.id))
 			strings.write_byte(&sig, ';')
 		}
+	}
+	// Sampler paths are part of the lowered result too (a Texture Object wired
+	// into a sampler changes the bound texture without changing the op tree).
+	for s in samplers {
+		strings.write_string(&sig, s.path)
+		strings.write_byte(&sig, ';')
 	}
 	return strings.to_string(sig)
 }
@@ -1118,8 +1123,8 @@ test_outputs_signature :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID) ->
 // type, so a default with the wrong width (a vec4 pin lowered as vec3) fails.
 @(private)
 test_input_default_type :: proc(
-	model: ^NG.Node_Graph,
-	node: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node: CGUI.Graph_Node_ID,
 	name: string,
 ) -> (shader_graph.Value_Type, bool) {
 	b: shader_graph.Builder
@@ -1132,7 +1137,7 @@ test_input_default_type :: proc(
 		samplers = &samplers,
 		memo     = make(map[Level_IR_Key]^shader_graph.Expr, 4, b.alloc),
 	}
-	ptr := NG.Node_Graph_Node_Of(model, node)
+	ptr := CGUI.Node_Graph_Node_Of(model, node)
 	if ptr == nil do return .F32, false
 	e := level_material_ir_input(&ctx, ptr, name)
 	if e == nil do return .F32, false
@@ -1142,49 +1147,70 @@ test_input_default_type :: proc(
 // test_make_probe adds a source node whose output type matches `type` and whose
 // value differs from every catalog default, so a wired input is observable.
 @(private)
-test_make_probe :: proc(model: ^NG.Node_Graph, type: string) -> (NG.Graph_Node_ID, NG.Graph_Port_ID) {
+test_make_probe :: proc(model: ^CGUI.Node_Graph, type: string) -> (CGUI.Graph_Node_ID, CGUI.Graph_Port_ID) {
 	switch type {
 	case LEVEL_MATERIAL_FLOAT:
-		n := NG.Graph_Add_Typed_Node(model, "Constant", {0, -160})
-		NG.Graph_Set_Config_Value(model, n, "value", NG.Graph_Value(f32(0.321)))
+		n := CGUI.Graph_Add_Typed_Node(model, "Constant", {0, -160})
+		CGUI.Graph_Set_Config_Value(model, n, "value", CGUI.Graph_Value(f32(0.321)))
 		if p := test_output_port(model, n, "Value"); p != nil do return n, p.id
 	case LEVEL_MATERIAL_VEC2:
-		n := NG.Graph_Add_Typed_Node(model, "Texture Coordinates", {0, -160})
-		NG.Graph_Set_Config_Value(model, n, "uv_scale", NG.Graph_Value(f32(2)))
+		n := CGUI.Graph_Add_Typed_Node(model, "Texture Coordinates", {0, -160})
+		CGUI.Graph_Set_Config_Value(model, n, "uv_scale", CGUI.Graph_Value(f32(2)))
 		if p := test_output_port(model, n, "UV"); p != nil do return n, p.id
 	case LEVEL_MATERIAL_VEC3:
-		n := NG.Graph_Add_Typed_Node(model, "Colour", {0, -160})
-		NG.Graph_Set_Config_Value(model, n, "value", NG.Graph_Value(CGUI.RGBA(0.13, 0.37, 0.59, 1)))
+		n := CGUI.Graph_Add_Typed_Node(model, "Colour", {0, -160})
+		CGUI.Graph_Set_Config_Value(model, n, "value", CGUI.Graph_Value(CGUI.RGBA(0.13, 0.37, 0.59, 1)))
 		if p := test_output_port(model, n, "Colour"); p != nil do return n, p.id
 	case LEVEL_MATERIAL_VEC4:
-		n := NG.Graph_Add_Typed_Node(model, "Triplanar Texture", {0, -160})
-		NG.Graph_Set_Config_Value(
-			model, n, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/probe_in.btex"),
+		n := CGUI.Graph_Add_Typed_Node(model, "Triplanar Texture", {0, -160})
+		CGUI.Graph_Set_Config_Value(
+			model, n, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/probe_in.btex"),
 		)
 		if p := test_output_port(model, n, "RGBA"); p != nil do return n, p.id
+	case LEVEL_MATERIAL_TEXTURE2D:
+		n := CGUI.Graph_Add_Typed_Node(model, "Texture Object", {0, -160})
+		CGUI.Graph_Set_Config_Value(
+			model, n, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/probe_in.btex"),
+		)
+		if p := test_output_port(model, n, "Texture"); p != nil do return n, p.id
+	case LEVEL_MATERIAL_MATERIALATTRS:
+		n := CGUI.Graph_Add_Typed_Node(model, "Make Material Attributes", {0, -160})
+		c := CGUI.Graph_Add_Typed_Node(model, "Constant3Vector", {0, -320})
+		CGUI.Graph_Set_Config_Value(model, c, "value", CGUI.Graph_Value(CGUI.RGBA(0.13, 0.37, 0.59, 1)))
+		if src := test_output_port(model, c, "RGB"); src != nil {
+			if dst := test_component_port(model, n, "Base Colour"); dst != nil {
+				CGUI.Graph_Connect(model, c, src.id, n, dst.id, {})
+			}
+		}
+		if p := test_output_port(model, n, "Material Attributes"); p != nil do return n, p.id
+	case "":
+		// Wildcard float-vector pins accept a scalar probe.
+		n := CGUI.Graph_Add_Typed_Node(model, "Constant", {0, -160})
+		CGUI.Graph_Set_Config_Value(model, n, "value", CGUI.Graph_Value(f32(0.321)))
+		if p := test_output_port(model, n, "Value"); p != nil do return n, p.id
 	}
-	return NG.INVALID_GRAPH_NODE_ID, NG.INVALID_GRAPH_PORT_ID
+	return CGUI.INVALID_GRAPH_NODE_ID, CGUI.INVALID_GRAPH_PORT_ID
 }
 
 // test_material_probe_scaffold sets the config a node needs before its input
 // pins are actually read. A sampler needs a texture; Texture Variation needs an
 // upstream sampler so its UV and Scale pins are consumed.
 @(private)
-test_material_probe_scaffold :: proc(model: ^NG.Node_Graph, node: NG.Graph_Node_ID, type_name: string) {
+test_material_probe_scaffold :: proc(model: ^CGUI.Node_Graph, node: CGUI.Graph_Node_ID, type_name: string) {
 	switch type_name {
-	case "Texture Sampler", "Triplanar Texture":
-		NG.Graph_Set_Config_Value(
-			model, node, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/probe.btex"),
+	case "Texture Sampler", "Texture Sample Parameter 2D", "Triplanar Texture":
+		CGUI.Graph_Set_Config_Value(
+			model, node, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/probe.btex"),
 		)
 	case LEVEL_MATERIAL_VARIATION_TYPE:
-		sampler := NG.Graph_Add_Typed_Node(model, "Texture Sampler", {0, -160})
-		NG.Graph_Set_Config_Value(
-			model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/probe.btex"),
+		sampler := CGUI.Graph_Add_Typed_Node(model, "Texture Sampler", {0, -160})
+		CGUI.Graph_Set_Config_Value(
+			model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/probe.btex"),
 		)
 		src := test_output_port(model, sampler, "RGB")
 		dst := test_component_port(model, node, "Texture")
 		if src != nil && dst != nil {
-			NG.Graph_Connect(model, sampler, src.id, node, dst.id, {})
+			CGUI.Graph_Connect(model, sampler, src.id, node, dst.id, {})
 		}
 	}
 }
@@ -1198,7 +1224,7 @@ test_input_probe_changes_ir :: proc(t: ^testing.T, type_name, pin_name, pin_type
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	node := NG.Graph_Add_Typed_Node(&model, type_name, {0, 0})
+	node := CGUI.Graph_Add_Typed_Node(&model, type_name, {0, 0})
 	testing.expectf(t, node.index != 0, "%s node should exist", type_name)
 	if node.index == 0 do return
 	test_material_probe_scaffold(&model, node, type_name)
@@ -1220,7 +1246,7 @@ test_input_probe_changes_ir :: proc(t: ^testing.T, type_name, pin_name, pin_type
 	testing.expectf(t, pin != nil && probe_port.index != 0, "%s input %q has a probe", type_name, pin_name)
 	if pin == nil || probe_port.index == 0 do return
 
-	wire := NG.Graph_Connect(&model, probe_node, probe_port, node, pin.id, {})
+	wire := CGUI.Graph_Connect(&model, probe_node, probe_port, node, pin.id, {})
 	testing.expectf(
 		t, wire.index != 0, "%s input %q accepts a %s probe", type_name, pin_name, pin_type,
 	)
@@ -1283,8 +1309,8 @@ test_material_catalog_every_node_lowers :: proc(t: ^testing.T) {
 	pins_checked := 0
 	for type in model.types {
 		if type.name == LEVEL_MATERIAL_GRAPH_OUTPUT || type.name == LEVEL_MATERIAL_PBR_OUTPUT do continue
-		node := NG.Graph_Add_Typed_Node(&model, type.name, {0, 0})
-		ptr := NG.Node_Graph_Node_Of(&model, node)
+		node := CGUI.Graph_Add_Typed_Node(&model, type.name, {0, 0})
+		ptr := CGUI.Node_Graph_Node_Of(&model, node)
 		if ptr == nil do continue
 		types_checked += 1
 		for &port in ptr.ports {
@@ -1330,15 +1356,15 @@ test_splat_map_layers_yield_their_own_mask_at_world_xz :: proc(t: ^testing.T) {
 	level_splat_set_layer_name(&LEVEL_DOC_VALUE.terrain.splat, 1, "Grass")
 	level_splat_set_layer_name(&LEVEL_DOC_VALUE.terrain.splat, 2, "Rock")
 
-	splat := NG.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
+	splat := CGUI.Graph_Add_Typed_Node(&model, "Splat Map", {0, 0})
 	level_material_splat_set_ports(&model, splat)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	rock_pin := test_output_port(&model, splat, "Rock")
 	roughness := test_component_port(&model, out, "Roughness")
 	testing.expect(t, rock_pin != nil && roughness != nil)
 	if rock_pin == nil || roughness == nil do return
-	NG.Graph_Connect(&model, splat, rock_pin.id, out, roughness.id, {})
+	CGUI.Graph_Connect(&model, splat, rock_pin.id, out, roughness.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1368,17 +1394,17 @@ test_triplanar_normal_uses_world_space :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	tri := NG.Graph_Add_Typed_Node(&model, "Triplanar Texture", {0, 0})
-	NG.Graph_Set_Config_Value(
-		&model, tri, LEVEL_MATERIAL_TEXTURE_KEY, NG.Graph_Value("textures/rock.btex"),
+	tri := CGUI.Graph_Add_Typed_Node(&model, "Triplanar Texture", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, tri, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/rock.btex"),
 	)
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	tri_normal := test_output_port(&model, tri, "Normal")
 	normal_in := test_component_port(&model, out, "Normal Tangent")
 	testing.expect(t, tri_normal != nil && normal_in != nil)
 	if tri_normal == nil || normal_in == nil do return
-	NG.Graph_Connect(&model, tri, tri_normal.id, out, normal_in.id, {})
+	CGUI.Graph_Connect(&model, tri, tri_normal.id, out, normal_in.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1404,15 +1430,15 @@ test_anisotropy_reaches_the_ggx_term :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	one := NG.Graph_Add_Typed_Node(&model, "Constant", {0, 0})
-	NG.Graph_Set_Config_Value(&model, one, "value", NG.Graph_Value(f32(1)))
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	one := CGUI.Graph_Add_Typed_Node(&model, "Constant", {0, 0})
+	CGUI.Graph_Set_Config_Value(&model, one, "value", CGUI.Graph_Value(f32(1)))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
 
 	value := test_output_port(&model, one, "Value")
 	aniso := test_component_port(&model, out, "Anisotropy")
 	testing.expect(t, value != nil && aniso != nil)
 	if value == nil || aniso == nil do return
-	NG.Graph_Connect(&model, one, value.id, out, aniso.id, {})
+	CGUI.Graph_Connect(&model, one, value.id, out, aniso.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)
@@ -1437,18 +1463,18 @@ test_opacity_mask_emits_alpha_discard :: proc(t: ^testing.T) {
 	defer level_material_test_clear(&model)
 	model.policy.type_compatible = level_material_type_compatible
 
-	mask := NG.Graph_Add_Typed_Node(&model, "Constant", {0, 0})
-	NG.Graph_Set_Config_Value(&model, mask, "value", NG.Graph_Value(f32(0.5)))
-	out := NG.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
-	NG.Graph_Set_Config_Value(
-		&model, out, LEVEL_MATERIAL_ALPHA_CUTOFF_KEY, NG.Graph_Value(f32(0.25)),
+	mask := CGUI.Graph_Add_Typed_Node(&model, "Constant", {0, 0})
+	CGUI.Graph_Set_Config_Value(&model, mask, "value", CGUI.Graph_Value(f32(0.5)))
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {300, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, out, LEVEL_MATERIAL_ALPHA_CUTOFF_KEY, CGUI.Graph_Value(f32(0.25)),
 	)
 
 	value := test_output_port(&model, mask, "Value")
 	mask_in := test_component_port(&model, out, "Opacity Mask")
 	testing.expect(t, value != nil && mask_in != nil)
 	if value == nil || mask_in == nil do return
-	NG.Graph_Connect(&model, mask, value.id, out, mask_in.id, {})
+	CGUI.Graph_Connect(&model, mask, value.id, out, mask_in.id, {})
 
 	b: shader_graph.Builder
 	shader_graph.builder_init(&b)

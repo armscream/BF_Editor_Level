@@ -12,10 +12,11 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 import formats "../../Shared/Asset_Formats"
 
 LEVEL_PCG_SUBGRAPH_TYPE :: "PCG Subgraph"
+LEVEL_PCG_BLUEPRINT_TYPE :: "Blueprint"
+LEVEL_PCG_BLUEPRINT_ALIAS_TYPE :: "PCG Blueprint"
 LEVEL_PCG_SUBGRAPH_INPUT_TYPE :: "Subgraph Input"
 LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE :: "Subgraph Output"
 LEVEL_PCG_SUBGRAPH_KEY :: "Graph"
@@ -52,27 +53,32 @@ level_pcg_subgraph_texts_free :: proc(list: []LEVEL_PCG_SUBGRAPH_TEXT, allocator
 	if list != nil do delete(list, allocator)
 }
 
+// level_pcg_node_is_subgraph_like reports whether a node type evaluates a
+// referenced .bgraph through its dynamic interface (Subgraph or Blueprint).
+@(private)
+level_pcg_node_is_subgraph_like :: proc(type_name: string) -> bool {
+	return strings.equal_fold(type_name, LEVEL_PCG_SUBGRAPH_TYPE) ||
+	       strings.equal_fold(type_name, LEVEL_PCG_BLUEPRINT_TYPE) ||
+	       strings.equal_fold(type_name, LEVEL_PCG_BLUEPRINT_ALIAS_TYPE)
+}
+
 @(private)
 level_pcg_subgraph_type_valid :: proc(type_name: string) -> bool {
-	return strings.equal_fold(type_name, LEVEL_PCG_TYPE_POINTS) ||
-	       strings.equal_fold(type_name, LEVEL_PCG_TYPE_OBJECT_PIPELINE) ||
-	       strings.equal_fold(type_name, LEVEL_PCG_TYPE_ASSET_TYPE)
+	_, ok := level_pcg_data_type_from_label(type_name)
+	return ok
 }
 
 @(private)
 level_pcg_subgraph_type_colour :: proc(type_name: string) -> CGUI.Colour {
-	if strings.equal_fold(type_name, LEVEL_PCG_TYPE_ASSET_TYPE) {
-		return LEVEL_PCG_COLOUR_ASSET_TYPE
-	}
-	return LEVEL_PCG_COLOUR_POINTS
+	return level_pcg_pin_colour(type_name)
 }
 
 @(private)
 level_pcg_subgraph_port_desc :: proc(
 	name, type_name: string,
-	direction: NG.Graph_Port_Direction,
-) -> NG.Graph_Port_Desc {
-	desc := NG.Graph_Port_Desc {
+	direction: CGUI.Graph_Port_Direction,
+) -> CGUI.Graph_Port_Desc {
+	desc := CGUI.Graph_Port_Desc {
 		name      = name,
 		direction = direction,
 		port_kind = .Data,
@@ -81,35 +87,35 @@ level_pcg_subgraph_port_desc :: proc(
 		capacity  = direction == .Input ? 1 : -1,
 		visible   = true,
 	}
-	if direction == .Input do desc.default_value = NG.Graph_Value(f32(0))
+	if direction == .Input do desc.default_value = CGUI.Graph_Value(f32(0))
 	return desc
 }
 
 @(private)
 level_pcg_subgraph_apply_ports :: proc(
-	model: ^NG.Node_Graph,
-	node_id: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node_id: CGUI.Graph_Node_ID,
 	inputs, outputs: []formats.PCG_Graph_Port,
 ) {
 	if model == nil do return
-	descs := make([dynamic]NG.Graph_Port_Desc, 0, len(inputs) + len(outputs), context.temp_allocator)
+	descs := make([dynamic]CGUI.Graph_Port_Desc, 0, len(inputs) + len(outputs), context.temp_allocator)
 	for port in inputs {
 		append(&descs, level_pcg_subgraph_port_desc(port.name, port.type, .Input))
 	}
 	for port in outputs {
 		append(&descs, level_pcg_subgraph_port_desc(port.name, port.type, .Output))
 	}
-	NG.Graph_Set_Ports(model, node_id, descs[:])
+	CGUI.Graph_Set_Ports(model, node_id, descs[:])
 }
 
 @(private)
 level_pcg_subgraph_config_ref :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 ) -> (ref: string, ok: bool) {
 	if graph == nil || node == nil do return "", false
 	for key in ([]string{LEVEL_PCG_SUBGRAPH_KEY, "Subgraph", "Subgraph Asset", "Graph Asset"}) {
-		if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+		if value, found := CGUI.Graph_Get_Config_Value(graph, node.id, key); found {
 			if text, is_text := value.(string); is_text {
 				cleaned := strings.trim_space(text)
 				if len(cleaned) > 0 do return cleaned, true
@@ -123,12 +129,12 @@ level_pcg_subgraph_config_ref :: proc(
 // rewrites the PCG Subgraph node pins from its declared interface.
 @(private)
 level_pcg_subgraph_sync_node_ports :: proc(
-	model: ^NG.Node_Graph,
-	node_id: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node_id: CGUI.Graph_Node_ID,
 	base_path: string,
 ) -> bool {
 	if model == nil do return false
-	node := NG.Node_Graph_Node_Of(model, node_id)
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	if node == nil do return false
 	ref, have_ref := level_pcg_subgraph_config_ref(model, node)
 	if !have_ref {
@@ -159,20 +165,20 @@ level_pcg_subgraph_sync_node_ports :: proc(
 level_pcg_subgraph_configure :: proc(
 	g: ^CGUI.GUI,
 	graph: CGUI.Widget_ID,
-	node: NG.Graph_Node_ID,
+	node: CGUI.Graph_Node_ID,
 ) {
-	model := NG.node_graph_model(g, graph)
+	model := CGUI.node_graph_model(g, graph)
 	if model == nil do return
 	_ = level_pcg_subgraph_sync_node_ports(model, node, LEVEL_PCG_GRAPH.path)
 }
 
 @(private)
-level_pcg_subgraph_node_refs_hash :: proc(model: ^NG.Node_Graph) -> u64 {
+level_pcg_subgraph_node_refs_hash :: proc(model: ^CGUI.Node_Graph) -> u64 {
 	if model == nil do return 0
 	h := level_pcg_hash64(0x5355_4247_5241_5048)
 	for &node in model.nodes {
 		if !node.alive do continue
-		if node.type_name == LEVEL_PCG_SUBGRAPH_TYPE || node.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
+		if level_pcg_node_is_subgraph_like(node.type_name) || node.type_name == LEVEL_PCG_FOR_LOOP_TYPE {
 			ref, _ := level_pcg_subgraph_config_ref(model, &node)
 			for i in 0 ..< len(ref) {
 				h = level_pcg_hash_combine(h, u64(ref[i]))
@@ -192,31 +198,31 @@ level_pcg_subgraph_node_refs_hash :: proc(model: ^NG.Node_Graph) -> u64 {
 
 @(private)
 level_pcg_subgraph_set_value_port :: proc(
-	model: ^NG.Node_Graph,
-	node_id: NG.Graph_Node_ID,
-	direction: NG.Graph_Port_Direction,
+	model: ^CGUI.Node_Graph,
+	node_id: CGUI.Graph_Node_ID,
+	direction: CGUI.Graph_Port_Direction,
 	type_name: string,
 ) {
 	if model == nil do return
-	node := NG.Node_Graph_Node_Of(model, node_id)
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	if node == nil do return
 	port_type := len(type_name) > 0 ? type_name : LEVEL_PCG_TYPE_POINTS
 	port := level_pcg_subgraph_port_of(node, direction, LEVEL_PCG_SUBGRAPH_VALUE_PORT)
 	if port != nil && port.type == port_type do return
 	desc := level_pcg_subgraph_port_desc(LEVEL_PCG_SUBGRAPH_VALUE_PORT, port_type, direction)
-	NG.Graph_Set_Ports(model, node_id, []NG.Graph_Port_Desc{desc})
+	CGUI.Graph_Set_Ports(model, node_id, []CGUI.Graph_Port_Desc{desc})
 }
 
 // level_pcg_subgraph_sync_panel updates dynamic PCG Subgraph pins from the
 // referenced assets and types the current graph's Subgraph Input/Output nodes
 // from its own interface metadata.
 @(private)
-level_pcg_subgraph_sync_panel :: proc(model: ^NG.Node_Graph, graph_path: string) -> bool {
+level_pcg_subgraph_sync_panel :: proc(model: ^CGUI.Node_Graph, graph_path: string) -> bool {
 	if model == nil do return false
 	all_ok := true
 	for &node in model.nodes {
 		if !node.alive do continue
-		if node.type_name != LEVEL_PCG_SUBGRAPH_TYPE && node.type_name != LEVEL_PCG_FOR_LOOP_TYPE do continue
+		if !level_pcg_node_is_subgraph_like(node.type_name) && node.type_name != LEVEL_PCG_FOR_LOOP_TYPE do continue
 		if !level_pcg_subgraph_sync_node_ports(model, node.id, graph_path) {
 			all_ok = false
 		}
@@ -344,10 +350,10 @@ level_pcg_subgraph_identity :: proc(entry: LEVEL_PCG_SUBGRAPH_TEXT) -> string {
 
 @(private)
 level_pcg_subgraph_port_of :: proc(
-	node: ^NG.Graph_Node,
-	direction: NG.Graph_Port_Direction,
+	node: ^CGUI.Graph_Node,
+	direction: CGUI.Graph_Port_Direction,
 	name: string,
-) -> ^NG.Graph_Port {
+) -> ^CGUI.Graph_Port {
 	if node == nil do return nil
 	for &port in node.ports {
 		if !port.alive || !strings.equal_fold(port.name, name) do continue
@@ -360,7 +366,7 @@ level_pcg_subgraph_port_of :: proc(
 
 @(private)
 level_pcg_subgraph_bind_parameters :: proc(
-	graph: ^NG.Node_Graph,
+	graph: ^CGUI.Node_Graph,
 	defs: []formats.PCG_Graph_Parameter,
 	env: ^LEVEL_PCG_EVAL_ENV,
 	extras: []LEVEL_PCG_PARAMETER_VALUE = nil,
@@ -405,7 +411,7 @@ level_pcg_subgraph_bind_parameters :: proc(
 @(private)
 level_pcg_subgraph_interface_resolve :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	ref: string,
 ) -> (entry_index: int, meta: formats.PCG_Graph_Metadata, ok: bool) {
 	entry_index = -1
@@ -466,7 +472,7 @@ level_pcg_subgraph_interface_resolve :: proc(
 @(private)
 level_pcg_subgraph_eval_inputs :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	ref: string,
 	meta: ^formats.PCG_Graph_Metadata,
 	depth: int,
@@ -484,7 +490,7 @@ level_pcg_subgraph_eval_inputs :: proc(
 		wired := false
 		for &wire in env.graph.wires {
 			if !wire.alive || wire.to_node != node.id || wire.to_port != parent_port.id do continue
-			source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+			source := CGUI.Node_Graph_Node_Of(env.graph, wire.from_node)
 			if source == nil {
 				level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", port.name)
 				return bindings, false
@@ -506,13 +512,13 @@ level_pcg_subgraph_eval_inputs :: proc(
 
 @(private)
 LEVEL_PCG_NESTED_ENV_SAVE :: struct {
-	graph:           ^NG.Node_Graph,
+	graph:           ^CGUI.Node_Graph,
 	graph_path:      string,
 	graph_source:    string,
-	memo:            map[NG.Graph_Node_ID]int,
+	memo:            map[CGUI.Graph_Node_ID]int,
 	output_memo:     map[LEVEL_PCG_OUTPUT_KEY]int,
-	stat_counts:     map[NG.Graph_Node_ID]int,
-	active:          map[NG.Graph_Node_ID]bool,
+	stat_counts:     map[CGUI.Graph_Node_ID]int,
+	active:          map[CGUI.Graph_Node_ID]bool,
 	subgraph_inputs: []LEVEL_PCG_SUBGRAPH_BINDING,
 	seed:            u64,
 }
@@ -522,7 +528,7 @@ LEVEL_PCG_NESTED_ENV_SAVE :: struct {
 @(private)
 level_pcg_env_push_nested :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	graph: ^NG.Node_Graph,
+	graph: ^CGUI.Node_Graph,
 	path, source: string,
 	bindings: []LEVEL_PCG_SUBGRAPH_BINDING,
 	seed: u64,
@@ -541,10 +547,10 @@ level_pcg_env_push_nested :: proc(
 	env.graph = graph
 	env.graph_path = path
 	env.graph_source = source
-	env.memo = make(map[NG.Graph_Node_ID]int, env.allocator)
+	env.memo = make(map[CGUI.Graph_Node_ID]int, env.allocator)
 	env.output_memo = make(map[LEVEL_PCG_OUTPUT_KEY]int, env.allocator)
-	env.stat_counts = make(map[NG.Graph_Node_ID]int, env.allocator)
-	env.active = make(map[NG.Graph_Node_ID]bool, env.allocator)
+	env.stat_counts = make(map[CGUI.Graph_Node_ID]int, env.allocator)
+	env.active = make(map[CGUI.Graph_Node_ID]bool, env.allocator)
 	env.subgraph_inputs = bindings
 	env.input.seed = seed
 	return saved
@@ -570,8 +576,8 @@ level_pcg_env_pop_nested :: proc(env: ^LEVEL_PCG_EVAL_ENV, saved: ^LEVEL_PCG_NES
 
 @(private)
 level_pcg_subgraph_node_name :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 ) -> (string, bool) {
 	if text, found := level_pcg_config_text(graph, node, LEVEL_PCG_SUBGRAPH_NAME_KEY); found {
 		cleaned := strings.trim_space(text)
@@ -582,9 +588,9 @@ level_pcg_subgraph_node_name :: proc(
 
 @(private)
 level_pcg_subgraph_find_io_node :: proc(
-	graph: ^NG.Node_Graph,
+	graph: ^CGUI.Node_Graph,
 	type_name, name: string,
-) -> ^NG.Graph_Node {
+) -> ^CGUI.Graph_Node {
 	if graph == nil || len(name) == 0 do return nil
 	for &node in graph.nodes {
 		if !node.alive || node.type_name != type_name do continue
@@ -597,7 +603,7 @@ level_pcg_subgraph_find_io_node :: proc(
 @(private)
 level_pcg_eval_subgraph_input_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 ) -> int {
 	name, found := level_pcg_subgraph_node_name(env.graph, node)
 	if !found {
@@ -614,7 +620,7 @@ level_pcg_eval_subgraph_input_node :: proc(
 @(private)
 level_pcg_eval_subgraph_output_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	return level_pcg_eval_input_set(env, node, LEVEL_PCG_SUBGRAPH_VALUE_PORT, depth)
@@ -623,7 +629,7 @@ level_pcg_eval_subgraph_output_node :: proc(
 @(private)
 level_pcg_eval_subgraph_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	ref, have_ref := level_pcg_subgraph_config_ref(env.graph, node)
@@ -641,31 +647,39 @@ level_pcg_eval_subgraph_node :: proc(
 	defer delete(bindings)
 	if !bindings_ok do return -1
 
-	nested: NG.Node_Graph
-	NG.Graph_Defaults(&nested)
+	nested: CGUI.Node_Graph
+	CGUI.Graph_Defaults(&nested)
 	nested.policy.type_compatible = level_pcg_type_compatible
 	level_pcg_register_catalog(&nested)
 	// Graph_Load_Into's scratch graph leaks its cycle scratch buffers when cycle
 	// checking is active; evaluation's active-node guard still rejects cycles.
 	nested.policy.allow_cycles = true
-	loaded := NG.Graph_Load_Into(&nested, entry.text, false)
+	loaded := CGUI.Graph_Load_Into(&nested, entry.text, false)
 	nested.policy.allow_cycles = false
 	if !loaded {
-		NG.Graph_Free_Storage(&nested)
+		CGUI.Graph_Free_Storage(&nested)
 		level_pcg_eval_diag(env, node, "Subgraph '%s' could not be parsed", ref)
 		return -1
 	}
-	defer NG.Graph_Free_Storage(&nested)
+	defer CGUI.Graph_Free_Storage(&nested)
 	if !level_pcg_subgraph_bind_parameters(&nested, meta.parameters[:], env) do return -1
 
 	saved := level_pcg_env_push_nested(
-		env, &nested, entry.path,
+		env, cast(^CGUI.Node_Graph)rawptr(&nested), entry.path,
 		len(entry.source) > 0 ? entry.source : entry.path,
 		bindings[:], env.input.seed,
 	)
-	defer level_pcg_env_pop_nested(env, &saved)
+	popped := false
+	defer if !popped do level_pcg_env_pop_nested(env, &saved)
 	append(&env.subgraph_stack, identity)
 	defer resize(&env.subgraph_stack, len(env.subgraph_stack) - 1)
+
+	Output_Mapping :: struct {
+		port: CGUI.Graph_Port_ID,
+		set:  int,
+	}
+	mappings := make([dynamic]Output_Mapping, 0, len(meta.outputs), env.allocator)
+	defer delete(mappings)
 
 	first_set := -1
 	for &port in meta.outputs {
@@ -685,42 +699,58 @@ level_pcg_eval_subgraph_node :: proc(
 		}
 		set_index := level_pcg_eval_node(env, out_node, depth + 1)
 		if set_index < 0 do return -1
-		env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = parent_port.id}] = set_index
+		append(&mappings, Output_Mapping{port = parent_port.id, set = set_index})
 		if first_set < 0 do first_set = set_index
+	}
+	level_pcg_env_pop_nested(env, &saved)
+	popped = true
+	for mapping in mappings {
+		env.output_memo[LEVEL_PCG_OUTPUT_KEY{node = node.id, port = mapping.port}] = mapping.set
 	}
 	return first_set
 }
 
 @(private)
-level_pcg_register_subgraph_nodes :: proc(model: ^NG.Node_Graph) {
+level_pcg_register_subgraph_nodes :: proc(model: ^CGUI.Node_Graph) {
 	if model == nil do return
 	subgraph_type := lg_type(LEVEL_PCG_SUBGRAPH_TYPE, "Subgraph",
 		"Evaluates a referenced .bgraph asset through its typed interface",
 		nil, nil,
-		[]NG.Graph_Config_Entry{
-			{key = LEVEL_PCG_SUBGRAPH_KEY, value = NG.Graph_Value("")},
+		[]CGUI.Graph_Config_Entry{
+			{key = LEVEL_PCG_SUBGRAPH_KEY, value = CGUI.Graph_Value("")},
 		},
 	)
 	subgraph_type.configure = level_pcg_subgraph_configure
-	NG.Graph_Register_Type(model, subgraph_type)
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_SUBGRAPH_INPUT_TYPE, "Subgraph",
+	CGUI.Graph_Register_Type(model, subgraph_type)
+	for blueprint_name in ([?]string{LEVEL_PCG_BLUEPRINT_TYPE, LEVEL_PCG_BLUEPRINT_ALIAS_TYPE}) {
+		blueprint_type := lg_type(blueprint_name, "Subgraph",
+			"Evaluates a referenced .bgraph through its dynamic interface (PCG Blueprint element)",
+			nil, nil,
+			[]CGUI.Graph_Config_Entry{
+				{key = LEVEL_PCG_SUBGRAPH_KEY, value = CGUI.Graph_Value("")},
+			},
+		)
+		blueprint_type.configure = level_pcg_subgraph_configure
+		CGUI.Graph_Register_Type(model, blueprint_type)
+	}
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_SUBGRAPH_INPUT_TYPE, "Subgraph",
 		"Binds one typed subgraph interface input to a point set or asset type",
 		nil,
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_pcg_subgraph_port_desc(LEVEL_PCG_SUBGRAPH_VALUE_PORT, LEVEL_PCG_TYPE_POINTS, .Output),
 		},
-		[]NG.Graph_Config_Entry{
-			{key = LEVEL_PCG_SUBGRAPH_NAME_KEY, value = NG.Graph_Value("Input")},
+		[]CGUI.Graph_Config_Entry{
+			{key = LEVEL_PCG_SUBGRAPH_NAME_KEY, value = CGUI.Graph_Value("Input")},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE, "Subgraph",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE, "Subgraph",
 		"Sends one typed subgraph interface output back to the calling node",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_pcg_subgraph_port_desc(LEVEL_PCG_SUBGRAPH_VALUE_PORT, LEVEL_PCG_TYPE_POINTS, .Input),
 		},
 		nil,
-		[]NG.Graph_Config_Entry{
-			{key = LEVEL_PCG_SUBGRAPH_NAME_KEY, value = NG.Graph_Value("Output")},
+		[]CGUI.Graph_Config_Entry{
+			{key = LEVEL_PCG_SUBGRAPH_NAME_KEY, value = CGUI.Graph_Value("Output")},
 		},
 	))
 }
@@ -857,21 +887,21 @@ LEVEL_PCG_SUBGRAPH_INLINE_RESULT :: struct {
 
 @(private)
 LEVEL_PCG_INLINE_PORT_KEY :: struct {
-	node: NG.Graph_Node_ID,
-	port: NG.Graph_Port_ID,
+	node: CGUI.Graph_Node_ID,
+	port: CGUI.Graph_Port_ID,
 }
 
 @(private)
 LEVEL_PCG_INLINE_END :: struct {
-	node:   NG.Graph_Node_ID,
-	port:   NG.Graph_Port_ID,
+	node:   CGUI.Graph_Node_ID,
+	port:   CGUI.Graph_Port_ID,
 	colour: CGUI.Colour,
 }
 
 @(private)
 LEVEL_PCG_INLINE_ROUTE :: struct {
 	name:         string, // borrowed from the parsed interface metadata
-	parent_port:  NG.Graph_Port_ID,
+	parent_port:  CGUI.Graph_Port_ID,
 	ext:          [dynamic]LEVEL_PCG_INLINE_END,
 	child_source: LEVEL_PCG_INLINE_END,
 	have_source:  bool,
@@ -889,7 +919,7 @@ level_pcg_subgraph_inline_result_free :: proc(
 
 @(private)
 level_pcg_inline_error :: proc(
-	model: ^NG.Node_Graph,
+	model: ^CGUI.Node_Graph,
 	before: string,
 	allocator: mem.Allocator,
 	format: string,
@@ -898,7 +928,7 @@ level_pcg_inline_error :: proc(
 	if model != nil && len(before) > 0 {
 		old_allow_cycles := model.policy.allow_cycles
 		model.policy.allow_cycles = true
-		_ = NG.Graph_Load_Into(model, before, false)
+		_ = CGUI.Graph_Load_Into(model, before, false)
 		model.policy.allow_cycles = old_allow_cycles
 	}
 	return LEVEL_PCG_SUBGRAPH_INLINE_RESULT {
@@ -908,7 +938,7 @@ level_pcg_inline_error :: proc(
 }
 
 @(private)
-level_pcg_inline_skip_node :: proc(node: ^NG.Graph_Node) -> bool {
+level_pcg_inline_skip_node :: proc(node: ^CGUI.Graph_Node) -> bool {
 	if node == nil do return true
 	return node.type_name == LEVEL_PCG_SUBGRAPH_INPUT_TYPE ||
 		node.type_name == LEVEL_PCG_SUBGRAPH_OUTPUT_TYPE
@@ -959,7 +989,7 @@ level_pcg_inline_rebase_graph_ref :: proc(
 	if len(parent_dir) == 0 do return "", false
 	rel, rel_err := filepath.rel(parent_dir, resolved, context.allocator)
 	if rel_err != nil || len(rel) == 0 {
-		if rel_err == nil && len(rel) == 0 do delete(rel, context.allocator)
+		if len(rel) > 0 do delete(rel, context.allocator)
 		return "", false
 	}
 	return rel, true
@@ -967,28 +997,28 @@ level_pcg_inline_rebase_graph_ref :: proc(
 
 @(private)
 level_pcg_inline_connect :: proc(
-	model: ^NG.Node_Graph,
-	from_node: NG.Graph_Node_ID,
-	from_port: NG.Graph_Port_ID,
-	to_node: NG.Graph_Node_ID,
-	to_port: NG.Graph_Port_ID,
+	model: ^CGUI.Node_Graph,
+	from_node: CGUI.Graph_Node_ID,
+	from_port: CGUI.Graph_Port_ID,
+	to_node: CGUI.Graph_Node_ID,
+	to_port: CGUI.Graph_Port_ID,
 	colour: CGUI.Colour,
 ) -> bool {
-	if NG.Graph_Wire_Find(model, from_node, from_port, to_node, to_port).index != 0 do return true
-	if !NG.Graph_Connect_Valid(model, from_node, from_port, to_node, to_port) do return false
-	return NG.Graph_Connect(model, from_node, from_port, to_node, to_port, colour).index != 0
+	if CGUI.Graph_Wire_Find(model, from_node, from_port, to_node, to_port).index != 0 do return true
+	if !CGUI.Graph_Connect_Valid(model, from_node, from_port, to_node, to_port) do return false
+	return CGUI.Graph_Connect(model, from_node, from_port, to_node, to_port, colour).index != 0
 }
 
 @(private)
 level_pcg_inline_clone_node :: proc(
-	parent: ^NG.Node_Graph,
-	src: ^NG.Graph_Node,
+	parent: ^CGUI.Node_Graph,
+	src: ^CGUI.Graph_Node,
 	offset: CGUI.Vec2,
 	child_path, parent_path: string,
-	node_map: ^map[NG.Graph_Node_ID]NG.Graph_Node_ID,
-	port_map: ^map[LEVEL_PCG_INLINE_PORT_KEY]NG.Graph_Port_ID,
-) -> NG.Graph_Node_ID {
-	dst := NG.Graph_Node_Slot(parent)
+	node_map: ^map[CGUI.Graph_Node_ID]CGUI.Graph_Node_ID,
+	port_map: ^map[LEVEL_PCG_INLINE_PORT_KEY]CGUI.Graph_Port_ID,
+) -> CGUI.Graph_Node_ID {
+	dst := CGUI.Graph_Node_Slot(parent)
 	dst.kind = src.kind
 	if len(src.type_name) > 0 do dst.type_name = strings.clone(src.type_name)
 	if len(src.title) > 0 do dst.title = strings.clone(src.title)
@@ -1005,17 +1035,17 @@ level_pcg_inline_clone_node :: proc(
 	if len(src.reroute_input_type) > 0 do dst.reroute_input_type = strings.clone(src.reroute_input_type)
 	if len(src.reroute_output_type) > 0 do dst.reroute_output_type = strings.clone(src.reroute_output_type)
 	for entry in src.config {
-		value := NG.Graph_Value_Clone(entry.value)
+		value := CGUI.Graph_Value_Clone(entry.value)
 		if text, is_text := entry.value.(string); is_text {
 			if level_pcg_inline_is_graph_ref_key(entry.key) ||
 			   (len(text) >= 7 && strings.equal_fold(text[len(text) - 7:], ".bgraph")) {
 				if rebased, owned := level_pcg_inline_rebase_graph_ref(text, child_path, parent_path); owned {
-					NG.Graph_Value_Free(value)
-					value = NG.Graph_Value(rebased)
+					CGUI.Graph_Value_Free(value)
+					value = CGUI.Graph_Value(rebased)
 				}
 			}
 		}
-		append(&dst.config, NG.Graph_Config_Entry{
+		append(&dst.config, CGUI.Graph_Config_Entry{
 			key            = strings.clone(entry.key),
 			value          = value,
 			read_only      = entry.read_only,
@@ -1025,7 +1055,7 @@ level_pcg_inline_clone_node :: proc(
 	}
 	for &port in src.ports {
 		if !port.alive do continue
-		desc := NG.Graph_Port_Desc{
+		desc := CGUI.Graph_Port_Desc{
 			name                = port.name,
 			direction           = port.direction,
 			port_kind           = port.port_kind,
@@ -1037,7 +1067,7 @@ level_pcg_inline_clone_node :: proc(
 			visible             = port.visible,
 			components_expanded = port.components_expanded,
 		}
-		new_id := NG.Graph_Add_Port(dst, desc)
+		new_id := CGUI.Graph_Add_Port(dst, desc)
 		port_map^[LEVEL_PCG_INLINE_PORT_KEY{node = src.id, port = port.id}] = new_id
 	}
 	for &port in src.ports {
@@ -1046,7 +1076,7 @@ level_pcg_inline_clone_node :: proc(
 		if !found do continue
 		parent_id, parent_found := port_map^[LEVEL_PCG_INLINE_PORT_KEY{node = src.id, port = port.component_of}]
 		if !parent_found do continue
-		if new_port := NG.Node_Graph_Port_Of(parent, dst.id, new_id); new_port != nil {
+		if new_port := CGUI.Node_Graph_Port_Of(parent, dst.id, new_id); new_port != nil {
 			new_port.component_of = parent_id
 			new_port.component = port.component
 		}
@@ -1057,15 +1087,15 @@ level_pcg_inline_clone_node :: proc(
 
 @(private)
 level_pcg_subgraph_inline_node :: proc(
-	model: ^NG.Node_Graph,
-	node_id: NG.Graph_Node_ID,
+	model: ^CGUI.Node_Graph,
+	node_id: CGUI.Graph_Node_ID,
 	base_path: string,
 	allocator := context.allocator,
 ) -> LEVEL_PCG_SUBGRAPH_INLINE_RESULT {
 	if model == nil {
 		return level_pcg_inline_error(nil, "", allocator, "PCG graph is missing")
 	}
-	node := NG.Node_Graph_Node_Of(model, node_id)
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	if node == nil || !node.alive {
 		return level_pcg_inline_error(nil, "", allocator, "PCG Subgraph node is missing")
 	}
@@ -1074,7 +1104,7 @@ level_pcg_subgraph_inline_node :: proc(
 			nil, "", allocator, "For Loop nodes cannot be inlined; open the subgraph instead",
 		)
 	}
-	if node.type_name != LEVEL_PCG_SUBGRAPH_TYPE {
+	if !level_pcg_node_is_subgraph_like(node.type_name) {
 		return level_pcg_inline_error(nil, "", allocator, "Select a PCG Subgraph node to inline")
 	}
 	ref, have_ref := level_pcg_subgraph_config_ref(model, node)
@@ -1118,20 +1148,20 @@ level_pcg_subgraph_inline_node :: proc(
 			)
 		}
 	}
-	child: NG.Node_Graph
-	NG.Graph_Defaults(&child)
+	child: CGUI.Node_Graph
+	CGUI.Graph_Defaults(&child)
 	child.policy.type_compatible = level_pcg_type_compatible
 	level_pcg_register_catalog(&child)
 	// Load with cycle checking disabled so Graph_Load_Into's scratch graph does
 	// not retain its cycle scratch buffers; parent connects still reject cycles.
 	child.policy.allow_cycles = true
-	loaded := NG.Graph_Load_Into(&child, string(data), false)
+	loaded := CGUI.Graph_Load_Into(&child, string(data), false)
 	child.policy.allow_cycles = false
 	if !loaded {
-		NG.Graph_Free_Storage(&child)
+		CGUI.Graph_Free_Storage(&child)
 		return level_pcg_inline_error(nil, "", allocator, "Subgraph '%s' could not be parsed", ref)
 	}
-	defer NG.Graph_Free_Storage(&child)
+	defer CGUI.Graph_Free_Storage(&child)
 
 	parent_pos := node.pos
 	parent_size := node.size
@@ -1210,7 +1240,7 @@ level_pcg_subgraph_inline_node :: proc(
 		append(&output_routes, route)
 	}
 
-	before := NG.Graph_Save(model, false)
+	before := CGUI.Graph_Save(model, false)
 	defer delete(before, context.allocator)
 
 	min_x, min_y := f32(1e30), f32(1e30)
@@ -1226,9 +1256,9 @@ level_pcg_subgraph_inline_node :: proc(
 		width := parent_size.x > 0 ? parent_size.x : f32(220)
 		offset = CGUI.Vec2{parent_pos.x + width + 60 - min_x, parent_pos.y - min_y}
 	}
-	node_map := make(map[NG.Graph_Node_ID]NG.Graph_Node_ID)
+	node_map := make(map[CGUI.Graph_Node_ID]CGUI.Graph_Node_ID)
 	defer delete(node_map)
-	port_map := make(map[LEVEL_PCG_INLINE_PORT_KEY]NG.Graph_Port_ID)
+	port_map := make(map[LEVEL_PCG_INLINE_PORT_KEY]CGUI.Graph_Port_ID)
 	defer delete(port_map)
 	result: LEVEL_PCG_SUBGRAPH_INLINE_RESULT
 	for &src in child.nodes {
@@ -1259,7 +1289,7 @@ level_pcg_subgraph_inline_node :: proc(
 	   !model.nodes[parent_index].alive || model.nodes[parent_index].id != node_id {
 		return level_pcg_inline_error(model, before, allocator, "PCG Subgraph node is missing")
 	}
-	NG.Graph_Node_Release(model, parent_index)
+	CGUI.Graph_Node_Release(model, parent_index)
 
 	for &route in input_routes {
 		connected := false
@@ -1291,7 +1321,7 @@ level_pcg_subgraph_inline_node :: proc(
 		if connected do result.inputs_connected += 1
 	}
 	for &route in output_routes {
-		source_node := NG.Node_Graph_Node_Of(&child, route.child_source.node)
+		source_node := CGUI.Node_Graph_Node_Of(&child, route.child_source.node)
 		if source_node == nil {
 			return level_pcg_inline_error(
 				model, before, allocator, "Subgraph output '%s' is not connected", route.name,
@@ -1357,27 +1387,27 @@ level_pcg_subgraph_inline_node :: proc(
 	for def in meta.parameters {
 		if len(def.name) == 0 do continue
 		if level_pcg_inline_metadata_parameter_declared(model.metadata, def.name) do continue
-		NG.Graph_Metadata_Set(
+		CGUI.Graph_Metadata_Set(
 			model, fmt.tprintf("parameter:%s", def.name), fmt.tprintf("%v", def.default_value),
 		)
 		if def.have_min {
-			NG.Graph_Metadata_Set(
+			CGUI.Graph_Metadata_Set(
 				model, fmt.tprintf("parameter:%s.min", def.name), fmt.tprintf("%v", def.min_value),
 			)
 		}
 		if def.have_max {
-			NG.Graph_Metadata_Set(
+			CGUI.Graph_Metadata_Set(
 				model, fmt.tprintf("parameter:%s.max", def.name), fmt.tprintf("%v", def.max_value),
 			)
 		}
 		if len(def.description) > 0 {
-			NG.Graph_Metadata_Set(
+			CGUI.Graph_Metadata_Set(
 				model, fmt.tprintf("parameter:%s.description", def.name), def.description,
 			)
 		}
 		result.parameters_added += 1
 	}
-	NG.Graph_Geometry_Invalidate(model)
+	CGUI.Graph_Geometry_Invalidate(model)
 	result.ok = true
 	if result.parameters_added > 0 {
 		result.message = fmt.aprintf(

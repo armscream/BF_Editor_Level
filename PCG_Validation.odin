@@ -7,7 +7,7 @@ package BF_Editor_Level
 import "core:fmt"
 import "core:mem"
 import "core:strings"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 LEVEL_PCG_VALIDATION_SEVERITY :: enum u8 {
 	Error,
@@ -315,7 +315,9 @@ level_pcg_graph_validate :: proc(
 			if port.direction != .Input && port.direction != .Both do continue
 			if incoming[LEVEL_PCG_VALIDATION_WIRE_TARGET{node = node.id, port = port.id}] do continue
 			if node.type_name == LEVEL_PCG_PLACE_NODE && port.name == "Points" do continue
-			if node.type_name == LEVEL_PCG_BRANCH_TYPE || node.type_name == LEVEL_PCG_SWITCH_TYPE {
+			if node.type_name == LEVEL_PCG_BRANCH_TYPE ||
+			   node.type_name == LEVEL_PCG_IF_TYPE ||
+			   node.type_name == LEVEL_PCG_SWITCH_TYPE {
 				continue
 			}
 			if (node.type_name == LEVEL_PCG_OUTPUT_TYPE ||
@@ -341,6 +343,15 @@ level_pcg_graph_validate :: proc(
 				)
 				continue
 			}
+			props, _ := level_pcg_pin_properties_for_port(node.type_name, &port)
+			if props.usage == .Optional do continue
+			if props.usage == .Required {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s input '%s' is not connected", node.type_name, port.name,
+				)
+				continue
+			}
 			level_pcg_validation_add(
 				&report, allocator, .Warning, node.id.index,
 				"%s input '%s' is not connected", node.type_name, port.name,
@@ -351,7 +362,7 @@ level_pcg_graph_validate :: proc(
 	for &node in graph.nodes {
 		if !node.alive || node.kind != .Normal do continue
 		switch node.type_name {
-		case LEVEL_PCG_BRANCH_TYPE:
+		case LEVEL_PCG_BRANCH_TYPE, LEVEL_PCG_IF_TYPE:
 			connected := false
 			for &port in node.ports {
 				if !port.alive || !port.visible || port.port_kind != .Data do continue
@@ -364,7 +375,7 @@ level_pcg_graph_validate :: proc(
 			if !connected {
 				level_pcg_validation_add(
 					&report, allocator, .Error, node.id.index,
-					"Branch has no connected inputs",
+					"%s has no connected inputs", node.type_name,
 				)
 			}
 		case LEVEL_PCG_SWITCH_TYPE:
@@ -620,6 +631,124 @@ level_pcg_graph_validate :: proc(
 				level_pcg_validation_add(
 					&report, allocator, .Error, node.id.index,
 					"Mesh to Points needs an Asset source",
+				)
+			}
+		case LEVEL_PCG_GENERATE_POINTS_TYPE, LEVEL_PCG_CREATE_POINTS_TYPE:
+			if level_pcg_config_int(graph, &node, "Count", 32) < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s Count must be positive", node.type_name,
+				)
+			}
+		case LEVEL_PCG_ENTITY_SPAWNER_TYPE, LEVEL_PCG_SPAWN_ENTITY_TYPE:
+			archetype_text, has_archetype := level_pcg_config_text(graph, &node, "Archetype")
+			if !has_archetype do archetype_text, has_archetype = level_pcg_config_text(graph, &node, "Entity Archetype")
+			trimmed := strings.trim_space(archetype_text)
+			if !has_archetype || len(trimmed) == 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s needs an Archetype", node.type_name,
+				)
+			} else if len(trimmed) > LEVEL_PCG_POINT_ARCHETYPE_CAP {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s Archetype exceeds %d characters", node.type_name, LEVEL_PCG_POINT_ARCHETYPE_CAP,
+				)
+			}
+		case LEVEL_PCG_NAV_MESH_SAMPLER_TYPE:
+			if level_pcg_config_f32(graph, &node, "Spacing", 0) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s Spacing must not be negative", node.type_name,
+				)
+			}
+			if level_pcg_config_f32(graph, &node, "Jitter", 0) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"%s Jitter must not be negative", node.type_name,
+				)
+			}
+		case LEVEL_PCG_COPY_POINTS_TYPE:
+			if level_pcg_config_int(graph, &node, "Copies", 2) < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Copy Points Copies must be positive",
+				)
+			}
+			if level_pcg_config_f32(graph, &node, "Radius", 0) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Copy Points Radius must not be negative",
+				)
+			}
+		case LEVEL_PCG_SELF_PRUNING_TYPE:
+			if level_pcg_config_f32(graph, &node, "Distance", 0.5) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Self Pruning Distance must not be negative",
+				)
+			}
+		case LEVEL_PCG_DISTRIBUTE_POINTS_TYPE:
+			if level_pcg_config_int(graph, &node, "Count", 4) < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Distribute Points Count must be positive",
+				)
+			}
+			if level_pcg_config_f32(graph, &node, "Radius", 2) < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Distribute Points Radius must not be negative",
+				)
+			}
+		case LEVEL_PCG_POINT_FILTER_TYPE:
+			min_dist := level_pcg_config_f32(graph, &node, "Min Distance", 0)
+			max_dist := level_pcg_config_f32(graph, &node, "Max Distance", 1e30)
+			if min_dist < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Point Filter Min Distance must not be negative",
+				)
+			}
+			if max_dist < min_dist {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Point Filter Max Distance is below Min Distance",
+				)
+			}
+		case LEVEL_PCG_POINT_FILTER_RANGE_TYPE:
+			start := level_pcg_config_int(graph, &node, "Start", 0)
+			finish := level_pcg_config_int(graph, &node, "End", -1)
+			if start < 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Point Filter Range Start must not be negative",
+				)
+			}
+			if finish >= 0 && finish < start {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Point Filter Range End is below Start",
+				)
+			}
+			if level_pcg_config_int(graph, &node, "Step", 1) < 1 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Point Filter Range Step must be positive",
+				)
+			}
+		case LEVEL_PCG_GET_GRAPH_PARAMETER_TYPE:
+			name_text, has_name := level_pcg_config_text(graph, &node, "Name")
+			name := strings.trim_space(name_text)
+			if !has_name || len(name) == 0 {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Get Graph Parameter needs a parameter Name",
+				)
+			} else if !level_pcg_validation_parameter_declared(param_names[:], name) {
+				level_pcg_validation_add(
+					&report, allocator, .Error, node.id.index,
+					"Unknown graph parameter: %s", name,
 				)
 			}
 		case LEVEL_PCG_FOR_LOOP_TYPE:

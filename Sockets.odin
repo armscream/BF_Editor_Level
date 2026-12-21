@@ -206,28 +206,28 @@ level_socket_signature :: proc() -> u64 {
 }
 
 @(private)
+level_socket_selection_valid :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, id) >= 0 &&
+		level_layer_object_selectable(id)
+}
+
+@(private)
 level_socket_selection_clear :: proc() {
-	LEVEL.selected_socket_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	CoreEditor.editor_selection_clear_primary(&LEVEL.selected_socket_id)
 }
 
 @(private)
 level_socket_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, id) < 0 ||
-	   !level_layer_object_selectable(id) {
-		level_socket_selection_clear()
-		return false
-	}
-	LEVEL.selected_socket_id = id
-	return true
+	return CoreEditor.editor_selection_set_primary(
+		&LEVEL.selected_socket_id, id, level_socket_selection_valid,
+	)
 }
 
 @(private)
 level_socket_selection_prune :: proc() {
-	if LEVEL.selected_socket_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return
-	if level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, LEVEL.selected_socket_id) < 0 ||
-	   !level_layer_object_selectable(LEVEL.selected_socket_id) {
-		level_socket_selection_clear()
-	}
+	CoreEditor.editor_selection_prune_primary(
+		&LEVEL.selected_socket_id, level_socket_selection_valid,
+	)
 }
 
 // level_socket_owner_exists reports whether `owner` names a live authoring

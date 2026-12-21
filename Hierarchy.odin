@@ -1756,82 +1756,59 @@ level_brush_index_by_id :: proc(id: CoreEditor.Level_Object_ID) -> int {
 }
 
 @(private)
+level_brush_selection_valid :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return level_brush_index_by_id(id) >= 0 && level_layer_object_selectable(id)
+}
+
+@(private)
 level_brush_selection_ensure :: proc() {
-	if LEVEL.selected_brush_ids == nil {
-		LEVEL.selected_brush_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 8, EXT.allocator)
-	}
+	CoreEditor.editor_selection_ensure(&LEVEL.selected_brush_ids, EXT.allocator)
 }
 
 @(private)
 level_brush_selection_clear :: proc() {
-	clear(&LEVEL.selected_brush_ids)
-	LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	CoreEditor.editor_selection_clear(&LEVEL.selected_brush_ids, &LEVEL.selected_brush_id)
 }
 
 @(private)
 level_brush_selection_find :: proc(id: CoreEditor.Level_Object_ID) -> int {
-	for existing, i in LEVEL.selected_brush_ids {
-		if existing == id do return i
-	}
-	return -1
+	return CoreEditor.editor_selection_find(LEVEL.selected_brush_ids[:], id)
 }
 
 @(private)
 level_brush_selection_has :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	return id != CoreEditor.LEVEL_OBJECT_ID_INVALID && level_brush_selection_find(id) >= 0
+	return CoreEditor.editor_selection_has(LEVEL.selected_brush_ids[:], id)
 }
 
 @(private)
 level_brush_selection_set :: proc(id: CoreEditor.Level_Object_ID) {
-	level_brush_selection_clear()
-	_ = level_brush_selection_add(id)
+	_ = CoreEditor.editor_selection_set(
+		&LEVEL.selected_brush_ids, &LEVEL.selected_brush_id, id,
+		level_brush_selection_valid, EXT.allocator,
+	)
 }
 
 @(private)
 level_brush_selection_add :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
-	if level_brush_index_by_id(id) < 0 do return false
-	if !level_layer_object_selectable(id) do return false
-	level_brush_selection_ensure()
-	if !level_brush_selection_has(id) do append(&LEVEL.selected_brush_ids, id)
-	LEVEL.selected_brush_id = id
-	return true
+	return CoreEditor.editor_selection_add(
+		&LEVEL.selected_brush_ids, &LEVEL.selected_brush_id, id,
+		level_brush_selection_valid, EXT.allocator,
+	)
 }
 
 @(private)
 level_brush_selection_toggle :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return false
-	if index := level_brush_selection_find(id); index >= 0 {
-		ordered_remove(&LEVEL.selected_brush_ids, index)
-		if LEVEL.selected_brush_id == id {
-			if len(LEVEL.selected_brush_ids) > 0 {
-				LEVEL.selected_brush_id = LEVEL.selected_brush_ids[len(LEVEL.selected_brush_ids) - 1]
-			} else {
-				LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
-			}
-		}
-		return LEVEL.selected_brush_id == id
-	}
-	return level_brush_selection_add(id)
+	return CoreEditor.editor_selection_toggle(
+		&LEVEL.selected_brush_ids, &LEVEL.selected_brush_id, id,
+		level_brush_selection_valid, EXT.allocator,
+	)
 }
 
 @(private)
 level_brush_selection_prune :: proc() {
-	for i := len(LEVEL.selected_brush_ids) - 1; i >= 0; i -= 1 {
-		id := LEVEL.selected_brush_ids[i]
-		if level_brush_index_by_id(id) < 0 || !level_layer_object_selectable(id) {
-			ordered_remove(&LEVEL.selected_brush_ids, i)
-		}
-	}
-	if LEVEL.selected_brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-	   (level_brush_index_by_id(LEVEL.selected_brush_id) < 0 ||
-	    !level_layer_object_selectable(LEVEL.selected_brush_id)) {
-		LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
-	}
-	if LEVEL.selected_brush_id == CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-	   len(LEVEL.selected_brush_ids) > 0 {
-		LEVEL.selected_brush_id = LEVEL.selected_brush_ids[len(LEVEL.selected_brush_ids) - 1]
-	}
+	CoreEditor.editor_selection_prune(
+		&LEVEL.selected_brush_ids, &LEVEL.selected_brush_id, level_brush_selection_valid,
+	)
 }
 
 @(private)

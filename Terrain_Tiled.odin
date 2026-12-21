@@ -17,7 +17,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 // LEVEL_TILES_TMP_SEQ names each generated tile scratch file uniquely within a
 // session so regenerating never reuses a path the renderer may still be reading.
@@ -206,7 +206,6 @@ level_terrain_generate_tiled :: proc(
 	tmp, tmp_ok := level_terrain_tiles_tmp_path(EXT.allocator)
 	if !tmp_ok {
 		level_log("terrain: could not create a tile scratch path\n", reveal = true)
-		if sample.image != nil do image.destroy(sample.image, EXT.allocator)
 		return false
 	}
 
@@ -246,6 +245,7 @@ level_terrain_generate_tiled :: proc(
 		snap, snap_ok := level_tiled_graph_snapshot(sample.graph)
 		if !snap_ok {
 			level_log("terrain: could not snapshot the terrain graph\n", reveal = true)
+			p.image = nil
 			level_tiled_pending_free(false)
 			return false
 		}
@@ -263,6 +263,7 @@ level_terrain_generate_tiled :: proc(
 	) {
 		level_log("terrain: could not start the tiled build\n", reveal = true)
 		level_graph_set_frozen(false)
+		p.image = nil
 		level_tiled_pending_free(false)
 		return false
 	}
@@ -358,6 +359,7 @@ level_terrain_generation_discard :: proc() {
 @(private)
 level_terrain_install_tiled :: proc(p: ^LEVEL_TILED_PENDING) {
 	terrain := &LEVEL_DOC_VALUE.terrain
+	previous_revision := terrain.revision
 	level_terrain_clear(terrain, EXT.allocator)
 	terrain.cells = p.cells
 	terrain.cell_size = p.cell_size
@@ -370,7 +372,7 @@ level_terrain_install_tiled :: proc(p: ^LEVEL_TILED_PENDING) {
 	terrain.height_curve = p.curve
 	terrain.region_id = p.region_id
 	for &rule in terrain.surface_rules do rule = TERRAIN_SURFACE_RULE_DEFAULT
-	terrain.revision += 1
+	terrain.revision = previous_revision + 1
 	level_string_own(&terrain.tiles_tmp, p.tmp_path, EXT.allocator)
 	level_touch_authoring()
 	level_terrain_entity_ensure(terrain)

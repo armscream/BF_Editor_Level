@@ -15,7 +15,7 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import cook "../../Tools/asset_cook"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_pipeline_test_wire :: proc(

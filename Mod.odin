@@ -9,6 +9,7 @@ import "../../Core"
 import CoreEditor "../../Core/Editor"
 import CoreSchema "../../Core/Schema"
 import CoreUI "../../Core/UI"
+import Optics "../../Shared/Optics_ABI"
 // === MODULE_IDENTITY (parsed by rbs) ===
 IDENTITY :: Core.Lib_Descriptor {
 	api_version    = Core.LIB_API_VERSION,
@@ -51,16 +52,11 @@ IDENTITY :: Core.Lib_Descriptor {
 // === END MODULE_IDENTITY ===
 
 LEVEL_PCG_TOOL_KEY :: "level_pcg"
+LEVEL_TOOL_KEY     :: "level_editor"
 
 // Target_Decl mirrors the manifest target shape (module name + version range).
 @(private)
-Target_Decl :: struct {
-	module:          string,
-	min_version:     Core.Version,
-	max_version:     Core.Version,
-	has_min_version: bool,
-	has_max_version: bool,
-}
+Target_Decl :: CoreEditor.Target_Decl
 
 // === TARGETS (parsed by rbs) ===
 TARGETS := [?]Target_Decl {
@@ -97,6 +93,7 @@ EXT_STATE :: struct {
 	widgets:   ^CoreUI.UI_Widget_Service,
 	ui:        ^CoreUI.UI_Service,
 	renderer:  ^Core.Renderer_Service_ABI,
+	optics:    ^Optics.Optics_Service_ABI,
 	dialogs:   ^CoreEditor.File_Dialog_Service_ABI,
 	mapdb:     ^Core.Map_DB_Service_ABI,
 	schemas:   ^CoreSchema.Schema_Registry,
@@ -123,6 +120,8 @@ EXT_STATE :: struct {
 	material_dialog_registered:     bool,
 	material_graph_dialog_registered: bool,
 	material_graph_save_dialog_registered: bool,
+	material_file_graph_dialog_registered: bool,
+	material_file_graph_save_dialog_registered: bool,
 	material_texture_dialog_registered: bool,
 	terrain_graph_dialog_registered: bool,
 	level_io_registered:            bool,
@@ -141,19 +140,20 @@ module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
 
 module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.settings = Core.project_settings_from_lib(ctx)
-	reg := core_service_registry(ctx)
+	reg := CoreEditor.editor_service_registry(ctx)
 	EXT.services = reg
 	// A module DLL links its own Core, so the SDK helpers (engine_mapdb_*,
 	// used to back the terrain with a MapDB node) must be pointed at the
 	// host-owned registry. Mirrors BF_Editor.module_register.
 	if reg != nil do Core.engine_sdk_bind_registry(reg)
 	if reg != nil {
-		EXT.widgets  = cast(^CoreUI.UI_Widget_Service)find_service(reg, CoreUI.UI_WIDGET_SERVICE_NAME)
-		EXT.ui       = cast(^CoreUI.UI_Service)find_service(reg, CoreUI.UI_SERVICE_NAME)
-		EXT.renderer = cast(^Core.Renderer_Service_ABI)find_service(reg, Core.RENDERER_SERVICE_NAME)
-		EXT.dialogs  = cast(^CoreEditor.File_Dialog_Service_ABI)find_service(reg, CoreEditor.FILE_DIALOG_SERVICE_NAME)
-		EXT.mapdb    = cast(^Core.Map_DB_Service_ABI)find_service(reg, Core.MAPDB_SERVICE_NAME)
-		EXT.ep       = cast(^CoreEditor.Editor_Extension_Point)find_service(
+		EXT.widgets  = cast(^CoreUI.UI_Widget_Service)CoreEditor.editor_find_service(reg, CoreUI.UI_WIDGET_SERVICE_NAME)
+		EXT.ui       = cast(^CoreUI.UI_Service)CoreEditor.editor_find_service(reg, CoreUI.UI_SERVICE_NAME)
+		EXT.renderer = cast(^Core.Renderer_Service_ABI)CoreEditor.editor_find_service(reg, Core.RENDERER_SERVICE_NAME)
+		EXT.optics   = cast(^Optics.Optics_Service_ABI)CoreEditor.editor_find_service(reg, Optics.OPTICS_SERVICE_NAME)
+		EXT.dialogs  = cast(^CoreEditor.File_Dialog_Service_ABI)CoreEditor.editor_find_service(reg, CoreEditor.FILE_DIALOG_SERVICE_NAME)
+		EXT.mapdb    = cast(^Core.Map_DB_Service_ABI)CoreEditor.editor_find_service(reg, Core.MAPDB_SERVICE_NAME)
+		EXT.ep       = cast(^CoreEditor.Editor_Extension_Point)CoreEditor.editor_find_service(
 			reg, CoreEditor.EDITOR_EXTENSION_POINT_SERVICE_NAME,
 		)
 	}
@@ -193,31 +193,12 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		if !level_service_register(ctx, api) {
 			log.warn("[BF_Editor_Level] failed to register the Level Authoring Service")
 		}
-		if !api.add_system(ctx, Core.System_Registration {
-			name    = "BF_Editor_Level.UiStep",
-			execute = level_step,
-			// Writes the heightfield; BF_Editor's viewport step reads it through
-			// the terrain pick provider and must run after this system.
-			info    = Core.System_Info{
-				stage      = .PostUpdate,
-				domain     = .Editor,
-				write_mask = Core.access_mask_from_bit(Core.EDITOR_ACCESS_LEVEL_TERRAIN),
-			},
-		}) {
-			log.warn("[BF_Editor_Level] failed to register the level UI system")
-		}
-		if !api.add_system(ctx, Core.System_Registration {
-			name    = "BF_Editor_Level.PCGStep",
-			execute = level_pcg_step,
-			info    = Core.System_Info{
-				stage      = .PostUpdate,
-				domain     = .Editor,
-				read_mask  = Core.access_mask_from_bit(Core.EDITOR_ACCESS_LEVEL_TERRAIN),
-				write_mask = Core.access_mask_from_bit(Core.EDITOR_ACCESS_LEVEL_PCG),
-			},
-		}) {
-			log.warn("[BF_Editor_Level] failed to register the PCG system")
-		}
+	}
+	if EXT.ep != nil && EXT.ep.api_version >= 32 && EXT.ep.add_step != nil {
+		_ = EXT.ep.add_step(EXT.ep, rawptr(&EXT), level_step)
+		_ = EXT.ep.add_step(EXT.ep, rawptr(&EXT), level_pcg_step)
+	} else {
+		log.warn("[BF_Editor_Level] editor extension point has no step hook; Level tools stay idle")
 	}
 	return true
 }
@@ -230,7 +211,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	log.info("[BF_Editor_Level] activate: Level Tools")
 
 	EXT.handle = level_add_tool(
-		"level_editor", "Level Tools", "Level Editor", .Top, true,
+		LEVEL_TOOL_KEY, "Level Tools", "Level Editor", .Top, true,
 		LEVEL_PANEL_MIN_W, level_build_panel,
 	)
 	if EXT.handle == 0 {
@@ -253,6 +234,13 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Material Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: Material Graph")
+	if level_add_tool(
+		LEVEL_MATERIAL_FILE_TOOL_KEY, "Material Graph", "Material Graph",
+		.Center, false, 0, level_material_file_build,
+	) == 0 {
+		log.warn("[BF_Editor_Level] failed to register the Material Graph panel")
+	}
 	log.info("[BF_Editor_Level] activate: PCG")
 	if level_add_tool(
 		LEVEL_PCG_TOOL_KEY, "PCG", "PCG", .Top, false, LEVEL_PANEL_MIN_W,
@@ -263,9 +251,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	log.info("[BF_Editor_Level] activate: Sculpt Inspector tab")
 	if EXT.ep.api_version >= 25 && EXT.ep.add_tool_tab != nil {
 		desc := CoreEditor.Editor_Tool_Tab_Desc {
-			host_key = editor_string("inspector"),
-			key      = editor_string("level_sculpt"),
-			title    = editor_string("Sculpt"),
+			host_key = CoreEditor.editor_string("inspector"),
+			key      = CoreEditor.editor_string("level_sculpt"),
+			title    = CoreEditor.editor_string("Sculpt"),
 			build    = level_build_sculpt_page,
 			user     = rawptr(&EXT),
 		}
@@ -323,6 +311,12 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.material_graph_save_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_GRAPH_SAVE, level_material_graph_save_dialog,
 	)
+	EXT.material_file_graph_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_MATERIAL_FILE_GRAPH, level_material_file_graph_dialog,
+	)
+	EXT.material_file_graph_save_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_MATERIAL_FILE_GRAPH_SAVE, level_material_file_graph_save_dialog,
+	)
 	EXT.material_texture_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_MATERIAL_TEXTURE, level_material_texture_dialog,
 	)
@@ -342,25 +336,28 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	// selects its backing MapDB node, which gives it the standard Inspector,
 	// undo and shared gizmo.
 	if EXT.ep.api_version >= 28 && EXT.ep.set_pick_provider_pane != nil {
-		_ = EXT.ep.set_pick_provider_pane(EXT.ep, nil, level_terrain_pick_entity_pane)
+		_ = EXT.ep.set_pick_provider_pane(EXT.ep, rawptr(&EXT), level_terrain_pick_entity_pane)
 	} else if EXT.ep.set_pick_provider != nil {
-		_ = EXT.ep.set_pick_provider(EXT.ep, nil, level_terrain_pick_entity)
+		_ = EXT.ep.set_pick_provider(EXT.ep, rawptr(&EXT), level_terrain_pick_entity)
 	}
 	if EXT.ep.api_version >= 28 && EXT.ep.set_viewport_press_handler_pane != nil {
 		_ = EXT.ep.set_viewport_press_handler_pane(
-			EXT.ep, nil, level_geometry_viewport_press_pane,
+			EXT.ep, rawptr(&EXT), level_geometry_viewport_press_pane,
 		)
 	} else if EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
-		_ = EXT.ep.set_viewport_press_handler(EXT.ep, nil, level_geometry_viewport_press)
+		_ = EXT.ep.set_viewport_press_handler(EXT.ep, rawptr(&EXT), level_geometry_viewport_press)
 	}
 	if EXT.ep.api_version >= 28 && EXT.ep.set_icon_provider != nil {
-		_ = EXT.ep.set_icon_provider(EXT.ep, nil, level_icon_provider, level_icon_click)
+		_ = EXT.ep.set_icon_provider(EXT.ep, rawptr(&EXT), level_icon_provider, level_icon_click)
 	}
 	if EXT.ep.api_version >= 21 && EXT.ep.set_asset_drop_handler != nil {
-		_ = EXT.ep.set_asset_drop_handler(EXT.ep, nil, level_asset_drop)
+		_ = EXT.ep.set_asset_drop_handler(EXT.ep, rawptr(&EXT), level_asset_drop)
 	}
 	if EXT.ep.api_version >= 24 && EXT.ep.set_asset_drag_handler != nil {
-		_ = EXT.ep.set_asset_drag_handler(EXT.ep, nil, level_asset_drag)
+		_ = EXT.ep.set_asset_drag_handler(EXT.ep, rawptr(&EXT), level_asset_drag)
+	}
+	if EXT.ep.api_version >= 30 && EXT.ep.set_asset_open_handler != nil {
+		_ = EXT.ep.set_asset_open_handler(EXT.ep, rawptr(&EXT), level_material_file_asset_open)
 	}
 	log.info("[BF_Editor_Level] activate: done")
 	return true
@@ -375,26 +372,29 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_undo_drop_all()
 	if EXT.ep != nil && EXT.ep.api_version >= 28 {
 		if EXT.ep.set_pick_provider_pane != nil {
-			_ = EXT.ep.set_pick_provider_pane(EXT.ep, nil, nil)
+			_ = EXT.ep.set_pick_provider_pane(EXT.ep, rawptr(&EXT), nil)
 		}
 		if EXT.ep.set_viewport_press_handler_pane != nil {
-			_ = EXT.ep.set_viewport_press_handler_pane(EXT.ep, nil, nil)
+			_ = EXT.ep.set_viewport_press_handler_pane(EXT.ep, rawptr(&EXT), nil)
 		}
 		if EXT.ep.set_icon_provider != nil {
-			_ = EXT.ep.set_icon_provider(EXT.ep, nil, nil, nil)
+			_ = EXT.ep.set_icon_provider(EXT.ep, rawptr(&EXT), nil, nil)
 		}
 	}
 	if EXT.ep != nil && EXT.ep.set_pick_provider != nil {
-		_ = EXT.ep.set_pick_provider(EXT.ep, nil, nil)
+		_ = EXT.ep.set_pick_provider(EXT.ep, rawptr(&EXT), nil)
 	}
 	if EXT.ep != nil && EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
-		_ = EXT.ep.set_viewport_press_handler(EXT.ep, nil, nil)
+		_ = EXT.ep.set_viewport_press_handler(EXT.ep, rawptr(&EXT), nil)
 	}
 	if EXT.ep != nil && EXT.ep.api_version >= 21 && EXT.ep.set_asset_drop_handler != nil {
-		_ = EXT.ep.set_asset_drop_handler(EXT.ep, nil, nil)
+		_ = EXT.ep.set_asset_drop_handler(EXT.ep, rawptr(&EXT), nil)
 	}
 	if EXT.ep != nil && EXT.ep.api_version >= 24 && EXT.ep.set_asset_drag_handler != nil {
-		_ = EXT.ep.set_asset_drag_handler(EXT.ep, nil, nil)
+		_ = EXT.ep.set_asset_drag_handler(EXT.ep, rawptr(&EXT), nil)
+	}
+	if EXT.ep != nil && EXT.ep.api_version >= 30 && EXT.ep.set_asset_open_handler != nil {
+		_ = EXT.ep.set_asset_open_handler(EXT.ep, rawptr(&EXT), nil)
 	}
 	if EXT.ep != nil && EXT.ep.api_version >= 27 && EXT.ep.set_terrain_material_graph_handler != nil {
 		_ = EXT.ep.set_terrain_material_graph_handler(EXT.ep, nil)
@@ -413,6 +413,8 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL, &EXT.material_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH, &EXT.material_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_GRAPH_SAVE, &EXT.material_graph_save_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_MATERIAL_FILE_GRAPH, &EXT.material_file_graph_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_MATERIAL_FILE_GRAPH_SAVE, &EXT.material_file_graph_save_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_MATERIAL_TEXTURE, &EXT.material_texture_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_TERRAIN_GRAPH, &EXT.terrain_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_SLAYER, &EXT.slayer_dialog_registered)
@@ -422,6 +424,9 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 }
 
 module_unload :: proc(ctx: ^Core.Lib_Context) {
+	if EXT.ep != nil && EXT.ep.remove_step != nil {
+		_ = EXT.ep.remove_step(EXT.ep, rawptr(&EXT))
+	}
 	shared_session_shutdown()
 	level_clear_cancel_handler()
 	level_remove_hotkeys()
@@ -437,27 +442,19 @@ module_unload :: proc(ctx: ^Core.Lib_Context) {
 	log.info("[BF_Editor_Level] unloaded")
 }
 
-@(private)
-editor_string :: proc(text: string) -> CoreEditor.Editor_String {
-	return CoreEditor.Editor_String{data = raw_data(text), len = u32(len(text))}
-}
-
-@(private = "file")
-core_service_registry :: proc(ctx: ^Core.Lib_Context) -> ^Core.Service_Registry {
-	if ctx == nil do return nil
-	raw := Core.lib_context_query(
-		ctx,
-		Core.CORE_LIB_INTERFACE_SERVICE_REGISTRY,
-		Core.SERVICE_REGISTRY_API_VERSION,
-	)
-	if raw == nil do return nil
-	return cast(^Core.Service_Registry)raw
-}
-
-@(private = "file")
-find_service :: proc(reg: ^Core.Service_Registry, name: string) -> rawptr {
-	if handle, found := Core.service_find(reg, name); found {
-		return Core.service_get(reg, handle)
+// level_optics_service resolves the optional optics extension lazily so the
+// editor still works when BF_GPU_Optics is not loaded.
+level_optics_service :: proc() -> ^Optics.Optics_Service_ABI {
+	if EXT.optics != nil do return EXT.optics
+	if EXT.services != nil {
+		if raw := CoreEditor.editor_find_service(EXT.services, Optics.OPTICS_SERVICE_NAME); raw != nil {
+			EXT.optics = cast(^Optics.Optics_Service_ABI)raw
+			return EXT.optics
+		}
+	}
+	if svc := Optics.optics_service_from_registry(Core.engine_service_registry()); svc != nil {
+		EXT.optics = svc
+		return svc
 	}
 	return nil
 }
@@ -470,28 +467,20 @@ level_add_tool :: proc(
 	min_width: f32,
 	build: CoreEditor.Editor_Tool_Build,
 ) -> u64 {
-	desc := CoreEditor.Editor_Tool_Desc {
-		key        = editor_string(key),
-		title      = editor_string(title),
-		menu_label = editor_string(menu),
-		dock       = dock,
-		default_on = default_on,
-		min_width  = min_width,
-		build      = build,
-		user       = rawptr(&EXT),
-	}
-	return EXT.ep.add_tool(EXT.ep, &desc)
+	return CoreEditor.editor_add_tool(EXT.ep, key, title, menu, dock, default_on, min_width, build, rawptr(&EXT))
 }
 
 @(private)
-level_add_dialog :: proc(completion: u64, callback: CoreEditor.Editor_Dialog_Callback) -> bool {
-	return EXT.ep.add_dialog_handler(EXT.ep, completion, callback, rawptr(&EXT))
+level_add_dialog :: proc(key: string, callback: CoreEditor.Editor_Dialog_Callback) -> bool {
+	return EXT.ep.add_dialog_handler(
+		EXT.ep, CoreEditor.editor_dialog_id(key), callback, rawptr(&EXT),
+	)
 }
 
 @(private)
-level_remove_dialog :: proc(completion: u64, registered: ^bool) {
+level_remove_dialog :: proc(key: string, registered: ^bool) {
 	if registered^ && EXT.ep != nil {
-		EXT.ep.remove_dialog_handler(EXT.ep, completion)
+		EXT.ep.remove_dialog_handler(EXT.ep, CoreEditor.editor_dialog_id(key))
 		registered^ = false
 	}
 }
@@ -526,6 +515,7 @@ level_free_all :: proc() {
 	level_doc_free()
 	level_graph_free()
 	level_material_graph_free()
+	level_material_file_free()
 	level_pcg_graph_free()
 	level_script_graph_free()
 	level_pcg_state_free_all()

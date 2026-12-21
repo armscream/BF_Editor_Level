@@ -15,7 +15,7 @@ import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_bounds_test_write_graph :: proc(

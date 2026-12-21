@@ -8,8 +8,6 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import CGUI "../../Modules/BF_UI/facade"
-import CG "../../Modules/BF_UI/CalcUI/src/GUI"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 
 @(private)
 level_pcg_graph_info_label :: proc(
@@ -40,10 +38,10 @@ level_pcg_graph_info_ui_edit_visible :: proc(visible: bool) {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
 	if LEVEL_PCG_GRAPH.info_row1.index != 0 {
-		CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.info_row1, visible)
+		CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.info_row1, visible)
 	}
 	if LEVEL_PCG_GRAPH.info_row2.index != 0 {
-		CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.info_row2, visible)
+		CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.info_row2, visible)
 	}
 }
 
@@ -92,10 +90,10 @@ level_pcg_graph_info_ui_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 	level_graph_tooltip(LEVEL_PCG_GRAPH.validation_next, "Show the next validation issue.")
 	level_graph_tooltip(LEVEL_PCG_GRAPH.validation_select, "Select the node named by this validation issue.")
 	level_graph_tooltip(LEVEL_PCG_GRAPH.validation_close, "Hide the validation report.")
-	CG.Widget_Set_Visible(gui, row, false)
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_prev, false)
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_next, false)
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_select, false)
+	CGUI.Widget_Set_Visible(gui, row, false)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_prev, false)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_next, false)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_select, false)
 
 	row1 := CGUI.Make_HBox(gui, root, CGUI.Box_Opts {
 		Base_Opts = CGUI.Base_Opts {
@@ -163,10 +161,10 @@ level_pcg_graph_info_ui_graph_changed :: proc() {
 	level_string_own(&LEVEL_PCG_GRAPH.docs_text, "", EXT.allocator)
 	if gui := LEVEL_PCG_GRAPH.gui; gui != nil {
 		if LEVEL_PCG_GRAPH.validation_row.index != 0 {
-			CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.validation_row, false)
+			CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.validation_row, false)
 		}
 		if LEVEL_PCG_GRAPH.docs_status.index != 0 {
-			CG.Widget_Set_Text(
+			CGUI.Widget_Set_Text(
 				gui, LEVEL_PCG_GRAPH.docs_status,
 				"Graph info: select a node for documentation.",
 			)
@@ -177,7 +175,7 @@ level_pcg_graph_info_ui_graph_changed :: proc() {
 level_pcg_graph_info_ui_step :: proc() {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil || LEVEL_PCG_GRAPH.docs_status.index == 0 do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	preview: ^LEVEL_PCG_PREVIEW
 	if index := level_pcg_preview_find(LEVEL.selected_generator_id); index >= 0 {
@@ -186,7 +184,7 @@ level_pcg_graph_info_ui_step :: proc() {
 	text := level_pcg_graph_node_live_text(model, preview, context.temp_allocator)
 	if text == LEVEL_PCG_GRAPH.docs_text do return
 	level_string_own(&LEVEL_PCG_GRAPH.docs_text, text, EXT.allocator)
-	CG.Widget_Set_Text(gui, LEVEL_PCG_GRAPH.docs_status, text)
+	CGUI.Widget_Set_Text(gui, LEVEL_PCG_GRAPH.docs_status, text)
 }
 
 @(private)
@@ -196,7 +194,7 @@ level_pcg_graph_info_edit_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	_ = g
 	_ = id
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	info := level_pcg_graph_metadata_read(model)
 	LEVEL_PCG_GRAPH.info_editing = true
@@ -221,7 +219,7 @@ level_pcg_graph_info_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	_ = g
 	_ = id
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	name := strings.trim_space(level_pcg_graph_params_box_text(gui, LEVEL_PCG_GRAPH.info_name_box))
 	description := strings.trim_space(
@@ -230,18 +228,18 @@ level_pcg_graph_info_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID) {
 	version_text := strings.trim_space(
 		level_pcg_graph_params_box_text(gui, LEVEL_PCG_GRAPH.info_version_box),
 	)
-	NG.node_graph_undo_begin(gui, LEVEL_PCG_GRAPH.graph)
+	CGUI.node_graph_undo_begin(gui, LEVEL_PCG_GRAPH.graph)
 	_, err := level_pcg_graph_metadata_write(model, name, description, version_text)
 	if err != .Ok {
-		NG.node_graph_undo_cancel(gui, LEVEL_PCG_GRAPH.graph)
+		CGUI.node_graph_undo_cancel(gui, LEVEL_PCG_GRAPH.graph)
 		level_pcg_graph_set_status(fmt.tprintf(
 			"Graph info: %s", level_pcg_graph_metadata_edit_error_text(err),
 		))
 		return
 	}
-	NG.node_graph_undo_commit(gui, LEVEL_PCG_GRAPH.graph, "graph info")
-	CG.Widget_Invalidate(gui, LEVEL_PCG_GRAPH.graph, CG.Dirty_Flags{.Visual})
-	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	CGUI.node_graph_undo_commit(gui, LEVEL_PCG_GRAPH.graph, "graph info")
+	CGUI.Widget_Invalidate(gui, LEVEL_PCG_GRAPH.graph, CGUI.Dirty_Flags{.Visual})
+	_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 	level_pcg_graph_info_ui_close_editor()
 	level_pcg_graph_set_status(fmt.tprintf(
 		"Saved graph info: %s",
@@ -269,7 +267,7 @@ level_pcg_graph_validation_ui_apply :: proc(report: ^LEVEL_PCG_VALIDATION_REPORT
 	LEVEL_PCG_GRAPH.validation_visible = true
 	if gui := LEVEL_PCG_GRAPH.gui; gui != nil &&
 	   LEVEL_PCG_GRAPH.validation_row.index != 0 {
-		CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.validation_row, true)
+		CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.validation_row, true)
 	}
 	level_pcg_graph_validation_ui_refresh()
 }
@@ -281,10 +279,10 @@ level_pcg_graph_validation_ui_refresh :: proc() {
 	report := &LEVEL_PCG_GRAPH.validation
 	count := len(report.issues)
 	if count == 0 {
-		CG.Widget_Set_Text(gui, LEVEL_PCG_GRAPH.validation_label, "Validation: ok - no issues")
-		CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_prev, false)
-		CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_next, false)
-		CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_select, false)
+		CGUI.Widget_Set_Text(gui, LEVEL_PCG_GRAPH.validation_label, "Validation: ok - no issues")
+		CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_prev, false)
+		CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_next, false)
+		CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_select, false)
 		return
 	}
 	if LEVEL_PCG_GRAPH.validation_index < 0 do LEVEL_PCG_GRAPH.validation_index = 0
@@ -292,14 +290,14 @@ level_pcg_graph_validation_ui_refresh :: proc() {
 		LEVEL_PCG_GRAPH.validation_index = count - 1
 	}
 	index := LEVEL_PCG_GRAPH.validation_index
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
-	CG.Widget_Set_Text(
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	CGUI.Widget_Set_Text(
 		gui, LEVEL_PCG_GRAPH.validation_label,
 		level_pcg_validation_issue_label(model, report, index, context.temp_allocator),
 	)
 	navigate := count > 1
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_prev, navigate)
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_next, navigate)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_prev, navigate)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_next, navigate)
 	has_node := false
 	issue := report.issues[index]
 	if model != nil && issue.node_index != 0 {
@@ -310,7 +308,7 @@ level_pcg_graph_validation_ui_refresh :: proc() {
 			}
 		}
 	}
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_select, has_node)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.validation_select, has_node)
 }
 
 @(private)
@@ -345,14 +343,14 @@ level_pcg_graph_validation_select_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_
 	report := &LEVEL_PCG_GRAPH.validation
 	index := LEVEL_PCG_GRAPH.validation_index
 	if index < 0 || index >= len(report.issues) do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	issue := report.issues[index]
 	if issue.node_index == 0 {
 		level_pcg_graph_set_status("Validation issue is graph-level; no node to select.")
 		return
 	}
-	node_id := NG.INVALID_GRAPH_NODE_ID
+	node_id := CGUI.INVALID_GRAPH_NODE_ID
 	title := ""
 	for &node in model.nodes {
 		if !node.alive || node.id.index != issue.node_index do continue
@@ -365,9 +363,9 @@ level_pcg_graph_validation_select_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_
 		level_pcg_graph_validation_ui_refresh()
 		return
 	}
-	NG.node_graph_select_node(gui, LEVEL_PCG_GRAPH.graph, node_id, false)
-	NG.node_graph_fit_selection(gui, LEVEL_PCG_GRAPH.graph)
-	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	CGUI.node_graph_select_node(gui, LEVEL_PCG_GRAPH.graph, node_id, false)
+	CGUI.node_graph_fit_selection(gui, LEVEL_PCG_GRAPH.graph)
+	_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 	level_pcg_graph_set_status(fmt.tprintf("Selected node '%s' for validation issue.", title))
 }
 
@@ -382,7 +380,7 @@ level_pcg_graph_validation_close_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_I
 	LEVEL_PCG_GRAPH.validation_index = 0
 	level_pcg_graph_validation_free(&LEVEL_PCG_GRAPH.validation, EXT.allocator)
 	if LEVEL_PCG_GRAPH.validation_row.index != 0 {
-		CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.validation_row, false)
+		CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.validation_row, false)
 	}
 	level_pcg_graph_set_status("Validation report closed.")
 }

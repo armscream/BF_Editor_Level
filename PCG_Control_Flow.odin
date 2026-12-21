@@ -11,7 +11,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import CoreEditor "../../Core/Editor"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 import formats "../../Shared/Asset_Formats"
 
 LEVEL_PCG_BRANCH_TYPE :: "Branch"
@@ -255,7 +255,7 @@ level_pcg_eval_for_loop_node :: proc(
 			level_pcg_hash_combine(u64(node.id.index), u64(iteration)),
 		)
 		saved := level_pcg_env_push_nested(
-			env, &nested, entry.path,
+			env, cast(^NG.Node_Graph)rawptr(&nested), entry.path,
 			len(entry.source) > 0 ? entry.source : entry.path,
 			bindings[:], iteration_seed,
 		)
@@ -305,6 +305,7 @@ level_pcg_eval_control_flow_output :: proc(
 ) -> (handled: bool, out: int) {
 	if env == nil || node == nil do return false, -1
 	if node.type_name != LEVEL_PCG_BRANCH_TYPE &&
+	   node.type_name != LEVEL_PCG_IF_TYPE &&
 	   node.type_name != LEVEL_PCG_SWITCH_TYPE &&
 	   node.type_name != LEVEL_PCG_FOR_LOOP_TYPE {
 		return false, -1
@@ -325,7 +326,7 @@ level_pcg_eval_control_flow_output :: proc(
 	out = -1
 	port_name := level_pcg_control_flow_port_name(env, node, port)
 	switch node.type_name {
-	case LEVEL_PCG_BRANCH_TYPE:
+	case LEVEL_PCG_BRANCH_TYPE, LEVEL_PCG_IF_TYPE:
 		out = level_pcg_eval_branch_output(env, node, port_name, depth)
 	case LEVEL_PCG_SWITCH_TYPE:
 		out = level_pcg_eval_switch_output(env, node, port_name, depth)

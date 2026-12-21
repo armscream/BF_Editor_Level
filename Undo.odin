@@ -12,14 +12,16 @@ LEVEL_UNDO_SPLAT_MAX_BYTES :: 1 << 20
 
 @(private)
 LEVEL_UNDO_TERRAIN :: struct {
-	before: []f32,
-	after:  []f32,
+	region_id: u64,
+	before:    []f32,
+	after:     []f32,
 }
 
 @(private)
 LEVEL_UNDO_SPLAT :: struct {
-	before: []u8,
-	after:  []u8,
+	region_id: u64,
+	before:    []u8,
+	after:     []u8,
 }
 
 @(private)
@@ -474,19 +476,14 @@ level_undo_push_entity_flags :: proc(
 @(private)
 level_undo_push :: proc(command: ^LEVEL_UNDO_COMMAND, label: string) -> bool {
 	ep := EXT.ep
-	if ep == nil || ep.api_version < 11 || ep.push_external_command == nil {
+	if ep == nil || ep.api_version < 11 {
 		level_undo_command_free(command)
 		return false
 	}
-	desc := CoreEditor.Editor_External_Command {
-		owner  = rawptr(&EXT),
-		user   = rawptr(command),
-		label  = CoreEditor.Editor_String{data = raw_data(label), len = u32(len(label))},
-		apply  = level_undo_apply,
-		revert = level_undo_revert,
-		drop   = level_undo_drop,
-	}
-	if !ep.push_external_command(ep.instance, &desc) {
+	if !CoreEditor.editor_push_external_command(
+		ep, rawptr(&EXT), rawptr(command), label,
+		level_undo_apply, level_undo_revert, level_undo_drop,
+	) {
 		level_undo_command_free(command)
 		return false
 	}
@@ -575,26 +572,34 @@ level_undo_push_terrain_state :: proc(
 }
 
 @(private)
-level_undo_push_terrain :: proc(before, after: []f32, label := "Sculpt terrain") -> bool {
+level_undo_push_terrain :: proc(
+	before, after: []f32,
+	region_id: u64,
+	label := "Sculpt terrain",
+) -> bool {
 	if len(before) == 0 || len(before) != len(after) {
 		if before != nil do delete(before, EXT.allocator)
 		if after != nil do delete(after, EXT.allocator)
 		return false
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
-	command^ = LEVEL_UNDO_TERRAIN{before = before, after = after}
+	command^ = LEVEL_UNDO_TERRAIN{region_id = region_id, before = before, after = after}
 	return level_undo_push(command, label)
 }
 
 @(private)
-level_undo_push_splat :: proc(before, after: []u8, label := "Paint splat") -> bool {
+level_undo_push_splat :: proc(
+	before, after: []u8,
+	region_id: u64,
+	label := "Paint splat",
+) -> bool {
 	if len(before) == 0 || len(before) != len(after) {
 		if before != nil do delete(before, EXT.allocator)
 		if after != nil do delete(after, EXT.allocator)
 		return false
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
-	command^ = LEVEL_UNDO_SPLAT{before = before, after = after}
+	command^ = LEVEL_UNDO_SPLAT{region_id = region_id, before = before, after = after}
 	return level_undo_push(command, label)
 }
 
@@ -896,16 +901,30 @@ level_undo_pcg_commit_spawn :: proc(
 	snapshot: ^LEVEL_PCG_ENTITY_SNAPSHOT,
 ) -> (entity_index: u32, ok: bool) {
 	desc := level_pcg_entity_snapshot_desc(snapshot)
+	spawned_index := u32(0)
+	spawned := false
 	if hooks.spawn_at != nil {
 		if hooks.spawn_at(hooks.user, snapshot.entity_index, desc).error == .None {
-			return snapshot.entity_index, true
+			spawned_index = snapshot.entity_index
+			spawned = true
 		}
 	}
-	if hooks.spawn != nil {
+	if !spawned && hooks.spawn != nil {
 		result, index := hooks.spawn(hooks.user, desc)
-		if result.error == .None do return index, true
+		if result.error == .None {
+			spawned_index = index
+			spawned = true
+		}
 	}
-	return 0, false
+	if !spawned do return 0, false
+	if len(snapshot.archetype) > 0 {
+		if hooks.set_archetype == nil ||
+		   hooks.set_archetype(hooks.user, spawned_index, snapshot.archetype).error != .None {
+			if hooks.remove != nil do _ = hooks.remove(hooks.user, spawned_index)
+			return 0, false
+		}
+	}
+	return spawned_index, true
 }
 
 @(private)
@@ -1177,8 +1196,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 
 	switch &c in command^ {
 	case LEVEL_UNDO_TERRAIN:
-		terrain := &LEVEL_DOC_VALUE.terrain
-		if terrain.heights == nil || len(terrain.heights) != len(c.after) do return false
+		terrain := level_terrain_region_by_id(c.region_id)
+		if terrain == nil || terrain.heights == nil || len(terrain.heights) != len(c.after) do return false
 		copy(terrain.heights, c.after)
 		level_terrain_deltas_from_heights(terrain)
 		terrain.revision += 1
@@ -1187,7 +1206,9 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 	case LEVEL_UNDO_TERRAIN_STATE:
 		return level_terrain_doc_snapshot_apply(c.after, EXT.allocator)
 	case LEVEL_UNDO_SPLAT:
-		splat := &LEVEL_DOC_VALUE.terrain.splat
+		terrain := level_terrain_region_by_id(c.region_id)
+		if terrain == nil do return false
+		splat := &terrain.splat
 		if splat.texels == nil || len(splat.texels) != len(c.after) do return false
 		copy(splat.texels, c.after)
 		level_splat_touch(splat)
@@ -1328,8 +1349,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 
 	switch &c in command^ {
 	case LEVEL_UNDO_TERRAIN:
-		terrain := &LEVEL_DOC_VALUE.terrain
-		if terrain.heights == nil || len(terrain.heights) != len(c.before) do return false
+		terrain := level_terrain_region_by_id(c.region_id)
+		if terrain == nil || terrain.heights == nil || len(terrain.heights) != len(c.before) do return false
 		copy(terrain.heights, c.before)
 		level_terrain_deltas_from_heights(terrain)
 		terrain.revision += 1
@@ -1338,7 +1359,9 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 	case LEVEL_UNDO_TERRAIN_STATE:
 		return level_terrain_doc_snapshot_apply(c.before, EXT.allocator)
 	case LEVEL_UNDO_SPLAT:
-		splat := &LEVEL_DOC_VALUE.terrain.splat
+		terrain := level_terrain_region_by_id(c.region_id)
+		if terrain == nil do return false
+		splat := &terrain.splat
 		if splat.texels == nil || len(splat.texels) != len(c.before) do return false
 		copy(splat.texels, c.before)
 		level_splat_touch(splat)
@@ -1500,49 +1523,59 @@ level_undo_begin_terrain_stroke :: proc() {
 		return
 	}
 	LEVEL.sculpt_undo_before = level_undo_copy_f32(terrain.heights, EXT.allocator)
+	LEVEL.sculpt_undo_region_id = terrain.region_id
 }
 
 @(private)
 level_undo_end_terrain_stroke :: proc() {
 	if LEVEL.sculpt_undo_before == nil do return
-	terrain := &LEVEL_DOC_VALUE.terrain
-	if terrain.heights != nil && len(terrain.heights) == len(LEVEL.sculpt_undo_before) {
+	terrain := level_terrain_region_by_id(LEVEL.sculpt_undo_region_id)
+	if terrain != nil && terrain.heights != nil && len(terrain.heights) == len(LEVEL.sculpt_undo_before) {
 		after := level_undo_copy_f32(terrain.heights, EXT.allocator)
 		if after != nil {
 			// The push consumes both slices, including on failure.
-			_ = level_undo_push_terrain(LEVEL.sculpt_undo_before, after)
+			_ = level_undo_push_terrain(LEVEL.sculpt_undo_before, after, LEVEL.sculpt_undo_region_id)
 			LEVEL.sculpt_undo_before = nil
+			LEVEL.sculpt_undo_region_id = 0
 			return
 		}
 	}
 	delete(LEVEL.sculpt_undo_before, EXT.allocator)
 	LEVEL.sculpt_undo_before = nil
+	LEVEL.sculpt_undo_region_id = 0
 }
 
 @(private)
 level_undo_begin_splat_stroke :: proc() {
-	splat := &LEVEL_DOC_VALUE.terrain.splat
+	terrain := &LEVEL_DOC_VALUE.terrain
+	splat := &terrain.splat
 	if LEVEL.splat_undo_before != nil || splat.texels == nil do return
 	if len(splat.texels) > LEVEL_UNDO_SPLAT_MAX_BYTES {
 		level_log("authoring: splat too large for undo; stroke not recorded\n")
 		return
 	}
 	LEVEL.splat_undo_before = level_undo_copy_u8(splat.texels, EXT.allocator)
+	LEVEL.splat_undo_region_id = terrain.region_id
 }
 
 @(private)
 level_undo_end_splat_stroke :: proc() {
 	if LEVEL.splat_undo_before == nil do return
-	splat := &LEVEL_DOC_VALUE.terrain.splat
-	if splat.texels != nil && len(splat.texels) == len(LEVEL.splat_undo_before) {
-		after := level_undo_copy_u8(splat.texels, EXT.allocator)
-		if after != nil {
-			// The push consumes both slices, including on failure.
-			_ = level_undo_push_splat(LEVEL.splat_undo_before, after)
-			LEVEL.splat_undo_before = nil
-			return
+	terrain := level_terrain_region_by_id(LEVEL.splat_undo_region_id)
+	if terrain != nil {
+		splat := &terrain.splat
+		if splat.texels != nil && len(splat.texels) == len(LEVEL.splat_undo_before) {
+			after := level_undo_copy_u8(splat.texels, EXT.allocator)
+			if after != nil {
+				// The push consumes both slices, including on failure.
+				_ = level_undo_push_splat(LEVEL.splat_undo_before, after, LEVEL.splat_undo_region_id)
+				LEVEL.splat_undo_before = nil
+				LEVEL.splat_undo_region_id = 0
+				return
+			}
 		}
 	}
 	delete(LEVEL.splat_undo_before, EXT.allocator)
 	LEVEL.splat_undo_before = nil
+	LEVEL.splat_undo_region_id = 0
 }

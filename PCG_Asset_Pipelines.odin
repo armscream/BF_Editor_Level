@@ -11,7 +11,6 @@ import "core:strings"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
 import formats "../../Shared/Asset_Formats"
 
 LEVEL_PCG_ASSET_TYPE_NODE :: "Asset Type"
@@ -72,7 +71,7 @@ LEVEL_PCG_VARIATION_RULES :: struct {
 }
 
 LEVEL_PCG_ASSET_TYPE_VALUE :: struct {
-	input_node_id: NG.Graph_Node_ID,
+	input_node_id: CGUI.Graph_Node_ID,
 	variants:      [dynamic]int, // indices into LEVEL_PCG_EVAL_INPUT.assets
 	filter:        string, // borrowed from graph config
 	rules:         LEVEL_PCG_VARIATION_RULES,
@@ -138,12 +137,12 @@ level_pcg_socket_rule_result_text :: proc(result: LEVEL_PCG_SOCKET_RULE_RESULT) 
 
 @(private)
 level_pcg_config_bool :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 	key: string,
 	fallback: bool,
 ) -> bool {
-	if value, found := NG.Graph_Get_Config_Value(graph, node.id, key); found {
+	if value, found := CGUI.Graph_Get_Config_Value(graph, node.id, key); found {
 		if flag, ok := value.(bool); ok do return flag
 		if scalar, ok := level_graph_scalar_of(value); ok do return scalar != 0
 	}
@@ -162,8 +161,8 @@ level_pcg_contains_fold :: proc(haystack, needle: string, allocator: mem.Allocat
 
 @(private)
 level_pcg_variation_rules_from_node :: proc(
-	graph: ^NG.Node_Graph,
-	node: ^NG.Graph_Node,
+	graph: ^CGUI.Node_Graph,
+	node: ^CGUI.Graph_Node,
 ) -> LEVEL_PCG_VARIATION_RULES {
 	rules := LEVEL_PCG_VARIATION_RULES {
 		seed_stream    = u64(u32(level_pcg_config_int(graph, node, "Seed Stream", 0))),
@@ -210,7 +209,7 @@ level_pcg_variation_rules_from_node :: proc(
 @(private)
 level_pcg_asset_type_value_from_node :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 ) -> (value: LEVEL_PCG_ASSET_TYPE_VALUE, ok: bool) {
 	value.input_node_id = node.id
 	value.rules = level_pcg_variation_rules_from_node(env.graph, node)
@@ -227,7 +226,7 @@ level_pcg_asset_type_value_from_node :: proc(
 @(private)
 level_pcg_eval_asset_type_input :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	_ = depth
@@ -528,7 +527,7 @@ level_pcg_socket_rule_check :: proc(
 @(private)
 level_pcg_eval_optional_input_set :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	name: string,
 	depth: int,
 ) -> (set_index: int, wired: bool) {
@@ -537,7 +536,7 @@ level_pcg_eval_optional_input_set :: proc(
 	for &wire in env.graph.wires {
 		if !wire.alive do continue
 		if wire.to_node != node.id || wire.to_port != port.id do continue
-		source := NG.Node_Graph_Node_Of(env.graph, wire.from_node)
+		source := CGUI.Node_Graph_Node_Of(env.graph, wire.from_node)
 		if source == nil {
 			level_pcg_eval_diag(env, node, "'%s' is wired from a missing node", name)
 			return -1, true
@@ -757,7 +756,7 @@ level_pcg_place_candidate_terrain :: proc(
 @(private)
 level_pcg_place_gather_candidates :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 	candidates: ^[dynamic]LEVEL_PCG_POINT,
 ) -> (ok: bool) {
@@ -1112,7 +1111,7 @@ level_pcg_place_gather_candidates :: proc(
 @(private)
 level_pcg_eval_place :: proc(
 	env: ^LEVEL_PCG_EVAL_ENV,
-	node: ^NG.Graph_Node,
+	node: ^CGUI.Graph_Node,
 	depth: int,
 ) -> int {
 	type_handle := level_pcg_eval_input_set(env, node, "Asset Type", depth)
@@ -1246,61 +1245,61 @@ level_pcg_eval_place :: proc(
 @(private)
 level_pcg_asset_pipeline_port :: proc(
 	name, port_type: string,
-	direction: NG.Graph_Port_Direction,
+	direction: CGUI.Graph_Port_Direction,
 	colour: CGUI.Colour,
 	capacity: i32,
-) -> NG.Graph_Port_Desc {
-	desc := NG.Graph_Port_Desc {
+) -> CGUI.Graph_Port_Desc {
+	desc := CGUI.Graph_Port_Desc {
 		name          = name,
 		direction     = direction,
 		port_kind     = .Data,
 		type          = port_type,
 		colour        = colour,
 		capacity      = capacity,
-		default_value = NG.Graph_Value(f32(0)),
+		default_value = CGUI.Graph_Value(f32(0)),
 		visible       = true,
 	}
 	return desc
 }
 
 @(private)
-level_pcg_register_asset_pipeline_nodes :: proc(model: ^NG.Node_Graph) {
+level_pcg_register_asset_pipeline_nodes :: proc(model: ^CGUI.Node_Graph) {
 	if model == nil do return
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_ASSET_TYPE_NODE, "Input",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_ASSET_TYPE_NODE, "Input",
 		"Selects generator model assets and exposes deterministic variation rules for an object pipeline",
 		nil,
-		[]NG.Graph_Port_Desc{level_pcg_asset_pipeline_port(
+		[]CGUI.Graph_Port_Desc{level_pcg_asset_pipeline_port(
 			"Asset Type", LEVEL_PCG_TYPE_ASSET_TYPE, .Output, LEVEL_PCG_COLOUR_ASSET_TYPE, -1,
 		)},
-		[]NG.Graph_Config_Entry{
-			{key = "Variant Filter", value = NG.Graph_Value("")},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Variant Filter", value = CGUI.Graph_Value("")},
 			{
-				key = "Pick Mode", value = NG.Graph_Value(LEVEL_PCG_VARIANT_PICK_WEIGHTED),
+				key = "Pick Mode", value = CGUI.Graph_Value(LEVEL_PCG_VARIANT_PICK_WEIGHTED),
 				options = LEVEL_PCG_PICK_MODES[:],
 			},
-			{key = "Seed Stream", value = NG.Graph_Value(i32(0))},
-			{key = "Scale X Min", value = NG.Graph_Value(f32(1))},
-			{key = "Scale X Max", value = NG.Graph_Value(f32(1))},
-			{key = "Scale Y Min", value = NG.Graph_Value(f32(1))},
-			{key = "Scale Y Max", value = NG.Graph_Value(f32(1))},
-			{key = "Scale Z Min", value = NG.Graph_Value(f32(1))},
-			{key = "Scale Z Max", value = NG.Graph_Value(f32(1))},
-			{key = "Uniform Scale", value = NG.Graph_Value(true)},
-			{key = "Yaw Range", value = NG.Graph_Value(f32(0))},
-			{key = "Pitch Range", value = NG.Graph_Value(f32(0))},
-			{key = "Roll Range", value = NG.Graph_Value(f32(0))},
-			{key = "Align to Surface", value = NG.Graph_Value(false)},
-			{key = "Max Tilt Degrees", value = NG.Graph_Value(f32(45))},
-			{key = "Sink Offset", value = NG.Graph_Value(f32(0))},
-			{key = "Density Scale", value = NG.Graph_Value(f32(1))},
-			{key = "Use Foliage Seed Semantics", value = NG.Graph_Value(false)},
-			{key = "Anchor Socket", value = NG.Graph_Value("")},
-			{key = "Enforce Socket Rules", value = NG.Graph_Value(true)},
+			{key = "Seed Stream", value = CGUI.Graph_Value(i32(0))},
+			{key = "Scale X Min", value = CGUI.Graph_Value(f32(1))},
+			{key = "Scale X Max", value = CGUI.Graph_Value(f32(1))},
+			{key = "Scale Y Min", value = CGUI.Graph_Value(f32(1))},
+			{key = "Scale Y Max", value = CGUI.Graph_Value(f32(1))},
+			{key = "Scale Z Min", value = CGUI.Graph_Value(f32(1))},
+			{key = "Scale Z Max", value = CGUI.Graph_Value(f32(1))},
+			{key = "Uniform Scale", value = CGUI.Graph_Value(true)},
+			{key = "Yaw Range", value = CGUI.Graph_Value(f32(0))},
+			{key = "Pitch Range", value = CGUI.Graph_Value(f32(0))},
+			{key = "Roll Range", value = CGUI.Graph_Value(f32(0))},
+			{key = "Align to Surface", value = CGUI.Graph_Value(false)},
+			{key = "Max Tilt Degrees", value = CGUI.Graph_Value(f32(45))},
+			{key = "Sink Offset", value = CGUI.Graph_Value(f32(0))},
+			{key = "Density Scale", value = CGUI.Graph_Value(f32(1))},
+			{key = "Use Foliage Seed Semantics", value = CGUI.Graph_Value(false)},
+			{key = "Anchor Socket", value = CGUI.Graph_Value("")},
+			{key = "Enforce Socket Rules", value = CGUI.Graph_Value(true)},
 		},
 	))
-	NG.Graph_Register_Type(model, lg_type(LEVEL_PCG_PLACE_NODE, "Object Pipeline",
+	CGUI.Graph_Register_Type(model, lg_type(LEVEL_PCG_PLACE_NODE, "Object Pipeline",
 		"Places an Asset Type on terrain/bounds, input points or named level sockets with variation",
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_pcg_asset_pipeline_port(
 				"Asset Type", LEVEL_PCG_TYPE_ASSET_TYPE, .Input, LEVEL_PCG_COLOUR_ASSET_TYPE, 1,
 			),
@@ -1308,28 +1307,28 @@ level_pcg_register_asset_pipeline_nodes :: proc(model: ^NG.Node_Graph) {
 				"Points", LEVEL_PCG_TYPE_POINTS, .Input, LEVEL_PCG_COLOUR_POINTS, 1,
 			),
 		},
-		[]NG.Graph_Port_Desc{
+		[]CGUI.Graph_Port_Desc{
 			level_pcg_asset_pipeline_port(
 				"Placements", LEVEL_PCG_TYPE_OBJECT_PIPELINE, .Output, LEVEL_PCG_COLOUR_POINTS, -1,
 			),
 		},
-		[]NG.Graph_Config_Entry{
+		[]CGUI.Graph_Config_Entry{
 			{
-				key = "Method", value = NG.Graph_Value(LEVEL_PCG_PLACE_METHOD_SCATTER),
+				key = "Method", value = CGUI.Graph_Value(LEVEL_PCG_PLACE_METHOD_SCATTER),
 				options = LEVEL_PCG_PLACE_METHODS[:],
 			},
-			{key = "Count", value = NG.Graph_Value(i32(64))},
-			{key = "Spacing", value = NG.Graph_Value(f32(4))},
-			{key = "Mode", value = NG.Graph_Value(LEVEL_PCG_SPLINE_MODE_DISTANCE), options = LEVEL_PCG_SPLINE_MODES[:]},
-			{key = "Width", value = NG.Graph_Value(f32(0))},
-			{key = "Clusters", value = NG.Graph_Value(i32(4))},
-			{key = "Points Per Cluster", value = NG.Graph_Value(i32(4))},
-			{key = "Cluster Radius", value = NG.Graph_Value(f32(4))},
-			{key = "Min Spacing", value = NG.Graph_Value(f32(1))},
-			{key = "Seed", value = NG.Graph_Value(i32(0))},
-			{key = "Max Slope Degrees", value = NG.Graph_Value(f32(90))},
-			{key = "Project To Terrain", value = NG.Graph_Value(false)},
-			{key = "Target Socket", value = NG.Graph_Value("")},
+			{key = "Count", value = CGUI.Graph_Value(i32(64))},
+			{key = "Spacing", value = CGUI.Graph_Value(f32(4))},
+			{key = "Mode", value = CGUI.Graph_Value(LEVEL_PCG_SPLINE_MODE_DISTANCE), options = LEVEL_PCG_SPLINE_MODES[:]},
+			{key = "Width", value = CGUI.Graph_Value(f32(0))},
+			{key = "Clusters", value = CGUI.Graph_Value(i32(4))},
+			{key = "Points Per Cluster", value = CGUI.Graph_Value(i32(4))},
+			{key = "Cluster Radius", value = CGUI.Graph_Value(f32(4))},
+			{key = "Min Spacing", value = CGUI.Graph_Value(f32(1))},
+			{key = "Seed", value = CGUI.Graph_Value(i32(0))},
+			{key = "Max Slope Degrees", value = CGUI.Graph_Value(f32(90))},
+			{key = "Project To Terrain", value = CGUI.Graph_Value(false)},
+			{key = "Target Socket", value = CGUI.Graph_Value("")},
 		},
 	))
 }

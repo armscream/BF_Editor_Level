@@ -6,7 +6,7 @@
 package BF_Editor_Level
 
 import "core:testing"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 import shader_graph "../../Shared/Shader_Graph"
 
 
@@ -100,9 +100,9 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 		for want in ([]string{"UV", "Scale"}) {
 			testing.expectf(t, inputs[want], "sampler input %s", want)
 		}
+		testing.expect(t, outputs["RGBA"], "the sampler outputs RGBA for Normal Map and Split RGBA")
 		testing.expect(t, outputs["RGB"], "the sampler outputs RGB")
 		testing.expect(t, outputs["A"], "the sampler outputs A")
-		testing.expect(t, !outputs["RGBA"], "the sampler has no RGBA pin")
 	}
 
 	terrain := NG.Graph_Find_Type(&model, LEVEL_MATERIAL_GRAPH_OUTPUT)
@@ -152,7 +152,19 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 			t, level_material_config_index(model.types[pbr].config[:], LEVEL_MATERIAL_ALPHA_CUTOFF_KEY) >= 0,
 			"the PBR output can set the alpha cutoff",
 		)
+		testing.expect(
+			t, level_material_config_index(model.types[pbr].config[:], LEVEL_MATERIAL_DOUBLE_SIDED_KEY) >= 0,
+			"the PBR output can mark a material double sided",
+		)
+		testing.expect(
+			t, level_material_config_index(model.types[pbr].config[:], LEVEL_MATERIAL_TRANSPARENT_KEY) >= 0,
+			"the PBR output can mark a material transparent",
+		)
 	}
+	testing.expect(
+		t, NG.Graph_Find_Kind(&model, LEVEL_MATERIAL_PBR_KIND) >= 0,
+		"the generic Material graph kind is registered",
+	)
 }
 
 @(private)

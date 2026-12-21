@@ -10,8 +10,6 @@ import "core:strconv"
 import "core:strings"
 import CoreUI "../../Core/UI"
 import CGUI "../../Modules/BF_UI/facade"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
-import CG "../../Modules/BF_UI/CalcUI/src/GUI"
 import formats "../../Shared/Asset_Formats"
 
 @(private)
@@ -65,7 +63,7 @@ level_pcg_graph_params_box :: proc(
 	min_width: f32,
 	max_length: int,
 ) -> CGUI.Widget_ID {
-	return CG.Make_Text_Box(gui, parent, CG.Text_Box_Opts {
+	return CGUI.Make_Text_Box(gui, parent, CGUI.Text_Box_Opts {
 		Base_Opts = CGUI.Base_Opts {
 			name         = name,
 			min_size     = {min_width, 22},
@@ -74,7 +72,7 @@ level_pcg_graph_params_box :: proc(
 			use_theme    = true,
 		},
 		text        = text,
-		rules       = CG.Text_Rules{max_length = max_length},
+		rules       = CGUI.Text_Rules{max_length = max_length},
 		shown_chars = -1,
 	})
 }
@@ -97,7 +95,7 @@ level_pcg_graph_params_popup_add :: proc(
 @(private)
 level_pcg_graph_params_box_text :: proc(gui: ^CGUI.GUI, box: CGUI.Widget_ID) -> string {
 	if gui == nil || box.index == 0 do return ""
-	data := CG.text_box_data(gui, box)
+	data := CGUI.text_box_data(gui, box)
 	if data == nil do return ""
 	return data.text
 }
@@ -105,11 +103,11 @@ level_pcg_graph_params_box_text :: proc(gui: ^CGUI.GUI, box: CGUI.Widget_ID) -> 
 @(private)
 level_pcg_graph_params_set_box :: proc(gui: ^CGUI.GUI, box: CGUI.Widget_ID, text: string) {
 	if gui == nil || box.index == 0 do return
-	CG.Widget_Set_Text(gui, box, text)
+	CGUI.Widget_Set_Text(gui, box, text)
 }
 
 @(private)
-level_pcg_graph_params_scalar_text :: proc(value: NG.Graph_Value) -> string {
+level_pcg_graph_params_scalar_text :: proc(value: CGUI.Graph_Value) -> string {
 	#partial switch v in value {
 	case bool:
 		return v ? "true" : "false"
@@ -126,10 +124,10 @@ level_pcg_graph_parameters_edit_visible :: proc(visible: bool) {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
 	if LEVEL_PCG_GRAPH.params_edit_row.index != 0 {
-		CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.params_edit_row, visible)
+		CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.params_edit_row, visible)
 	}
 	if LEVEL_PCG_GRAPH.params_edit_row2.index != 0 {
-		CG.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.params_edit_row2, visible)
+		CGUI.Widget_Set_Visible(gui, LEVEL_PCG_GRAPH.params_edit_row2, visible)
 	}
 }
 
@@ -137,7 +135,7 @@ level_pcg_graph_parameters_edit_visible :: proc(visible: bool) {
 level_pcg_graph_parameters_clear_state :: proc() {
 	level_string_own(&LEVEL_PCG_GRAPH.params_original_name, "", EXT.allocator)
 	level_string_own(&LEVEL_PCG_GRAPH.params_expose_key, "", EXT.allocator)
-	LEVEL_PCG_GRAPH.params_expose_node = NG.INVALID_GRAPH_NODE_ID
+	LEVEL_PCG_GRAPH.params_expose_node = CGUI.INVALID_GRAPH_NODE_ID
 	LEVEL_PCG_GRAPH.params_editing = false
 }
 
@@ -150,7 +148,7 @@ level_pcg_graph_parameters_reset_editor :: proc() {
 	level_pcg_graph_parameters_clear_state()
 	level_pcg_graph_parameters_edit_visible(false)
 	if LEVEL_PCG_GRAPH.gui != nil && LEVEL_PCG_GRAPH.params_delete.index != 0 {
-		CG.Widget_Set_Enabled(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.params_delete, false)
+		CGUI.Widget_Set_Enabled(LEVEL_PCG_GRAPH.gui, LEVEL_PCG_GRAPH.params_delete, false)
 	}
 }
 
@@ -230,7 +228,7 @@ level_pcg_graph_parameters_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 		level_pcg_graph_parameters_cancel_pressed,
 	)
 	level_pcg_graph_parameters_edit_visible(false)
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.params_delete, false)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.params_delete, false)
 
 	if w := level_widgets(); w != nil && w.make_popup_menu != nil {
 		picker_name := "level.pcg.params.picker"
@@ -251,7 +249,7 @@ level_pcg_graph_parameters_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 level_pcg_graph_parameters_step :: proc() {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil || LEVEL_PCG_GRAPH.params_status.index == 0 do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	defs := level_pcg_graph_parameters_read(model, EXT.allocator)
 	defer level_pcg_parameter_defs_free(&defs, EXT.allocator)
 	summary := level_pcg_graph_parameters_summary(defs[:], context.temp_allocator)
@@ -260,7 +258,7 @@ level_pcg_graph_parameters_step :: proc() {
 		name := len(LEVEL_PCG_GRAPH.params_original_name) > 0 ? LEVEL_PCG_GRAPH.params_original_name : "(new)"
 		text = fmt.tprintf("Editing %s | %s", name, summary)
 	}
-	CG.Widget_Set_Text(gui, LEVEL_PCG_GRAPH.params_status, text)
+	CGUI.Widget_Set_Text(gui, LEVEL_PCG_GRAPH.params_status, text)
 }
 
 @(private)
@@ -276,7 +274,7 @@ level_pcg_graph_parameters_show_editor :: proc(
 	level_pcg_graph_params_set_box(gui, LEVEL_PCG_GRAPH.params_min_box, min_text)
 	level_pcg_graph_params_set_box(gui, LEVEL_PCG_GRAPH.params_max_box, max_text)
 	level_pcg_graph_params_set_box(gui, LEVEL_PCG_GRAPH.params_desc_box, desc_text)
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.params_delete, can_delete)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.params_delete, can_delete)
 }
 
 @(private)
@@ -301,17 +299,17 @@ level_pcg_graph_parameters_begin_existing :: proc(def: formats.PCG_Graph_Paramet
 }
 
 @(private)
-level_pcg_graph_parameters_begin_expose :: proc(node_id: NG.Graph_Node_ID, key: string) {
+level_pcg_graph_parameters_begin_expose :: proc(node_id: CGUI.Graph_Node_ID, key: string) {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	value, err := level_pcg_graph_config_scalar(model, node_id, key)
 	if err != .Ok {
 		level_pcg_graph_set_status(fmt.tprintf("Expose config: %s", level_pcg_graph_parameter_edit_error_text(err)))
 		return
 	}
-	node := NG.Node_Graph_Node_Of(model, node_id)
+	node := CGUI.Node_Graph_Node_Of(model, node_id)
 	if node == nil do return
 	suggested := level_pcg_graph_parameter_unique_name(model, key, EXT.allocator)
 	defer delete(suggested, EXT.allocator)
@@ -338,7 +336,7 @@ level_pcg_graph_parameters_picker_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_
 level_pcg_graph_parameters_picker_open :: proc() {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil || LEVEL_PCG_GRAPH.params_picker == 0 do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	defs := level_pcg_graph_parameters_read(model, context.allocator)
 	defer level_pcg_parameter_defs_free(&defs, context.allocator)
@@ -374,7 +372,7 @@ level_pcg_graph_parameters_selected :: proc "c" (user: rawptr, widget: u64, inde
 	_ = widget
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	switch index {
 	case 0:
@@ -406,9 +404,9 @@ level_pcg_graph_parameters_expose_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_
 level_pcg_graph_parameters_config_picker_open :: proc() {
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil || LEVEL_PCG_GRAPH.params_config_picker == 0 do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
-	node := NG.Graph_Selected_Node(model)
+	node := CGUI.Graph_Selected_Node(model)
 	if node == nil {
 		level_pcg_graph_set_status("Select a node with a numeric config constant to expose.")
 		return
@@ -452,9 +450,9 @@ level_pcg_graph_parameters_config_selected :: proc "c" (user: rawptr, widget: u6
 	if index < 0 do return
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
-	node := NG.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.params_expose_node)
+	node := CGUI.Node_Graph_Node_Of(model, LEVEL_PCG_GRAPH.params_expose_node)
 	if node == nil || !node.alive do return
 	nth := i32(0)
 	for &entry in node.config {
@@ -475,7 +473,7 @@ level_pcg_graph_parameters_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID
 	_ = id
 	gui := LEVEL_PCG_GRAPH.gui
 	if gui == nil do return
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	name := strings.trim_space(level_pcg_graph_params_box_text(gui, LEVEL_PCG_GRAPH.params_name_box))
 	default_text := strings.trim_space(level_pcg_graph_params_box_text(gui, LEVEL_PCG_GRAPH.params_default_box))
@@ -516,7 +514,7 @@ level_pcg_graph_parameters_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID
 	}
 	exposing := LEVEL_PCG_GRAPH.params_expose_node.index != 0 &&
 		len(LEVEL_PCG_GRAPH.params_expose_key) > 0
-	NG.node_graph_undo_begin(gui, LEVEL_PCG_GRAPH.graph)
+	CGUI.node_graph_undo_begin(gui, LEVEL_PCG_GRAPH.graph)
 	err: LEVEL_PCG_PARAMETER_EDIT_ERROR
 	if exposing {
 		err = level_pcg_graph_parameter_expose(
@@ -526,21 +524,21 @@ level_pcg_graph_parameters_save_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_ID
 		err = level_pcg_graph_parameter_replace(model, LEVEL_PCG_GRAPH.params_original_name, def)
 	}
 	if err != .Ok {
-		NG.node_graph_undo_cancel(gui, LEVEL_PCG_GRAPH.graph)
+		CGUI.node_graph_undo_cancel(gui, LEVEL_PCG_GRAPH.graph)
 		level_pcg_graph_set_status(fmt.tprintf(
 			"Parameter: %s", level_pcg_graph_parameter_edit_error_text(err, name),
 		))
 		return
 	}
 	label := exposing ? "expose graph parameter" : "edit graph parameter"
-	NG.node_graph_undo_commit(gui, LEVEL_PCG_GRAPH.graph, label)
-	CG.Widget_Invalidate(gui, LEVEL_PCG_GRAPH.graph, CG.Dirty_Flags{.Visual})
-	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	CGUI.node_graph_undo_commit(gui, LEVEL_PCG_GRAPH.graph, label)
+	CGUI.Widget_Invalidate(gui, LEVEL_PCG_GRAPH.graph, CGUI.Dirty_Flags{.Visual})
+	_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 	level_string_own(&LEVEL_PCG_GRAPH.params_original_name, name, EXT.allocator)
 	level_string_own(&LEVEL_PCG_GRAPH.params_expose_key, "", EXT.allocator)
-	LEVEL_PCG_GRAPH.params_expose_node = NG.INVALID_GRAPH_NODE_ID
+	LEVEL_PCG_GRAPH.params_expose_node = CGUI.INVALID_GRAPH_NODE_ID
 	LEVEL_PCG_GRAPH.params_editing = true
-	CG.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.params_delete, true)
+	CGUI.Widget_Set_Enabled(gui, LEVEL_PCG_GRAPH.params_delete, true)
 	level_pcg_graph_set_status(fmt.tprintf("Saved graph parameter '%s'.", name))
 }
 
@@ -555,18 +553,18 @@ level_pcg_graph_parameters_delete_pressed :: proc(g: ^CGUI.GUI, id: CGUI.Widget_
 		level_pcg_graph_set_status("Parameter: save a new parameter before deleting it.")
 		return
 	}
-	model := NG.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
+	model := CGUI.node_graph_model(gui, LEVEL_PCG_GRAPH.graph)
 	if model == nil do return
 	name := LEVEL_PCG_GRAPH.params_original_name
-	NG.node_graph_undo_begin(gui, LEVEL_PCG_GRAPH.graph)
+	CGUI.node_graph_undo_begin(gui, LEVEL_PCG_GRAPH.graph)
 	if !level_pcg_graph_parameter_remove(model, name) {
-		NG.node_graph_undo_cancel(gui, LEVEL_PCG_GRAPH.graph)
+		CGUI.node_graph_undo_cancel(gui, LEVEL_PCG_GRAPH.graph)
 		level_pcg_graph_set_status(fmt.tprintf("Parameter '%s' was not found.", name))
 		return
 	}
-	NG.node_graph_undo_commit(gui, LEVEL_PCG_GRAPH.graph, "delete graph parameter")
-	CG.Widget_Invalidate(gui, LEVEL_PCG_GRAPH.graph, CG.Dirty_Flags{.Visual})
-	_ = NG.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
+	CGUI.node_graph_undo_commit(gui, LEVEL_PCG_GRAPH.graph, "delete graph parameter")
+	CGUI.Widget_Invalidate(gui, LEVEL_PCG_GRAPH.graph, CGUI.Dirty_Flags{.Visual})
+	_ = CGUI.node_graph_inspector_refresh(gui, LEVEL_PCG_GRAPH.inspector)
 	status := fmt.tprintf(
 		"Removed graph parameter '%s'; any $ references now need attention.", name,
 	)

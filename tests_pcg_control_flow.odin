@@ -7,7 +7,7 @@ import "core:testing"
 
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_cf_test_bounds :: proc() -> mth.AABB {

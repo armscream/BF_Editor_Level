@@ -5,6 +5,7 @@ package BF_Editor_Level
 import "base:runtime"
 import "core:fmt"
 import CoreUI "../../Core/UI"
+import CoreEditor "../../Core/Editor"
 
 @(private)
 ICON_SIZE :: 20
@@ -536,7 +537,7 @@ level_select_sculpt_inspector :: proc() {
 	if ep == nil || ep.api_version < 26 || ep.select_tool_tab == nil do return
 	_ = ep.select_tool_tab(
 		ep.instance,
-		editor_string("inspector"),
-		editor_string("level_sculpt"),
+		CoreEditor.editor_string("inspector"),
+		CoreEditor.editor_string("level_sculpt"),
 	)
 }

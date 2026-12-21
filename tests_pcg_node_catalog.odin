@@ -8,7 +8,7 @@ import "core:sync"
 import "core:testing"
 
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 @(private)
 pcg_catalog_test_bounds :: proc() -> mth.AABB {

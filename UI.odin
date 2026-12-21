@@ -18,6 +18,7 @@ import "core:time"
 import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
+import Optics "../../Shared/Optics_ABI"
 import ProjectIO "../../Core/Project_IO"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
@@ -28,15 +29,15 @@ LEVEL_CONTENT_MIN_W :: f32(160)
 // LEVEL_PANEL_MIN_W is the layout floor the panel declares to the editor: the
 // content column plus the pad and scroll bar.
 LEVEL_PANEL_MIN_W   :: f32(260)
-LEVEL_DIALOG_HDR       :: u64(0x4C45_5645_4C01)
-LEVEL_DIALOG_HEIGHTMAP :: u64(0x4C45_5645_4C02)
-LEVEL_DIALOG_MATERIAL  :: u64(0x4C45_5645_4C04)
-LEVEL_DIALOG_PREFAB    :: u64(0x4C45_5645_4C0A)
-LEVEL_DIALOG_TERRAIN_GRAPH :: u64(0x4C45_5645_4C0B)
-LEVEL_DIALOG_PREFAB_LOAD   :: u64(0x4C45_5645_4C0C)
-LEVEL_DIALOG_PREFAB_SAVE   :: u64(0x4C45_5645_4C0D)
-LEVEL_DIALOG_PREFAB_SOURCE :: u64(0x4C45_5645_4C0E)
-LEVEL_DIALOG_SLAYER        :: u64(0x4C45_5645_4C0F)
+LEVEL_DIALOG_HDR       :: "level/hdr"
+LEVEL_DIALOG_HEIGHTMAP :: "level/heightmap"
+LEVEL_DIALOG_MATERIAL  :: "level/material"
+LEVEL_DIALOG_PREFAB    :: "level/prefab"
+LEVEL_DIALOG_TERRAIN_GRAPH :: "level/terrain_graph"
+LEVEL_DIALOG_PREFAB_LOAD   :: "level/prefab_load"
+LEVEL_DIALOG_PREFAB_SAVE   :: "level/prefab_save"
+LEVEL_DIALOG_PREFAB_SOURCE :: "level/prefab_source"
+LEVEL_DIALOG_SLAYER        :: "level/slayer"
 
 @(private)
 LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
@@ -807,7 +808,8 @@ LEVEL_UI :: struct {
 	sculpt_hit:         bool,
 	sculpt_stroking:    bool,
 	sculpt_last_tick:   time.Tick,
-	sculpt_undo_before: []f32,
+	sculpt_undo_before:    []f32,
+	sculpt_undo_region_id: u64,
 	decal_radius:       LEVEL_SLIDER,
 	decal_depth:        LEVEL_SLIDER,
 	decal_strength:     LEVEL_SLIDER,
@@ -857,6 +859,7 @@ LEVEL_UI :: struct {
 	splat_stroking:     bool,
 	splat_last_tick:    time.Tick,
 	splat_undo_before:  []u8,
+	splat_undo_region_id: u64,
 
 	// overlay_active tracks whether the renderer currently holds our preview
 	// lines, so clearing them happens once instead of every idle frame.
@@ -1003,9 +1006,9 @@ LEVEL_UI :: struct {
 	thermal_polarity_combo: u64,
 	thermal_gain:        LEVEL_SLIDER,
 	thermal_misalignment: LEVEL_SLIDER,
-	scope_settings:        Core.Renderer_Scope_Settings,
+	scope_settings:        Optics.Renderer_Scope_Settings,
 	scope_loaded:          bool,
-	optics_post:           Core.Renderer_Post_Settings,
+	optics_post:           Optics.Optics_Post_Settings,
 	optics_post_loaded:    bool,
 
 	// Graphics-quality controls (specular AA + shadow filtering). These live on
@@ -1287,23 +1290,17 @@ level_widgets :: proc() -> ^CoreUI.UI_Widget_Service {
 
 @(private)
 level_vbox :: proc(parent: u64, name: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_vbox == nil do return 0
-	return w.make_vbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
+	return CoreUI.ui_editor_make_vbox(level_widgets(), EXT.ui_ctx, parent, name, style)
 }
 
 @(private)
 level_hbox :: proc(parent: u64, name: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_hbox == nil do return 0
-	return w.make_hbox(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), style)
+	return CoreUI.ui_editor_make_hbox(level_widgets(), EXT.ui_ctx, parent, name, style)
 }
 
 @(private)
 level_scroll :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_scroll == nil do return 0
-	return w.make_scroll(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
+	return CoreUI.ui_editor_make_scroll(level_widgets(), EXT.ui_ctx, parent, name, offsets, style)
 }
 
 @(private)
@@ -1329,9 +1326,7 @@ level_scroll_max :: proc(scroll: u64) -> f32 {
 
 @(private)
 level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_panel == nil do return 0
-	return w.make_panel(w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style)
+	return CoreUI.ui_editor_make_panel(level_widgets(), EXT.ui_ctx, parent, name, offsets, style)
 }
 
 @(private)
@@ -1392,13 +1387,7 @@ level_tree_set_expanded :: proc(tree: u64, index: i32, expanded: bool) {
 
 @(private)
 level_label :: proc(parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_label == nil do return 0
-	return w.make_label(
-		w.instance, EXT.ui_ctx, parent,
-		raw_data(name), u32(len(name)),
-		{0, 0, 0, 0}, raw_data(text), u32(len(text)), style,
-	)
+	return CoreUI.ui_editor_make_label(level_widgets(), EXT.ui_ctx, parent, name, text, style)
 }
 
 @(private)
@@ -1445,26 +1434,14 @@ level_button :: proc(
 	style: ^CoreUI.UI_Widget_Style, callback: CoreUI.UI_Widget_Pressed,
 	user: rawptr = nil,
 ) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_button == nil do return 0
-	return w.make_button(
-		w.instance, EXT.ui_ctx, parent,
-		raw_data(name), u32(len(name)),
-		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
-		style, callback, user,
+	return CoreUI.ui_editor_make_button(
+		level_widgets(), EXT.ui_ctx, parent, name, text, style, callback, user,
 	)
 }
 
 @(private)
 level_check :: proc(parent: u64, name, text: string, style: ^CoreUI.UI_Widget_Style, on: bool) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_check_box == nil do return 0
-	return w.make_check_box(
-		w.instance, EXT.ui_ctx, parent,
-		raw_data(name), u32(len(name)),
-		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
-		style, on,
-	)
+	return CoreUI.ui_editor_make_check(level_widgets(), EXT.ui_ctx, parent, name, text, style, on)
 }
 
 @(private)
@@ -1488,13 +1465,8 @@ level_text_box :: proc(
 	parent: u64, name, text: string,
 	style: ^CoreUI.UI_Widget_Style, max_length: i32,
 ) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_text_box == nil do return 0
-	return w.make_text_box(
-		w.instance, EXT.ui_ctx, parent,
-		raw_data(name), u32(len(name)),
-		{0, 0, 0, 0}, raw_data(text), u32(len(text)),
-		style, max_length,
+	return CoreUI.ui_editor_make_text_box(
+		level_widgets(), EXT.ui_ctx, parent, name, text, style, max_length,
 	)
 }
 
@@ -1519,51 +1491,34 @@ level_slider :: proc(
 	parent: u64, name: string,
 	style: ^CoreUI.UI_Widget_Style, opts: ^CoreUI.UI_Slider_Opts,
 ) -> u64 {
-	w := level_widgets()
-	if w == nil || w.make_slider == nil do return 0
-	return w.make_slider(
-		w.instance, EXT.ui_ctx, parent,
-		raw_data(name), u32(len(name)),
-		{0, 0, 0, 0}, style, opts,
-	)
+	return CoreUI.ui_editor_make_slider(level_widgets(), EXT.ui_ctx, parent, name, style, opts)
 }
 
 @(private)
 level_get_text :: proc(widget: u64, buf: []u8) -> string {
-	w := level_widgets()
-	if w == nil || w.get_text == nil || widget == 0 do return ""
-	n := w.get_text(w.instance, EXT.ui_ctx, widget, raw_data(buf), u32(len(buf)))
-	return string(buf[:n])
+	return CoreUI.ui_editor_get_text_raw(level_widgets(), EXT.ui_ctx, widget, buf)
 }
 
 @(private)
 level_set_text :: proc(widget: u64, text: string) {
-	w := level_widgets()
-	if w == nil || w.set_text == nil || widget == 0 do return
-	w.set_text(w.instance, EXT.ui_ctx, widget, raw_data(text), u32(len(text)))
+	CoreUI.ui_editor_set_text(level_widgets(), EXT.ui_ctx, widget, text)
 }
 
 // level_tip sets hover help for a control. The facade owns a copy of the text, so
 // a temporary (fmt.tprintf) string is safe.
 @(private)
 level_tip :: proc(widget: u64, text: string) {
-	w := level_widgets()
-	if w == nil || w.set_tooltip == nil || widget == 0 do return
-	w.set_tooltip(w.instance, EXT.ui_ctx, widget, raw_data(text), u32(len(text)))
+	CoreUI.ui_editor_set_tooltip(level_widgets(), EXT.ui_ctx, widget, text)
 }
 
 @(private)
 level_get_selected :: proc(widget: u64) -> i32 {
-	w := level_widgets()
-	if w == nil || w.get_selected == nil || widget == 0 do return -1
-	return w.get_selected(w.instance, EXT.ui_ctx, widget)
+	return CoreUI.ui_editor_get_combo(level_widgets(), EXT.ui_ctx, widget, -1)
 }
 
 @(private)
 level_set_selected :: proc(widget: u64, index: i32) {
-	w := level_widgets()
-	if w == nil || w.set_selected == nil || widget == 0 do return
-	w.set_selected(w.instance, EXT.ui_ctx, widget, index)
+	CoreUI.ui_editor_set_combo(level_widgets(), EXT.ui_ctx, widget, index)
 }
 
 @(private)
@@ -1575,37 +1530,27 @@ level_focused :: proc() -> u64 {
 
 @(private)
 level_get_slider :: proc(widget: u64) -> f32 {
-	w := level_widgets()
-	if w == nil || w.get_slider == nil || widget == 0 do return 0
-	return w.get_slider(w.instance, EXT.ui_ctx, widget)
+	return CoreUI.ui_editor_get_slider(level_widgets(), EXT.ui_ctx, widget)
 }
 
 @(private)
 level_set_slider :: proc(widget: u64, value: f32) {
-	w := level_widgets()
-	if w == nil || w.set_slider == nil || widget == 0 do return
-	w.set_slider(w.instance, EXT.ui_ctx, widget, value)
+	CoreUI.ui_editor_set_slider(level_widgets(), EXT.ui_ctx, widget, value)
 }
 
 @(private)
 level_get_checked :: proc(widget: u64) -> bool {
-	w := level_widgets()
-	if w == nil || w.get_checked == nil || widget == 0 do return false
-	return w.get_checked(w.instance, EXT.ui_ctx, widget)
+	return CoreUI.ui_editor_get_checked(level_widgets(), EXT.ui_ctx, widget)
 }
 
 @(private)
 level_set_checked :: proc(widget: u64, on: bool) {
-	w := level_widgets()
-	if w == nil || w.set_checked == nil || widget == 0 do return
-	w.set_checked(w.instance, EXT.ui_ctx, widget, on)
+	CoreUI.ui_editor_set_checked(level_widgets(), EXT.ui_ctx, widget, on)
 }
 
 @(private)
 level_set_enabled :: proc(widget: u64, enabled: bool) {
-	w := level_widgets()
-	if w == nil || w.set_enabled == nil || widget == 0 do return
-	w.set_enabled(w.instance, EXT.ui_ctx, widget, enabled)
+	CoreUI.ui_editor_set_enabled(level_widgets(), EXT.ui_ctx, widget, enabled)
 }
 
 @(private)
@@ -1725,9 +1670,7 @@ level_set_cmaa2_visible :: proc(visible: bool) {
 
 @(private)
 level_set_visible :: proc(widget: u64, visible: bool) {
-	w := level_widgets()
-	if w == nil || w.set_visible == nil || widget == 0 do return
-	w.set_visible(w.instance, EXT.ui_ctx, widget, visible)
+	CoreUI.ui_editor_set_visible(level_widgets(), EXT.ui_ctx, widget, visible)
 }
 
 @(private)
@@ -1749,13 +1692,7 @@ level_combo_set_item_disabled :: proc(widget: u64, index: i32, disabled: bool) {
 
 @(private)
 level_set_combo_items :: proc(widget: u64, texts: []string) {
-	w := level_widgets()
-	if w == nil || w.set_combo_items == nil || widget == 0 do return
-	items := make([dynamic]CoreUI.UI_Widget_String, 0, len(texts), context.temp_allocator)
-	for text in texts {
-		append(&items, CoreUI.UI_Widget_String{ptr = raw_data(text), len = u32(len(text))})
-	}
-	_ = w.set_combo_items(w.instance, EXT.ui_ctx, widget, raw_data(items), u32(len(items)))
+	_ = CoreUI.ui_editor_set_combo_items(level_widgets(), EXT.ui_ctx, widget, texts)
 }
 
 @(private)
@@ -2651,6 +2588,11 @@ level_build_panel :: proc "c" (
 	tabs := level_tab_container(host, "level.tabs", &LEVEL_TAB_STYLE)
 	if tabs == 0 do return
 	LEVEL.hierarchy_tabs = tabs
+	if EXT.ep != nil && EXT.ep.api_version >= 31 && EXT.ep.register_tool_tab_host != nil {
+		_ = EXT.ep.register_tool_tab_host(
+			EXT.ep.instance, CoreEditor.editor_string(LEVEL_TOOL_KEY), tabs,
+		)
+	}
 
 	level_page := level_panel(tabs, "Level", {0, 0, 0, 0}, &LEVEL_TAB_PAGE_STYLE)
 	hierarchy_page := level_panel(tabs, "Scene Hierarchy", {0, 0, 0, 0}, &LEVEL_TAB_PAGE_STYLE)
@@ -2666,6 +2608,7 @@ level_build_panel :: proc "c" (
 	level_build_hdr(LEVEL.column)
 	level_build_post(LEVEL.column)
 	level_build_optics(LEVEL.column)
+	level_build_chunks(LEVEL.column)
 	level_build_terrain(LEVEL.column)
 	level_build_splat(LEVEL.column)
 	level_build_geometry(LEVEL.column)
@@ -2684,6 +2627,7 @@ level_build_panel :: proc "c" (
 	level_viewport_controls_build()
 	log.info("[BF_Editor_Level] build panel: done")
 }
+
 
 @(private)
 level_build_pcg_panel :: proc "c" (
@@ -3142,7 +3086,7 @@ level_build_post :: proc(parent: u64) {
 @(private)
 level_build_optics :: proc(parent: u64) {
 	body := level_section(parent, .Optics, false)
-	defaults := Core.renderer_scope_settings_default()
+	defaults := Optics.renderer_scope_settings_default()
 	LEVEL.scope_settings = defaults
 	LEVEL.scope_loaded = false
 	LEVEL.optics_post_loaded = false
@@ -3218,7 +3162,7 @@ level_build_optics :: proc(parent: u64) {
 	level_combo_items(NVG_PRESET_NAMES[:], nvg_items[:])
 	LEVEL.nvg_preset_combo = level_combo(
 		body, "level.optics.nvg_preset", &LEVEL_CONTROL_STYLE, nvg_items[:],
-		i32(Core.NVG_Tube_Preset.Gen3_Filmed),
+		i32(Optics.NVG_Tube_Preset.Gen3_Filmed),
 	)
 	LEVEL.nvg_gain = level_slider_row(
 		body, "optics.nvg_gain", "NVG gain",
@@ -5594,9 +5538,9 @@ level_pcg_project_relative :: proc(path: string) -> string {
 	root, ok := level_project_root(EXT.allocator)
 	if ok {
 		defer delete(root, EXT.allocator)
-		if rel, err := filepath.rel(root, path, EXT.allocator);
-		   err == nil && !strings.has_prefix(rel, "..") {
-			return rel
+		if rel, err := filepath.rel(root, path, EXT.allocator); err == nil {
+			if !strings.has_prefix(rel, "..") do return rel
+			delete(rel, EXT.allocator)
 		}
 	}
 	return strings.clone(path, EXT.allocator)
@@ -5605,9 +5549,9 @@ level_pcg_project_relative :: proc(path: string) -> string {
 @(private)
 level_pcg_asset_source :: proc(path: string) -> string {
 	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
-		if rel, err := filepath.rel(ps.asset_root_absolute, path, EXT.allocator);
-		   err == nil && !strings.has_prefix(rel, "..") {
-			return rel
+		if rel, err := filepath.rel(ps.asset_root_absolute, path, EXT.allocator); err == nil {
+			if !strings.has_prefix(rel, "..") do return rel
+			delete(rel, EXT.allocator)
 		}
 	}
 	return strings.clone(path, EXT.allocator)
@@ -5802,8 +5746,15 @@ level_pcg_clear_assets_pressed :: proc "c" (user: rawptr, widget: u64) {
 	before := level_pcg_generator_clone(generator, EXT.allocator)
 	for &asset in generator.assets {
 		if len(asset.source) > 0 do delete(asset.source, EXT.allocator)
+		if len(asset.tags) > 0 do delete(asset.tags, EXT.allocator)
 	}
 	clear(&generator.assets)
+	for i := len(generator.overrides) - 1; i >= 0; i -= 1 {
+		override := &generator.overrides[i]
+		override.has_asset_slot = false
+		override.asset_slot = 0
+		if !override.has_transform do ordered_remove(&generator.overrides, i)
+	}
 	level_touch_authoring()
 	level_pcg_push_edit(before, generator, "Clear PCG model assets")
 }
@@ -7042,7 +6993,10 @@ level_sync_prefab_status :: proc() {
 	level_sync_prefab_overrides(instance)
 }
 
-level_step :: proc(_: rawptr) {
+level_step :: proc "c" (user: rawptr, dt: f32) {
+	context = runtime.default_context()
+	_ = user
+	_ = dt
 	if !EXT.built do return
 
 
@@ -7081,6 +7035,7 @@ level_step :: proc(_: rawptr) {
 	level_modes_step()
 	level_graph_step()
 	level_material_graph_step()
+	level_material_file_step()
 	level_pcg_graph_step()
 	level_script_graph_step()
 	level_splat_step()
@@ -7686,21 +7641,23 @@ level_pcg_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_Stat
 		if index < 0 do continue
 		generator := &LEVEL_DOC_VALUE.generators[index]
 		if !start.have_bounds && !level_pcg_bounds_uses_transform(&start) do continue
-		old_transform := start.transform
-		old_bounds := start.bounds
+		// Transform a fresh copy every frame so repeated updates never compound.
+		work: LEVEL_PCG_GENERATOR = start
 		if !level_pcg_bounds_gizmo_update(
-			&start, start_pivot, delta, rotation, scale,
+			&work, start_pivot, delta, rotation, scale,
 		) {
 			continue
 		}
+		old_transform := generator.transform
+		old_bounds := generator.bounds
 		// Copy the transformed state onto the live record (keeping strings/arrays
 		// owned by the document).
-		generator.shape = start.shape
-		generator.local_bounds = start.local_bounds
-		generator.shape_params = start.shape_params
-		generator.transform = start.transform
-		generator.bounds = start.bounds
-		generator.have_bounds = start.have_bounds
+		generator.shape = work.shape
+		generator.local_bounds = work.local_bounds
+		generator.shape_params = work.shape_params
+		generator.transform = work.transform
+		generator.bounds = work.bounds
+		generator.have_bounds = work.have_bounds
 		// Carry manual overrides with the bounds transform so their points stay
 		// attached to the same authored bounds while it moves/rotates/scales.
 		if level_pcg_bounds_uses_transform(generator) {
@@ -7755,7 +7712,13 @@ level_pcg_gizmo_end :: proc "c" (user: rawptr) {
 		delete(after)
 		return
 	}
-	_ = level_undo_push_pcg_group(before[:], after[:], "Transform PCG bounds")
+	before_slice := make([]LEVEL_PCG_GENERATOR, len(before), EXT.allocator)
+	copy(before_slice, before[:])
+	delete(before)
+	after_slice := make([]LEVEL_PCG_GENERATOR, len(after), EXT.allocator)
+	copy(after_slice, after[:])
+	delete(after)
+	_ = level_undo_push_pcg_group(before_slice, after_slice, "Transform PCG bounds")
 	for id in LEVEL.selected_generator_ids {
 		_ = level_pcg_evaluate_generator(id, true)
 	}
@@ -10912,7 +10875,7 @@ level_spline_apply_terrain_selected :: proc() -> (changed: int, ok: bool) {
 		case .Smooth: label = "Smooth terrain corridor"
 		case .Restore: label = "Restore terrain along spline"
 		}
-		_ = level_undo_push_terrain(before, after, label)
+		_ = level_undo_push_terrain(before, after, terrain.region_id, label)
 	}
 	_ = level_terrain_save_delta_sidecar(terrain, EXT.allocator)
 	LEVEL.terrain_status_key = ~u64(0)
@@ -10951,7 +10914,7 @@ level_spline_paint_splat_selected :: proc() -> (changed: int, ok: bool) {
 	}
 	if record {
 		after := level_undo_copy_u8(splat.texels, EXT.allocator)
-		_ = level_undo_push_splat(before, after)
+		_ = level_undo_push_splat(before, after, terrain.region_id)
 	}
 	LEVEL.splat_status_key = ~u64(0)
 	return changed_count, true
@@ -10989,7 +10952,7 @@ level_spline_clear_splat_selected :: proc() -> (changed: int, ok: bool) {
 	}
 	if record {
 		after := level_undo_copy_u8(splat.texels, EXT.allocator)
-		_ = level_undo_push_splat(before, after, "Clear splat along spline")
+		_ = level_undo_push_splat(before, after, terrain.region_id, "Clear splat along spline")
 	}
 	LEVEL.splat_status_key = ~u64(0)
 	return changed_count, true
@@ -11510,7 +11473,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	// asset path, so it leaves material_graph empty: keep the generated surface
 	// while the editor still owns an applied material.
 	if len(terrain.material_graph) == 0 && !LEVEL_MATERIAL.applied &&
-	   renderer.terrain_use_prototype != nil {
+	   !level_material_has_saved_applied() && renderer.terrain_use_prototype != nil {
 		renderer.terrain_use_prototype()
 	}
 
@@ -12853,7 +12816,7 @@ level_sync_post :: proc() {
 }
 
 @(private)
-level_write_optics_readouts :: proc(settings: ^Core.Renderer_Scope_Settings) {
+level_write_optics_readouts :: proc(settings: ^Optics.Renderer_Scope_Settings) {
 	level_set_text(LEVEL.scope_magnification.readout, fmt.tprintf("%.1fx", settings.magnification))
 	if settings.resolution == 0 {
 		level_set_text(LEVEL.scope_resolution.readout, "Auto")
@@ -12874,14 +12837,14 @@ level_write_optics_readouts :: proc(settings: ^Core.Renderer_Scope_Settings) {
 }
 
 @(private)
-level_write_optics_post_readouts :: proc(post: ^Core.Renderer_Post_Settings) {
+level_write_optics_post_readouts :: proc(post: ^Optics.Optics_Post_Settings) {
 	level_set_text(LEVEL.nvg_gain.readout, fmt.tprintf("%.0f", post.nvg_gain))
 	level_set_text(LEVEL.thermal_gain.readout, fmt.tprintf("%.2f", post.thermal_gain))
 	level_set_text(LEVEL.thermal_misalignment.readout, fmt.tprintf("%.2f", post.thermal_misalignment))
 }
 
 @(private)
-level_push_optics_post :: proc(post: ^Core.Renderer_Post_Settings) {
+level_push_optics_post :: proc(post: ^Optics.Optics_Post_Settings) {
 	level_set_selected(LEVEL.nvg_preset_combo, i32(post.nvg_preset))
 	level_set_slider(LEVEL.nvg_gain.slider, post.nvg_gain)
 	level_set_selected(LEVEL.thermal_mode_combo, i32(post.thermal_mode))
@@ -12893,11 +12856,11 @@ level_push_optics_post :: proc(post: ^Core.Renderer_Post_Settings) {
 
 @(private)
 level_sync_optics :: proc() {
-	renderer := EXT.renderer
-	if renderer == nil || renderer.scope_settings == nil || renderer.set_scope_settings == nil do return
+	optics := level_optics_service()
+	if optics == nil || optics.scope_settings == nil || optics.set_scope_settings == nil do return
 	if !LEVEL.scope_loaded {
-		cur: Core.Renderer_Scope_Settings
-		renderer.scope_settings(&cur)
+		cur: Optics.Renderer_Scope_Settings
+		optics.scope_settings(&cur)
 		LEVEL.scope_settings = cur
 		LEVEL.scope_loaded = true
 		level_set_selected(LEVEL.scope_mode, i32(cur.mode))
@@ -12919,7 +12882,7 @@ level_sync_optics :: proc() {
 	} else {
 		next := LEVEL.scope_settings
 		if idx := level_get_selected(LEVEL.scope_mode); idx >= 0 && idx < i32(len(SCOPE_MODE_NAMES)) {
-			next.mode = Core.Renderer_Scope_Mode(idx)
+			next.mode = Optics.Renderer_Scope_Mode(idx)
 		}
 		next.magnification = level_get_slider(LEVEL.scope_magnification.slider)
 		next.nvg = level_get_checked(LEVEL.scope_nvg_check)
@@ -12936,15 +12899,15 @@ level_sync_optics :: proc() {
 		next.parallax = level_get_slider(LEVEL.scope_parallax.slider)
 		next.reticle_brightness = level_get_slider(LEVEL.scope_reticle_brightness.slider)
 		if next != LEVEL.scope_settings {
-			renderer.set_scope_settings(&next)
+			optics.set_scope_settings(&next)
 			LEVEL.scope_settings = next
 			level_write_optics_readouts(&next)
 		}
 	}
 
-	if renderer.post_settings == nil || renderer.set_post_settings == nil do return
-	cur_post: Core.Renderer_Post_Settings
-	renderer.post_settings(&cur_post)
+	if optics.post_settings == nil || optics.set_post_settings == nil do return
+	cur_post: Optics.Optics_Post_Settings
+	optics.post_settings(&cur_post)
 	if !LEVEL.optics_post_loaded {
 		LEVEL.optics_post_loaded = true
 		LEVEL.optics_post = cur_post
@@ -12955,12 +12918,12 @@ level_sync_optics :: proc() {
 	next_post := cur_post
 	preset_applied := false
 	if idx := level_get_selected(LEVEL.nvg_preset_combo); idx >= 0 && idx < i32(len(NVG_PRESET_NAMES)) {
-		preset := Core.NVG_Tube_Preset(idx)
+		preset := Optics.NVG_Tube_Preset(idx)
 		if preset != cur_post.nvg_preset {
 			if preset == .Custom {
 				next_post.nvg_preset = .Custom
 			} else {
-				Core.nvg_apply_tube_preset(&next_post, preset)
+				Optics.nvg_apply_tube_preset(&next_post, preset)
 				level_set_slider(LEVEL.nvg_gain.slider, next_post.nvg_gain)
 				preset_applied = true
 			}
@@ -12970,15 +12933,15 @@ level_sync_optics :: proc() {
 		next_post.nvg_gain = level_get_slider(LEVEL.nvg_gain.slider)
 	}
 	if idx := level_get_selected(LEVEL.thermal_mode_combo); idx >= 0 && idx < i32(len(THERMAL_MODE_NAMES)) {
-		next_post.thermal_mode = Core.Thermal_Overlay_Mode(idx)
+		next_post.thermal_mode = Optics.Thermal_Overlay_Mode(idx)
 	}
 	if idx := level_get_selected(LEVEL.thermal_polarity_combo); idx >= 0 && idx < i32(len(THERMAL_POLARITY_NAMES)) {
-		next_post.thermal_polarity = Core.Thermal_Polarity(idx)
+		next_post.thermal_polarity = Optics.Thermal_Polarity(idx)
 	}
 	next_post.thermal_gain = level_get_slider(LEVEL.thermal_gain.slider)
 	next_post.thermal_misalignment = level_get_slider(LEVEL.thermal_misalignment.slider)
 	if next_post != cur_post {
-		renderer.set_post_settings(&next_post)
+		optics.set_post_settings(&next_post)
 		LEVEL.optics_post = next_post
 		level_write_optics_post_readouts(&next_post)
 	}
@@ -13109,6 +13072,9 @@ level_sync_gfx :: proc() {
 	if next == LEVEL.live_gfx do return
 	renderer.set_graphics_settings(&next)
 	LEVEL.live_gfx = next
+	if level_doc_open() && next.ambient_light != cur.ambient_light {
+		_ = Core.engine_mapdb_set_environment_intensity(next.ambient_light)
+	}
 	level_write_gfx_readouts(&next)
 }
 
@@ -13224,6 +13190,14 @@ level_load_environment_field :: proc() {
 	path := level_doc_open() ? Core.engine_mapdb_environment_hdr() : ""
 	level_set_text(LEVEL.hdr_box, path)
 	level_sync_hdr_selection(path)
+	// Environment intensity is authored per level (and applied on load), so
+	// mirror the live renderer value into the slider when the document changes.
+	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
+		gfx: Core.Graphics_Settings
+		renderer.graphics_settings(&gfx)
+		level_set_slider(LEVEL.ambient_light.slider, gfx.ambient_light)
+		level_set_text(LEVEL.ambient_light.readout, fmt.tprintf("%.2f", gfx.ambient_light))
+	}
 	LEVEL.hdr_doc_version = level_doc_version()
 }
 
@@ -13394,7 +13368,7 @@ level_terrain_clear_deform_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	if record {
 		after := level_undo_copy_f32(terrain.heights, EXT.allocator)
-		_ = level_undo_push_terrain(before, after, "Clear terrain deformation")
+		_ = level_undo_push_terrain(before, after, terrain.region_id, "Clear terrain deformation")
 	} else if before != nil {
 		delete(before, EXT.allocator)
 	}
@@ -13512,39 +13486,25 @@ level_geometry_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 // to the project root, on the frame's temp arena.
 @(private)
 level_dialog_location :: proc(subdir: string) -> cstring {
-	root, ok := level_project_root(context.temp_allocator)
-	if !ok do return nil
-	if len(subdir) > 0 {
-		if dir, join_err := filepath.join({root, subdir}, context.temp_allocator);
-		   join_err == nil && os.is_directory(dir) {
-			return strings.clone_to_cstring(dir, context.temp_allocator)
-		}
-	}
-	return strings.clone_to_cstring(root, context.temp_allocator)
+	return CoreEditor.editor_file_dialog_location(subdir)
 }
 
 @(private)
 level_dialog_request :: proc(
-	completion: u64,
+	key: string,
 	filters: []CoreEditor.File_Dialog_Filter,
 	location: cstring,
 	prefix: string = "level: ",
 	kind: CoreEditor.File_Dialog_Kind = .Open,
 ) {
-	svc := EXT.dialogs
-	if svc == nil {
-		level_log(fmt.tprintf("%sthe file dialog service is unavailable\n", prefix), reveal = true)
-		return
-	}
-	req := CoreEditor.File_Dialog_Request {
-		kind             = kind,
-		completion       = completion,
-		filters          = &filters[0],
-		filter_count     = u32(len(filters)),
-		default_location = location,
-	}
-	if !svc.request(svc.instance, &req) {
-		level_log(fmt.tprintf("%sthe file dialog is busy; try again\n", prefix), reveal = true)
+	err := CoreEditor.editor_file_dialog_request(
+		EXT.dialogs, CoreEditor.editor_dialog_id(key), filters, location, kind,
+	)
+	if err != .None {
+		level_log(
+			fmt.tprintf("%s%s\n", prefix, CoreEditor.editor_file_dialog_error_text(err)),
+			reveal = true,
+		)
 	}
 }
 
@@ -13630,6 +13590,7 @@ level_terrain_material_apply :: proc(path: string) -> bool {
 	}
 
 	level_terrain_set_material(terrain, path, factor, EXT.allocator)
+	level_material_sync_base_to_mapdb()
 	LEVEL.terrain_status_key = ~u64(0)
 	level_log(
 		fmt.tprintf(
@@ -13930,6 +13891,7 @@ level_terrain_frame_camera :: proc(terrain: ^LEVEL_TERRAIN) {
 @(private)
 level_terrain_finish :: proc(terrain: ^LEVEL_TERRAIN, source: string) {
 	level_terrain_set_source(terrain, source, EXT.allocator)
+	LEVEL_DOC_VALUE.version += 1
 	LEVEL.terrain_status_key = ~u64(0)
 	LEVEL.splat_status_key = ~u64(0)
 	LEVEL.splat_layers_last = -1
@@ -14012,6 +13974,7 @@ level_terrain_regenerate :: proc() -> bool {
 	if len(material_graph) > 0 {
 		level_terrain_set_material_graph(fresh, material_graph, EXT.allocator)
 	}
+	level_material_sync_base_to_mapdb()
 	fresh.region_id = region_id
 	if len(region_name) > 0 do level_string_own(&fresh.name, region_name, EXT.allocator)
 
@@ -14500,22 +14463,15 @@ Level_Project_Patch :: struct {
 }
 
 @(private)
-level_project_root :: proc(allocator: mem.Allocator) -> (string, bool) {
-	exe_dir, dir_err := os.get_executable_directory(allocator)
-	if dir_err != nil do return "", false
-	defer delete(exe_dir, allocator)
-	root, root_err := filepath.join({exe_dir, "..", ".."}, allocator)
-	if root_err != nil do return "", false
-	cleaned, clean_err := filepath.clean(root, allocator)
-	if clean_err != nil do return root, true
-	delete(root, allocator)
-	return cleaned, true
+level_project_root :: proc(allocator: mem.Allocator = context.allocator) -> (string, bool) {
+	return CoreEditor.editor_project_root(allocator)
 }
 
 @(private)
 level_project_config_path :: proc(allocator: mem.Allocator) -> (string, bool) {
 	root, ok := level_project_root(allocator)
 	if !ok do return "", false
+	defer delete(root, allocator)
 	path, join_err := filepath.join({root, "config", "project.toml"}, allocator)
 	if join_err != nil do return "", false
 	return path, true

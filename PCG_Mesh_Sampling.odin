@@ -9,7 +9,7 @@ import "core:mem"
 import "core:strings"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
-import NG "../../Modules/BF_UI/CalcUI/src/GUI/NodeGraph"
+import NG "../../Modules/BF_UI/facade"
 
 LEVEL_PCG_SURFACE_SAMPLER_TYPE :: "Surface Sampler"
 LEVEL_PCG_MESH_TO_POINTS_TYPE :: "Mesh to Points"

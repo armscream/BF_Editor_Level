@@ -34,7 +34,6 @@ level_layer_entity_free :: proc(member: ^LEVEL_LAYER_ENTITY, allocator := contex
 level_layer_entity_clone :: proc(src: LEVEL_LAYER_ENTITY, allocator := context.allocator) -> LEVEL_LAYER_ENTITY {
 	out := src
 	out.name = len(src.name) > 0 ? strings.clone(src.name, allocator) : ""
-	out.hidden_by_layer = false
 	return out
 }
 
@@ -70,7 +69,10 @@ level_layer_clone :: proc(src: ^LEVEL_LAYER, allocator := context.allocator) -> 
 @(private)
 level_layers_clear :: proc(layers: ^[dynamic]LEVEL_LAYER, allocator := context.allocator) {
 	if layers == nil do return
-	for &layer in layers^ do level_layer_free(&layer, allocator)
+	for &layer in layers^ {
+		for &member in layer.entity_members do level_layer_entity_restore_hidden(&member)
+		level_layer_free(&layer, allocator)
+	}
 	if layers^ != nil do delete(layers^)
 	layers^ = nil
 }
@@ -132,6 +134,7 @@ level_layer_add_default :: proc(
 level_layer_remove_at :: proc(index: int, allocator := EXT.allocator) -> bool {
 	layers := &LEVEL_DOC_VALUE.layers
 	if layers == nil || index < 0 || index >= len(layers^) do return false
+	for &member in layers^[index].entity_members do level_layer_entity_restore_hidden(&member)
 	level_layer_free(&layers^[index], allocator)
 	ordered_remove(layers, index)
 	level_layer_selection_clear()
@@ -140,26 +143,27 @@ level_layer_remove_at :: proc(index: int, allocator := EXT.allocator) -> bool {
 }
 
 @(private)
+level_layer_selection_valid :: proc(id: CoreEditor.Level_Object_ID) -> bool {
+	return level_layer_index_by_id(&LEVEL_DOC_VALUE.layers, id) >= 0
+}
+
+@(private)
 level_layer_selection_clear :: proc() {
-	LEVEL.selected_layer_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	CoreEditor.editor_selection_clear_primary(&LEVEL.selected_layer_id)
 }
 
 @(private)
 level_layer_selection_set :: proc(id: CoreEditor.Level_Object_ID) -> bool {
-	if level_layer_index_by_id(&LEVEL_DOC_VALUE.layers, id) < 0 {
-		level_layer_selection_clear()
-		return false
-	}
-	LEVEL.selected_layer_id = id
-	return true
+	return CoreEditor.editor_selection_set_primary(
+		&LEVEL.selected_layer_id, id, level_layer_selection_valid,
+	)
 }
 
 @(private)
 level_layer_selection_prune :: proc() {
-	if LEVEL.selected_layer_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return
-	if level_layer_index_by_id(&LEVEL_DOC_VALUE.layers, LEVEL.selected_layer_id) < 0 {
-		level_layer_selection_clear()
-	}
+	CoreEditor.editor_selection_prune_primary(
+		&LEVEL.selected_layer_id, level_layer_selection_valid,
+	)
 }
 
 @(private)
@@ -249,6 +253,7 @@ level_layer_signature :: proc() -> u64 {
 	for &layer in layers^ {
 		sig = sig * 0x100_0000_01B3 ~ u64(layer.id)
 		sig = sig * 0x100_0000_01B3 ~ u64(len(layer.name))
+		for c in transmute([]u8)layer.name do sig = sig * 0x100_0000_01B3 ~ u64(c)
 		sig = sig * 0x100_0000_01B3 ~ (layer.visible ? 1 : 0)
 		sig = sig * 0x100_0000_01B3 ~ (layer.locked ? 2 : 0)
 		sig = sig * 0x100_0000_01B3 ~ u64(len(layer.members))
@@ -442,7 +447,6 @@ LEVEL_LAYER_ENTITY_SYNC: LEVEL_LAYER_ENTITY_SYNC_STATE
 @(private)
 level_layer_entity_sync_step :: proc() {
 	if !level_doc_open() do return
-	if len(LEVEL_DOC_VALUE.layers) == 0 do return
 	doc := level_doc_version()
 	revision := level_layer_mapdb_revision()
 	signature := level_layer_signature()
