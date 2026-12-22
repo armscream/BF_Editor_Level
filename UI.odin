@@ -306,6 +306,10 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	face_sig:        u64,
 	material_label:  u64,
 	material_box:    u64,
+	material_combo_label: u64,
+	material_combo:       u64,
+	material_last:        i32,
+	material_sig:         u64,
 	uv_u_label:      u64,
 	uv_u_row:        u64,
 	uv_u:            [3]u64,
@@ -326,6 +330,8 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	uv_rot_box:      u64,
 	flags_label:     u64,
 	flags_box:       u64,
+	apply_all:       u64,
+	reset_uv:        u64,
 }
 
 // LEVEL_BRUSH_EDIT_FIELDS holds convex brush edit operations (face push/pull,
@@ -522,6 +528,12 @@ LEVEL_UI :: struct {
 	geometry_combo:  u64,
 	geometry_sides:  u64,
 	geometry_steps:  u64,
+	brush_mode_combo: u64,
+	brush_mode_last:  i32,
+	brush_select_mode: LEVEL_BRUSH_SELECT_MODE,
+	// Brush material picker source: names parsed from the project's materials.bmat.
+	material_palette:        [dynamic]string,
+	material_palette_loaded: bool,
 	brush_fields:      LEVEL_BRUSH_FIELDS,
 	brush_face_fields: LEVEL_BRUSH_FACE_FIELDS,
 	brush_edit_fields: LEVEL_BRUSH_EDIT_FIELDS,
@@ -557,6 +569,10 @@ LEVEL_UI :: struct {
 	brush_handle_start_hit:         [3]f32,
 	brush_handle_start_local_a:     [3]f32,
 	brush_handle_start_local_b:     [3]f32,
+	brush_handle_face_id:           u32,
+	brush_handle_face_normal:       [3]f32,
+	brush_handle_face_screen:       [2]f32,
+	brush_handle_face_fallback:     f32,
 	brush_handle_start_state:       LEVEL_BRUSH_STATE,
 	brush_handle_start_state_valid: bool,
 
@@ -869,7 +885,10 @@ LEVEL_UI :: struct {
 	// Rebuilt only when the authoring revision changes, not every frame.
 	brush_wire_vertices: [dynamic][3]f32,
 	brush_wire_edges:    [dynamic][2]u32,
+	brush_wire_colors:   [dynamic][4]f32,
 	brush_wire_revision: u64,
+	brush_wire_selection_sig: u64,
+	brush_wire_build: u64,
 	// Solid brush preview published on mesh layer 1.
 	brush_mesh_active:   bool,
 	brush_mesh_revision: u64,
@@ -2060,9 +2079,10 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 level_set_brush_face_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_face_fields
 	f.visible = visible
-	for widget in ([36]u64{
+	for widget in ([40]u64{
 		f.combo_label, f.face_combo,
 		f.material_label, f.material_box,
+		f.material_combo_label, f.material_combo,
 		f.uv_u_label, f.uv_u_row, f.uv_u[0], f.uv_u[1], f.uv_u[2],
 		f.uv_u_axis[0], f.uv_u_axis[1], f.uv_u_axis[2],
 		f.uv_v_label, f.uv_v_row, f.uv_v[0], f.uv_v[1], f.uv_v[2],
@@ -2073,6 +2093,7 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 		f.uv_offset_axis[0], f.uv_offset_axis[1],
 		f.uv_rot_label, f.uv_rot_box,
 		f.flags_label, f.flags_box,
+		f.apply_all, f.reset_uv,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -2538,8 +2559,11 @@ level_shared_init :: proc() {
 	LEVEL.hierarchy_layer_signature = ~u64(0)
 	LEVEL.hierarchy_selection_signature = ~u64(0)
 	LEVEL.brush_wire_revision = ~u64(0)
+	LEVEL.brush_wire_selection_sig = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	LEVEL.sculpt_tool_active = .Raise
+	LEVEL.brush_select_mode = .Object
+	LEVEL.brush_mode_last = -1
 	LEVEL.sculpt_tool_button_last = .Raise
 	level_modes_init()
 	level_pcg_state_ensure()
@@ -3755,8 +3779,28 @@ level_build_geometry :: proc(parent: u64) {
 	LEVEL.geometry_tools[1] = level_button_tip(
 		body, "level.geometry.add", "Add Brush", &LEVEL_BUTTON_STYLE,
 		level_geometry_add_pressed, nil,
-		"Adds the chosen primitive at the end of the brush row. Select brushes in Scene Hierarchy to edit them or transform them with the shared gizmo.",
+		"Adds the chosen primitive at the end of the brush row and selects it. Select brushes in Scene Hierarchy to edit them or transform them with the shared gizmo.",
 	)
+
+	// Sub-element editing mode for the viewport (Blender/TrenchBroom style).
+	level_label_tip(
+		body, "level.geometry.edit_mode.label", "Edit mode", &LEVEL_LABEL_STYLE,
+		"What a left click edits in the viewport while Geometry mode is active. Object moves whole brushes; Vertex, Edge and Face select and drag sub-elements of the selected brush.",
+	)
+	edit_mode_items: [4]CoreUI.UI_Widget_String
+	level_combo_item("Object (brushes)", 0, edit_mode_items[:])
+	level_combo_item("Vertex", 1, edit_mode_items[:])
+	level_combo_item("Edge", 2, edit_mode_items[:])
+	level_combo_item("Face", 3, edit_mode_items[:])
+	LEVEL.brush_mode_combo = level_combo(
+		body, "level.geometry.edit_mode", &LEVEL_CONTROL_STYLE, edit_mode_items[:], 0,
+	)
+	level_tip(
+		LEVEL.brush_mode_combo,
+		"Viewport edit mode: Object selects and drags whole brushes; Vertex, Edge and Face select and drag sub-elements of the single selected brush (grid snap applies).",
+	)
+	LEVEL.brush_mode_last = 0
+	LEVEL.brush_select_mode = .Object
 
 	// Tool-local details for the brush selected in the Scene Hierarchy tab.
 	LEVEL.brush_detail_status = level_label(
@@ -3787,9 +3831,9 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	level_label_tip(
 		body, "level.geometry.viewport_note",
-		"Geometry mode: click a brush in the viewport to select and drag it (Shift adds, Ctrl toggles, Escape cancels).",
+		"Geometry mode: Object click selects/drags brushes (Shift adds, Ctrl toggles, Escape cancels). Vertex/Edge/Face edit modes click a sub-element on the selected brush to select and drag it. Click a face to edit its material and planar UVs below.",
 		&LEVEL_NOTE_STYLE,
-		"Direct viewport drag moves selected brushes in the camera plane; the shared gizmo still rotates and scales them.",
+		"Direct viewport drag moves selected brushes in the camera plane; sub-element drags move one vertex, edge or face. The shared gizmo rotates and scales selected brushes.",
 	)
 	LEVEL.brush_snap_grid_check = level_check_tip(
 		body, "level.brush.snap.grid", "Snap drags to grid", &LEVEL_CHECK_STYLE, false,
@@ -3857,17 +3901,17 @@ level_build_geometry :: proc(parent: u64) {
 	LEVEL.brush_subtract = level_button_tip(
 		body, "level.brush.subtract", "Subtract", &LEVEL_BUTTON_STYLE,
 		level_brush_subtract_pressed, nil,
-		"Subtracts the other selected brushes from the first-selected brush, replacing it with convex fragments. Needs two or more selected convex brushes.",
+		"Subtracts the other selected brushes from the first-selected brush (target), replacing it with convex fragments. Select the target first, then Shift-click cutters in the viewport or Scene Hierarchy. Needs two or more convex brushes.",
 	)
 	LEVEL.brush_union = level_button_tip(
 		body, "level.brush.union", "Union", &LEVEL_BUTTON_STYLE,
 		level_brush_union_pressed, nil,
-		"Combines the selected convex brushes into a set of convex pieces. The cutters are merged into the first-selected brush.",
+		"Combines the selected convex brushes into convex pieces. Select the target first, then Shift-click cutters; the cutters merge into the first-selected brush.",
 	)
 	LEVEL.brush_intersect = level_button_tip(
 		body, "level.brush.intersect", "Intersect", &LEVEL_BUTTON_STYLE,
 		level_brush_intersect_pressed, nil,
-		"Intersects the selected convex brushes into one convex brush. Leaves the selection unchanged when the brushes do not overlap.",
+		"Intersects the selected convex brushes into one convex brush. Select the target first, then Shift-click the other brush. Selection stays unchanged when the brushes do not overlap.",
 	)
 	LEVEL.brush_hollow_label = level_label_tip(
 		body, "level.brush.hollow.label", "Hollow thickness (m)", &LEVEL_LABEL_STYLE,
@@ -4020,6 +4064,17 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.brush.face.material", "", &LEVEL_FIELD_STYLE, 256,
 		"Material path or key for this face. Empty falls back to the brush's material.",
 	)
+	ff.material_combo_label = level_label_tip(
+		body, "level.brush.face.material_pick.label", "Material library", &LEVEL_LABEL_STYLE,
+		"Material names read from the project's materials.bmat. Pick one to assign it to the selected face; the first entry clears the face override.",
+	)
+	empty_material_items := [1]CoreUI.UI_Widget_String{{}}
+	ff.material_combo = level_combo(
+		body, "level.brush.face.material_pick", &LEVEL_CONTROL_STYLE, empty_material_items[:], -1,
+	)
+	level_tip(ff.material_combo, "Pick a project material for the selected face. The first entry uses the brush's material.")
+	ff.material_last = -1
+	ff.material_sig = ~u64(0)
 	ff.uv_u_label = level_label_tip(
 		body, "level.brush.face.uv_u.label", "UV U axis (x, y, z)", &LEVEL_LABEL_STYLE,
 		"Planar UV U direction in brush-local space.",
@@ -4079,6 +4134,16 @@ level_build_geometry :: proc(parent: u64) {
 	ff.flags_box = level_text_box_tip(
 		body, "level.brush.face.flags", "", &LEVEL_FIELD_STYLE, 24,
 		"Authoring flag bits stored with the face record (reserved for tool use).",
+	)
+	ff.reset_uv = level_button_tip(
+		body, "level.brush.face.uv_reset", "Reset Face UV", &LEVEL_BUTTON_STYLE,
+		level_brush_face_reset_uv_pressed, nil,
+		"Rebuilds the selected face's planar UV axes, scale, offset and rotation from its current plane.",
+	)
+	ff.apply_all = level_button_tip(
+		body, "level.brush.face.apply_all", "Apply Material to All Faces", &LEVEL_BUTTON_STYLE,
+		level_brush_face_apply_all_pressed, nil,
+		"Copies the selected face's material to every face of the selected brush.",
 	)
 	// Convex brush edit operations and mesh/collision bake.
 	ef := &LEVEL.brush_edit_fields
@@ -7079,6 +7144,7 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_sync_terrain_collider()
 	level_sync_layer_status()
 	level_sync_brush_details()
+	level_sync_brush_edit_mode()
 	level_sync_brush_fields()
 	level_sync_brush_faces()
 	level_sync_brush_edit_fields()
@@ -7998,6 +8064,22 @@ level_sync_brush_gizmo :: proc() {
 	LEVEL.brush_gizmo_scale = {1, 1, 1}
 }
 
+// level_sync_brush_edit_mode mirrors the Edit mode combo into the viewport
+// interaction mode. Switching modes cancels an in-flight sub-element drag so a
+// half-edited handle is never committed under the wrong mode.
+@(private)
+level_sync_brush_edit_mode :: proc() {
+	if LEVEL.brush_mode_combo == 0 do return
+	selected := level_get_selected(LEVEL.brush_mode_combo)
+	if selected == LEVEL.brush_mode_last do return
+	LEVEL.brush_mode_last = selected
+	if selected < 0 || selected > i32(LEVEL_BRUSH_SELECT_MODE.Face) do return
+	next := LEVEL_BRUSH_SELECT_MODE(selected)
+	if next == LEVEL.brush_select_mode do return
+	level_brush_handle_cancel()
+	LEVEL.brush_select_mode = next
+}
+
 // level_sync_brush_details mirrors the selected brushes in the Scene Hierarchy
 // tab into the Level Tools panel. A missing brush (deleted or undone) is pruned
 // and zero selections hide the details.
@@ -8041,7 +8123,19 @@ has := count > 0
 		return
 	}
 	if count > 1 {
-		level_set_text(LEVEL.brush_detail_status, fmt.tprintf("Brushes: %d selected", count))
+		target_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+		if target_index >= 0 {
+			target := &LEVEL_DOC_VALUE.surface.brushes[target_index]
+			level_set_text(
+				LEVEL.brush_detail_status,
+				fmt.tprintf(
+					"Brushes: %d selected | target #%v | %d cutter(s)",
+					count, u64(target.id), count - 1,
+				),
+			)
+		} else {
+			level_set_text(LEVEL.brush_detail_status, fmt.tprintf("Brushes: %d selected", count))
+		}
 		return
 	}
 	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
@@ -8526,6 +8620,8 @@ level_sync_brush_faces :: proc() {
 		ff.face_id = 0
 		ff.face_sig = ~u64(0)
 		ff.face_last = -1
+		ff.material_last = -1
+		ff.material_sig = ~u64(0)
 		return
 	}
 	if ff.face_brush_id != brush.id {
@@ -8533,6 +8629,8 @@ level_sync_brush_faces :: proc() {
 		ff.face_id = 0
 		ff.face_sig = ~u64(0)
 		ff.face_last = -1
+		ff.material_last = -1
+		ff.material_sig = ~u64(0)
 	}
 
 	sig := level_brush_face_signature(brush)
@@ -8585,6 +8683,32 @@ level_sync_brush_faces :: proc() {
 	} else {
 		if level_get_text(ff.material_box, material_buf[:]) != face.material {
 			level_set_text(ff.material_box, face.material)
+		}
+	}
+
+	if ff.material_combo != 0 {
+		if !LEVEL.material_palette_loaded do level_material_palette_refresh()
+		names, material_index, material_sig := level_brush_material_items(face.material)
+		if material_sig != ff.material_sig {
+			ff.material_sig = material_sig
+			level_set_combo_items(ff.material_combo, names[:])
+			level_set_selected(ff.material_combo, material_index)
+			ff.material_last = material_index
+		} else {
+			combo_selected := level_get_selected(ff.material_combo)
+			if combo_selected != ff.material_last {
+				if combo_selected >= 0 && int(combo_selected) < len(names) {
+					ff.material_last = combo_selected
+					material_text = combo_selected == 0 ? "" : names[int(combo_selected)]
+					if material_text != face.material do material_changed = true
+				} else {
+					level_set_selected(ff.material_combo, material_index)
+					ff.material_last = material_index
+				}
+			} else if combo_selected != material_index {
+				level_set_selected(ff.material_combo, material_index)
+				ff.material_last = material_index
+			}
 		}
 	}
 
@@ -8846,6 +8970,58 @@ level_brush_face_inset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = user
 	_ = widget
 	level_brush_face_push_action(false)
+}
+
+@(private)
+level_brush_face_reset_uv_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	face_id := LEVEL.brush_face_fields.face_id
+	face_index := level_brush_face_index_by_id(brush, face_id)
+	if face_index < 0 {
+		level_log("geometry: select a face first\n", true)
+		return
+	}
+	level_brush_edit_finish()
+	before := level_brush_state_capture(brush, EXT.allocator)
+	if !level_brush_face_reset_uv(brush, face_index) {
+		level_brush_state_free(&before, EXT.allocator)
+		level_log("geometry: could not reset the face UV projection\n", true)
+		return
+	}
+	level_brush_edit_commit_undo(brush, before, "Reset face UV")
+	level_log("geometry: reset face UV projection\n", true)
+}
+
+@(private)
+level_brush_face_apply_all_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush {
+		level_log("geometry: select one brush first\n", true)
+		return
+	}
+	face_id := LEVEL.brush_face_fields.face_id
+	face_index := level_brush_face_index_by_id(brush, face_id)
+	if face_index < 0 {
+		level_log("geometry: select a face first\n", true)
+		return
+	}
+	level_brush_edit_finish()
+	source := strings.clone(brush.faces[face_index].material, EXT.allocator)
+	defer if len(source) > 0 do delete(source, EXT.allocator)
+	before := level_brush_state_capture(brush, EXT.allocator)
+	for &face in brush.faces do level_string_own(&face.material, source, EXT.allocator)
+	level_brush_edit_commit_undo(brush, before, "Apply face material to all faces")
+	level_log("geometry: applied the face material to all faces\n", true)
 }
 
 @(private)
@@ -11175,6 +11351,7 @@ level_free_brush_wire :: proc() {
 	level_brush_edit_release()
 	level_brush_viewport_release()
 	level_brush_handle_release()
+	level_material_palette_free()
 	delete(LEVEL.brush_viewport_start_states)
 	LEVEL.brush_viewport_start_states = nil
 	if LEVEL.spline_overlay_active && EXT.renderer != nil &&
@@ -11184,12 +11361,206 @@ level_free_brush_wire :: proc() {
 	LEVEL.spline_overlay_active = false
 	delete(LEVEL.brush_wire_vertices)
 	delete(LEVEL.brush_wire_edges)
+	delete(LEVEL.brush_wire_colors)
 	LEVEL.brush_wire_vertices = nil
 	LEVEL.brush_wire_edges = nil
+	LEVEL.brush_wire_colors = nil
 	LEVEL.brush_wire_revision = ~u64(0)
+	LEVEL.brush_wire_selection_sig = ~u64(0)
 	LEVEL_BRUSH_MESH_COUNT = 0
 	LEVEL.brush_mesh_active = false
 	LEVEL.brush_mesh_revision = ~u64(0)
+}
+
+@(private)
+level_material_palette_free :: proc() {
+	for name in LEVEL.material_palette do delete(name, EXT.allocator)
+	delete(LEVEL.material_palette)
+	LEVEL.material_palette = nil
+	LEVEL.material_palette_loaded = false
+}
+
+// level_material_palette_refresh reloads the material names shown by the face
+// material picker from the project's materials.bmat. Missing files leave the
+// palette empty so the picker still offers only the brush-material entry.
+@(private)
+level_material_palette_refresh :: proc() {
+	if EXT.allocator.procedure == nil do return
+	for name in LEVEL.material_palette do delete(name, EXT.allocator)
+	if LEVEL.material_palette == nil {
+		LEVEL.material_palette = make([dynamic]string, 0, 16, EXT.allocator)
+	} else {
+		clear(&LEVEL.material_palette)
+	}
+	LEVEL.material_palette_loaded = true
+
+	root, root_ok := level_asset_output_root(context.temp_allocator)
+	if !root_ok do return
+	path, join_err := filepath.join({root, "materials", "materials.bmat"}, context.temp_allocator)
+	if join_err != nil do return
+	data, read_err := os.read_entire_file(path, EXT.allocator)
+	if read_err != nil do return
+	defer delete(data, EXT.allocator)
+	view, parsed := formats.bmat_view_parse(data, EXT.allocator)
+	if !parsed do return
+	defer formats.bmat_view_destroy(&view)
+	for &material in view.materials {
+		name := formats.bmat_material_name(&view, &material)
+		if len(name) == 0 do continue
+		duplicate := false
+		for existing in LEVEL.material_palette {
+			if existing == name {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			append(&LEVEL.material_palette, strings.clone(name, EXT.allocator))
+		}
+	}
+}
+
+@(private)
+LEVEL_MATERIAL_ITEM_CAP :: 64
+
+// level_brush_material_items builds the face material picker entries: the
+// brush-material fallback, every project material, and the face's custom
+// material when it is not in the library. `selected` is the entry matching
+// `face_material` and `sig` changes only when the entry list changes.
+@(private)
+level_brush_material_items :: proc(
+	face_material: string,
+) -> (names: [dynamic]string, selected: i32, sig: u64) {
+	names = make([dynamic]string, 0, 16, context.temp_allocator)
+	append(&names, "(brush material)")
+	sig = u64(14695981039346656037)
+	for name in names {
+		for c in name do sig = (sig ~ u64(c)) * 1099511628211
+	}
+	selected = 0
+	for name in LEVEL.material_palette {
+		if len(names) >= LEVEL_MATERIAL_ITEM_CAP - 1 do break
+		append(&names, name)
+		if len(face_material) > 0 && name == face_material do selected = i32(len(names) - 1)
+		for c in name do sig = (sig ~ u64(c)) * 1099511628211
+	}
+	if len(face_material) > 0 && selected == 0 && len(names) < LEVEL_MATERIAL_ITEM_CAP {
+		append(&names, face_material)
+		selected = i32(len(names) - 1)
+		for c in face_material do sig = (sig ~ u64(c)) * 1099511628211
+	}
+	return
+}
+
+// Preview colours for faces without an explicit material: deterministic
+// per-material tints make face assignment visible in the solid preview.
+@(private)
+LEVEL_BRUSH_PREVIEW_COLOURS := [?][4]f32 {
+	{0.86, 0.62, 0.28, 1},
+	{0.55, 0.72, 0.86, 1},
+	{0.74, 0.57, 0.86, 1},
+	{0.62, 0.82, 0.55, 1},
+	{0.88, 0.55, 0.55, 1},
+	{0.86, 0.80, 0.45, 1},
+}
+
+@(private)
+level_brush_material_preview_color :: proc(material: string, fallback: [4]f32) -> [4]f32 {
+	if len(material) == 0 do return fallback
+	hash := u64(14695981039346656037)
+	for c in material do hash = (hash ~ u64(c)) * 1099511628211
+	return LEVEL_BRUSH_PREVIEW_COLOURS[hash % u64(len(LEVEL_BRUSH_PREVIEW_COLOURS))]
+}
+
+@(private)
+level_brush_preview_append_wire :: proc(topology: ^BRUSH_TOPOLOGY, color: [4]f32) {
+	base := u32(len(LEVEL.brush_wire_vertices))
+	for vertex in topology.vertices {
+		append(&LEVEL.brush_wire_vertices, vertex)
+		append(&LEVEL.brush_wire_colors, color)
+	}
+	for edge in topology.edges {
+		append(&LEVEL.brush_wire_edges, [2]u32{base + edge[0], base + edge[1]})
+	}
+}
+
+@(private)
+level_brush_preview_append_solid_topology :: proc(topology: ^BRUSH_TOPOLOGY, color: [4]f32) {
+	for face in topology.faces {
+		if face.count < 3 || face.first < 0 do continue
+		if int(face.first) + face.count > len(topology.indices) do continue
+		first := topology.indices[face.first]
+		for k in 1 ..< face.count - 1 {
+			if LEVEL_BRUSH_MESH_COUNT + 3 > LEVEL_BRUSH_MESH_CAP do return
+			for index in ([3]u32{first, topology.indices[face.first + k], topology.indices[face.first + k + 1]}) {
+				p := topology.vertices[index]
+				LEVEL_BRUSH_MESH_VERTS[LEVEL_BRUSH_MESH_COUNT] = {
+					position = {p[0], p[1], p[2]},
+					color    = color,
+				}
+				LEVEL_BRUSH_MESH_COUNT += 1
+			}
+		}
+	}
+}
+
+// level_brush_preview_append_solid_faces builds the solid preview from the
+// authored face records so per-face materials and the selected face show up.
+@(private)
+level_brush_preview_append_solid_faces :: proc(
+	brush: ^LEVEL_BRUSH,
+	base: [4]f32,
+	selected: bool,
+) {
+	ff := &LEVEL.brush_face_fields
+	for face in brush.faces {
+		loop := brush_face_loop(brush, face)
+		if len(loop) < 3 do continue
+		material := len(face.material) > 0 ? face.material : brush.texture
+		color := level_brush_material_preview_color(material, base)
+		if selected {
+			color = {color[0] * 1.2, color[1] * 1.2, color[2] * 1.2, 1}
+		}
+		face_selected := selected && face.id != 0 && ff.face_id == face.id &&
+			(ff.face_brush_id == CoreEditor.LEVEL_OBJECT_ID_INVALID || ff.face_brush_id == brush.id)
+		if face_selected do color = {1.9, 1.45, 0.3, 1}
+		p0 := level_brush_local_to_world(brush, loop[0])
+		for i in 1 ..< len(loop) - 1 {
+			if LEVEL_BRUSH_MESH_COUNT + 3 > LEVEL_BRUSH_MESH_CAP do return
+			p1 := level_brush_local_to_world(brush, loop[i])
+			p2 := level_brush_local_to_world(brush, loop[i + 1])
+			for point in ([3][3]f32{p0, p1, p2}) {
+				LEVEL_BRUSH_MESH_VERTS[LEVEL_BRUSH_MESH_COUNT] = {
+					position = point,
+					color    = color,
+				}
+				LEVEL_BRUSH_MESH_COUNT += 1
+			}
+		}
+	}
+}
+
+// level_brush_preview_selection_signature covers the inputs the brush preview
+// needs beyond the authoring revision: which brushes are selected, the selected
+// face and the active edit mode.
+@(private)
+level_brush_preview_selection_signature :: proc() -> u64 {
+	sig := u64(len(LEVEL.selected_brush_ids))
+	for id in LEVEL.selected_brush_ids do sig = (sig ~ u64(id)) * 0x100_0000_01B3
+	sig = (sig ~ u64(LEVEL.brush_face_fields.face_id)) * 0x100_0000_01B3
+	sig = (sig ~ u64(LEVEL.brush_select_mode)) * 0x100_0000_01B3
+	return sig
+}
+
+@(private)
+level_brush_preview_sync :: proc() {
+	sel_sig := level_brush_preview_selection_signature()
+	if LEVEL.brush_wire_revision == LEVEL_AUTHORING_REVISION &&
+	   LEVEL.brush_wire_selection_sig == sel_sig {
+		return
+	}
+	level_rebuild_brush_wire()
+	LEVEL.brush_wire_selection_sig = sel_sig
 }
 
 // level_rebuild_brush_wire caches each brush's world-space edges. Deriving
@@ -11200,80 +11571,122 @@ level_rebuild_brush_wire :: proc() {
 	if LEVEL.brush_wire_vertices == nil {
 		LEVEL.brush_wire_vertices = make([dynamic][3]f32, 0, 256, EXT.allocator)
 		LEVEL.brush_wire_edges = make([dynamic][2]u32, 0, 256, EXT.allocator)
+		LEVEL.brush_wire_colors = make([dynamic][4]f32, 0, 256, EXT.allocator)
 	}
 	clear(&LEVEL.brush_wire_vertices)
 	clear(&LEVEL.brush_wire_edges)
+	clear(&LEVEL.brush_wire_colors)
 
 	LEVEL_BRUSH_MESH_COUNT = 0
-	brush_color := [4]f32{0.85, 0.58, 0.22, 1.0}
 	for &brush in LEVEL_DOC_VALUE.surface.brushes {
 		if brush.hidden || !level_layer_object_visible(brush.id) do continue
+		selected := level_brush_selection_has(brush.id)
+		wire_color := selected ? [4]f32{1.7, 1.0, 0.3, 1} : [4]f32{0.55, 0.36, 0.17, 1}
+		solid_base := selected ? [4]f32{0.8, 0.56, 0.28, 1} : [4]f32{0.58, 0.42, 0.24, 1}
+
+		if brush.kind == .Stairs {
+			boxes := level_brush_stairs_boxes(&brush, EXT.allocator)
+			defer delete(boxes, EXT.allocator)
+			stairs_solid := level_brush_material_preview_color(brush.texture, solid_base)
+			for &box in boxes {
+				topology, error := level_brush_topology(&box, EXT.allocator)
+				if error != .None {
+					level_brush_topology_free(&topology)
+					continue
+				}
+				level_brush_preview_append_wire(&topology, wire_color)
+				level_brush_preview_append_solid_topology(&topology, stairs_solid)
+				level_brush_topology_free(&topology)
+			}
+			continue
+		}
+
 		topology, error := level_brush_topology(&brush, EXT.allocator)
 		if error != .None {
 			level_brush_topology_free(&topology)
 			continue
 		}
-		base := u32(len(LEVEL.brush_wire_vertices))
-		for vertex in topology.vertices do append(&LEVEL.brush_wire_vertices, vertex)
-		for edge in topology.edges {
-			append(&LEVEL.brush_wire_edges, [2]u32{base + edge[0], base + edge[1]})
-		}
-		// Fan-triangulate each face for the solid preview.
-		for face in topology.faces {
-			if face.count < 3 || face.first < 0 do continue
-			if int(face.first) + face.count > len(topology.indices) do continue
-			first := topology.indices[face.first]
-			for k in 1 ..< face.count - 1 {
-				if LEVEL_BRUSH_MESH_COUNT + 3 > LEVEL_BRUSH_MESH_CAP do break
-				for index in ([3]u32{first, topology.indices[face.first + k], topology.indices[face.first + k + 1]}) {
-					p := topology.vertices[index]
-					LEVEL_BRUSH_MESH_VERTS[LEVEL_BRUSH_MESH_COUNT] = {
-						position = {p[0], p[1], p[2]},
-						color    = brush_color,
-					}
-					LEVEL_BRUSH_MESH_COUNT += 1
-				}
-			}
+		level_brush_preview_append_wire(&topology, wire_color)
+		if len(brush.faces) > 0 {
+			level_brush_preview_append_solid_faces(&brush, solid_base, selected)
+		} else {
+			level_brush_preview_append_solid_topology(&topology, solid_base)
 		}
 		level_brush_topology_free(&topology)
 	}
 	LEVEL.brush_wire_revision = LEVEL_AUTHORING_REVISION
+	LEVEL.brush_wire_build += 1
 }
 
-// level_overlay_brush_handles draws vertex and edge-midpoint handles for the
-// single selected brush so Geometry mode can pick and drag them in the viewport.
+// level_overlay_brush_handles draws sub-element handles for the single selected
+// brush according to the active Edit mode: vertex crosses, edge midpoint
+// diamonds with the selected edge highlighted, or face centroids with the
+// selected face outline.
 @(private)
 level_overlay_brush_handles :: proc(count: ^int) {
+	mode := LEVEL.brush_select_mode
+	if mode == .Object do return
 	if len(LEVEL.selected_brush_ids) != 1 do return
 	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
 	if index < 0 do return
 	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+
+	if mode == .Face {
+		selected_face_id := LEVEL.brush_face_fields.face_id
+		for face in brush.faces {
+			centroid, centroid_ok := level_brush_face_centroid(brush, face)
+			if !centroid_ok do continue
+			selected := face.id != 0 && face.id == selected_face_id
+			color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.45, 1.5, 2.2, 1}
+			size := selected ? f32(0.16) : f32(0.09)
+			level_overlay_line(count, centroid - {size, 0, 0}, centroid + {size, 0, 0}, color)
+			level_overlay_line(count, centroid - {0, size, 0}, centroid + {0, size, 0}, color)
+			level_overlay_line(count, centroid - {0, 0, size}, centroid + {0, 0, size}, color)
+			if selected {
+				loop := brush_face_loop(brush, face)
+				for i in 0 ..< len(loop) {
+					a := level_brush_local_to_world(brush, loop[i])
+					b := level_brush_local_to_world(brush, loop[(i + 1) % len(loop)])
+					level_overlay_line(count, a, b, color)
+				}
+			}
+		}
+		return
+	}
+
 	topology, topo_error := level_brush_local_topology(brush, context.temp_allocator)
 	defer if topo_error == .None do level_brush_topology_free(&topology)
 	if topo_error != .None do return
 
-	selected_vertex := int(LEVEL.brush_edit_fields.vertex_last)
-	selected_edge := int(LEVEL.brush_edit_fields.edge_last)
-	for vertex, vertex_index in topology.vertices {
-		world := level_brush_local_to_world(brush, vertex)
-		selected := vertex_index == selected_vertex
-		color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.4, 1.6, 2.2, 1}
-		size := selected ? f32(0.14) : f32(0.08)
-		level_overlay_line(count, world - {size, 0, 0}, world + {size, 0, 0}, color)
-		level_overlay_line(count, world - {0, size, 0}, world + {0, size, 0}, color)
-		level_overlay_line(count, world - {0, 0, size}, world + {0, 0, size}, color)
+	if mode == .Vertex {
+		selected_vertex := int(LEVEL.brush_edit_fields.vertex_last)
+		for vertex, vertex_index in topology.vertices {
+			world := level_brush_local_to_world(brush, vertex)
+			selected := vertex_index == selected_vertex
+			color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.4, 1.6, 2.2, 1}
+			size := selected ? f32(0.14) : f32(0.08)
+			level_overlay_line(count, world - {size, 0, 0}, world + {size, 0, 0}, color)
+			level_overlay_line(count, world - {0, size, 0}, world + {0, size, 0}, color)
+			level_overlay_line(count, world - {0, 0, size}, world + {0, 0, size}, color)
+		}
+		return
 	}
+
+	// Edge mode: highlight the selected edge and mark every edge midpoint.
+	selected_edge := int(LEVEL.brush_edit_fields.edge_last)
 	for edge, edge_index in topology.edges {
 		if int(edge[0]) >= len(topology.vertices) || int(edge[1]) >= len(topology.vertices) {
 			continue
 		}
-		mid_local := (topology.vertices[edge[0]] + topology.vertices[edge[1]]) * 0.5
-		world := level_brush_local_to_world(brush, mid_local)
+		a_world := level_brush_local_to_world(brush, topology.vertices[edge[0]])
+		b_world := level_brush_local_to_world(brush, topology.vertices[edge[1]])
 		selected := edge_index == selected_edge
 		color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{1.6, 1.0, 0.4, 1}
-		size := selected ? f32(0.11) : f32(0.06)
-		level_overlay_line(count, world - {size, size, 0}, world + {size, size, 0}, color)
-		level_overlay_line(count, world - {size, -size, 0}, world + {size, -size, 0}, color)
+		if selected do level_overlay_line(count, a_world, b_world, color)
+		mid := (a_world + b_world) * 0.5
+		size := selected ? f32(0.12) : f32(0.06)
+		level_overlay_line(count, mid - {size, size, 0}, mid + {size, size, 0}, color)
+		level_overlay_line(count, mid - {size, -size, 0}, mid + {size, -size, 0}, color)
 	}
 }
 
@@ -11362,6 +11775,7 @@ level_sync_overlay :: proc() {
 
 	// The solid terrain surface stays visible whenever terrain exists, whatever
 	// the debug line overlays are doing.
+	if has_brushes do level_brush_preview_sync()
 	level_sync_terrain_mesh(renderer, has_surface)
 	level_sync_splat_render(renderer)
 	level_sync_brush_mesh(renderer, has_brushes && show_brush_fill)
@@ -11373,7 +11787,7 @@ level_sync_overlay :: proc() {
 	if renderer.overlay_lines_set == nil do return
 
 	count := 0
-	brush_color := [4]f32{1.8, 1.0, 0.35, 1.0}
+	fallback_brush_color := [4]f32{1.8, 1.0, 0.35, 1.0}
 
 	// The explicit grid checkbox wins in any view; the Wireframe fallback only
 	// draws when the editor toggle is off and the runtime mesh is not drawing
@@ -11384,16 +11798,23 @@ level_sync_overlay :: proc() {
 	}
 
 	if layer_pass && has_brushes && show_brush_wire {
-		if LEVEL.brush_wire_revision != LEVEL_AUTHORING_REVISION do level_rebuild_brush_wire()
+		level_brush_preview_sync()
 		for edge in LEVEL.brush_wire_edges {
+			color := fallback_brush_color
+			if int(edge[0]) < len(LEVEL.brush_wire_colors) {
+				color = LEVEL.brush_wire_colors[edge[0]]
+			}
 			level_overlay_line(
 				&count,
 				LEVEL.brush_wire_vertices[edge[0]],
 				LEVEL.brush_wire_vertices[edge[1]],
-				brush_color,
+				color,
 			)
 		}
-		if LEVEL_MODES.active == .Geometry do level_overlay_brush_handles(&count)
+	}
+	if layer_pass && has_brushes && LEVEL_MODES.active == .Geometry {
+		level_brush_preview_sync()
+		level_overlay_brush_handles(&count)
 	}
 
 	if layer_pass && LEVEL.sculpt_hit && LEVEL_MODES.active == .Sculpt {
@@ -11668,9 +12089,9 @@ level_sync_brush_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bool
 		return
 	}
 	if renderer.overlay_layer_mesh_set == nil do return
-	if LEVEL.brush_mesh_active && LEVEL.brush_mesh_revision == LEVEL.brush_wire_revision do return
+	if LEVEL.brush_mesh_active && LEVEL.brush_mesh_revision == LEVEL.brush_wire_build do return
 	renderer.overlay_layer_mesh_set(1, &LEVEL_BRUSH_MESH_VERTS[0], u32(LEVEL_BRUSH_MESH_COUNT))
-	LEVEL.brush_mesh_revision = LEVEL.brush_wire_revision
+	LEVEL.brush_mesh_revision = LEVEL.brush_wire_build
 	LEVEL.brush_mesh_active = true
 }
 
@@ -13435,6 +13856,7 @@ level_geometry_add :: proc(type_index: int, param: u32 = 0) -> bool {
 	if added >= 0 {
 		LEVEL_DOC_VALUE.surface.brushes[added].size = t.size
 		_ = level_undo_push_brush_add(added)
+		level_brush_selection_set(LEVEL_DOC_VALUE.surface.brushes[added].id)
 	}
 	LEVEL.geometry_status_key = -1
 	return true

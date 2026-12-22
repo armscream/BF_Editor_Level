@@ -98,6 +98,9 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 		LEVEL_MODES.active = mode
 		level_log(fmt.tprintf("mode: %s\n", d.label))
 		level_mode_view_follow(prev, mode)
+		// Entering Geometry mode reloads the face material picker library so
+		// newly baked materials show up without restarting the editor.
+		if mode == .Geometry do level_material_palette_refresh()
 	}
 	// Each mode owns one Level panel section: fold the others away, open the
 	// active section and bring its header to the top of the panel.

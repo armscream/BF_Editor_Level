@@ -431,6 +431,95 @@ level_brush_inherit_faces :: proc(
 	}
 }
 
+// level_brush_face_reset_uv restores a face's planar UV projection from its
+// current local-space plane, discarding custom axes/scale/offset/rotation.
+@(private)
+level_brush_face_reset_uv :: proc(brush: ^LEVEL_BRUSH, face_index: int) -> bool {
+	if brush == nil || face_index < 0 || face_index >= len(brush.faces) do return false
+	face := &brush.faces[face_index]
+	plane, plane_ok := brush_face_local_plane(brush, face^)
+	if !plane_ok do return false
+	u, v := brush_plane_basis(plane.normal)
+	face.uv_u = u
+	face.uv_v = v
+	face.uv_scale = {1, 1}
+	face.uv_offset = {0, 0}
+	face.uv_rotation = 0
+	return true
+}
+
+// level_brush_face_centroid returns the world-space centroid of a face loop.
+@(private)
+level_brush_face_centroid :: proc(brush: ^LEVEL_BRUSH, face: LEVEL_BRUSH_FACE) -> (centroid: [3]f32, ok: bool) {
+	loop := brush_face_loop(brush, face)
+	if len(loop) < 3 do return {}, false
+	for point in loop {
+		world := level_brush_local_to_world(brush, point)
+		for axis in 0 ..< 3 do centroid[axis] += world[axis]
+	}
+	inv := 1.0 / f32(len(loop))
+	for axis in 0 ..< 3 do centroid[axis] *= inv
+	return centroid, true
+}
+
+@(private)
+brush_ray_triangle :: proc(
+	origin, direction, a, b, c: [3]f32,
+) -> (t: f32, ok: bool) {
+	e1 := mth.vec3_sub(b, a)
+	e2 := mth.vec3_sub(c, a)
+	p := mth.vec3_cross(direction, e2)
+	det := brush_dot3(e1, p)
+	if abs(det) < 1e-8 do return 0, false
+	inv := 1.0 / det
+	s := mth.vec3_sub(origin, a)
+	u := brush_dot3(s, p) * inv
+	if u < -1e-5 || u > 1.0 + 1e-5 do return 0, false
+	q := mth.vec3_cross(s, e1)
+	v := brush_dot3(direction, q) * inv
+	if v < -1e-5 || u + v > 1.0 + 1e-5 do return 0, false
+	tt := brush_dot3(e2, q) * inv
+	if tt <= 1e-5 do return 0, false
+	return tt, true
+}
+
+// level_brush_face_raycast finds the nearest face of `brush` under a ray. It
+// matches the authored face records (`brush.faces`), so the returned index can
+// drive face selection, material edits and face push/pull directly.
+@(private)
+level_brush_face_raycast :: proc(
+	brush: ^LEVEL_BRUSH,
+	origin, direction: [3]f32,
+) -> (face_index: int, distance: f32, hit: [3]f32, ok: bool) {
+	face_index = -1
+	if brush == nil || len(brush.faces) == 0 do return -1, 0, {}, false
+	dir_len := mth.vec3_len(direction)
+	if !(dir_len > 1e-8) do return -1, 0, {}, false
+	dir := [3]f32{direction[0] / dir_len, direction[1] / dir_len, direction[2] / dir_len}
+	best := f32(1e30)
+	for face, fi in brush.faces {
+		loop := brush_face_loop(brush, face)
+		if len(loop) < 3 do continue
+		p0 := level_brush_local_to_world(brush, loop[0])
+		for i in 1 ..< len(loop) - 1 {
+			p1 := level_brush_local_to_world(brush, loop[i])
+			p2 := level_brush_local_to_world(brush, loop[i + 1])
+			t, tri_ok := brush_ray_triangle(origin, dir, p0, p1, p2)
+			if !tri_ok || t >= best do continue
+			best = t
+			face_index = fi
+			hit = {
+				origin[0] + dir[0] * t,
+				origin[1] + dir[1] * t,
+				origin[2] + dir[2] * t,
+			}
+			ok = true
+		}
+	}
+	if !ok do return -1, 0, {}, false
+	return face_index, best, hit, true
+}
+
 // level_brush_face_uv evaluates a face's planar UV for a local-space point.
 @(private)
 level_brush_face_uv :: proc(face: LEVEL_BRUSH_FACE, point: [3]f32) -> [2]f32 {
