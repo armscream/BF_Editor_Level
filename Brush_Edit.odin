@@ -657,6 +657,260 @@ level_brush_edge_bevel :: proc(
 	return .None, true
 }
 
+// level_brush_vertices_translate moves several topology vertices by the same
+// local-space delta. The planarity solve and hull fallback match vertex move.
+@(private)
+level_brush_vertices_translate :: proc(
+	brush: ^LEVEL_BRUSH,
+	indices: []int,
+	delta: [3]f32,
+	allocator := context.allocator,
+) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if brush == nil || len(indices) == 0 do return .Invalid_Vertex, false
+	work, work_error, work_ok := level_brush_edit_work(brush, allocator)
+	if !work_ok do return work_error, false
+	defer level_brush_free(&work, allocator)
+	topology, topo_error := level_brush_local_topology(&work, allocator)
+	defer level_brush_topology_free(&topology)
+	if topo_error != .None do return .Degenerate, false
+
+	old_points := make([dynamic][3]f32, 0, len(indices), allocator)
+	defer delete(old_points)
+	new_points := make([dynamic][3]f32, 0, len(indices), allocator)
+	defer delete(new_points)
+	seen := make(map[int]bool, len(indices), allocator)
+	defer delete(seen)
+	for index in indices {
+		if index < 0 || index >= len(topology.vertices) || index in seen do continue
+		seen[index] = true
+		append(&old_points, topology.vertices[index])
+		p := topology.vertices[index]
+		for axis in 0 ..< 3 do p[axis] += delta[axis]
+		append(&new_points, p)
+	}
+	if len(old_points) == 0 do return .Invalid_Vertex, false
+	err, moved := level_brush_points_move_work(&work, &topology, old_points[:], new_points[:], allocator)
+	if !moved do return err, false
+	level_brush_edit_commit(brush, &work, allocator)
+	return .None, true
+}
+
+// level_brush_edges_translate moves every endpoint of the selected topology
+// edges by the same local-space delta.
+@(private)
+level_brush_edges_translate :: proc(
+	brush: ^LEVEL_BRUSH,
+	edge_indices: []int,
+	delta: [3]f32,
+	allocator := context.allocator,
+) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if brush == nil || len(edge_indices) == 0 do return .Invalid_Edge, false
+	topology, topo_error := level_brush_local_topology(brush, context.temp_allocator)
+	defer if topo_error == .None do level_brush_topology_free(&topology)
+	if topo_error != .None do return .Degenerate, false
+	vertices := make([dynamic]int, 0, len(edge_indices) * 2, allocator)
+	defer delete(vertices)
+	for index in edge_indices {
+		if index < 0 || index >= len(topology.edges) do continue
+		edge := topology.edges[index]
+		append(&vertices, int(edge[0]))
+		append(&vertices, int(edge[1]))
+	}
+	if len(vertices) == 0 do return .Invalid_Edge, false
+	return level_brush_vertices_translate(brush, vertices[:], delta, allocator)
+}
+
+// level_brush_faces_push_offsets pushes several faces along their own outward
+// normals in one edit and rejects a degenerate result.
+@(private)
+level_brush_faces_push_offsets :: proc(
+	brush: ^LEVEL_BRUSH,
+	face_ids: []u32,
+	offsets: []f32,
+	allocator := context.allocator,
+) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if brush == nil || len(face_ids) == 0 || len(face_ids) != len(offsets) {
+		return .Invalid_Face, false
+	}
+	work, work_error, work_ok := level_brush_edit_work(brush, allocator)
+	if !work_ok do return work_error, false
+	defer level_brush_free(&work, allocator)
+	if len(work.faces) == 0 do return .Invalid_Face, false
+
+	old_volume := level_brush_volume(&work, allocator)
+	candidate := make([]LEVEL_PLANE, len(work.planes), allocator)
+	defer delete(candidate, allocator)
+	copy(candidate, work.planes)
+	moved := 0
+	for face_id, i in face_ids {
+		offset := offsets[i]
+		if offset == 0 do continue
+		face_index := level_brush_face_index_by_id(&work, face_id)
+		if face_index < 0 do return .Invalid_Face, false
+		face_plane, plane_ok := brush_face_local_plane(&work, work.faces[face_index])
+		if !plane_ok do return .Degenerate, false
+		plane_index := -1
+		for plane, pi in work.planes {
+			if brush_plane_match(plane, face_plane) {
+				plane_index = pi
+				break
+			}
+		}
+		if plane_index < 0 do return .Degenerate, false
+		candidate[plane_index].distance += offset
+		moved += 1
+	}
+	if moved == 0 do return .None, true
+	topology, topo_error := level_brush_topology_build(candidate, allocator)
+	defer level_brush_topology_free(&topology)
+	if topo_error != .None do return .Degenerate, false
+	if len(topology.faces) != len(candidate) do return .Degenerate, false
+	new_volume := brush_topology_volume(&topology)
+	if !(new_volume > 1e-6) do return .Degenerate, false
+	if work.kind == .Convex && !(new_volume < old_volume + 1e-5) {
+		// Face pushes can grow the solid; volume growth is valid.
+	}
+	if work.planes != nil do delete(work.planes, allocator)
+	work.planes = candidate
+	candidate = nil
+	level_brush_sync_faces(&work, allocator)
+	level_brush_edit_commit(brush, &work, allocator)
+	return .None, true
+}
+
+// level_brush_delete_elements dissolves selected geometry by collapsing
+// selected faces to their centroid, selected edges to their midpoint and
+// removing selected vertices, then rebuilding the convex hull of the result.
+@(private)
+level_brush_delete_elements :: proc(
+	brush: ^LEVEL_BRUSH,
+	vertices: []int,
+	edges: []int,
+	faces: []u32,
+	allocator := context.allocator,
+) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
+	if brush == nil || (len(vertices) == 0 && len(edges) == 0 && len(faces) == 0) {
+		return .Invalid_Vertex, false
+	}
+	work, work_error, work_ok := level_brush_edit_work(brush, allocator)
+	if !work_ok do return work_error, false
+	defer level_brush_free(&work, allocator)
+	topology, topo_error := level_brush_local_topology(&work, allocator)
+	defer level_brush_topology_free(&topology)
+	if topo_error != .None || len(topology.vertices) < 4 do return .Degenerate, false
+
+	count := len(topology.vertices)
+	kept := make([]bool, count, allocator)
+	defer delete(kept, allocator)
+	target := make([][3]f32, count, allocator)
+	defer delete(target, allocator)
+	for i in 0 ..< count {
+		kept[i] = true
+		target[i] = topology.vertices[i]
+	}
+	for index in vertices {
+		if index >= 0 && index < count do kept[index] = false
+	}
+	for edge_index in edges {
+		if edge_index < 0 || edge_index >= len(topology.edges) do continue
+		edge := topology.edges[edge_index]
+		a, b := int(edge[0]), int(edge[1])
+		if a < 0 || b < 0 || a >= count || b >= count do continue
+		if !kept[a] || !kept[b] do continue
+		mid := [3]f32{
+			(topology.vertices[a][0] + topology.vertices[b][0]) * 0.5,
+			(topology.vertices[a][1] + topology.vertices[b][1]) * 0.5,
+			(topology.vertices[a][2] + topology.vertices[b][2]) * 0.5,
+		}
+		target[a] = mid
+		target[b] = mid
+	}
+	for face_id in faces {
+		face_index := level_brush_face_index_by_id(&work, face_id)
+		if face_index < 0 || face_index >= len(work.faces) do continue
+		face := work.faces[face_index]
+		first := int(face.first)
+		loop_count := int(face.count)
+		if first < 0 || loop_count < 3 || first + loop_count > len(work.face_vertices) do continue
+		valid := true
+		centroid: [3]f32
+		for k in 0 ..< loop_count {
+			point := work.face_vertices[first + k]
+			for axis in 0 ..< 3 do centroid[axis] += point[axis]
+		}
+		for axis in 0 ..< 3 do centroid[axis] /= f32(loop_count)
+		for k in 0 ..< loop_count {
+			point := work.face_vertices[first + k]
+			matched := -1
+			for vertex, vi in topology.vertices {
+				dx := point[0] - vertex[0]
+				dy := point[1] - vertex[1]
+				dz := point[2] - vertex[2]
+				if dx * dx + dy * dy + dz * dz <= BRUSH_TOPOLOGY_EPSILON * BRUSH_TOPOLOGY_EPSILON {
+					matched = vi
+					break
+				}
+			}
+			if matched < 0 || !kept[matched] {
+				valid = false
+				break
+			}
+			target[matched] = centroid
+		}
+		if !valid do continue
+	}
+
+	unique := make([dynamic][3]f32, 0, count, allocator)
+	defer delete(unique)
+	weld_eps := BRUSH_TOPOLOGY_EPSILON * 1.5
+	weld_eps2 := weld_eps * weld_eps
+	for i in 0 ..< count {
+		if !kept[i] do continue
+		point := target[i]
+		duplicate := false
+		for existing in unique {
+			dx := point[0] - existing[0]
+			dy := point[1] - existing[1]
+			dz := point[2] - existing[2]
+			if dx * dx + dy * dy + dz * dz <= weld_eps2 {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate do append(&unique, point)
+	}
+	if len(unique) < 4 do return .Invalid_Vertex, false
+
+	old_volume := brush_topology_volume(&topology)
+	hull_planes, hull_ok := level_brush_hull_planes_from_vertices(unique[:], allocator)
+	if !hull_ok do return .Degenerate, false
+	defer if hull_planes != nil do delete(hull_planes, allocator)
+	hull_topology, hull_error := level_brush_topology_build(hull_planes, allocator)
+	defer level_brush_topology_free(&hull_topology)
+	if hull_error != .None do return .Degenerate, false
+	new_volume := brush_topology_volume(&hull_topology)
+	if !(new_volume > 1e-6) || !(new_volume < old_volume - 1e-6) {
+		return .Degenerate, false
+	}
+	if work.planes != nil do delete(work.planes, allocator)
+	work.planes = hull_planes
+	hull_planes = nil
+	level_brush_sync_faces(&work, allocator)
+	level_brush_edit_commit(brush, &work, allocator)
+	return .None, true
+}
+
+@(private)
+level_brush_volume :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> f32 {
+	topology, topo_error := level_brush_local_topology(brush, allocator)
+	defer if topo_error == .None do level_brush_topology_free(&topology)
+	if topo_error != .None do return 0
+	return brush_topology_volume(&topology)
+}
+
 // level_brush_world_center averages the brush topology vertices, which is a
 // point inside the convex solid.
 @(private)

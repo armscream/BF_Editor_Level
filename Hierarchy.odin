@@ -1805,6 +1805,8 @@ level_brush_selection_ensure :: proc() {
 @(private)
 level_brush_selection_clear :: proc() {
 	CoreEditor.editor_selection_clear(&LEVEL.selected_brush_ids, &LEVEL.selected_brush_id)
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 }
 
 @(private)

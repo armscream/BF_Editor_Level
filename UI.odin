@@ -537,6 +537,10 @@ LEVEL_UI :: struct {
 	brush_fields:      LEVEL_BRUSH_FIELDS,
 	brush_face_fields: LEVEL_BRUSH_FACE_FIELDS,
 	brush_edit_fields: LEVEL_BRUSH_EDIT_FIELDS,
+	brush_elem_brush_id: CoreEditor.Level_Object_ID,
+	brush_elem_vertices: [dynamic]int,
+	brush_elem_edges:    [dynamic]int,
+	brush_elem_faces:    [dynamic]u32,
 	brush_viewport_pending:      bool,
 	brush_viewport_dragging:     bool,
 	brush_viewport_pane:         int,
@@ -566,6 +570,16 @@ LEVEL_UI :: struct {
 	brush_handle_face_fallback:     f32,
 	brush_handle_start_state:       LEVEL_BRUSH_STATE,
 	brush_handle_start_state_valid: bool,
+	brush_marquee_pending:          bool,
+	brush_marquee_active:           bool,
+	brush_marquee_widget:           u64,
+	brush_marquee_start:            [2]f32,
+	brush_marquee_current:          [2]f32,
+	brush_marquee_pane:             int,
+	brush_marquee_rect:             [4]f32,
+	brush_marquee_additive:         bool,
+	brush_marquee_toggle:           bool,
+	brush_marquee_subtract:         bool,
 
 	// PCG authoring section.
 	hierarchy_generator_signature: u64,
@@ -1082,6 +1096,13 @@ LEVEL_UI :: struct {
 	brush_gizmo_start_rotation: quaternion128,
 	brush_gizmo_start_scale:    [3]f32,
 	brush_gizmo_start_states:   [dynamic]LEVEL_BRUSH_STATE,
+	brush_gizmo_elem_active:    bool,
+	brush_gizmo_elem_mode:      LEVEL_BRUSH_SELECT_MODE,
+	brush_gizmo_brush_id:       CoreEditor.Level_Object_ID,
+	brush_gizmo_vertices:       [dynamic]int,
+	brush_gizmo_edges:          [dynamic]int,
+	brush_gizmo_faces:          [dynamic]u32,
+	brush_gizmo_face_normals:   [dynamic][3]f32,
 
 	// Shared group gizmo published for the selected spline (point or whole).
 	spline_gizmo_published:      bool,
@@ -6813,6 +6834,7 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_sync_terrain_pages()
 	level_sync_terrain_collider()
 	level_sync_layer_status()
+	level_brush_elements_sync()
 	level_sync_brush_fields()
 	level_sync_brush_faces()
 	level_sync_spline_status()

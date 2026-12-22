@@ -26,17 +26,18 @@ LEVEL_BRUSH_HANDLE_KIND :: enum u8 {
 // sub-elements of the single selected brush.
 LEVEL_BRUSH_SELECT_MODE :: enum u8 {
 	Object,
+	Pivot,
 	Vertex,
 	Edge,
 	Face,
 }
 
 @(private)
-LEVEL_BRUSH_SELECT_MODE_COUNT :: 4
+LEVEL_BRUSH_SELECT_MODE_COUNT :: 5
 
 @(private)
 LEVEL_BRUSH_SELECT_MODE_LABELS := [LEVEL_BRUSH_SELECT_MODE_COUNT]string{
-	"Object", "Vertex", "Edge", "Face",
+	"Object", "Pivot", "Vertex", "Edge", "Face",
 }
 
 @(private)

@@ -663,4 +663,5 @@ level_free_all :: proc() {
 	level_pcg_state_free_all()
 	level_prefab_author_release()
 	level_prefab_override_release()
+	level_brush_elements_free()
 }
