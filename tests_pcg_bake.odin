@@ -246,3 +246,51 @@ test_pcg_bake_rejects_missing_sources_and_empty_inputs :: proc(t: ^testing.T) {
 	testing.expect(t, !slot_result.ok, "missing asset slot is rejected")
 	level_pcg_bake_result_free(&slot_result, context.allocator)
 }
+
+@(test)
+test_brush_custom_mesh_primitive :: proc(t: ^testing.T) {
+	files := pcg_bake_test_setup(t)
+	defer pcg_bake_test_cleanup(&files)
+	if !pcg_bake_test_write_source(t, &files) do return
+
+	old_alloc := EXT.allocator
+	old_settings := EXT.settings
+	EXT.allocator = context.allocator
+	settings: Core.Project_Settings
+	settings.asset_root = files.root
+	settings.asset_root_absolute = files.root
+	EXT.settings = &settings
+	defer {
+		EXT.allocator = old_alloc
+		EXT.settings = old_settings
+	}
+
+	brush := brush_test_make(.Custom_Mesh, {0, 0, 0}, {2, 2, 2}, 0)
+	brush.source = strings.clone("source.bmesh", context.allocator)
+	defer level_brush_free(&brush, context.allocator)
+
+	_, topo_error := level_brush_topology(&brush, context.allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.Unsupported_Kind)
+
+	mesh, built := level_mesh_primitive_build(&brush, context.allocator)
+	defer level_mesh_primitive_free(&mesh)
+	testing.expect(t, built, "custom mesh builds from a cooked .bmesh")
+	if !built do return
+	testing.expect_value(t, len(mesh.positions), 3)
+	testing.expect_value(t, len(mesh.normals), 3)
+	testing.expect_value(t, len(mesh.uvs), 3)
+	testing.expect_value(t, len(mesh.indices), 3)
+	testing.expect(t, len(mesh.wire_edges) > 0, "custom mesh has wire edges")
+
+	distance, hit := level_brush_ray_intersect(
+		&brush, {0.2, 0.2, 5}, {0, 0, -1}, 0, context.allocator,
+	)
+	testing.expect(t, hit, "custom mesh ray intersects")
+	testing.expect(t, abs(distance - 5) < 1e-3, "custom mesh hit is at the source plane")
+
+	delete(brush.source, context.allocator)
+	brush.source = ""
+	empty_mesh, empty_built := level_mesh_primitive_build(&brush, context.allocator)
+	defer level_mesh_primitive_free(&empty_mesh)
+	testing.expect(t, !empty_built, "empty source does not build")
+}

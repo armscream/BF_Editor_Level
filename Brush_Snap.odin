@@ -84,6 +84,43 @@ level_brush_closest_point_on_surface :: proc(
 	allocator := context.allocator,
 ) -> (closest: [3]f32, distance: f32, ok: bool) {
 	if brush == nil do return {}, 0, false
+	if level_brush_kind_is_mesh_primitive(brush.kind) {
+		mesh, built := level_mesh_primitive_build(brush, allocator)
+		if !built {
+			level_mesh_primitive_free(&mesh)
+			return {}, 0, false
+		}
+		defer level_mesh_primitive_free(&mesh)
+		relative := [3]f32{
+			point[0] - brush.position[0],
+			point[1] - brush.position[1],
+			point[2] - brush.position[2],
+		}
+		local_point := brush_quat_inverse_rotate(brush.rotation, relative)
+		best_sq := f32(1e30)
+		closest_local: [3]f32
+		for i := 0; i + 2 < len(mesh.indices); i += 3 {
+			ia := mesh.indices[i]
+			ib := mesh.indices[i + 1]
+			ic := mesh.indices[i + 2]
+			if int(ia) >= len(mesh.positions) || int(ib) >= len(mesh.positions) ||
+			   int(ic) >= len(mesh.positions) {
+				continue
+			}
+			candidate := snap_closest_point_on_triangle(
+				local_point, mesh.positions[ia], mesh.positions[ib], mesh.positions[ic],
+			)
+			sq := snap_dist_sq(local_point, candidate)
+			if sq < best_sq {
+				best_sq = sq
+				closest_local = candidate
+				ok = true
+			}
+		}
+		if !ok do return {}, 0, false
+		closest = level_brush_local_to_world(brush, closest_local)
+		return closest, math.sqrt(best_sq), true
+	}
 	if brush.kind == .Stairs {
 		boxes := level_brush_stairs_boxes(brush, allocator)
 		defer delete(boxes, allocator)

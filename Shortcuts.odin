@@ -5,6 +5,8 @@ package BF_Editor_Level
 
 import "base:runtime"
 
+import CoreEditor "../../Core/Editor"
+
 LEVEL_SHORTCUT_ACTION :: enum u8 {
 	Brush_Radius_Down,
 	Brush_Radius_Up,
@@ -72,6 +74,75 @@ level_clear_cancel_handler :: proc() {
 	ep := EXT.ep
 	if ep == nil || ep.api_version < 18 || ep.set_cancel_handler == nil do return
 	_ = ep.set_cancel_handler(ep.instance, rawptr(&EXT), nil)
+}
+
+@(private)
+level_register_delete_handler :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 36 || ep.set_delete_handler == nil do return
+	_ = ep.set_delete_handler(ep.instance, rawptr(&EXT), level_delete_handler)
+}
+
+@(private)
+level_clear_delete_handler :: proc() {
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 36 || ep.set_delete_handler == nil do return
+	_ = ep.set_delete_handler(ep.instance, rawptr(&EXT), nil)
+}
+
+// level_delete_handler deletes whichever authoring object the level extension
+// has selected. Returning false lets the host delete its MapDB entity selection.
+@(private)
+level_delete_handler :: proc "c" (user: rawptr) -> bool {
+	context = runtime.default_context()
+	_ = user
+	if !EXT.built do return false
+	if !level_doc_open() do return false
+
+	level_brush_selection_prune()
+	if len(LEVEL.selected_brush_ids) > 0 {
+		return level_brush_delete_selected() > 0
+	}
+
+	if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if level_spline_delete_selected_point() do return true
+		if level_spline_delete_selected() do return true
+		return false
+	}
+
+	if level_pcg_delete_selected_generator() do return true
+
+	level_prefab_selection_prune()
+	if LEVEL.selected_prefab_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if level_prefab_instance_delete(LEVEL.selected_prefab_id, nil) do return true
+	}
+
+	level_socket_selection_prune()
+	if index := level_socket_index_by_id(&LEVEL_DOC_VALUE.sockets, LEVEL.selected_socket_id);
+	   index >= 0 {
+		socket := level_socket_clone(&LEVEL_DOC_VALUE.sockets[index], EXT.allocator)
+		if !level_socket_remove_at(&LEVEL_DOC_VALUE.sockets, index, EXT.allocator) {
+			level_socket_free(&socket, EXT.allocator)
+			return false
+		}
+		_ = level_undo_push_socket_remove(index, socket)
+		level_socket_selection_clear()
+		return true
+	}
+
+	level_layer_selection_prune()
+	if index := level_layer_index_by_id(&LEVEL_DOC_VALUE.layers, LEVEL.selected_layer_id); index >= 0 {
+		level_layer_edit_release()
+		before := level_layers_clone_list(LEVEL_DOC_VALUE.layers[:], EXT.allocator)
+		if !level_layer_remove_at(index, EXT.allocator) {
+			level_layers_free_list(before, EXT.allocator)
+			return false
+		}
+		level_layers_record_change(before, "Delete layer")
+		return true
+	}
+
+	return false
 }
 
 @(private)

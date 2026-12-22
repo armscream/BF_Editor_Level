@@ -262,6 +262,13 @@ LEVEL_UNDO_ENTITY_ADD :: struct {
 }
 
 @(private)
+LEVEL_UNDO_PORTAL_CULL_LIST :: struct {
+	entity_index: u32,
+	before:       []string,
+	after:        []string,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_TERRAIN_STATE,
@@ -294,6 +301,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_ENTITY_PARENT,
 	LEVEL_UNDO_ENTITY_FLAGS,
 	LEVEL_UNDO_ENTITY_ADD,
+	LEVEL_UNDO_PORTAL_CULL_LIST,
 }
 
 @(private)
@@ -316,6 +324,7 @@ level_undo_copy_u8 :: proc(src: []u8, allocator := context.allocator) -> []u8 {
 level_brush_clone :: proc(src: ^LEVEL_BRUSH, allocator := context.allocator) -> LEVEL_BRUSH {
 	out := src^
 	if len(src.texture) > 0 do out.texture = strings.clone(src.texture, allocator)
+	if len(src.source) > 0 do out.source = strings.clone(src.source, allocator)
 	if len(src.planes) > 0 {
 		out.planes = make([]LEVEL_PLANE, len(src.planes), allocator)
 		copy(out.planes, src.planes)
@@ -444,6 +453,9 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 	case LEVEL_UNDO_ENTITY_FLAGS:
 	case LEVEL_UNDO_ENTITY_ADD:
 		level_undo_entity_add_free(&c, EXT.allocator)
+	case LEVEL_UNDO_PORTAL_CULL_LIST:
+		level_portal_cull_list_free(c.before, EXT.allocator)
+		level_portal_cull_list_free(c.after, EXT.allocator)
 	}
 	free(command, EXT.allocator)
 }
@@ -1449,6 +1461,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return Core.engine_mapdb_set_entity_flags(c.entity_index, c.new_flags).error == .None
 	case LEVEL_UNDO_ENTITY_ADD:
 		return level_undo_entity_add_apply(&c)
+	case LEVEL_UNDO_PORTAL_CULL_LIST:
+		return level_portal_cull_list_set(c.entity_index, c.after, EXT.allocator)
 	}
 	return false
 }
@@ -1610,6 +1624,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return Core.engine_mapdb_set_entity_flags(c.entity_index, c.old_flags).error == .None
 	case LEVEL_UNDO_ENTITY_ADD:
 		return level_undo_entity_add_remove(&c)
+	case LEVEL_UNDO_PORTAL_CULL_LIST:
+		return level_portal_cull_list_set(c.entity_index, c.before, EXT.allocator)
 	}
 	return false
 }

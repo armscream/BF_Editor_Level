@@ -127,6 +127,7 @@ EXT_STATE :: struct {
 	level_io_registered:            bool,
 	slayer_dialog_registered:       bool,
 	pcg_slayer_dialog_registered:   bool,
+	brush_source_dialog_registered: bool,
 }
 
 EXT := EXT_STATE{}
@@ -170,6 +171,7 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	} else {
 		level_register_hotkeys()
 		level_register_cancel_handler()
+		level_register_delete_handler()
 		if EXT.ep.api_version >= 27 && EXT.ep.set_terrain_material_graph_handler != nil {
 			handler := CoreEditor.Editor_Terrain_Graph_Handler{
 				user       = rawptr(&EXT),
@@ -208,6 +210,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	log.info("[BF_Editor_Level] activate: hotkeys")
 	level_register_hotkeys()
 	level_register_cancel_handler()
+	level_register_delete_handler()
 	log.info("[BF_Editor_Level] activate: Level Tools")
 
 	EXT.handle = level_add_tool(
@@ -248,17 +251,27 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the PCG panel")
 	}
-	log.info("[BF_Editor_Level] activate: Sculpt Inspector tab")
+	log.info("[BF_Editor_Level] activate: Inspector tabs")
 	if EXT.ep.api_version >= 25 && EXT.ep.add_tool_tab != nil {
-		desc := CoreEditor.Editor_Tool_Tab_Desc {
+		sculpt := CoreEditor.Editor_Tool_Tab_Desc {
 			host_key = CoreEditor.editor_string("inspector"),
 			key      = CoreEditor.editor_string("level_sculpt"),
 			title    = CoreEditor.editor_string("Sculpt"),
 			build    = level_build_sculpt_page,
 			user     = rawptr(&EXT),
 		}
-		if EXT.ep.add_tool_tab(EXT.ep, &desc) == 0 {
+		if EXT.ep.add_tool_tab(EXT.ep, &sculpt) == 0 {
 			log.warn("[BF_Editor_Level] failed to register the Sculpt inspector page")
+		}
+		portal := CoreEditor.Editor_Tool_Tab_Desc {
+			host_key = CoreEditor.editor_string("inspector"),
+			key      = CoreEditor.editor_string("level_portal"),
+			title    = CoreEditor.editor_string("Culling Portal"),
+			build    = level_build_portal_page,
+			user     = rawptr(&EXT),
+		}
+		if EXT.ep.add_tool_tab(EXT.ep, &portal) == 0 {
+			log.warn("[BF_Editor_Level] failed to register the Culling Portal inspector page")
 		}
 	}
 	log.info("[BF_Editor_Level] activate: PCG Graph")
@@ -275,6 +288,8 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Script Graph panel")
 	}
+	log.info("[BF_Editor_Level] activate: workspaces")
+	level_register_workspaces()
 	log.info("[BF_Editor_Level] activate: dialogs")
 
 	EXT.dialog_registered = level_add_dialog(LEVEL_DIALOG_HDR, level_dialog_result)
@@ -327,6 +342,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	EXT.pcg_slayer_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_PCG_SLAYER, level_pcg_slayer_dialog,
 	)
+	EXT.brush_source_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_BRUSH_SOURCE, level_brush_source_dialog,
+	)
 	if !level_io_register() {
 		log.warn("[BF_Editor_Level] .blevel sidecar hook unavailable")
 	}
@@ -346,6 +364,16 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		)
 	} else if EXT.ep.api_version >= 20 && EXT.ep.set_viewport_press_handler != nil {
 		_ = EXT.ep.set_viewport_press_handler(EXT.ep, rawptr(&EXT), level_geometry_viewport_press)
+	}
+	if EXT.ep.api_version >= 35 && EXT.ep.set_viewport_context_handler_pane != nil {
+		_ = EXT.ep.set_viewport_context_handler_pane(
+			EXT.ep, rawptr(&EXT), level_geometry_viewport_context_pane,
+		)
+	}
+	if EXT.ep.api_version >= 35 && EXT.ep.set_viewport_pointer_blocked_handler != nil {
+		_ = EXT.ep.set_viewport_pointer_blocked_handler(
+			EXT.ep, rawptr(&EXT), level_geometry_viewport_pointer_blocked,
+		)
 	}
 	if EXT.ep.api_version >= 28 && EXT.ep.set_icon_provider != nil {
 		_ = EXT.ep.set_icon_provider(EXT.ep, rawptr(&EXT), level_icon_provider, level_icon_click)
@@ -368,6 +396,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	EXT.state_initialized = false
 	shared_session_shutdown()
 	level_clear_cancel_handler()
+	level_clear_delete_handler()
 	level_io_unregister()
 	level_undo_drop_all()
 	if EXT.ep != nil && EXT.ep.api_version >= 28 {
@@ -376,6 +405,12 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 		}
 		if EXT.ep.set_viewport_press_handler_pane != nil {
 			_ = EXT.ep.set_viewport_press_handler_pane(EXT.ep, rawptr(&EXT), nil)
+		}
+		if EXT.ep.api_version >= 35 && EXT.ep.set_viewport_context_handler_pane != nil {
+			_ = EXT.ep.set_viewport_context_handler_pane(EXT.ep, rawptr(&EXT), nil)
+		}
+		if EXT.ep.api_version >= 35 && EXT.ep.set_viewport_pointer_blocked_handler != nil {
+			_ = EXT.ep.set_viewport_pointer_blocked_handler(EXT.ep, rawptr(&EXT), nil)
 		}
 		if EXT.ep.set_icon_provider != nil {
 			_ = EXT.ep.set_icon_provider(EXT.ep, rawptr(&EXT), nil, nil)
@@ -419,6 +454,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_TERRAIN_GRAPH, &EXT.terrain_graph_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_SLAYER, &EXT.slayer_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_SLAYER, &EXT.pcg_slayer_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_BRUSH_SOURCE, &EXT.brush_source_dialog_registered)
 	level_destroy_viewport_icons()
 	level_free_all()
 }
@@ -429,6 +465,7 @@ module_unload :: proc(ctx: ^Core.Lib_Context) {
 	}
 	shared_session_shutdown()
 	level_clear_cancel_handler()
+	level_clear_delete_handler()
 	level_remove_hotkeys()
 	level_io_unregister()
 	level_undo_drop_all()
@@ -457,6 +494,81 @@ level_optics_service :: proc() -> ^Optics.Optics_Service_ABI {
 		return svc
 	}
 	return nil
+}
+
+@(private)
+level_register_workspaces :: proc() {
+	if EXT.ep == nil do return
+	level_viewport_triggers := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 1),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "level_sculpt"),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "level_portal"),
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 1),
+	}
+	level_viewports := [?]string{""}
+	level_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 1),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 0),
+	}
+	_ = CoreEditor.editor_add_workspace(
+		EXT.ep, level_viewport_triggers[:], level_viewports[:], level_side_tabs[:],
+	)
+
+	level_side_tabs_default := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 0),
+	}
+	level_graph_triggers := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_GRAPH_TOOL_KEY),
+	}
+	terrain_viewports := [?]string{LEVEL_GRAPH_TOOL_KEY}
+	_ = CoreEditor.editor_add_workspace(
+		EXT.ep, level_graph_triggers[:], terrain_viewports[:], level_side_tabs_default[:],
+	)
+
+	material_triggers := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_MATERIAL_GRAPH_TOOL_KEY,
+		),
+	}
+	material_viewports := [?]string{LEVEL_MATERIAL_GRAPH_TOOL_KEY}
+	_ = CoreEditor.editor_add_workspace(
+		EXT.ep, material_triggers[:], material_viewports[:], level_side_tabs_default[:],
+	)
+
+	material_file_triggers := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_MATERIAL_FILE_TOOL_KEY,
+		),
+	}
+	material_file_viewports := [?]string{LEVEL_MATERIAL_FILE_TOOL_KEY}
+	_ = CoreEditor.editor_add_workspace(
+		EXT.ep, material_file_triggers[:], material_file_viewports[:], level_side_tabs_default[:],
+	)
+
+	pcg_triggers := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_PCG_GRAPH_TOOL_KEY),
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, LEVEL_PCG_TOOL_KEY),
+	}
+	pcg_viewports := [?]string{LEVEL_PCG_GRAPH_TOOL_KEY}
+	pcg_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, LEVEL_PCG_TOOL_KEY),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 0),
+	}
+	_ = CoreEditor.editor_add_workspace(
+		EXT.ep, pcg_triggers[:], pcg_viewports[:], pcg_side_tabs[:],
+	)
+
+	script_triggers := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_SCRIPT_GRAPH_TOOL_KEY),
+	}
+	script_viewports := [?]string{LEVEL_SCRIPT_GRAPH_TOOL_KEY}
+	_ = CoreEditor.editor_add_workspace(
+		EXT.ep, script_triggers[:], script_viewports[:], level_side_tabs_default[:],
+	)
 }
 
 @(private)
@@ -502,6 +614,10 @@ level_destroy_viewport_icons :: proc() {
 		level_destroy_texture(LEVEL.sculpt_icon_textures[i])
 		LEVEL.sculpt_icon_textures[i] = CoreUI.UI_ICON_NONE
 	}
+	for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
+		level_destroy_texture(LEVEL.brush_mode_icon_textures[i])
+		LEVEL.brush_mode_icon_textures[i] = CoreUI.UI_ICON_NONE
+	}
 }
 
 @(private)
@@ -511,7 +627,29 @@ level_free_all :: proc() {
 	LEVEL.viewport_overlay_shown = false
 	LEVEL.mode_buttons = {}
 	LEVEL.sculpt_tool_buttons = {}
+	LEVEL.brush_mode_buttons = {}
+	LEVEL.geometry_context = 0
+	LEVEL.geometry_tools = {}
+	LEVEL.brush_bar_rect = {}
 	LEVEL.sculpt_page = 0
+	LEVEL.portal_page = 0
+	LEVEL.portal_scroll = 0
+	LEVEL.portal_column = 0
+	LEVEL.portal_last_content_w = 0
+	LEVEL.portal_status = 0
+	LEVEL.portal_note = 0
+	LEVEL.portal_add = 0
+	LEVEL.portal_add_row = 0
+	LEVEL.portal_add_box = 0
+	LEVEL.portal_add_text = 0
+	LEVEL.portal_list = 0
+	LEVEL.portal_selected_entity = 0
+	LEVEL.portal_list_signature = ~u64(0)
+	LEVEL.portal_auto_entity = 0
+	LEVEL.portal_auto_valid = false
+	LEVEL.portal_object_entity = 0
+	LEVEL.portal_object_signature = ~u64(0)
+	LEVEL.portal_object_mode = false
 	EXT.panel_pcg = 0
 	level_hierarchy_free()
 	level_free_presets()

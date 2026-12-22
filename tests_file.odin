@@ -86,6 +86,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	brush_id := LEVEL_DOC_VALUE.surface.brushes[brush_index].id
 	LEVEL_DOC_VALUE.surface.brushes[brush_index].hidden = true
 	brush := &LEVEL_DOC_VALUE.surface.brushes[brush_index]
+	brush.source = strings.clone("models/chair.bmodel", context.allocator)
 	testing.expect_value(t, len(brush.faces), 6)
 	if len(brush.faces) > 0 {
 		brush.faces[0].material = strings.clone("brick", context.allocator)
@@ -146,6 +147,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 		testing.expect_value(t, loaded_brush.id, brush_id)
 		testing.expect_value(t, loaded_brush.param, u32(7))
 		testing.expect(t, loaded_brush.hidden, "hidden flag round-trips")
+		testing.expect_value(t, loaded_brush.source, "models/chair.bmodel")
 		testing.expect_value(t, len(loaded_brush.faces), 6)
 		testing.expect_value(t, len(loaded_brush.face_vertices), 24)
 		if len(loaded_brush.faces) == 6 {

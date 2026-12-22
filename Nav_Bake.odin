@@ -48,6 +48,12 @@ level_nav_collect_obstacle :: proc(
 	out: ^[dynamic]LEVEL_NAV_OBSTACLE,
 	allocator: mem.Allocator,
 ) -> bool {
+	if level_brush_kind_is_mesh_primitive(brush.kind) {
+		lo, hi, ok := level_brush_mesh_primitive_world_bounds(brush, allocator)
+		if !ok do return false
+		append(out, LEVEL_NAV_OBSTACLE{min = lo, max = hi})
+		return true
+	}
 	if brush.kind == .Stairs {
 		boxes := level_brush_stairs_boxes(brush, allocator)
 		defer delete(boxes, allocator)

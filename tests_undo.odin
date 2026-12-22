@@ -721,6 +721,50 @@ test_level_brush_clip_selection_and_undo :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_level_brush_subdivide_selection_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	original_id := surface.brushes[0].id
+	level_brush_selection_set(original_id)
+
+	produced, failed := level_brush_subdivide_selected()
+	testing.expect_value(t, produced, 8)
+	testing.expect_value(t, failed, 0)
+	testing.expect_value(t, len(surface.brushes), 8)
+	volume_total := f32(0)
+	seen_ids := make(map[CoreEditor.Level_Object_ID]bool, 8, context.allocator)
+	defer delete(seen_ids)
+	for &piece in surface.brushes {
+		seen_ids[piece.id] = true
+		topology, err := level_brush_topology(&piece, context.allocator)
+		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+		volume_total += brush_test_volume(&topology)
+		level_brush_topology_free(&topology)
+	}
+	testing.expect(t, surface.brushes[0].id != original_id, "subdivide assigns fresh ids")
+	testing.expect_value(t, len(seen_ids), 8)
+	testing.expect(t, abs(volume_total - 8) < 1e-2, "subdivide preserves volume")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert subdivide")
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 do testing.expect_value(t, surface.brushes[0].id, original_id)
+	testing.expect(t, command.apply(command.user), "redo subdivide")
+	testing.expect_value(t, len(surface.brushes), 8)
+}
+
+@(test)
 test_level_brush_subtract_selection_and_undo :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
@@ -767,6 +811,25 @@ test_level_brush_subtract_selection_and_undo :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, command.apply(command.user), "redo subtract")
 	testing.expect_value(t, len(surface.brushes), 7)
+}
+
+@(test)
+test_level_delete_handler_removes_selected_brush :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_built := EXT.built
+	EXT.built = true
+	defer EXT.built = old_built
+
+	level_brush_selection_ensure()
+	testing.expect(t, level_geometry_add(0), "add a box")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.surface.brushes), 1)
+	testing.expect(t, level_delete_handler(nil), "delete handler consumes the key")
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.surface.brushes), 0)
+	testing.expect(t, !level_delete_handler(nil), "nothing selected falls through")
 }
 
 @(test)

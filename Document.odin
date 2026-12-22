@@ -1599,6 +1599,13 @@ LEVEL_BRUSH_KIND :: enum u8 {
 	Cone,
 	Wedge,
 	Quad,
+	Torus,
+	Arch,
+	Pipe,
+	Rounded_Box,
+	Chamfer_Box,
+	Half_Cylinder,
+	Custom_Mesh,
 }
 
 // LEVEL_BRUSH_CLIP_KEEP selects which half of a clip survives.
@@ -1641,6 +1648,7 @@ LEVEL_BRUSH :: struct {
 	param:         u32,
 	hidden:        bool,                  // editor-only preview visibility
 	texture:       string,                // owned; empty means the default material
+	source:        string,                // owned; Custom_Mesh .bmodel/.bmesh path
 	planes:        []LEVEL_PLANE,         // owned; Convex only
 	faces:         []LEVEL_BRUSH_FACE,    // owned; local-space loops
 	face_vertices: [][3]f32,              // owned; concatenated loops
@@ -1675,6 +1683,7 @@ level_brush_free :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) {
 	if brush == nil do return
 	if brush.planes != nil do delete(brush.planes, allocator)
 	if len(brush.texture) > 0 do delete(brush.texture, allocator)
+	if len(brush.source) > 0 do delete(brush.source, allocator)
 	level_brush_faces_free(brush, allocator)
 }
 
@@ -1690,6 +1699,7 @@ LEVEL_BRUSH_STATE :: struct {
 	param:         u32,
 	hidden:        bool,
 	texture:       string, // owned
+	source:        string, // owned
 	planes:        []LEVEL_PLANE,
 	faces:         []LEVEL_BRUSH_FACE,
 	face_vertices: [][3]f32,
@@ -1765,6 +1775,7 @@ level_brush_state_capture :: proc(
 		hidden   = brush.hidden,
 	}
 	if len(brush.texture) > 0 do out.texture = strings.clone(brush.texture, allocator)
+	if len(brush.source) > 0 do out.source = strings.clone(brush.source, allocator)
 	if len(brush.planes) > 0 {
 		out.planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
 		copy(out.planes, brush.planes)
@@ -1780,6 +1791,8 @@ level_brush_state_free :: proc(state: ^LEVEL_BRUSH_STATE, allocator := context.a
 	state.planes = nil
 	if len(state.texture) > 0 do delete(state.texture, allocator)
 	state.texture = ""
+	if len(state.source) > 0 do delete(state.source, allocator)
+	state.source = ""
 	for &face in state.faces {
 		if len(face.material) > 0 do delete(face.material, allocator)
 	}
@@ -1805,6 +1818,10 @@ level_brush_state_apply :: proc(
 	if len(state.texture) > 0 do next_texture = strings.clone(state.texture, allocator)
 	if len(brush.texture) > 0 do delete(brush.texture, allocator)
 	brush.texture = next_texture
+	next_source := ""
+	if len(state.source) > 0 do next_source = strings.clone(state.source, allocator)
+	if len(brush.source) > 0 do delete(brush.source, allocator)
+	brush.source = next_source
 	if len(brush.planes) > 0 do delete(brush.planes, allocator)
 	brush.planes = nil
 	if len(state.planes) > 0 {
@@ -1939,6 +1956,7 @@ level_brush_state_equal :: proc(a, b: LEVEL_BRUSH_STATE) -> bool {
 	if a.param != b.param do return false
 	if a.hidden != b.hidden do return false
 	if a.texture != b.texture do return false
+	if a.source != b.source do return false
 	if len(a.faces) != len(b.faces) || len(a.face_vertices) != len(b.face_vertices) do return false
 	for vertex, i in a.face_vertices {
 		other := b.face_vertices[i]
@@ -2058,7 +2076,7 @@ LEVEL_BRUSH_TYPE :: struct {
 }
 
 @(private)
-LEVEL_BRUSH_TYPE_COUNT :: 10
+LEVEL_BRUSH_TYPE_COUNT :: 17
 
 @(private)
 LEVEL_BRUSH_TYPES := [LEVEL_BRUSH_TYPE_COUNT]LEVEL_BRUSH_TYPE {
@@ -2072,4 +2090,11 @@ LEVEL_BRUSH_TYPES := [LEVEL_BRUSH_TYPE_COUNT]LEVEL_BRUSH_TYPE {
 	{label = "Cone", kind = .Cone, size = {2, 2, 2}, param = 8},
 	{label = "Wedge", kind = .Wedge, size = {2, 2, 2}},
 	{label = "Quad", kind = .Quad, size = {4, 4, 0.05}},
+	{label = "Torus", kind = .Torus, size = {2, 0.5, 2}, param = 16},
+	{label = "Arch", kind = .Arch, size = {2, 2, 0.5}, param = 16},
+	{label = "Pipe", kind = .Pipe, size = {1, 2, 1}, param = 16},
+	{label = "Rounded Box", kind = .Rounded_Box, size = {2, 2, 2}, param = 3},
+	{label = "Chamfer Box", kind = .Chamfer_Box, size = {2, 2, 2}},
+	{label = "Half-Cylinder", kind = .Half_Cylinder, size = {2, 2, 2}, param = 16},
+	{label = "Custom Mesh", kind = .Custom_Mesh, size = {2, 2, 2}},
 }

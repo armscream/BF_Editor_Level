@@ -27,7 +27,7 @@ level_brush_edit_error_text :: proc(error: LEVEL_BRUSH_EDIT_ERROR) -> string {
 	switch error {
 	case .None:             return "ok"
 	case .Invalid_Brush:    return "no valid brush"
-	case .Unsupported_Kind: return "Stairs brushes are unsupported"
+	case .Unsupported_Kind: return "This brush kind has no convex topology"
 	case .Invalid_Face:     return "face not found"
 	case .Invalid_Vertex:   return "vertex not found"
 	case .Invalid_Edge:        return "edge not found"
@@ -41,6 +41,11 @@ level_brush_edit_error_text :: proc(error: LEVEL_BRUSH_EDIT_ERROR) -> string {
 }
 
 @(private)
+level_brush_kind_is_editable :: proc(kind: LEVEL_BRUSH_KIND) -> bool {
+	return kind != .Stairs && !level_brush_kind_is_mesh_primitive(kind)
+}
+
+@(private)
 level_brush_local_topology :: proc(
 	brush: ^LEVEL_BRUSH,
 	allocator := context.allocator,
@@ -48,7 +53,9 @@ level_brush_local_topology :: proc(
 	if brush == nil do return {}, .Too_Few_Planes
 	local, ok := level_brush_local_planes(brush, allocator)
 	if !ok {
-		if brush.kind == .Stairs do return {}, .Unsupported_Kind
+		if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+			return {}, .Unsupported_Kind
+		}
 		return {}, .Too_Few_Planes
 	}
 	defer delete(local, allocator)
@@ -78,7 +85,9 @@ level_brush_convert_to_convex :: proc(
 	allocator := context.allocator,
 ) -> (error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
 	if brush == nil do return .Invalid_Brush, false
-	if brush.kind == .Stairs do return .Unsupported_Kind, false
+	if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+		return .Unsupported_Kind, false
+	}
 	if brush.kind == .Convex && len(brush.planes) >= 4 {
 		brush_normalize_planes(brush.planes)
 		level_brush_sync_faces(brush, allocator)
@@ -184,7 +193,9 @@ level_brush_vertex_positions :: proc(
 	brush: ^LEVEL_BRUSH,
 	allocator := context.allocator,
 ) -> (positions: [][3]f32, ok: bool) {
-	if brush == nil || brush.kind == .Stairs do return nil, false
+	if brush == nil || brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+		return nil, false
+	}
 	topology, error := level_brush_local_topology(brush, allocator)
 	defer level_brush_topology_free(&topology)
 	if error != .None do return nil, false
@@ -514,7 +525,9 @@ level_brush_edge_split :: proc(
 	allocator := context.allocator,
 ) -> (split: BRUSH_SPLIT, error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
 	if brush == nil do return {}, .Invalid_Brush, false
-	if brush.kind == .Stairs do return {}, .Unsupported_Kind, false
+	if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+		return {}, .Unsupported_Kind, false
+	}
 	topology, topo_error := level_brush_local_topology(brush, allocator)
 	defer level_brush_topology_free(&topology)
 	if topo_error != .None do return {}, .Degenerate, false
@@ -549,10 +562,15 @@ level_brush_edge_bridge :: proc(
 	allocator := context.allocator,
 ) -> (split: BRUSH_SPLIT, error: LEVEL_BRUSH_EDIT_ERROR, ok: bool) {
 	if brush == nil do return {}, .Invalid_Brush, false
-	if brush.kind == .Stairs do return {}, .Unsupported_Kind, false
+	if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+		return {}, .Unsupported_Kind, false
+	}
 	topology, topo_error := level_brush_local_topology(brush, allocator)
 	defer level_brush_topology_free(&topology)
 	if topo_error != .None do return {}, .Degenerate, false
+	if edge_a < 0 || edge_a >= len(topology.edges) {
+		return {}, .Invalid_Edge, false
+	}
 	plane, plane_error, plane_ok := level_brush_edge_bridge_plane(brush, &topology, edge_a, edge_b)
 	if !plane_ok do return {}, plane_error, false
 	split, ok = level_brush_clip(brush, plane, allocator)
@@ -637,4 +655,73 @@ level_brush_edge_bevel :: proc(
 	level_brush_sync_faces(&work, allocator)
 	level_brush_edit_commit(brush, &work, allocator)
 	return .None, true
+}
+
+// level_brush_world_center averages the brush topology vertices, which is a
+// point inside the convex solid.
+@(private)
+level_brush_world_center :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (center: [3]f32, ok: bool) {
+	if brush == nil do return {}, false
+	topology, error := level_brush_topology(brush, allocator)
+	defer level_brush_topology_free(&topology)
+	if error != .None || len(topology.vertices) == 0 do return {}, false
+	for vertex in topology.vertices {
+		for axis in 0 ..< 3 do center[axis] += vertex[axis]
+	}
+	inv := 1.0 / f32(len(topology.vertices))
+	for axis in 0 ..< 3 do center[axis] *= inv
+	return center, true
+}
+
+// level_brush_subdivide cuts a convex-capable brush with world-axis planes
+// through its center, producing up to eight convex pieces. The caller owns the
+// returned slice and every brush in it.
+@(private)
+level_brush_subdivide :: proc(
+	brush: ^LEVEL_BRUSH,
+	allocator := context.allocator,
+) -> (pieces: []LEVEL_BRUSH, ok: bool) {
+	if brush == nil || !level_brush_kind_is_editable(brush.kind) do return nil, false
+	center, center_ok := level_brush_world_center(brush, allocator)
+	if !center_ok do return nil, false
+	current := make([dynamic]LEVEL_BRUSH, 0, 8, allocator)
+	append(&current, level_brush_clone(brush, allocator))
+	splits := 0
+	for axis in 0 ..< 3 {
+		normal := [3]f32{}
+		normal[axis] = 1
+		plane := LEVEL_PLANE{normal = normal, distance = center[axis]}
+		next := make([dynamic]LEVEL_BRUSH, 0, len(current) * 2, allocator)
+		for &piece in current {
+			split, split_ok := level_brush_clip(&piece, plane, allocator)
+			if split_ok && split.front_valid && split.back_valid {
+				append(&next, split.front)
+				append(&next, split.back)
+				level_brush_free(&piece, allocator)
+				splits += 1
+			} else {
+				if split.front_valid do level_brush_free(&split.front, allocator)
+				if split.back_valid do level_brush_free(&split.back, allocator)
+				append(&next, piece)
+			}
+		}
+		delete(current)
+		current = next
+	}
+	if splits == 0 {
+		for &piece in current do level_brush_free(&piece, allocator)
+		delete(current)
+		return nil, false
+	}
+	pieces = make([]LEVEL_BRUSH, len(current), allocator)
+	copy(pieces, current[:])
+	for &piece in pieces {
+		level_brush_recenter_convex(&piece, allocator)
+		piece.id = level_id_next()
+	}
+	delete(current)
+	return pieces, true
 }

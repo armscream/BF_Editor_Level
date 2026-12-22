@@ -240,13 +240,86 @@ level_brush_local_planes :: proc(
 		planes[3] = {normal = {0, 0, -1}, distance = hz}
 		planes[4] = {normal = {0, hz / slope_len, hy / slope_len}, distance = 0}
 		return planes, true
+	case .Chamfer_Box:
+		hx := brush.size.x * 0.5
+		hy := brush.size.y * 0.5
+		hz := brush.size.z * 0.5
+		if hx <= 0 || hy <= 0 || hz <= 0 do return nil, false
+		chamfer := min(hx, min(hy, hz)) * 0.25
+		if !(chamfer > 0) do return nil, false
+		sqrt2 := math.sqrt(f32(2))
+		sqrt3 := math.sqrt(f32(3))
+		planes = make([]LEVEL_PLANE, 26, allocator)
+		index := 0
+		planes[index] = {normal = {1, 0, 0}, distance = hx}; index += 1
+		planes[index] = {normal = {-1, 0, 0}, distance = hx}; index += 1
+		planes[index] = {normal = {0, 1, 0}, distance = hy}; index += 1
+		planes[index] = {normal = {0, -1, 0}, distance = hy}; index += 1
+		planes[index] = {normal = {0, 0, 1}, distance = hz}; index += 1
+		planes[index] = {normal = {0, 0, -1}, distance = hz}; index += 1
+		edge_cases := [3]struct {
+			a, b: int,
+			ha, hb: f32,
+		}{
+			{0, 1, hx, hy},
+			{0, 2, hx, hz},
+			{1, 2, hy, hz},
+		}
+		signs := [2]f32{-1, 1}
+		for edge in edge_cases {
+			distance := (edge.ha + edge.hb - chamfer) / sqrt2
+			for sa in signs {
+				for sb in signs {
+					n: [3]f32
+					n[edge.a] = sa / sqrt2
+					n[edge.b] = sb / sqrt2
+					planes[index] = {normal = n, distance = distance}
+					index += 1
+				}
+			}
+		}
+		corner_distance := (hx + hy + hz - 2 * chamfer) / sqrt3
+		for sx in signs {
+			for sy in signs {
+				for sz in signs {
+					planes[index] = {
+						normal = {sx / sqrt3, sy / sqrt3, sz / sqrt3},
+						distance = corner_distance,
+					}
+					index += 1
+				}
+			}
+		}
+		return planes, true
+	case .Half_Cylinder:
+		half_h := brush.size.y * 0.5
+		radius := min(brush.size.x, brush.size.z) * 0.5
+		if !(half_h > 0) || !(radius > 0) do return nil, false
+		sides := int(brush.param)
+		if sides < 4 do sides = 16
+		if sides > 64 do sides = 64
+		half_sides := max(2, sides / 2)
+		step := math.PI / f32(half_sides)
+		apothem := radius * math.cos(step * 0.5)
+		planes = make([]LEVEL_PLANE, half_sides + 3, allocator)
+		for i in 0 ..< half_sides {
+			angle := (f32(i) + 0.5) * step
+			planes[i] = {
+				normal = {math.cos(angle), 0, math.sin(angle)},
+				distance = apothem,
+			}
+		}
+		planes[half_sides] = {normal = {0, 0, -1}, distance = 0}
+		planes[half_sides + 1] = {normal = {0, 1, 0}, distance = half_h}
+		planes[half_sides + 2] = {normal = {0, -1, 0}, distance = half_h}
+		return planes, true
 	case .Convex:
 		if len(brush.planes) < 4 do return nil, false
 		planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
 		copy(planes, brush.planes)
 		return planes, true
-	case .Stairs:
-		// A stair is a composite of boxes, not one convex solid.
+	case .Stairs, .Torus, .Arch, .Pipe, .Rounded_Box, .Custom_Mesh:
+		// Stairs is a composite of boxes; the rest are mesh primitives.
 		return nil, false
 	}
 	return nil, false
@@ -1074,7 +1147,9 @@ level_brush_hollow :: proc(
 	allocator := context.allocator,
 ) -> (pieces: []LEVEL_BRUSH, ok: bool) {
 	if brush == nil || !(thickness > 0) do return nil, false
-	if brush.kind == .Stairs do return nil, false
+	if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+		return nil, false
+	}
 	outer_planes, outer_ok := level_brush_world_planes(brush, allocator)
 	if !outer_ok do return nil, false
 	defer delete(outer_planes, allocator)
@@ -1229,7 +1304,9 @@ level_brush_topology :: proc(
 ) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
 	world, ok := level_brush_world_planes(brush, allocator)
 	if !ok {
-		if brush.kind == .Stairs do return {}, .Unsupported_Kind
+		if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
+			return {}, .Unsupported_Kind
+		}
 		return {}, .Too_Few_Planes
 	}
 	defer delete(world, allocator)
@@ -1287,6 +1364,34 @@ level_brush_ray_intersect :: proc(
 	}
 	local_origin := brush_quat_inverse_rotate(brush.rotation, relative)
 	local_dir := brush_quat_inverse_rotate(brush.rotation, dir)
+
+	if level_brush_kind_is_mesh_primitive(brush.kind) {
+		mesh, built := level_mesh_primitive_build(brush, allocator)
+		if !built {
+			level_mesh_primitive_free(&mesh)
+			return 0, false
+		}
+		defer level_mesh_primitive_free(&mesh)
+		best := limit
+		found := false
+		for i := 0; i + 2 < len(mesh.indices); i += 3 {
+			ia := mesh.indices[i]
+			ib := mesh.indices[i + 1]
+			ic := mesh.indices[i + 2]
+			if int(ia) >= len(mesh.positions) || int(ib) >= len(mesh.positions) ||
+			   int(ic) >= len(mesh.positions) {
+				continue
+			}
+			t, tri_hit := brush_ray_triangle(
+				local_origin, local_dir,
+				mesh.positions[ia], mesh.positions[ib], mesh.positions[ic],
+			)
+			if !tri_hit || t >= best do continue
+			best = t
+			found = true
+		}
+		return best, found
+	}
 
 	if brush.kind == .Stairs {
 		boxes := level_brush_stairs_boxes(brush, allocator)

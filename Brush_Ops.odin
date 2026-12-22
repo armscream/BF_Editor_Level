@@ -76,7 +76,7 @@ level_brush_mirror_axis :: proc(
 		face.uv_u[2] = -face.uv_u[2]
 		face.uv_v[2] = -face.uv_v[2]
 	}
-	if brush.kind != .Stairs {
+	if brush.kind != .Stairs && !level_brush_kind_is_mesh_primitive(brush.kind) {
 		if !level_brush_sync_faces(&out, allocator) {
 			level_brush_free(&out, allocator)
 			return {}, false

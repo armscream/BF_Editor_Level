@@ -92,6 +92,8 @@ LEVEL_FILE_SECTION_PCG_ASSET_TAGS :: u32(29)
 // Additive PCG bounds runtime fields: editor/runtime evaluation policy and
 // partitioned bake cell size, aligned with PCG_GENERATORS order.
 LEVEL_FILE_SECTION_PCG_BOUNDS_EXTRA :: u32(30)
+// Additive Custom Mesh brush source paths, aligned with BRUSHES order.
+LEVEL_FILE_SECTION_BRUSH_SOURCES :: u32(31)
 
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
@@ -1674,7 +1676,7 @@ level_file_read_brushes :: proc(
 		id_low, low_ok := level_reader_u64(r)
 		id_high, high_ok := level_reader_u64(r)
 		kind, kind_ok := level_reader_u8(r)
-		if !low_ok || !high_ok || !kind_ok || int(kind) >= int(LEVEL_BRUSH_KIND.Quad) + 1 {
+		if !low_ok || !high_ok || !kind_ok || int(kind) >= int(LEVEL_BRUSH_KIND.Custom_Mesh) + 1 {
 			return {}, false
 		}
 
@@ -1741,6 +1743,23 @@ level_file_read_brushes :: proc(
 	}
 	success = true
 	return surface, true
+}
+
+@(private)
+level_file_read_brush_sources :: proc(
+	r: ^LEVEL_READER,
+	surface: ^LEVEL_SURFACE,
+	allocator := context.allocator,
+) -> bool {
+	count, count_ok := level_reader_u32(r)
+	if !count_ok || int(count) != len(surface.brushes) do return false
+	for &brush in surface.brushes {
+		source, source_ok := level_reader_string(r, allocator)
+		if !source_ok do return false
+		if len(brush.source) > 0 do delete(brush.source, allocator)
+		brush.source = source
+	}
+	return true
 }
 
 @(private)
@@ -2152,6 +2171,23 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		}
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSH_FLAGS, &flags_writer)
 	}
+	if len(LEVEL_DOC_VALUE.surface.brushes) > 0 {
+		has_sources := false
+		for &brush in LEVEL_DOC_VALUE.surface.brushes {
+			if len(brush.source) > 0 {
+				has_sources = true
+				break
+			}
+		}
+		if has_sources {
+			sources_writer: LEVEL_WRITER
+			level_writer_u32(&sources_writer, u32(len(LEVEL_DOC_VALUE.surface.brushes)))
+			for &brush in LEVEL_DOC_VALUE.surface.brushes {
+				level_writer_string(&sources_writer, brush.source)
+			}
+			level_file_push_section(&sections, LEVEL_FILE_SECTION_BRUSH_SOURCES, &sources_writer)
+		}
+	}
 	faces_writer: LEVEL_WRITER
 	level_writer_u32(&faces_writer, u32(len(LEVEL_DOC_VALUE.surface.brushes)))
 	for &brush in LEVEL_DOC_VALUE.surface.brushes {
@@ -2444,6 +2480,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 			if !hidden_ok do return false
 			brush.hidden = hidden != 0
 		}
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_BRUSH_SOURCES); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		if !level_file_read_brush_sources(&reader, &surface, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_BRUSH_FACES); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

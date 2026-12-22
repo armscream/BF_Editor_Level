@@ -199,6 +199,38 @@ icon_triangle :: proc(buf: ^[ICON_PIXELS]u8, ax, ay, bx, by, cx, cy: int, colour
 	icon_line(buf, 10, 2, 10, 12, ICON_ACCENT, 1)
 }
 
+@(private) icon_brush_mode_object :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_line(buf, 10, 2, 17, 6, ICON_INK, 1)
+	icon_line(buf, 17, 6, 17, 14, ICON_INK, 1)
+	icon_line(buf, 17, 14, 10, 18, ICON_INK, 1)
+	icon_line(buf, 10, 18, 3, 14, ICON_INK, 1)
+	icon_line(buf, 3, 14, 3, 6, ICON_INK, 1)
+	icon_line(buf, 3, 6, 10, 2, ICON_INK, 1)
+	icon_line(buf, 3, 6, 10, 10, ICON_ACCENT, 1)
+	icon_line(buf, 10, 10, 17, 6, ICON_ACCENT, 1)
+	icon_line(buf, 10, 10, 10, 18, ICON_ACCENT, 1)
+}
+
+@(private) icon_brush_mode_vertex :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_rect_outline(buf, 4, 4, 17, 17, ICON_INK, 1)
+	icon_rect(buf, 3, 3, 7, 7, ICON_ACCENT)
+	icon_rect(buf, 14, 3, 18, 7, ICON_INK)
+	icon_rect(buf, 3, 14, 7, 18, ICON_INK)
+	icon_rect(buf, 14, 14, 18, 18, ICON_INK)
+}
+
+@(private) icon_brush_mode_edge :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_rect_outline(buf, 4, 4, 17, 17, ICON_INK, 1)
+	icon_line(buf, 4, 4, 16, 4, ICON_ACCENT, 3)
+	icon_rect(buf, 2, 2, 5, 5, ICON_INK)
+	icon_rect(buf, 15, 2, 18, 5, ICON_INK)
+}
+
+@(private) icon_brush_mode_face :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_rect(buf, 4, 4, 17, 17, ICON_INK)
+	icon_rect(buf, 6, 6, 15, 15, ICON_ACCENT)
+}
+
 @(private) icon_tool_raise :: proc(buf: ^[ICON_PIXELS]u8) {
 	icon_line(buf, 10, 16, 10, 5, ICON_INK, 2)
 	icon_line(buf, 10, 5, 6, 9, ICON_INK, 2)
@@ -320,6 +352,17 @@ level_mode_icon_painter :: proc(mode: LEVEL_MODE) -> proc(buf: ^[ICON_PIXELS]u8)
 }
 
 @(private)
+level_brush_mode_icon_painter :: proc(mode: LEVEL_BRUSH_SELECT_MODE) -> proc(buf: ^[ICON_PIXELS]u8) {
+	switch mode {
+	case .Object: return icon_brush_mode_object
+	case .Vertex: return icon_brush_mode_vertex
+	case .Edge:   return icon_brush_mode_edge
+	case .Face:   return icon_brush_mode_face
+	}
+	return icon_brush_mode_object
+}
+
+@(private)
 level_tool_icon_painter :: proc(tool: LEVEL_SCULPT_TOOL) -> proc(buf: ^[ICON_PIXELS]u8) {
 	switch tool {
 	case .Raise:      return icon_tool_raise
@@ -349,6 +392,20 @@ level_mode_button_pressed :: proc "c" (user: rawptr, widget: u64) {
 	mode := LEVEL_MODE(uintptr(user))
 	if int(mode) >= LEVEL_MODE_COUNT do return
 	_ = level_mode_activate(mode)
+}
+
+@(private)
+level_brush_mode_button_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = widget
+	if !EXT.built do return
+	index := int(uintptr(user))
+	if index < 0 || index >= LEVEL_BRUSH_SELECT_MODE_COUNT do return
+	mode := LEVEL_BRUSH_SELECT_MODE(index)
+	if mode == LEVEL.brush_select_mode do return
+	level_brush_handle_cancel()
+	LEVEL.brush_select_mode = mode
+	level_viewport_controls_refresh()
 }
 
 @(private)
@@ -411,6 +468,21 @@ level_viewport_controls_build :: proc() {
 		LEVEL.mode_buttons[i] = btn
 	}
 
+	// Geometry edit-mode buttons form a second row under the mode bar while
+	// Geometry mode is active.
+	for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
+		mode := LEVEL_BRUSH_SELECT_MODE(i)
+		tex := level_icon_texture(level_brush_mode_icon_painter(mode))
+		LEVEL.brush_mode_icon_textures[i] = tex
+		name := fmt.tprintf("level.viewport.brush_mode.%d", i)
+		tip := fmt.tprintf("%s edit mode", LEVEL_BRUSH_SELECT_MODE_LABELS[i])
+		btn := level_stateless_icon_button(
+			overlay, name, tip, tex, level_brush_mode_button_pressed, rawptr(uintptr(mode)),
+		)
+		LEVEL.brush_mode_buttons[i] = btn
+		level_set_visible(btn, false)
+	}
+
 	// Sculpt tool icons descend the left edge below the mode bar.
 	for i in 0 ..< LEVEL_SCULPT_TOOL_COUNT {
 		tool := LEVEL_SCULPT_TOOL(i)
@@ -429,6 +501,8 @@ level_viewport_controls_build :: proc() {
 	LEVEL.viewport_overlay_ready = true
 	LEVEL.mode_button_last = LEVEL_MODE(255)
 	LEVEL.sculpt_button_last = LEVEL_SCULPT_TOOL(255)
+	LEVEL.brush_mode_button_last = -1
+	level_geometry_context_build()
 	level_viewport_controls_refresh()
 }
 
@@ -453,7 +527,27 @@ level_viewport_controls_refresh :: proc() {
 			level_set_visible(btn, sculpt_on)
 			level_set_enabled(btn, sculpt_on)
 		}
+		geometry_on := active_mode == .Geometry
+		if !geometry_on do level_geometry_context_close()
+		for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
+			btn := LEVEL.brush_mode_buttons[i]
+			if btn == 0 do continue
+			level_set_visible(btn, geometry_on)
+			level_set_enabled(btn, geometry_on)
+		}
 		LEVEL.sculpt_button_last = LEVEL_SCULPT_TOOL(255)
+		LEVEL.brush_mode_button_last = -1
+	}
+	mode_index := i32(LEVEL.brush_select_mode)
+	if mode_index != LEVEL.brush_mode_button_last {
+		LEVEL.brush_mode_button_last = mode_index
+		for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
+			btn := LEVEL.brush_mode_buttons[i]
+			if btn == 0 do continue
+			on := i32(i) == mode_index
+			style := on ? &LEVEL_ICON_BUTTON_ACTIVE_STYLE : &LEVEL_ICON_BUTTON_STYLE
+			level_set_style(btn, style)
+		}
 	}
 	tool := LEVEL.sculpt_tool_active
 	if tool != LEVEL.sculpt_button_last {
@@ -474,6 +568,7 @@ level_viewport_controls_step :: proc() {
 	overlay := LEVEL.viewport_overlay
 	LEVEL.mode_bar_rect = {}
 	LEVEL.sculpt_bar_rect = {}
+	LEVEL.brush_bar_rect = {}
 	rect, ok := level_viewport_rect()
 	if !ok || !level_viewport_shown() {
 		if LEVEL.viewport_overlay_shown {
@@ -518,12 +613,27 @@ level_viewport_controls_step :: proc() {
 			rect[1] + top + f32(LEVEL_SCULPT_TOOL_COUNT) * (ICON_BUTTON + ICON_GAP) - ICON_GAP,
 		}
 	}
+	if LEVEL_MODES.active == .Geometry {
+		top := y0 + ICON_BUTTON + ICON_GAP
+		for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
+			btn := LEVEL.brush_mode_buttons[i]
+			if btn == 0 do continue
+			x := x0 + f32(i) * (ICON_BUTTON + ICON_GAP)
+			level_set_offsets(btn, {x, top, x + ICON_BUTTON, top + ICON_BUTTON})
+		}
+		LEVEL.brush_bar_rect = {
+			rect[0] + x0,
+			rect[1] + top,
+			rect[0] + x0 + f32(LEVEL_BRUSH_SELECT_MODE_COUNT) * (ICON_BUTTON + ICON_GAP) - ICON_GAP,
+			rect[1] + top + ICON_BUTTON,
+		}
+	}
 }
 
 @(private)
 level_pointer_over_controls :: proc(x, y: f32) -> bool {
 	if !LEVEL.viewport_overlay_shown do return false
-	for r in ([2][4]f32{LEVEL.mode_bar_rect, LEVEL.sculpt_bar_rect}) {
+	for r in ([3][4]f32{LEVEL.mode_bar_rect, LEVEL.sculpt_bar_rect, LEVEL.brush_bar_rect}) {
 		if r[2] <= r[0] || r[3] <= r[1] do continue
 		if x >= r[0] - ICON_GAP && x <= r[2] + ICON_GAP &&
 		   y >= r[1] - ICON_GAP && y <= r[3] + ICON_GAP {

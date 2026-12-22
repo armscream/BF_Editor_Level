@@ -5,7 +5,6 @@ package BF_Editor_Level
 
 import "base:runtime"
 import "core:math"
-import "core:strconv"
 
 import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
@@ -30,6 +29,14 @@ LEVEL_BRUSH_SELECT_MODE :: enum u8 {
 	Vertex,
 	Edge,
 	Face,
+}
+
+@(private)
+LEVEL_BRUSH_SELECT_MODE_COUNT :: 4
+
+@(private)
+LEVEL_BRUSH_SELECT_MODE_LABELS := [LEVEL_BRUSH_SELECT_MODE_COUNT]string{
+	"Object", "Vertex", "Edge", "Face",
 }
 
 @(private)
@@ -181,14 +188,8 @@ level_brush_viewport_pick_handle :: proc(
 level_brush_viewport_select_handle :: proc(kind: LEVEL_BRUSH_HANDLE_KIND, index: int) {
 	if kind == .Vertex {
 		LEVEL.brush_edit_fields.vertex_last = i32(index)
-		if LEVEL.brush_edit_fields.vertex_combo != 0 {
-			level_set_selected(LEVEL.brush_edit_fields.vertex_combo, i32(index))
-		}
 	} else if kind == .Edge {
 		LEVEL.brush_edit_fields.edge_last = i32(index)
-		if LEVEL.brush_edit_fields.edge_combo != 0 {
-			level_set_selected(LEVEL.brush_edit_fields.edge_combo, i32(index))
-		}
 	} else if kind == .Face {
 		ff := &LEVEL.brush_face_fields
 		ff.face_last = i32(index)
@@ -222,7 +223,7 @@ level_brush_handle_arm :: proc(
 	brush_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
 	if brush_index < 0 do return false
 	brush := &LEVEL_DOC_VALUE.surface.brushes[brush_index]
-	if brush.kind == .Stairs do return false
+	if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) do return false
 
 	face_normal: [3]f32
 	if kind == .Face {
@@ -508,36 +509,6 @@ level_brush_viewport_snap_settings :: proc() -> (
 	grid_step = 0.25
 	vertex_radius = 0.25
 	socket_radius = 0.25
-	if LEVEL.brush_snap_grid_check != 0 {
-		grid_snap = level_get_checked(LEVEL.brush_snap_grid_check)
-	}
-	if LEVEL.brush_snap_grid_step != 0 {
-		buf: [24]u8
-		text := level_get_text(LEVEL.brush_snap_grid_step, buf[:])
-		if parsed, ok := strconv.parse_f32(text); ok && parsed > 0 {
-			grid_step = parsed
-		}
-	}
-	if LEVEL.brush_snap_vertex_check != 0 {
-		vertex_snap = level_get_checked(LEVEL.brush_snap_vertex_check)
-	}
-	if LEVEL.brush_snap_vertex_radius != 0 {
-		buf: [24]u8
-		text := level_get_text(LEVEL.brush_snap_vertex_radius, buf[:])
-		if parsed, ok := strconv.parse_f32(text); ok && parsed > 0 {
-			vertex_radius = parsed
-		}
-	}
-	if LEVEL.brush_snap_socket_check != 0 {
-		socket_snap = level_get_checked(LEVEL.brush_snap_socket_check)
-	}
-	if LEVEL.brush_snap_socket_radius != 0 {
-		buf: [24]u8
-		text := level_get_text(LEVEL.brush_snap_socket_radius, buf[:])
-		if parsed, ok := strconv.parse_f32(text); ok && parsed > 0 {
-			socket_radius = parsed
-		}
-	}
 	return
 }
 

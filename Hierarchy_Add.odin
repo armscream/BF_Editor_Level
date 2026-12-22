@@ -183,6 +183,13 @@ level_hierarchy_add_entries_build :: proc(
 		{"Wedge / Ramp", .Wedge},
 		{"Stairs", .Stairs},
 		{"Convex", .Convex},
+		{"Torus", .Torus},
+		{"Arch", .Arch},
+		{"Pipe", .Pipe},
+		{"Rounded Box", .Rounded_Box},
+		{"Chamfer Box", .Chamfer_Box},
+		{"Half-Cylinder", .Half_Cylinder},
+		{"Custom Mesh", .Custom_Mesh},
 	}
 	for primitive in primitives {
 		level_hierarchy_add_entry(
@@ -594,7 +601,9 @@ level_hierarchy_add_archetype :: proc(key: string) {
 level_hierarchy_add_brush :: proc(kind: LEVEL_BRUSH_KIND) {
 	for brush_type, i in LEVEL_BRUSH_TYPES {
 		if brush_type.kind != kind do continue
-		_ = level_geometry_add(i)
+		if level_geometry_add(i) && LEVEL_MODES.active != .Geometry {
+			_ = level_mode_activate(.Geometry)
+		}
 		return
 	}
 }

@@ -96,10 +96,12 @@ test_hierarchy_add_entries_catalog :: proc(t: ^testing.T) {
 
 	primitives_index := hier_add_test_find(entries[:], "Primitives")
 	if testing.expect(t, primitives_index >= 0, "Primitives folder") {
-		testing.expect_value(t, hier_add_test_child_count(entries[:], primitives_index), 10)
+		testing.expect_value(t, hier_add_test_child_count(entries[:], primitives_index), 17)
 		primitive_labels := [?]string{
 			"Cube", "Sphere", "Capsule", "Cylinder", "Cone",
 			"Plane", "Quad", "Wedge / Ramp", "Stairs", "Convex",
+			"Torus", "Arch", "Pipe", "Rounded Box", "Chamfer Box",
+			"Half-Cylinder", "Custom Mesh",
 		}
 		for label in primitive_labels {
 			_ = hier_add_test_expect_child(
@@ -115,6 +117,13 @@ test_hierarchy_add_entries_catalog :: proc(t: ^testing.T) {
 			{"Cone", .Cone},
 			{"Wedge / Ramp", .Wedge},
 			{"Quad", .Quad},
+			{"Torus", .Torus},
+			{"Arch", .Arch},
+			{"Pipe", .Pipe},
+			{"Rounded Box", .Rounded_Box},
+			{"Chamfer Box", .Chamfer_Box},
+			{"Half-Cylinder", .Half_Cylinder},
+			{"Custom Mesh", .Custom_Mesh},
 		}
 		for check in checks {
 			index := hier_add_test_expect_child(
@@ -219,9 +228,13 @@ test_hierarchy_add_component_fields_use_schema_defaults :: proc(t: ^testing.T) {
 		"culling_portal", overrides[:], context.allocator,
 	)
 	defer delete(fields, context.allocator)
-	testing.expect(t, len(fields) == 4)
+	testing.expect(t, len(fields) == 5)
 	if group, ok := Core.component_field_values_find(fields, "cull_group"); testing.expect(t, ok) {
 		testing.expect_value(t, group.value.string_value, "indoor")
+	}
+	if cull_list, ok := Core.component_field_values_find(fields, "cull_list"); testing.expect(t, ok) {
+		testing.expect_value(t, cull_list.value.type, Core.Component_Field_Type.String_List)
+		testing.expect_value(t, len(cull_list.value.string_list), 0)
 	}
 	if two_sided, ok := Core.component_field_values_find(fields, "two_sided"); testing.expect(t, ok) {
 		testing.expect_value(t, two_sided.value.bool_value, true)

@@ -118,6 +118,9 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	// allocator is not the extension's; pin both arrays to EXT.allocator.
 	LEVEL.hierarchy_page = parent
 	LEVEL.hierarchy_names = make([dynamic]string, 0, 64, EXT.allocator)
+	if LEVEL.hierarchy_portal_colors == nil {
+		LEVEL.hierarchy_portal_colors = make(map[u32][4]f32, EXT.allocator)
+	}
 	LEVEL.hierarchy_entities = make([dynamic]u32, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_kinds = make([dynamic]LEVEL_HIERARCHY_KIND, 0, 64, EXT.allocator)
 	LEVEL.hierarchy_object_ids = make([dynamic]CoreEditor.Level_Object_ID, 0, 16, EXT.allocator)
@@ -269,6 +272,7 @@ level_hierarchy_step :: proc() {
 	prefab_signature := level_prefab_instance_signature()
 	socket_signature := level_socket_signature()
 	layer_signature := level_layer_signature()
+	portal_signature := level_portal_membership_signature()
 	selection_signature := level_hierarchy_sync_selected_entities()
 	if revision != LEVEL.hierarchy_revision ||
 	   brush_signature != LEVEL.hierarchy_brush_signature ||
@@ -277,6 +281,7 @@ level_hierarchy_step :: proc() {
 	   prefab_signature != LEVEL.hierarchy_prefab_signature ||
 	   socket_signature != LEVEL.hierarchy_socket_signature ||
 	   layer_signature != LEVEL.hierarchy_layer_signature ||
+	   portal_signature != LEVEL.hierarchy_portal_signature ||
 	   selection_signature != LEVEL.hierarchy_selection_signature {
 		LEVEL.hierarchy_revision = revision
 		LEVEL.hierarchy_brush_signature = brush_signature
@@ -285,6 +290,7 @@ level_hierarchy_step :: proc() {
 		LEVEL.hierarchy_prefab_signature = prefab_signature
 		LEVEL.hierarchy_socket_signature = socket_signature
 		LEVEL.hierarchy_layer_signature = layer_signature
+		LEVEL.hierarchy_portal_signature = portal_signature
 		LEVEL.hierarchy_selection_signature = selection_signature
 		level_hierarchy_save_expansion()
 		level_hierarchy_rebuild()
@@ -838,9 +844,11 @@ level_hierarchy_record :: proc(
 		if Core.engine_mapdb_get_entity(entity, &info).error == .None {
 			visible = .Visible in info.flags
 		}
-		level_hierarchy_tree_set_trailing(
-			LEVEL.hierarchy_tree, i32(len(LEVEL.hierarchy_kinds) - 1), true, visible,
-		)
+		row := i32(len(LEVEL.hierarchy_kinds) - 1)
+		level_hierarchy_tree_set_trailing(LEVEL.hierarchy_tree, row, true, visible)
+		if color, is_portal_target := LEVEL.hierarchy_portal_colors[entity]; is_portal_target {
+			level_tree_set_color(LEVEL.hierarchy_tree, row, color, true)
+		}
 	}
 }
 
@@ -921,6 +929,7 @@ level_hierarchy_rebuild :: proc() {
 
 	level_tree_clear(tree)
 	level_hierarchy_clear_names()
+	level_portal_collect_colors(&LEVEL.hierarchy_portal_colors, EXT.allocator)
 	LEVEL.hierarchy_selected = -1
 	filter := level_hierarchy_filter_text()
 
@@ -1762,6 +1771,13 @@ level_brush_kind_name :: proc(kind: LEVEL_BRUSH_KIND) -> string {
 	case .Cone:     return "Cone"
 	case .Wedge:    return "Wedge"
 	case .Quad:     return "Quad"
+	case .Torus:       return "Torus"
+	case .Arch:        return "Arch"
+	case .Pipe:        return "Pipe"
+	case .Rounded_Box: return "Rounded Box"
+	case .Chamfer_Box: return "Chamfer Box"
+	case .Half_Cylinder: return "Half-Cylinder"
+	case .Custom_Mesh: return "Custom Mesh"
 	}
 	return "Brush"
 }
@@ -1877,6 +1893,8 @@ level_hierarchy_free :: proc() {
 	delete(LEVEL.hierarchy_has_children)
 	delete(LEVEL.hierarchy_selected_entities)
 	LEVEL.hierarchy_selected_entities = nil
+	delete(LEVEL.hierarchy_portal_colors)
+	LEVEL.hierarchy_portal_colors = nil
 	delete(LEVEL.hierarchy_collapsed)
 	LEVEL.hierarchy_names = nil
 	LEVEL.hierarchy_entities = nil
@@ -1892,9 +1910,9 @@ level_hierarchy_free :: proc() {
 	LEVEL.hierarchy_filter_len = 0
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.hierarchy_brush_signature = ~u64(0)
+	LEVEL.hierarchy_portal_signature = ~u64(0)
 	LEVEL.hierarchy_selection_signature = ~u64(0)
 	LEVEL.hierarchy_selected = -1
 	level_hierarchy_drag_clear()
 	LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
-	LEVEL.brush_detail_count = 0
 }

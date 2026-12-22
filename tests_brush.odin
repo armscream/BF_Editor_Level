@@ -1109,6 +1109,93 @@ test_brush_plane_topology_clamps_thickness :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_brush_mesh_primitives :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		kind: LEVEL_BRUSH_KIND,
+		size: [3]f32,
+		param: u32,
+		ray_origin: [3]f32,
+		ray_direction: [3]f32,
+	}{
+		{.Torus, {2, 0.5, 2}, 16, {5, 0, 0}, {-1, 0, 0}},
+		{.Arch, {2, 2, 0.5}, 16, {0, 5, 0}, {0, -1, 0}},
+		{.Pipe, {1, 2, 1}, 16, {5, 0, 0}, {-1, 0, 0}},
+		{.Rounded_Box, {2, 2, 2}, 3, {5, 0, 0}, {-1, 0, 0}},
+	}
+	for c in cases {
+		brush := brush_test_make(c.kind, {0, 0, 0}, c.size, c.param)
+		defer level_brush_free(&brush, context.allocator)
+
+		_, topo_error := level_brush_topology(&brush, context.allocator)
+		testing.expectf(
+			t, topo_error == BRUSH_TOPOLOGY_ERROR.Unsupported_Kind,
+			"%v should not claim convex topology: %v", c.kind, topo_error,
+		)
+
+		mesh, built := level_mesh_primitive_build(&brush, context.allocator)
+		defer level_mesh_primitive_free(&mesh)
+		testing.expectf(t, built, "%v mesh builds", c.kind)
+		if !built do continue
+		testing.expectf(t, len(mesh.positions) > 0, "%v needs vertices", c.kind)
+		testing.expectf(t, len(mesh.normals) == len(mesh.positions), "%v normals", c.kind)
+		testing.expectf(t, len(mesh.uvs) == len(mesh.positions), "%v uvs", c.kind)
+		testing.expectf(t, len(mesh.indices) >= 3 && len(mesh.indices) % 3 == 0, "%v triangles", c.kind)
+		testing.expectf(t, len(mesh.wire_edges) > 0, "%v wire edges", c.kind)
+		lo, hi := brush_test_bounds(mesh.positions[:])
+		for axis in 0 ..< 3 {
+			limit := c.size[axis] * 0.5 + 0.02
+			testing.expectf(
+				t, abs(lo[axis]) <= limit && abs(hi[axis]) <= limit,
+				"%v axis %d bounds %v..%v", c.kind, axis, lo[axis], hi[axis],
+			)
+		}
+
+		distance, hit := level_brush_ray_intersect(
+			&brush, c.ray_origin, c.ray_direction, 0, context.allocator,
+		)
+		testing.expectf(t, hit, "%v ray intersects", c.kind)
+		testing.expectf(t, distance > 0 && distance < 10, "%v hit distance %v", c.kind, distance)
+
+		closest, closest_distance, closest_ok := level_brush_closest_point_on_surface(
+			&brush, c.ray_origin, context.allocator,
+		)
+		testing.expectf(t, closest_ok, "%v closest point", c.kind)
+		testing.expectf(t, closest_distance > 0, "%v closest distance %v", c.kind, closest_distance)
+		_ = closest
+
+		brush_list := [1]LEVEL_BRUSH{brush}
+		cooked, mesh_ok := level_brush_mesh_build(brush_list[:], context.allocator)
+		defer level_brush_mesh_free(&cooked, context.allocator)
+		testing.expectf(t, mesh_ok, "%v mesh build", c.kind)
+		if mesh_ok {
+			testing.expectf(t, cooked.vertex_count > 0, "%v cooked vertices", c.kind)
+			testing.expectf(t, cooked.triangle_count > 0, "%v cooked triangles", c.kind)
+		}
+
+		colliders, colliders_ok := level_brush_colliders_build(brush_list[:], context.allocator)
+		defer level_brush_colliders_free(&colliders, context.allocator)
+		testing.expectf(t, colliders_ok, "%v collider build", c.kind)
+		testing.expectf(t, len(colliders) == 1, "%v collider count %d", c.kind, len(colliders))
+	}
+}
+
+@(test)
+test_portal_cull_entry_parse :: proc(t: ^testing.T) {
+	index, ok := level_portal_cull_entry_parse(" 12 ")
+	testing.expect(t, ok)
+	testing.expect_value(t, index, u32(12))
+
+	_, bad := level_portal_cull_entry_parse("not-an-index")
+	testing.expect(t, !bad)
+	_, empty := level_portal_cull_entry_parse("  ")
+	testing.expect(t, !empty)
+	_, negative := level_portal_cull_entry_parse("-1")
+	testing.expect(t, !negative)
+	_, overflow := level_portal_cull_entry_parse("4294967296")
+	testing.expect(t, !overflow)
+}
+
+@(test)
 test_brush_primitive_topologies :: proc(t: ^testing.T) {
 	cases := [?]struct {
 		kind:  LEVEL_BRUSH_KIND,
@@ -1120,6 +1207,8 @@ test_brush_primitive_topologies :: proc(t: ^testing.T) {
 		{.Cone, {2, 2, 2}, 8},
 		{.Wedge, {2, 2, 2}, 0},
 		{.Quad, {4, 4, 0.05}, 0},
+		{.Chamfer_Box, {2, 2, 2}, 0},
+		{.Half_Cylinder, {2, 2, 2}, 16},
 	}
 	for c in cases {
 		brush := brush_test_make(c.kind, {0, 0, 0}, c.size, c.param)

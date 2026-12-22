@@ -121,7 +121,8 @@ level_brush_collider_build_one :: proc(
 }
 
 // level_brush_colliders_build converts brushes into world-space convex hulls.
-// Stairs decompose into one convex hull per step.
+// Stairs decompose into one convex hull per step; mesh primitives use their
+// local bounds as a convex approximation so baking still produces collision.
 @(private)
 level_brush_colliders_build :: proc(
 	brushes: []LEVEL_BRUSH,
@@ -143,6 +144,40 @@ level_brush_colliders_build :: proc(
 				}
 				append(&colliders, collider)
 			}
+			continue
+		}
+		if level_brush_kind_is_mesh_primitive(brush.kind) {
+			primitive, built := level_mesh_primitive_build(&brush, allocator)
+			if !built {
+				level_mesh_primitive_free(&primitive)
+				level_brush_colliders_free(&colliders, allocator)
+				return nil, false
+			}
+			size := [3]f32{
+				max(primitive.bounds_max[0] - primitive.bounds_min[0], 0.01),
+				max(primitive.bounds_max[1] - primitive.bounds_min[1], 0.01),
+				max(primitive.bounds_max[2] - primitive.bounds_min[2], 0.01),
+			}
+			center := [3]f32{
+				(primitive.bounds_min[0] + primitive.bounds_max[0]) * 0.5,
+				(primitive.bounds_min[1] + primitive.bounds_max[1]) * 0.5,
+				(primitive.bounds_min[2] + primitive.bounds_max[2]) * 0.5,
+			}
+			level_mesh_primitive_free(&primitive)
+			box := LEVEL_BRUSH {
+				kind     = .Box,
+				position = level_brush_local_to_world(&brush, center),
+				rotation = brush.rotation,
+				size     = size,
+			}
+			collider: LEVEL_BRUSH_COLLIDER
+			if !level_brush_collider_build_one(&collider, &box, allocator) {
+				if collider.vertices != nil do delete(collider.vertices, allocator)
+				if collider.planes != nil do delete(collider.planes, allocator)
+				level_brush_colliders_free(&colliders, allocator)
+				return nil, false
+			}
+			append(&colliders, collider)
 			continue
 		}
 		collider: LEVEL_BRUSH_COLLIDER
@@ -200,6 +235,19 @@ level_brush_mesh_group_index :: proc(
 		indices  = make([dynamic]u32, 0, 32, allocator),
 	})
 	return len(mesh.groups) - 1
+}
+
+@(private)
+level_brush_mesh_expand_bounds :: proc(mesh: ^LEVEL_BRUSH_MESH, world: [3]f32) {
+	if mesh.vertex_count == 0 {
+		mesh.bounds_min = world
+		mesh.bounds_max = world
+	} else {
+		for axis in 0 ..< 3 {
+			mesh.bounds_min[axis] = min(mesh.bounds_min[axis], world[axis])
+			mesh.bounds_max[axis] = max(mesh.bounds_max[axis], world[axis])
+		}
+	}
 }
 
 @(private)
@@ -283,15 +331,7 @@ level_brush_mesh_add_convex :: proc(
 				uv       = uv,
 				tangent  = tangent,
 			})
-			if mesh.vertex_count == 0 && len(group.records) == 1 {
-				mesh.bounds_min = world
-				mesh.bounds_max = world
-			} else {
-				for axis in 0 ..< 3 {
-					mesh.bounds_min[axis] = min(mesh.bounds_min[axis], world[axis])
-					mesh.bounds_max[axis] = max(mesh.bounds_max[axis], world[axis])
-				}
-			}
+			level_brush_mesh_expand_bounds(mesh, world)
 			mesh.vertex_count += 1
 		}
 		for i in 1 ..< face.count - 1 {
@@ -301,6 +341,46 @@ level_brush_mesh_add_convex :: proc(
 			mesh.triangle_count += 1
 		}
 	}
+	return true
+}
+
+@(private)
+level_brush_mesh_add_mesh_primitive :: proc(
+	mesh: ^LEVEL_BRUSH_MESH,
+	brush: ^LEVEL_BRUSH,
+	default_material: string,
+	allocator: mem.Allocator,
+) -> bool {
+	primitive, built := level_mesh_primitive_build(brush, allocator)
+	if !built {
+		level_mesh_primitive_free(&primitive)
+		return false
+	}
+	defer level_mesh_primitive_free(&primitive)
+	material := len(brush.texture) > 0 ? brush.texture : default_material
+	if len(material) == 0 do material = "default"
+	group_index := level_brush_mesh_group_index(mesh, material, allocator)
+	group := &mesh.groups[group_index]
+	base := u32(len(group.records))
+	for i in 0 ..< len(primitive.positions) {
+		world := level_brush_local_to_world(brush, primitive.positions[i])
+		normal := brush_quat_rotate(brush.rotation, primitive.normals[i])
+		normal_length := math.sqrt(brush_dot3(normal, normal))
+		if normal_length > 1e-6 {
+			normal = {normal[0] / normal_length, normal[1] / normal_length, normal[2] / normal_length}
+		}
+		tangent_axis, _ := brush_plane_basis(normal)
+		append(&group.records, cook.Vertex_Record {
+			position = world,
+			normal   = normal,
+			uv       = primitive.uvs[i],
+			tangent  = {tangent_axis[0], tangent_axis[1], tangent_axis[2], 1},
+		})
+		level_brush_mesh_expand_bounds(mesh, world)
+		mesh.vertex_count += 1
+	}
+	for index in primitive.indices do append(&group.indices, base + index)
+	mesh.triangle_count += len(primitive.indices) / 3
 	return true
 }
 
@@ -320,6 +400,13 @@ level_brush_mesh_build :: proc(
 					level_brush_mesh_free(&mesh, allocator)
 					return {}, false
 				}
+			}
+			continue
+		}
+		if level_brush_kind_is_mesh_primitive(brush.kind) {
+			if !level_brush_mesh_add_mesh_primitive(&mesh, &brush, brush.texture, allocator) {
+				level_brush_mesh_free(&mesh, allocator)
+				return {}, false
 			}
 			continue
 		}
