@@ -45,7 +45,7 @@ level_pcg_graph_params_button :: proc(
 	return CGUI.Make_Button(gui, parent, CGUI.Button_Opts {
 		Base_Opts = CGUI.Base_Opts {
 			name         = name,
-			min_size     = {min_width, 22},
+			min_size     = {min_width, 20},
 			size_flags_h = {.Shrink_Center},
 			size_flags_v = {.Fill},
 			use_theme    = true,
@@ -66,7 +66,7 @@ level_pcg_graph_params_box :: proc(
 	return CGUI.Make_Text_Box(gui, parent, CGUI.Text_Box_Opts {
 		Base_Opts = CGUI.Base_Opts {
 			name         = name,
-			min_size     = {min_width, 22},
+			min_size     = {min_width, 20},
 			size_flags_h = {.Fill, .Expand},
 			size_flags_v = {.Fill},
 			use_theme    = true,
@@ -158,8 +158,8 @@ level_pcg_graph_parameters_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			name         = "level.pcg.params",
 			size_flags_h = {.Fill},
 			size_flags_v = {.Fill},
-			min_size     = {0, 22},
-			separation   = 6,
+			min_size     = {0, 20},
+			separation   = 4,
 		},
 	})
 	open_button := level_pcg_graph_params_button(
@@ -181,8 +181,8 @@ level_pcg_graph_parameters_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			name         = "level.pcg.params.edit1",
 			size_flags_h = {.Fill},
 			size_flags_v = {.Fill},
-			min_size     = {0, 24},
-			separation   = 6,
+			min_size     = {0, 20},
+			separation   = 4,
 		},
 	})
 	_ = level_pcg_graph_params_field_label(gui, LEVEL_PCG_GRAPH.params_edit_row, "level.pcg.params.name.label", "Name")
@@ -207,8 +207,8 @@ level_pcg_graph_parameters_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			name         = "level.pcg.params.edit2",
 			size_flags_h = {.Fill},
 			size_flags_v = {.Fill},
-			min_size     = {0, 24},
-			separation   = 6,
+			min_size     = {0, 20},
+			separation   = 4,
 		},
 	})
 	_ = level_pcg_graph_params_field_label(gui, LEVEL_PCG_GRAPH.params_edit_row2, "level.pcg.params.desc.label", "Description")

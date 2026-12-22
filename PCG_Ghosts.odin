@@ -720,8 +720,9 @@ level_pcg_ghost_build_applied :: proc(
 				continue
 			}
 			seen += 1
+			layer_key := .Splat_Mask in flags ? point.layer : u8(0)
 			color := level_pcg_ghost_variant_colour(
-				point.asset_slot, level_pcg_ghost_colour(point.pipeline, point.layer),
+				point.asset_slot, level_pcg_ghost_colour(point.pipeline, layer_key),
 			)
 			if .Density in flags {
 				brightness := clamp(point.density, 0.25, 2)

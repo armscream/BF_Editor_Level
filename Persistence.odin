@@ -151,9 +151,15 @@ level_terrain_pull_from_bmap :: proc() {
 		return
 	}
 	if info.tiled {
-		if !Core.engine_mapdb_terrain_materialize(&terrain.heights[0], u32(len(terrain.heights))) do return
+		if !Core.engine_mapdb_terrain_materialize(&terrain.heights[0], u32(len(terrain.heights))) {
+			level_terrain_clear(terrain, EXT.allocator)
+			return
+		}
 	} else {
-		if !Core.engine_mapdb_terrain_copy(&terrain.heights[0], u32(len(terrain.heights))) do return
+		if !Core.engine_mapdb_terrain_copy(&terrain.heights[0], u32(len(terrain.heights))) {
+			level_terrain_clear(terrain, EXT.allocator)
+			return
+		}
 	}
 	if terrain.base != nil && len(terrain.base) == len(terrain.heights) {
 		copy(terrain.base, terrain.heights)
@@ -171,16 +177,26 @@ level_terrain_pull_from_bmap :: proc() {
 @(private)
 level_file_load_for_bmap :: proc(bmap_path: string, allocator: mem.Allocator) -> bool {
 	if len(bmap_path) == 0 do return true
+	loaded_ok := true
 	if path, ok := level_blevel_path_for_load(bmap_path, allocator); ok {
 		defer delete(path, allocator)
-		if os.exists(path) && !level_file_load(path) do return false
+		if os.exists(path) && !level_file_load(path) {
+			loaded_ok = false
+			level_log(
+				fmt.tprintf("authoring: could not decode %s; using the map terrain\n", filepath.base(path)),
+				reveal = true,
+			)
+		}
 	}
+	// Even a corrupt sidecar must not hide the terrain that already lives in the
+	// .bmap, so fall back to it before reporting the failure.
 	level_terrain_pull_from_bmap()
 	level_post_sync_on_load()
+	level_material_sync_from_mapdb_on_load()
 	// Restoring a level must put the viewport on the terrain it just loaded, not
 	// leave the camera where the editor's whole-scene auto-frame would fling it.
 	level_terrain_frame_camera(&LEVEL_DOC_VALUE.terrain)
-	return true
+	return loaded_ok
 }
 
 // level_post_sync_on_load reconciles the authoring post cache with the .bmap

@@ -718,7 +718,7 @@ level_pcg_bake_generator :: proc(id: CoreEditor.Level_Object_ID) -> bool {
 	}
 	defer delete(root, EXT.allocator)
 
-	stem := fmt.tprintf("pcg_%v", u64(generator.id))
+	stem := fmt.aprintf("pcg_%v", u64(generator.id), allocator = EXT.allocator)
 	defer delete(stem, EXT.allocator)
 	meshes_dir, meshes_err := filepath.join({root, "pcg", "meshes"}, EXT.allocator)
 	if meshes_err != nil {

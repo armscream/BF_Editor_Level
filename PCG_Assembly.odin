@@ -38,11 +38,11 @@ level_pcg_socket_catalog_entry_free :: proc(
 	allocator := context.allocator,
 ) {
 	if entry == nil do return
-	if len(entry.name) > 0 do delete(entry.name)
-	if len(entry.category) > 0 do delete(entry.category)
-	if len(entry.tags) > 0 do delete(entry.tags)
-	if len(entry.accept_tags) > 0 do delete(entry.accept_tags)
-	if len(entry.reject_tags) > 0 do delete(entry.reject_tags)
+	if len(entry.name) > 0 do delete(entry.name, allocator)
+	if len(entry.category) > 0 do delete(entry.category, allocator)
+	if len(entry.tags) > 0 do delete(entry.tags, allocator)
+	if len(entry.accept_tags) > 0 do delete(entry.accept_tags, allocator)
+	if len(entry.reject_tags) > 0 do delete(entry.reject_tags, allocator)
 	entry^ = {}
 }
 
@@ -370,7 +370,7 @@ LEVEL_PCG_ASSEMBLY_OPEN_SOCKET :: struct {
 
 level_pcg_assembly_result_free :: proc(result: ^LEVEL_PCG_ASSEMBLY_RESULT, allocator := context.allocator) {
 	if result == nil do return
-	if len(result.message) > 0 do delete(result.message)
+	if len(result.message) > 0 do delete(result.message, allocator)
 	if result.pieces != nil do delete(result.pieces)
 	result^ = {}
 }

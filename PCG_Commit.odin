@@ -32,6 +32,9 @@ LEVEL_PCG_ENTITY_SNAPSHOT :: struct {
 	// Owned compact shape/point copies; valid until the snapshot is freed.
 	physics_shapes: []Core.Map_DB_Physics_Shape,
 	physics_points: [][3]f32,
+	// Owned Entity Spawner archetype applied to the spawned entity, empty when
+	// the source point carried none.
+	archetype: string,
 }
 
 @(private)
@@ -40,6 +43,7 @@ level_pcg_entity_snapshot_free :: proc(snapshot: ^LEVEL_PCG_ENTITY_SNAPSHOT, all
 	if len(snapshot.name) > 0 do delete(snapshot.name, allocator)
 	if len(snapshot.model_source) > 0 do delete(snapshot.model_source, allocator)
 	if len(snapshot.asset_source) > 0 do delete(snapshot.asset_source, allocator)
+	if len(snapshot.archetype) > 0 do delete(snapshot.archetype, allocator)
 	Core.map_db_physics_shapes_destroy(snapshot.physics_shapes, snapshot.physics_points, allocator)
 	snapshot^ = {}
 }
@@ -75,6 +79,7 @@ level_pcg_entity_snapshot_from_desc :: proc(
 	entity_index: u32,
 	desc: Core.Map_DB_Entity_Desc,
 	allocator := context.allocator,
+	archetype := "",
 ) -> LEVEL_PCG_ENTITY_SNAPSHOT {
 	snapshot := LEVEL_PCG_ENTITY_SNAPSHOT {
 		stable_id     = stable_id,
@@ -87,6 +92,7 @@ level_pcg_entity_snapshot_from_desc :: proc(
 		bounds        = desc.bounds,
 		has_physics   = desc.has_physics,
 		physics       = desc.physics,
+		archetype     = len(archetype) > 0 ? strings.clone(archetype, allocator) : "",
 	}
 	if desc.has_physics {
 		src := desc
@@ -135,6 +141,9 @@ level_pcg_entity_snapshot_from_info :: proc(
 	if info.asset_source_length > 0 {
 		snapshot.asset_source = strings.clone(string(info.asset_source[:info.asset_source_length]), allocator)
 	}
+	if info.archetype_length > 0 {
+		snapshot.archetype = strings.clone(string(info.archetype[:info.archetype_length]), allocator)
+	}
 	return snapshot
 }
 
@@ -161,10 +170,11 @@ level_pcg_generator_set_override :: proc(
 ) -> int {
 	if generator == nil || stable_id == CoreEditor.LEVEL_OBJECT_ID_INVALID do return -1
 	override := LEVEL_PCG_OVERRIDE {
-		stable_id = stable_id,
-		position  = position,
-		rotation  = rotation,
-		scale     = scale,
+		stable_id     = stable_id,
+		position      = position,
+		rotation      = rotation,
+		scale         = scale,
+		has_transform = true,
 	}
 	if index := level_pcg_override_index(generator, stable_id); index >= 0 {
 		override.has_asset_slot = generator.overrides[index].has_asset_slot
@@ -368,9 +378,11 @@ level_pcg_apply_overrides :: proc(
 		found := false
 		for &point in points {
 			if point.id != override.stable_id do continue
-			point.position = override.position
-			point.rotation = override.rotation
-			point.scale = override.scale
+			if override.has_transform {
+				point.position = override.position
+				point.rotation = override.rotation
+				point.scale = override.scale
+			}
 			if override.has_asset_slot do point.asset_slot = override.asset_slot
 			point.flags |= {.Overridden}
 			found = true
@@ -524,6 +536,16 @@ level_pcg_commit_default_set_transform :: proc(
 }
 
 @(private)
+level_pcg_commit_default_set_archetype :: proc(
+	user: rawptr,
+	entity_index: u32,
+	archetype: string,
+) -> Core.Map_DB_Service_Result {
+	_ = user
+	return Core.engine_mapdb_set_entity_archetype(entity_index, archetype)
+}
+
+@(private)
 level_pcg_commit_hooks_default :: proc() -> LEVEL_PCG_COMMIT_HOOKS {
 	return LEVEL_PCG_COMMIT_HOOKS {
 		spawn  = level_pcg_commit_default_spawn,
@@ -531,6 +553,7 @@ level_pcg_commit_hooks_default :: proc() -> LEVEL_PCG_COMMIT_HOOKS {
 		get    = level_pcg_commit_default_get,
 		spawn_at = level_pcg_commit_default_spawn_at,
 		set_transform = level_pcg_commit_default_set_transform,
+		set_archetype = level_pcg_commit_default_set_archetype,
 	}
 }
 
@@ -612,15 +635,32 @@ level_pcg_commit_generator :: proc(
 		level_pcg_generator_set_status(generator, .Error, "PCG commit hooks are incomplete")
 		return false
 	}
+	if hooks.set_archetype == nil {
+		for &point in points {
+			if len(level_pcg_point_archetype(&point)) > 0 {
+				level_pcg_generator_set_status(
+					generator, .Error,
+					"PCG commit hooks cannot apply Entity Spawner archetypes",
+				)
+				return false
+			}
+		}
+	}
 	user := hooks_arg != nil ? hooks.user : nil
 
 	before_committed := make([]LEVEL_PCG_COMMITTED_ENTITY, len(generator.committed), EXT.allocator)
 	copy(before_committed, generator.committed[:])
 	before_overrides := make([]LEVEL_PCG_OVERRIDE, len(generator.overrides), EXT.allocator)
 	copy(before_overrides, generator.overrides[:])
+	before_points := make([]LEVEL_PCG_POINT, len(points), EXT.allocator)
+	copy(before_points, points)
+	defer delete(before_points, EXT.allocator)
+	before_bounds := preview.bounds
+	before_have_bounds := preview.have_bounds
 
 	prefix_label := len(preview.output_label) > 0 ? preview.output_label : "PCG"
 	prefix := fmt.tprintf("%s #%v ", prefix_label, u64(generator.id))
+	owner_marker := fmt.tprintf(" #%v ", u64(generator.id))
 	point_by_id := make(map[CoreEditor.Level_Object_ID]int, len(points))
 	defer delete(point_by_id)
 	for point, i in points {
@@ -643,7 +683,7 @@ level_pcg_commit_generator :: proc(
 			continue
 		}
 		name := info.name_length > 0 ? string(info.name[:info.name_length]) : ""
-		if !strings.has_prefix(name, prefix) {
+		if !strings.contains(name, owner_marker) {
 			// The index was recycled by an unrelated entity; never remove it.
 			dropped_stale += 1
 			continue
@@ -681,6 +721,26 @@ level_pcg_commit_generator :: proc(
 		points[point_index].flags |= {.Overridden}
 		captured_overrides += 1
 	}
+
+	// Kept entities follow the graph's Entity Spawner archetype when it changes.
+	archetype_updates_failed := 0
+	if hooks.set_archetype != nil {
+		for &point in points {
+			entity_index, kept := kept_by_id[point.id]
+			if !kept do continue
+			info: Core.Map_DB_Entity_Info
+			if hooks.get(user, entity_index, &info).error != .None do continue
+			current := ""
+			if info.archetype_length > 0 {
+				current = string(info.archetype[:info.archetype_length])
+			}
+			wanted := level_pcg_point_archetype(&point)
+			if strings.equal_fold(current, wanted) do continue
+			if hooks.set_archetype(user, entity_index, wanted).error != .None {
+				archetype_updates_failed += 1
+			}
+		}
+	}
 	if captured_overrides > 0 && preview_index >= 0 {
 		preview := &LEVEL_PCG_STATE_VALUE.previews[preview_index]
 		if len(preview.points) > 0 {
@@ -704,7 +764,7 @@ level_pcg_commit_generator :: proc(
 	defer delete(created)
 	created_snapshots := make([dynamic]LEVEL_PCG_ENTITY_SNAPSHOT, 0, len(points), EXT.allocator)
 
-	for point, point_index in points {
+	for &point, point_index in points {
 		if _, existing := kept_by_id[point.id]; existing do continue
 		if _, already := new_by_id[point.id]; already do continue
 		asset := &generator.assets[int(point.asset_slot)]
@@ -721,8 +781,15 @@ level_pcg_commit_generator :: proc(
 			asset_id     = asset.asset_id,
 			asset_source = asset.source,
 		}
+		archetype := level_pcg_point_archetype(&point)
 		result, entity_index := hooks.spawn(user, desc)
+		archetype_failed := false
+		if result.error == .None && len(archetype) > 0 && hooks.set_archetype != nil {
+			result = hooks.set_archetype(user, entity_index, archetype)
+			archetype_failed = result.error != .None
+		}
 		if result.error != .None {
+			if archetype_failed do _ = hooks.remove(user, entity_index)
 			delete(name)
 			message := level_pcg_commit_error_text(result)
 			for created_index in created {
@@ -733,7 +800,20 @@ level_pcg_commit_generator :: proc(
 			}
 			delete(created_snapshots)
 			delete(before_committed, EXT.allocator)
+			if generator.overrides != nil do delete(generator.overrides)
+			generator.overrides = nil
+			if len(before_overrides) > 0 {
+				generator.overrides = make(
+					[dynamic]LEVEL_PCG_OVERRIDE, len(before_overrides), len(before_overrides), EXT.allocator,
+				)
+				copy(generator.overrides[:], before_overrides)
+			}
 			delete(before_overrides, EXT.allocator)
+			if len(preview.points) == len(before_points) {
+				copy(preview.points, before_points)
+			}
+			preview.bounds = before_bounds
+			preview.have_bounds = before_have_bounds
 			level_pcg_generator_set_status(
 				generator, .Error,
 				fmt.tprintf("PCG commit failed while creating entity #%d: %s", point_index, message),
@@ -742,7 +822,9 @@ level_pcg_commit_generator :: proc(
 		}
 		append(
 			&created_snapshots,
-			level_pcg_entity_snapshot_from_desc(point.id, entity_index, desc, EXT.allocator),
+			level_pcg_entity_snapshot_from_desc(
+				point.id, entity_index, desc, EXT.allocator, archetype,
+			),
 		)
 		delete(name)
 		new_by_id[point.id] = entity_index
@@ -816,6 +898,11 @@ level_pcg_commit_generator :: proc(
 	conflict_suffix := ""
 	if override_conflicts > 0 {
 		conflict_suffix = fmt.tprintf(", %d override conflict(s)", override_conflicts)
+	}
+	if archetype_updates_failed > 0 {
+		conflict_suffix = fmt.tprintf(
+			"%s, %d archetype update(s) failed", conflict_suffix, archetype_updates_failed,
+		)
 	}
 	if len(failed_entries) > 0 {
 		level_pcg_generator_set_status(

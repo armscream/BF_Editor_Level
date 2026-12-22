@@ -97,8 +97,10 @@ level_slayer_save :: proc(
 
 	tmp := fmt.aprintf("%s.tmp", path, allocator = allocator)
 	defer delete(tmp, allocator)
-	if write_err := os.write_entire_file(tmp, data); write_err != nil do return false
-	_ = os.remove(path)
+	if write_err := os.write_entire_file(tmp, data); write_err != nil {
+		_ = os.remove(tmp)
+		return false
+	}
 	if rename_err := os.rename(tmp, path); rename_err != nil {
 		_ = os.remove(tmp)
 		return false

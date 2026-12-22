@@ -119,6 +119,22 @@ level_doc_reset_layers :: proc() {
 	// A background tiled build belongs to the old document; discard it before the
 	// layers it would install into are gone.
 	level_terrain_generation_discard()
+	level_undo_drop_all()
+	if LEVEL.sculpt_undo_before != nil {
+		delete(LEVEL.sculpt_undo_before, EXT.allocator)
+		LEVEL.sculpt_undo_before = nil
+	}
+	LEVEL.sculpt_undo_region_id = 0
+	LEVEL.sculpt_stroking = false
+	if LEVEL.splat_undo_before != nil {
+		delete(LEVEL.splat_undo_before, EXT.allocator)
+		LEVEL.splat_undo_before = nil
+	}
+	LEVEL.splat_undo_region_id = 0
+	LEVEL.splat_stroking = false
+	level_brush_handle_release()
+	level_brush_edit_release()
+	level_layer_edit_release()
 	// The document identity changed: the old terrain node went with the old map,
 	// so only free the layer (never remove an index from the new document).
 	level_terrain_free(&LEVEL_DOC_VALUE.terrain, EXT.allocator)
@@ -281,6 +297,7 @@ level_terrain_reserve :: proc(
 	origin: [3]f32,
 	allocator := context.allocator,
 ) -> bool {
+	previous_revision := terrain.revision
 	level_terrain_clear(terrain, allocator)
 	if cells == 0 || !(cell_size > 0) do return false
 
@@ -301,7 +318,7 @@ level_terrain_reserve :: proc(
 	terrain.height_curve = .Linear
 	terrain.brush_sequence = 0
 	for &rule in terrain.surface_rules do rule = TERRAIN_SURFACE_RULE_DEFAULT
-	terrain.revision += 1
+	terrain.revision = previous_revision + 1
 	level_touch_authoring()
 
 	// A fresh terrain starts on the reserved base layer (no splat).
@@ -778,15 +795,6 @@ LEVEL_TERRAIN_DOC_SNAPSHOT :: struct {
 }
 
 @(private)
-level_terrain_region_by_id :: proc(region_id: u64) -> ^LEVEL_TERRAIN {
-	for i in 0 ..< level_terrain_region_count() {
-		region := level_terrain_region_at(i)
-		if region != nil && region.region_id == region_id do return region
-	}
-	return nil
-}
-
-@(private)
 level_terrain_doc_snapshot_capture :: proc(
 	allocator := context.allocator,
 ) -> (snapshot: LEVEL_TERRAIN_DOC_SNAPSHOT, ok: bool) {
@@ -1041,6 +1049,15 @@ level_terrain_region_at :: proc(index: int) -> ^LEVEL_TERRAIN {
 	i := index - 1
 	if i < 0 || i >= len(LEVEL_DOC_VALUE.other_terrains) do return nil
 	return &LEVEL_DOC_VALUE.other_terrains[i]
+}
+
+@(private)
+level_terrain_region_by_id :: proc(region_id: u64) -> ^LEVEL_TERRAIN {
+	if LEVEL_DOC_VALUE.terrain.region_id == region_id do return &LEVEL_DOC_VALUE.terrain
+	for &region in LEVEL_DOC_VALUE.other_terrains {
+		if region.region_id == region_id do return &region
+	}
+	return nil
 }
 
 // level_terrain_active returns the region the editor tools edit.
@@ -1576,6 +1593,12 @@ LEVEL_BRUSH_KIND :: enum u8 {
 	Cylinder,
 	Stairs,
 	Convex,
+	Plane,
+	Sphere,
+	Capsule,
+	Cone,
+	Wedge,
+	Quad,
 }
 
 // LEVEL_BRUSH_CLIP_KEEP selects which half of a clip survives.
@@ -2035,7 +2058,7 @@ LEVEL_BRUSH_TYPE :: struct {
 }
 
 @(private)
-LEVEL_BRUSH_TYPE_COUNT :: 4
+LEVEL_BRUSH_TYPE_COUNT :: 10
 
 @(private)
 LEVEL_BRUSH_TYPES := [LEVEL_BRUSH_TYPE_COUNT]LEVEL_BRUSH_TYPE {
@@ -2043,4 +2066,10 @@ LEVEL_BRUSH_TYPES := [LEVEL_BRUSH_TYPE_COUNT]LEVEL_BRUSH_TYPE {
 	{label = "Cylinder", kind = .Cylinder, size = {1, 2, 1}, param = 16},
 	{label = "Stairs", kind = .Stairs, size = {2, 1, 2}, param = 8},
 	{label = "Convex", kind = .Convex, size = {2, 2, 2}},
+	{label = "Plane", kind = .Plane, size = {4, 0.05, 4}},
+	{label = "Sphere", kind = .Sphere, size = {2, 2, 2}, param = 8},
+	{label = "Capsule", kind = .Capsule, size = {1.2, 2.8, 1.2}, param = 8},
+	{label = "Cone", kind = .Cone, size = {2, 2, 2}, param = 8},
+	{label = "Wedge", kind = .Wedge, size = {2, 2, 2}},
+	{label = "Quad", kind = .Quad, size = {4, 4, 0.05}},
 }

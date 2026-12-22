@@ -1092,3 +1092,51 @@ test_brush_translation_snaps_to_grid_and_vertices :: proc(t: ^testing.T) {
 	_, hidden := level_brush_vertex_snap_adjust(&surface, ids[:], 0.25, context.allocator)
 	testing.expect(t, !hidden, "hidden brushes are not snap targets")
 }
+
+@(test)
+test_brush_plane_topology_clamps_thickness :: proc(t: ^testing.T) {
+	brush := brush_test_make(.Plane, {0, 0, 0}, {4, 0, 4}, 0)
+	topology, err := level_brush_topology(&brush, context.allocator)
+	defer level_brush_topology_free(&topology)
+
+	testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect_value(t, len(topology.vertices), 8)
+	testing.expect_value(t, len(topology.faces), 6)
+	lo, hi := brush_test_bounds(topology.vertices[:])
+	testing.expect(t, abs(lo.x + 2) < 1e-3 && abs(hi.x - 2) < 1e-3)
+	testing.expect(t, abs(lo.y + 0.005) < 1e-3 && abs(hi.y - 0.005) < 1e-3)
+	testing.expect(t, abs(lo.z + 2) < 1e-3 && abs(hi.z - 2) < 1e-3)
+}
+
+@(test)
+test_brush_primitive_topologies :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		kind:  LEVEL_BRUSH_KIND,
+		size:  [3]f32,
+		param: u32,
+	}{
+		{.Sphere, {2, 2, 2}, 8},
+		{.Capsule, {1.2, 2.8, 1.2}, 8},
+		{.Cone, {2, 2, 2}, 8},
+		{.Wedge, {2, 2, 2}, 0},
+		{.Quad, {4, 4, 0.05}, 0},
+	}
+	for c in cases {
+		brush := brush_test_make(c.kind, {0, 0, 0}, c.size, c.param)
+		topology, err := level_brush_topology(&brush, context.allocator)
+		defer level_brush_topology_free(&topology)
+
+		testing.expectf(t, err == BRUSH_TOPOLOGY_ERROR.None, "%v topology: %v", c.kind, err)
+		if err != BRUSH_TOPOLOGY_ERROR.None do continue
+		testing.expectf(t, len(topology.vertices) >= 4, "%v needs vertices", c.kind)
+		testing.expectf(t, len(topology.faces) >= 4, "%v needs faces", c.kind)
+		lo, hi := brush_test_bounds(topology.vertices[:])
+		for axis in 0 ..< 3 {
+			limit := c.size[axis] * 0.5 + 0.02
+			testing.expectf(
+				t, abs(lo[axis]) <= limit && abs(hi[axis]) <= limit,
+				"%v axis %d bounds %v..%v", c.kind, axis, lo[axis], hi[axis],
+			)
+		}
+	}
+}

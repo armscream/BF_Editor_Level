@@ -36,11 +36,12 @@ BRUSH_FACE :: struct {
 @(private)
 BRUSH_TOPOLOGY :: struct {
 	// World-space vertices and per-face polygon indices (faces concatenated).
-	vertices: [dynamic][3]f32,
-	indices:  [dynamic]u32,
-	faces:    [dynamic]BRUSH_FACE,
+	vertices:  [dynamic][3]f32,
+	indices:   [dynamic]u32,
+	faces:     [dynamic]BRUSH_FACE,
 	// Unique undirected edges as vertex-index pairs.
-	edges:    [dynamic][2]u32,
+	edges:     [dynamic][2]u32,
+	allocator: mem.Allocator,
 }
 
 @(private)
@@ -100,6 +101,16 @@ level_brush_convex_planes :: proc(
 	return planes
 }
 
+// level_brush_primitive_sides reads the side count of a rounded primitive.
+// Zero selects the default tessellation; the cap keeps brush topology cheap.
+@(private)
+level_brush_primitive_sides :: proc(param: u32) -> int {
+	sides := int(param)
+	if sides < 4 do sides = 8
+	if sides > 32 do sides = 32
+	return sides
+}
+
 // level_brush_local_planes builds the brush's half-spaces in local space. A
 // brush's planes are local to `position`/`rotation`, matching the primitives,
 // which derive their planes from `size` around the origin.
@@ -109,10 +120,12 @@ level_brush_local_planes :: proc(
 	allocator := context.allocator,
 ) -> (planes: []LEVEL_PLANE, ok: bool) {
 	switch brush.kind {
-	case .Box:
+	case .Box, .Plane, .Quad:
 		hx := brush.size.x * 0.5
 		hy := brush.size.y * 0.5
 		hz := brush.size.z * 0.5
+		if brush.kind == .Plane do hy = max(brush.size.y, 0.01) * 0.5
+		if brush.kind == .Quad do hz = max(brush.size.z, 0.01) * 0.5
 		if hx <= 0 || hy <= 0 || hz <= 0 do return nil, false
 		planes = make([]LEVEL_PLANE, 6, allocator)
 		planes[0] = {normal = {1, 0, 0}, distance = hx}
@@ -141,6 +154,91 @@ level_brush_local_planes :: proc(
 		}
 		planes[sides] = {normal = {0, 1, 0}, distance = half_h}
 		planes[sides + 1] = {normal = {0, -1, 0}, distance = half_h}
+		return planes, true
+	case .Sphere:
+		sides := level_brush_primitive_sides(brush.param)
+		rings := max(2, sides / 2)
+		rx := brush.size.x * 0.5
+		ry := brush.size.y * 0.5
+		rz := brush.size.z * 0.5
+		if rx <= 0 || ry <= 0 || rz <= 0 do return nil, false
+		planes = make([]LEVEL_PLANE, 2 + (rings - 1) * sides, allocator)
+		planes[0] = {normal = {0, 1, 0}, distance = ry}
+		planes[1] = {normal = {0, -1, 0}, distance = ry}
+		index := 2
+		for ring in 1 ..< rings {
+			theta := math.PI * f32(ring) / f32(rings)
+			sin_theta := math.sin(theta)
+			cos_theta := math.cos(theta)
+			for side in 0 ..< sides {
+				phi := 2 * math.PI * f32(side) / f32(sides)
+				n := [3]f32{sin_theta * math.cos(phi), cos_theta, sin_theta * math.sin(phi)}
+				distance := math.sqrt(
+					rx * rx * n[0] * n[0] + ry * ry * n[1] * n[1] + rz * rz * n[2] * n[2],
+				)
+				planes[index] = {normal = n, distance = distance}
+				index += 1
+			}
+		}
+		return planes, true
+	case .Capsule:
+		sides := level_brush_primitive_sides(brush.param)
+		rings := max(2, sides / 2)
+		radius := min(brush.size.x, brush.size.z) * 0.5
+		half_h := max(brush.size.y * 0.5 - radius, 0)
+		if radius <= 0 do return nil, false
+		planes = make([]LEVEL_PLANE, 2 + (rings - 1) * sides, allocator)
+		planes[0] = {normal = {0, 1, 0}, distance = radius + half_h}
+		planes[1] = {normal = {0, -1, 0}, distance = radius + half_h}
+		index := 2
+		for ring in 1 ..< rings {
+			theta := math.PI * f32(ring) / f32(rings)
+			sin_theta := math.sin(theta)
+			cos_theta := math.cos(theta)
+			for side in 0 ..< sides {
+				phi := 2 * math.PI * f32(side) / f32(sides)
+				n := [3]f32{sin_theta * math.cos(phi), cos_theta, sin_theta * math.sin(phi)}
+				planes[index] = {
+					normal = n,
+					distance = radius + half_h * abs(n[1]),
+				}
+				index += 1
+			}
+		}
+		return planes, true
+	case .Cone:
+		sides := level_brush_primitive_sides(brush.param)
+		half_h := brush.size.y * 0.5
+		radius := min(brush.size.x, brush.size.z) * 0.5
+		if half_h <= 0 || radius <= 0 do return nil, false
+		plane_len := 2 * half_h
+		length := math.sqrt(plane_len * plane_len + radius * radius)
+		planes = make([]LEVEL_PLANE, sides + 1, allocator)
+		for side in 0 ..< sides {
+			phi := 2 * math.PI * f32(side) / f32(sides)
+			planes[side] = {
+				normal = {
+					plane_len * math.cos(phi) / length,
+					radius / length,
+					plane_len * math.sin(phi) / length,
+				},
+				distance = radius * half_h / length,
+			}
+		}
+		planes[sides] = {normal = {0, -1, 0}, distance = half_h}
+		return planes, true
+	case .Wedge:
+		hx := brush.size.x * 0.5
+		hy := brush.size.y * 0.5
+		hz := brush.size.z * 0.5
+		if hx <= 0 || hy <= 0 || hz <= 0 do return nil, false
+		slope_len := math.sqrt(hz * hz + hy * hy)
+		planes = make([]LEVEL_PLANE, 5, allocator)
+		planes[0] = {normal = {1, 0, 0}, distance = hx}
+		planes[1] = {normal = {-1, 0, 0}, distance = hx}
+		planes[2] = {normal = {0, -1, 0}, distance = hy}
+		planes[3] = {normal = {0, 0, -1}, distance = hz}
+		planes[4] = {normal = {0, hz / slope_len, hy / slope_len}, distance = 0}
 		return planes, true
 	case .Convex:
 		if len(brush.planes) < 4 do return nil, false
@@ -193,6 +291,8 @@ brush_topology_add_edge :: proc(edges: ^[dynamic][2]u32, a, b: u32) {
 @(private)
 level_brush_topology_free :: proc(topology: ^BRUSH_TOPOLOGY) {
 	if topology == nil do return
+	allocator := topology.allocator
+	if allocator.procedure == nil do allocator = context.allocator
 	delete(topology.vertices)
 	delete(topology.indices)
 	delete(topology.faces)
@@ -289,7 +389,7 @@ level_brush_sync_faces :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocat
 	new_faces := make([dynamic]LEVEL_BRUSH_FACE, 0, len(topology.faces), allocator)
 	new_vertices := make([dynamic][3]f32, 0, len(topology.vertices), allocator)
 	matched := make([]bool, len(old_faces), allocator)
-	defer delete(matched)
+	defer delete(matched, allocator)
 
 	next_id := u32(1)
 	for face in old_faces {
@@ -357,8 +457,12 @@ level_brush_sync_faces :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocat
 	}
 	if old_faces != nil do delete(old_faces, allocator)
 	if old_vertices != nil do delete(old_vertices, allocator)
-	brush.faces = new_faces[:]
-	brush.face_vertices = new_vertices[:]
+	brush.faces = make([]LEVEL_BRUSH_FACE, len(new_faces), allocator)
+	copy(brush.faces, new_faces[:])
+	delete(new_faces)
+	brush.face_vertices = make([][3]f32, len(new_vertices), allocator)
+	copy(brush.face_vertices, new_vertices[:])
+	delete(new_vertices)
 	return true
 }
 
@@ -373,7 +477,7 @@ level_brush_inherit_faces :: proc(
 	if len(dst.faces) == 0 || len(src.faces) == 0 do return
 
 	matches := make([]int, len(dst.faces), allocator)
-	defer delete(matches)
+	defer delete(matches, allocator)
 	for &match in matches do match = -1
 
 	for dst_face, dst_index in dst.faces {
@@ -422,10 +526,29 @@ level_brush_inherit_faces :: proc(
 		if len(dst_face.material) > 0 do delete(dst_face.material, allocator)
 		dst_face.material = ""
 		if len(old.material) > 0 do dst_face.material = strings.clone(old.material, allocator)
-		dst_face.uv_u = old.uv_u
-		dst_face.uv_v = old.uv_v
+		uv_u := brush_quat_inverse_rotate(
+			dst.rotation, brush_quat_rotate(src.rotation, old.uv_u),
+		)
+		uv_v := brush_quat_inverse_rotate(
+			dst.rotation, brush_quat_rotate(src.rotation, old.uv_v),
+		)
+		delta_world := [3]f32{
+			dst.position.x - src.position.x,
+			dst.position.y - src.position.y,
+			dst.position.z - src.position.z,
+		}
+		delta_local := brush_quat_inverse_rotate(src.rotation, delta_world)
+		du := brush_dot3(old.uv_u, delta_local)
+		dv := brush_dot3(old.uv_v, delta_local)
+		c := math.cos(old.uv_rotation)
+		s := math.sin(old.uv_rotation)
+		dst_face.uv_u = uv_u
+		dst_face.uv_v = uv_v
 		dst_face.uv_scale = old.uv_scale
-		dst_face.uv_offset = old.uv_offset
+		dst_face.uv_offset = {
+			old.uv_offset[0] + (du * c - dv * s) * old.uv_scale[0],
+			old.uv_offset[1] + (du * s + dv * c) * old.uv_scale[1],
+		}
 		dst_face.uv_rotation = old.uv_rotation
 		dst_face.flags = old.flags
 	}
@@ -546,8 +669,11 @@ level_brush_topology_build :: proc(
 ) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
 	if len(planes) < 4 do return {}, .Too_Few_Planes
 
+	topology.allocator = allocator
 	normalized := make([]LEVEL_PLANE, len(planes), allocator)
 	defer delete(normalized, allocator)
+	sources := make([]int, len(planes), allocator)
+	defer delete(sources, allocator)
 	for plane, i in planes {
 		length := math.sqrt(brush_dot3(plane.normal, plane.normal))
 		if length < BRUSH_PLANE_EPSILON do return {}, .Degenerate_Plane
@@ -575,6 +701,7 @@ level_brush_topology_build :: proc(
 		}
 		if duplicate do continue
 		normalized[n] = normalized[i]
+		sources[n] = i
 		n += 1
 	}
 	if n < 4 do return {}, .Too_Few_Planes
@@ -668,7 +795,7 @@ level_brush_topology_build :: proc(
 		first := len(topology.indices)
 		for vertex_index in gathered do append(&topology.indices, vertex_index)
 		append(&topology.faces, BRUSH_FACE {
-			plane_index = plane_index,
+			plane_index = sources[plane_index],
 			first = first,
 			count = len(gathered),
 		})
@@ -740,6 +867,14 @@ level_brush_recenter_convex :: proc(
 		plane.distance += brush_dot3(normal, delta)
 	}
 	local_shift := brush_quat_inverse_rotate(brush.rotation, delta)
+	for &face in brush.faces {
+		du := brush_dot3(face.uv_u, local_shift)
+		dv := brush_dot3(face.uv_v, local_shift)
+		c := math.cos(face.uv_rotation)
+		s := math.sin(face.uv_rotation)
+		face.uv_offset[0] -= (du * c - dv * s) * face.uv_scale[0]
+		face.uv_offset[1] -= (du * s + dv * c) * face.uv_scale[1]
+	}
 	for &vertex in brush.face_vertices {
 		vertex[0] += local_shift[0]
 		vertex[1] += local_shift[1]
@@ -789,12 +924,38 @@ level_brush_from_planes :: proc(
 ) -> LEVEL_BRUSH {
 	owned_texture := ""
 	if len(texture) > 0 do owned_texture = strings.clone(texture, allocator)
+	owned_planes := planes
+	if len(owned_planes) > 0 {
+		brush_normalize_planes(owned_planes)
+		kept := 0
+		for i in 0 ..< len(owned_planes) {
+			duplicate := false
+			for j in 0 ..< kept {
+				if abs(owned_planes[i].normal[0] - owned_planes[j].normal[0]) <= BRUSH_PLANE_EPSILON &&
+				   abs(owned_planes[i].normal[1] - owned_planes[j].normal[1]) <= BRUSH_PLANE_EPSILON &&
+				   abs(owned_planes[i].normal[2] - owned_planes[j].normal[2]) <= BRUSH_PLANE_EPSILON &&
+				   abs(owned_planes[i].distance - owned_planes[j].distance) <= BRUSH_TOPOLOGY_EPSILON {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate do continue
+			owned_planes[kept] = owned_planes[i]
+			kept += 1
+		}
+		if kept != len(owned_planes) {
+			cleaned := make([]LEVEL_PLANE, kept, allocator)
+			copy(cleaned, owned_planes[:kept])
+			delete(owned_planes, allocator)
+			owned_planes = cleaned
+		}
+	}
 	brush := LEVEL_BRUSH {
 		id = level_id_next(),
 		kind = .Convex,
 		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
 		texture = owned_texture,
-		planes = planes,
+		planes = owned_planes,
 	}
 	level_brush_sync_faces(&brush, allocator)
 	return brush

@@ -244,7 +244,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	log.info("[BF_Editor_Level] activate: PCG")
 	if level_add_tool(
 		LEVEL_PCG_TOOL_KEY, "PCG", "PCG", .Top, false, LEVEL_PANEL_MIN_W,
-		level_build_pcg_panel,
+		level_build_pcg_panel, "level_editor",
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the PCG panel")
 	}
@@ -466,8 +466,12 @@ level_add_tool :: proc(
 	default_on: bool,
 	min_width: f32,
 	build: CoreEditor.Editor_Tool_Build,
+	tab_host := "",
 ) -> u64 {
-	return CoreEditor.editor_add_tool(EXT.ep, key, title, menu, dock, default_on, min_width, build, rawptr(&EXT))
+	return CoreEditor.editor_add_tool(
+		EXT.ep, key, title, menu, dock, default_on, min_width, build,
+		rawptr(&EXT), tab_host,
+	)
 }
 
 @(private)

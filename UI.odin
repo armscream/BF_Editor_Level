@@ -23,12 +23,12 @@ import ProjectIO "../../Core/Project_IO"
 import mth "../../Core/BF_Math"
 import formats "../../Shared/Asset_Formats"
 
-LEVEL_PAD           :: f32(8)
+LEVEL_PAD           :: f32(6)
 LEVEL_HEADER        :: CoreUI.UI_WIDGET_HEADER_HEIGHT
 LEVEL_CONTENT_MIN_W :: f32(160)
 // LEVEL_PANEL_MIN_W is the layout floor the panel declares to the editor: the
 // content column plus the pad and scroll bar.
-LEVEL_PANEL_MIN_W   :: f32(260)
+LEVEL_PANEL_MIN_W   :: f32(240)
 LEVEL_DIALOG_HDR       :: "level/hdr"
 LEVEL_DIALOG_HEIGHTMAP :: "level/heightmap"
 LEVEL_DIALOG_MATERIAL  :: "level/material"
@@ -51,7 +51,7 @@ LEVEL_COLUMN_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
-	separation     = 4,
+	separation     = 3,
 	min_size       = {LEVEL_CONTENT_MIN_W, 0},
 	shrink_weight  = 1,
 }
@@ -59,7 +59,7 @@ LEVEL_COLUMN_STYLE := CoreUI.UI_Widget_Style {
 @(private)
 LEVEL_LABEL_STYLE := CoreUI.UI_Widget_Style {
 	no_margin     = true,
-	min_size      = {0, 13},
+	min_size      = {0, 15},
 	size_flags_h  = CoreUI.UI_SIZE_FILL,
 	shrink_weight = 1,
 	text          = {size = 11, valign = 1, clip = true, overrun = 1},
@@ -68,7 +68,7 @@ LEVEL_LABEL_STYLE := CoreUI.UI_Widget_Style {
 @(private)
 LEVEL_NOTE_STYLE := CoreUI.UI_Widget_Style {
 	no_margin     = true,
-	min_size      = {0, 11},
+	min_size      = {0, 13},
 	size_flags_h  = CoreUI.UI_SIZE_FILL,
 	shrink_weight = 1,
 	text          = {size = 10, valign = 1, clip = true, overrun = 1},
@@ -78,11 +78,11 @@ LEVEL_NOTE_STYLE := CoreUI.UI_Widget_Style {
 // height plus one pixel each side, not a full themed button.
 @(private)
 LEVEL_CONTROL_STYLE := CoreUI.UI_Widget_Style {
-	min_size      = {0, 16},
+	min_size      = {0, 18},
 	size_flags_h  = CoreUI.UI_SIZE_FILL,
 	shrink_weight = 1,
 	has_margin    = true,
-	margin        = {4, 1, 4, 1},
+	margin        = {3, 0, 3, 0},
 	text          = {size = 11, clip = true, overrun = 1},
 }
 
@@ -94,43 +94,43 @@ LEVEL_ROW_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
-	separation     = 4,
-	min_size       = {0, 16},
+	separation     = 3,
+	min_size       = {0, 18},
 	size_flags_h   = CoreUI.UI_SIZE_FILL,
 	shrink_weight  = 1,
 }
 
 @(private)
 LEVEL_ROW_BUTTON_STYLE := CoreUI.UI_Widget_Style {
-	min_size      = {0, 16},
+	min_size      = {0, 18},
 	size_flags_h  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
 	shrink_weight = 1,
 	has_margin    = true,
-	margin        = {4, 1, 4, 1},
+	margin        = {3, 0, 3, 0},
 	text          = {size = 11, align = 1, clip = true, overrun = 1},
 }
 
 @(private)
 LEVEL_FIELD_STYLE := CoreUI.UI_Widget_Style {
-	min_size      = {0, 16},
+	min_size      = {0, 18},
 	size_flags_h  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
 	shrink_weight = 1,
 	has_margin    = true,
-	margin        = {4, 1, 4, 1},
+	margin        = {3, 0, 3, 0},
 	text          = {size = 11},
 }
 
 @(private)
 LEVEL_ROW_LABEL_STYLE := CoreUI.UI_Widget_Style {
 	no_margin     = true,
-	min_size      = {56, 16},
+	min_size      = {56, 18},
 	shrink_weight = 1,
 	text          = {size = 11, valign = 1, clip = true, overrun = 1},
 }
 
 @(private)
 LEVEL_CHECK_STYLE := CoreUI.UI_Widget_Style {
-	min_size      = {0, 16},
+	min_size      = {0, 18},
 	size_flags_h  = CoreUI.UI_SIZE_FILL,
 	shrink_weight = 1,
 	has_margin    = true,
@@ -147,7 +147,7 @@ LEVEL_SECTION_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
-	separation     = 2,
+	separation     = 3,
 	size_flags_h   = CoreUI.UI_SIZE_FILL,
 	shrink_weight  = 1,
 }
@@ -157,18 +157,18 @@ LEVEL_BODY_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
-	separation     = 4,
+	separation     = 3,
 	size_flags_h   = CoreUI.UI_SIZE_FILL,
 	shrink_weight  = 1,
 }
 
 @(private)
 LEVEL_SECTION_HEADER_STYLE := CoreUI.UI_Widget_Style {
-	min_size      = {0, 12},
+	min_size      = {0, 14},
 	size_flags_h  = CoreUI.UI_SIZE_FILL,
 	shrink_weight = 1,
 	has_margin    = true,
-	margin        = {4, 0, 4, 0},
+	margin        = {3, 0, 3, 0},
 	text          = {size = 10, valign = 1, clip = true, overrun = 1},
 }
 
@@ -179,7 +179,7 @@ LEVEL_TIGHT_ROW_STYLE := CoreUI.UI_Widget_Style {
 	blank          = true,
 	no_margin      = true,
 	has_separation = true,
-	separation     = 4,
+	separation     = 3,
 	min_size       = {0, 18},
 	size_flags_h   = CoreUI.UI_SIZE_FILL,
 	shrink_weight  = 1,
@@ -1057,9 +1057,13 @@ LEVEL_UI :: struct {
 	hierarchy_tabs:     u64,
 	hierarchy_tree:     u64,
 	hierarchy_add:      u64,
-	hierarchy_add_menu:    u64,
-	hierarchy_add_entity:  u64,
-	hierarchy_add_mesh:    u64,
+	hierarchy_add_popup:   u64,
+	hierarchy_add_tree:    u64,
+	hierarchy_add_entries: [dynamic]LEVEL_HIER_ADD_ENTRY,
+	hierarchy_add_open:    bool,
+	hierarchy_add_rows:    int,
+	hierarchy_add_layout:  [4]f32,
+	hierarchy_add_layout_valid: bool,
 	hierarchy_context:     u64,
 	hierarchy_context_delete:    u64,
 	hierarchy_context_duplicate: u64,
@@ -1346,6 +1350,36 @@ level_scroll_max :: proc(scroll: u64) -> f32 {
 @(private)
 level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	return CoreUI.ui_editor_make_panel(level_widgets(), EXT.ui_ctx, parent, name, offsets, style)
+}
+
+@(private)
+level_popup_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_popup_panel == nil do return 0
+	return w.make_popup_panel(
+		w.instance, EXT.ui_ctx, parent, raw_data(name), u32(len(name)), offsets, style,
+	)
+}
+
+@(private)
+level_popup_panel_open :: proc(panel: u64) {
+	w := level_widgets()
+	if w == nil || w.popup_panel_open == nil || panel == 0 do return
+	w.popup_panel_open(w.instance, EXT.ui_ctx, panel)
+}
+
+@(private)
+level_popup_panel_close :: proc(panel: u64) {
+	w := level_widgets()
+	if w == nil || w.popup_panel_close == nil || panel == 0 do return
+	w.popup_panel_close(w.instance, EXT.ui_ctx, panel)
+}
+
+@(private)
+level_popup_panel_is_open :: proc(panel: u64) -> bool {
+	w := level_widgets()
+	if w == nil || w.popup_panel_is_open == nil || panel == 0 do return false
+	return w.popup_panel_is_open(w.instance, EXT.ui_ctx, panel)
 }
 
 @(private)
@@ -2666,7 +2700,7 @@ level_build_pcg_panel :: proc "c" (
 	EXT.panel_pcg = panel
 	level_shared_init()
 	if !level_build_column(
-		panel, "level.pcg.scroll", LEVEL_HEADER + LEVEL_PAD,
+		panel, "level.pcg.scroll", LEVEL_PAD,
 		&LEVEL.pcg_scroll, &LEVEL.pcg_column, "level.pcg.column",
 	) {
 		return

@@ -233,6 +233,35 @@ LEVEL_UNDO_ENTITY_FLAGS :: struct {
 }
 
 @(private)
+LEVEL_UNDO_ENTITY_COMPONENT :: struct {
+	type_key:      string,
+	instance_name: string,
+	fields:        []Core.Component_Field_Value,
+}
+
+@(private)
+LEVEL_UNDO_ENTITY_SYSTEM :: struct {
+	type_key: string,
+	enabled:  bool,
+	config:   []Core.Component_Field_Value,
+}
+
+@(private)
+LEVEL_UNDO_ENTITY_ADD :: struct {
+	entity_index:    u32,
+	name:            string,
+	transform:       Core.Map_DB_Transform,
+	has_transform:   bool,
+	archetype:       string,
+	components:      []LEVEL_UNDO_ENTITY_COMPONENT,
+	systems:         []LEVEL_UNDO_ENTITY_SYSTEM,
+	has_physics:     bool,
+	physics:         Core.Map_DB_Physics,
+	physics_shapes:  []Core.Map_DB_Physics_Shape,
+	physics_points:  [][3]f32,
+}
+
+@(private)
 LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_TERRAIN,
 	LEVEL_UNDO_TERRAIN_STATE,
@@ -264,6 +293,7 @@ LEVEL_UNDO_COMMAND :: union {
 	LEVEL_UNDO_LAYERS,
 	LEVEL_UNDO_ENTITY_PARENT,
 	LEVEL_UNDO_ENTITY_FLAGS,
+	LEVEL_UNDO_ENTITY_ADD,
 }
 
 @(private)
@@ -412,8 +442,81 @@ level_undo_command_free :: proc(command: ^LEVEL_UNDO_COMMAND) {
 		level_layers_free_list(c.after, EXT.allocator)
 	case LEVEL_UNDO_ENTITY_PARENT:
 	case LEVEL_UNDO_ENTITY_FLAGS:
+	case LEVEL_UNDO_ENTITY_ADD:
+		level_undo_entity_add_free(&c, EXT.allocator)
 	}
 	free(command, EXT.allocator)
+}
+
+@(private)
+level_undo_entity_add_free :: proc(c: ^LEVEL_UNDO_ENTITY_ADD, allocator := context.allocator) {
+	if c == nil do return
+	if len(c.name) > 0 do delete(c.name, allocator)
+	if len(c.archetype) > 0 do delete(c.archetype, allocator)
+	for &component in c.components {
+		if len(component.type_key) > 0 do delete(component.type_key, allocator)
+		if len(component.instance_name) > 0 do delete(component.instance_name, allocator)
+		Core.component_field_values_destroy(component.fields, allocator)
+	}
+	if c.components != nil do delete(c.components, allocator)
+	for &system in c.systems {
+		if len(system.type_key) > 0 do delete(system.type_key, allocator)
+		Core.component_field_values_destroy(system.config, allocator)
+	}
+	if c.systems != nil do delete(c.systems, allocator)
+	Core.map_db_physics_shapes_destroy(c.physics_shapes, c.physics_points, allocator)
+	c^ = {}
+}
+
+@(private)
+level_undo_entity_add_desc :: proc(c: ^LEVEL_UNDO_ENTITY_ADD) -> Core.Map_DB_Entity_Desc {
+	return Core.Map_DB_Entity_Desc {
+		name          = c.name,
+		has_transform = c.has_transform,
+		transform     = c.transform,
+		has_physics   = c.has_physics,
+		physics       = c.physics,
+		physics_shapes      = len(c.physics_shapes) > 0 ? raw_data(c.physics_shapes) : nil,
+		physics_shape_count = u32(len(c.physics_shapes)),
+		physics_points      = len(c.physics_points) > 0 ? raw_data(c.physics_points) : nil,
+		physics_point_count = u32(len(c.physics_points)),
+	}
+}
+
+@(private)
+level_undo_entity_add_apply :: proc(c: ^LEVEL_UNDO_ENTITY_ADD) -> bool {
+	svc := EXT.mapdb
+	if svc == nil || svc.add_entity_at == nil do return false
+	if svc.add_entity_at(c.entity_index, level_undo_entity_add_desc(c)).error != .None do return false
+	if len(c.archetype) > 0 && svc.set_entity_archetype != nil {
+		_ = svc.set_entity_archetype(c.entity_index, c.archetype)
+	}
+	for component in c.components {
+		if svc.set_component == nil do continue
+		fields: [^]Core.Component_Field_Value
+		if len(component.fields) > 0 do fields = raw_data(component.fields)
+		_ = svc.set_component(
+			c.entity_index, component.type_key, component.instance_name,
+			fields, u32(len(component.fields)),
+		)
+	}
+	for system in c.systems {
+		if svc.set_system_attachment == nil do continue
+		config: [^]Core.Component_Field_Value
+		if len(system.config) > 0 do config = raw_data(system.config)
+		_ = svc.set_system_attachment(
+			c.entity_index, system.type_key, system.enabled,
+			config, u32(len(system.config)),
+		)
+	}
+	return true
+}
+
+@(private)
+level_undo_entity_add_remove :: proc(c: ^LEVEL_UNDO_ENTITY_ADD) -> bool {
+	svc := EXT.mapdb
+	if svc == nil || svc.remove_entity == nil do return false
+	return svc.remove_entity(c.entity_index).error == .None
 }
 
 @(private)
@@ -470,6 +573,13 @@ level_undo_push_entity_flags :: proc(
 		old_flags    = old_flags,
 		new_flags    = new_flags,
 	}
+	return level_undo_push(command, label)
+}
+
+@(private)
+level_undo_push_entity_add :: proc(data: LEVEL_UNDO_ENTITY_ADD, label := "Add entity") -> bool {
+	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
+	command^ = LEVEL_UNDO_ENTITY_ADD(data)
 	return level_undo_push(command, label)
 }
 
@@ -1337,6 +1447,8 @@ level_undo_apply :: proc "c" (user: rawptr) -> bool {
 		return level_entity_parent_apply(c.entity_index, c.new_parent, c.new_has).error == .None
 	case LEVEL_UNDO_ENTITY_FLAGS:
 		return Core.engine_mapdb_set_entity_flags(c.entity_index, c.new_flags).error == .None
+	case LEVEL_UNDO_ENTITY_ADD:
+		return level_undo_entity_add_apply(&c)
 	}
 	return false
 }
@@ -1496,6 +1608,8 @@ level_undo_revert :: proc "c" (user: rawptr) -> bool {
 		return level_entity_parent_apply(c.entity_index, c.old_parent, c.old_has).error == .None
 	case LEVEL_UNDO_ENTITY_FLAGS:
 		return Core.engine_mapdb_set_entity_flags(c.entity_index, c.old_flags).error == .None
+	case LEVEL_UNDO_ENTITY_ADD:
+		return level_undo_entity_add_remove(&c)
 	}
 	return false
 }

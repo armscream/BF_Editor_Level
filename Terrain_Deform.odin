@@ -205,7 +205,7 @@ terrain_brush_apply :: proc(
 	z1 := int(clamp(math.ceil(fz1), 0, limit))
 
 	target: f32
-	if command.tool == .Flatten {
+	if command.tool == .Flatten || command.tool == .Pinch {
 		t, ok := level_terrain_height_at(terrain, center_x, center_z)
 		if !ok do return {}
 		target = t

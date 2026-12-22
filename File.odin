@@ -520,8 +520,13 @@ level_file_read_pcg_generator_extras :: proc(
 level_file_write_pcg_overrides :: proc(w: ^LEVEL_WRITER, generators: []LEVEL_PCG_GENERATOR) {
 	level_writer_u32(w, u32(len(generators)))
 	for &generator in generators {
-		level_writer_u32(w, u32(len(generator.overrides)))
+		count := 0
 		for &override in generator.overrides {
+			if override.has_transform do count += 1
+		}
+		level_writer_u32(w, u32(count))
+		for &override in generator.overrides {
+			if !override.has_transform do continue
 			level_writer_u64(w, u64(override.stable_id))
 			level_writer_u64(w, u64(override.stable_id >> 64))
 			for value in override.position do level_writer_f32(w, value)
@@ -553,6 +558,7 @@ level_file_read_pcg_overrides :: proc(
 			if !low_ok || !high_ok do return false
 			override: LEVEL_PCG_OVERRIDE
 			override.stable_id = CoreEditor.Level_Object_ID((u128(high) << 64) | u128(low))
+			override.has_transform = true
 			positions := [3]^f32{&override.position.x, &override.position.y, &override.position.z}
 			for target in positions {
 				value, value_ok := level_reader_f32(r)
@@ -658,6 +664,7 @@ level_file_write_pcg_override_slots :: proc(w: ^LEVEL_WRITER, generators: []LEVE
 level_file_read_pcg_override_slots :: proc(
 	r: ^LEVEL_READER,
 	generators: ^[dynamic]LEVEL_PCG_GENERATOR,
+	allocator := context.allocator,
 ) -> bool {
 	count, count_ok := level_reader_u32(r)
 	if !count_ok || int(count) != len(generators^) do return false
@@ -673,6 +680,19 @@ level_file_read_pcg_override_slots :: proc(
 			if index := level_pcg_override_index(&generator, id); index >= 0 {
 				generator.overrides[index].has_asset_slot = true
 				generator.overrides[index].asset_slot = slot
+			} else {
+				if generator.overrides == nil {
+					generator.overrides = make(
+						[dynamic]LEVEL_PCG_OVERRIDE, 0, 4, allocator,
+					)
+				}
+				append(&generator.overrides, LEVEL_PCG_OVERRIDE {
+					stable_id      = id,
+					rotation       = quaternion(w = 1, x = 0, y = 0, z = 0),
+					scale          = {1, 1, 1},
+					has_asset_slot = true,
+					asset_slot     = slot,
+				})
 			}
 		}
 	}
@@ -1220,9 +1240,9 @@ level_file_write_terrain :: proc(w: ^LEVEL_WRITER, terrain: ^LEVEL_TERRAIN) {
 	for v in terrain.origin do level_writer_f32(w, v)
 	for v in terrain.base_color do level_writer_f32(w, v)
 	level_writer_u8(w, 0)
-	level_writer_u8(w, terrain.auto_lod ? 1 : 0)
+	level_writer_u8(w, u8(terrain.auto_lod ? 1 : 0))
 	level_writer_u8(w, u8(terrain.height_curve))
-	level_writer_u8(w, 0)
+	level_writer_u8(w, terrain.source_tiled ? 1 : 0)
 	level_writer_f32(w, terrain.lod_distance)
 	level_writer_u32(w, terrain.entity)
 	level_writer_u8(w, terrain.has_entity ? 1 : 0)
@@ -1333,7 +1353,7 @@ level_file_read_terrain :: proc(
 	_, method_ok := level_reader_u8(r)
 	auto_lod, auto_ok := level_reader_u8(r)
 	curve, curve_ok := level_reader_u8(r)
-	_, reserved_ok := level_reader_u8(r)
+	tiled, reserved_ok := level_reader_u8(r)
 	lod_distance, lod_ok := level_reader_f32(r)
 	entity, entity_ok := level_reader_u32(r)
 	has_entity, has_entity_ok := level_reader_u8(r)
@@ -1343,20 +1363,26 @@ level_file_read_terrain :: proc(
 	}
 
 	count, count_ok := level_reader_u32(r)
-	if !count_ok || u64(count) != expected || count > LEVEL_FILE_MAX_TERRAIN_SAMPLES {
+	if !count_ok || count > LEVEL_FILE_MAX_TERRAIN_SAMPLES do return {}, false
+	if tiled != 0 {
+		if count != 0 do return {}, false
+	} else if u64(count) != expected {
 		return {}, false
 	}
 
-	heights := make([]f32, int(count), allocator)
+	heights: []f32
 	base: []f32
 	deltas: []f32
+	if tiled == 0 {
+		heights = make([]f32, int(count), allocator)
+	}
 	source := ""
 	material := ""
 	material_graph := ""
 	success := false
 	defer {
 		if !success {
-			delete(heights, allocator)
+			if heights != nil do delete(heights, allocator)
 			if base != nil do delete(base, allocator)
 			if deltas != nil do delete(deltas, allocator)
 			if len(source) > 0 do delete(source, allocator)
@@ -1365,19 +1391,21 @@ level_file_read_terrain :: proc(
 		}
 	}
 
-	for i in 0 ..< int(count) {
-		height, height_ok := level_reader_f32(r)
-		if !height_ok do return {}, false
-		heights[i] = height
-	}
+	if tiled == 0 {
+		for i in 0 ..< int(count) {
+			height, height_ok := level_reader_f32(r)
+			if !height_ok do return {}, false
+			heights[i] = height
+		}
 
-	// A file without the extra section has no authored deformation layer. Fold
-	// its saved surface into the base and start with zero deltas, so sculpting
-	// and undo work on every loaded terrain instead of silently doing nothing.
-	base = make([]f32, int(count), allocator)
-	deltas = make([]f32, int(count), allocator)
-	copy(base, heights)
-	for &d in deltas do d = 0
+		// A file without the extra section has no authored deformation layer. Fold
+		// its saved surface into the base and start with zero deltas, so sculpting
+		// and undo work on every loaded terrain instead of silently doing nothing.
+		base = make([]f32, int(count), allocator)
+		deltas = make([]f32, int(count), allocator)
+		copy(base, heights)
+		for &d in deltas do d = 0
+	}
 
 	source, ok = level_reader_string(r, allocator)
 	if !ok do return {}, false
@@ -1404,6 +1432,7 @@ level_file_read_terrain :: proc(
 		revision     = 1,
 		entity       = entity,
 		has_entity   = has_entity != 0,
+		source_tiled = tiled != 0,
 		surface_rules = LEVEL_TERRAIN_SURFACE_RULES_DEFAULT,
 	}
 	if int(curve) <= int(LEVEL_TERRAIN_HEIGHT_CURVE.Cubic) {
@@ -1645,7 +1674,7 @@ level_file_read_brushes :: proc(
 		id_low, low_ok := level_reader_u64(r)
 		id_high, high_ok := level_reader_u64(r)
 		kind, kind_ok := level_reader_u8(r)
-		if !low_ok || !high_ok || !kind_ok || int(kind) >= int(LEVEL_BRUSH_KIND.Convex) + 1 {
+		if !low_ok || !high_ok || !kind_ok || int(kind) >= int(LEVEL_BRUSH_KIND.Quad) + 1 {
 			return {}, false
 		}
 
@@ -1808,8 +1837,12 @@ level_file_read_brush_faces :: proc(
 			append(&faces, face)
 		}
 		level_brush_faces_free(&brush, allocator)
-		brush.faces = faces[:]
-		brush.face_vertices = vertices[:]
+		brush.faces = make([]LEVEL_BRUSH_FACE, len(faces), allocator)
+		copy(brush.faces, faces[:])
+		delete(faces)
+		brush.face_vertices = make([][3]f32, len(vertices), allocator)
+		copy(brush.face_vertices, vertices[:])
+		delete(vertices)
 		success = true
 	}
 	return true
@@ -2034,8 +2067,12 @@ level_file_save :: proc(path: string) -> bool {
 
 	tmp := fmt.aprintf("%s.tmp", path, allocator = EXT.allocator)
 	defer delete(tmp, EXT.allocator)
-	if write_err := os.write_entire_file(tmp, data); write_err != nil do return false
-	_ = os.remove(path)
+	if write_err := os.write_entire_file(tmp, data); write_err != nil {
+		_ = os.remove(tmp)
+		return false
+	}
+	// os.rename replaces an existing destination on both Windows and POSIX, so
+	// the previous sidecar survives if the rename fails.
 	if rename_err := os.rename(tmp, path); rename_err != nil {
 		_ = os.remove(tmp)
 		return false
@@ -2095,21 +2132,12 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 	}
 
 	if len(LEVEL_DOC_VALUE.other_terrains) > 0 {
-		// A paged source region has no full field to serialize; the .bmap owns
-		// its heights. Write only materialized regions.
-		writable := 0
+		regions_writer: LEVEL_WRITER
+		level_writer_u32(&regions_writer, u32(len(LEVEL_DOC_VALUE.other_terrains)))
 		for &region in LEVEL_DOC_VALUE.other_terrains {
-			if !region.source_tiled do writable += 1
+			level_file_write_region(&regions_writer, &region)
 		}
-		if writable > 0 {
-			regions_writer: LEVEL_WRITER
-			level_writer_u32(&regions_writer, u32(writable))
-			for &region in LEVEL_DOC_VALUE.other_terrains {
-				if region.source_tiled do continue
-				level_file_write_region(&regions_writer, &region)
-			}
-			level_file_push_section(&sections, LEVEL_FILE_SECTION_REGIONS, &regions_writer)
-		}
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_REGIONS, &regions_writer)
 	}
 
 	brushes_writer: LEVEL_WRITER
@@ -2455,7 +2483,7 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_OVERRIDE_SLOTS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
-		if !level_file_read_pcg_override_slots(&reader, &generators) do return false
+		if !level_file_read_pcg_override_slots(&reader, &generators, EXT.allocator) do return false
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PCG_ASSET_TAGS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

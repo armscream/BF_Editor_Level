@@ -188,7 +188,7 @@ test_validation_reports_generator_and_prefab_issues :: proc(t: ^testing.T) {
 	VALIDATION_TEST_MAPDB_VALUE.entity_ids[0] = 10
 	VALIDATION_TEST_MAPDB_VALUE.descs[0] = VALIDATION_TEST_DESC{name = "Alive"}
 	svc := validation_test_make_mapdb()
-	EXT.mapdb = &svc
+	EXT.mapdb = cast(^Core.Map_DB_Service_ABI)rawptr(&svc)
 
 	generators := make([dynamic]LEVEL_PCG_GENERATOR, 0, 1, EXT.allocator)
 	append(&generators, LEVEL_PCG_GENERATOR {
@@ -335,7 +335,7 @@ test_validation_assets_against_asset_db_and_mapdb :: proc(t: ^testing.T) {
 	state.children[1] = 3
 	state.children[2] = 4
 	svc := validation_test_make_mapdb()
-	EXT.mapdb = &svc
+	EXT.mapdb = cast(^Core.Map_DB_Service_ABI)rawptr(&svc)
 
 	result := level_validate_document(context.allocator)
 	defer level_validation_result_free(&result, context.allocator)

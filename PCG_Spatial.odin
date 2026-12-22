@@ -36,10 +36,14 @@ level_pcg_node_locality_for_type :: proc(type_name: string) -> LEVEL_PCG_NODE_LO
 	switch type_name {
 	case "Terrain Grid", "Spline Points", "Volume Grid", "Level Sockets", "Scatter",
 	     "Cluster Scatter", "Surface Sampler", "Mesh to Points", "Splat Layer Route",
-	     "To Point Set", "To Object Pipeline", "Splat Mask", "Asset Type":
+	     "To Point Set", "To Object Pipeline", "Splat Mask", "Asset Type",
+	     LEVEL_PCG_NAV_MESH_SAMPLER_TYPE, LEVEL_PCG_ENTITY_SPAWNER_TYPE,
+	     LEVEL_PCG_SPAWN_ENTITY_TYPE, LEVEL_PCG_STATIC_MESH_SPAWNER_TYPE,
+	     LEVEL_PCG_GET_SPLINE_DATA_TYPE, LEVEL_PCG_GET_LANDSCAPE_DATA_TYPE:
 		return .Global
 	case "Place on Terrain", "Spacing Filter", "Boundary Filter", "Bounds Filter",
 	     "Distance Filter", "Merge Points", "Difference", "Intersect", "Splat Filter",
+	     LEVEL_PCG_DATA_LAYER_FILTER_TYPE,
 	     "Layer Mask", "Texture Mask", "Align to Surface", "Rotate to Normal", "Spline":
 		return .Neighborhood_Dependent
 	case "For Loop":
@@ -193,6 +197,7 @@ level_pcg_spatial_index_query_region :: proc(
 	out: ^[dynamic]int,
 ) -> int {
 	if index == nil || out == nil || !(index.cell_size > 0) do return 0
+	start_len := len(out^)
 	start := level_pcg_spatial_cell_for_position(region.min, index.cell_size)
 	finish := level_pcg_spatial_cell_for_position(region.max, index.cell_size)
 	cell_count := int(finish.ix - start.ix + 1) * int(finish.iz - start.iz + 1)
@@ -228,8 +233,8 @@ level_pcg_spatial_index_query_region :: proc(
 			}
 		}
 	}
-	slice.sort(out[:])
-	return len(out)
+	slice.sort(out^[start_len:])
+	return len(out^)
 }
 
 level_pcg_spatial_index_query_radius :: proc(

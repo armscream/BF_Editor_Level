@@ -75,9 +75,11 @@ level_pcg_variation_manifest_expand :: proc(
 	base_weight := weight > 0 ? weight : f32(1)
 	for &variant in set.variants {
 		entry_weight := variant.weight > 0 ? base_weight * variant.weight : base_weight
+		socket_tag := len(variant.sockets) > 0 ? fmt.tprintf(",sockets:%s", variant.sockets) : ""
 		if len(variant.combined_source) > 0 {
 			tags := variant.tags
 			if len(tags) == 0 do tags = fmt.tprintf("variant:%v", variant.id)
+			if len(socket_tag) > 0 do tags = fmt.tprintf("%s%s", tags, socket_tag)
 			if level_pcg_generator_append_asset(
 				generator, Core.ASSET_INVALID, variant.combined_source, entry_weight, tags, allocator,
 			) >= 0 {
@@ -86,8 +88,8 @@ level_pcg_variation_manifest_expand :: proc(
 			continue
 		}
 		prefix := len(variant.tags) > 0 ? fmt.tprintf("%s,", variant.tags) : ""
-		trunk_tags := fmt.aprintf("%ssplit,part:trunk,variant:%v", prefix, variant.id, allocator = allocator)
-		branch_tags := fmt.aprintf("%ssplit,part:branch,variant:%v", prefix, variant.id, allocator = allocator)
+		trunk_tags := fmt.aprintf("%ssplit,part:trunk,variant:%v%s", prefix, variant.id, socket_tag, allocator = allocator)
+		branch_tags := fmt.aprintf("%ssplit,part:branch,variant:%v%s", prefix, variant.id, socket_tag, allocator = allocator)
 		if level_pcg_generator_append_asset(
 			generator, Core.ASSET_INVALID, variant.trunk_source, entry_weight, trunk_tags, allocator,
 		) >= 0 {

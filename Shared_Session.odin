@@ -39,6 +39,8 @@ SHARED_SESSION_DEBOUNCE_MS :: u64(120)
 SHARED_SESSION_DEFAULT_PORT :: u16(14544)
 @(private)
 SHARED_SESSION_MAX_PLAYERS :: u32(8)
+@(private)
+SHARED_SESSION_MAX_PENDING_SNAPSHOTS :: 4
 
 @(private)
 SHARED_SESSION_ROLE :: enum u8 {
@@ -88,6 +90,8 @@ SHARED_SESSION :: struct {
 	pending_op:   SHARED_SESSION_OP,
 	pending_host: string,
 	pending_port: u16,
+	config_host:    string,
+	config_map_key: string,
 
 	reassembly:       [SHARED_SESSION_MAX_PEERS]Shared_Session_Reassembly,
 	pending_snapshots: [dynamic]Shared_Session_Pending_Snapshot,
@@ -121,6 +125,21 @@ shared_session_ensure_locked :: proc(st: ^SHARED_SESSION) {
 	if st.pending_snapshots == nil {
 		st.pending_snapshots = make([dynamic]Shared_Session_Pending_Snapshot, 0, 4, st.allocator)
 	}
+}
+
+@(private)
+shared_session_free_config_locked :: proc(st: ^SHARED_SESSION) {
+	if len(st.config_host) > 0 do delete(st.config_host, st.allocator)
+	if len(st.config_map_key) > 0 do delete(st.config_map_key, st.allocator)
+	st.config_host = ""
+	st.config_map_key = ""
+}
+
+@(private)
+shared_session_set_config_locked :: proc(st: ^SHARED_SESSION, host, map_key: string) {
+	shared_session_free_config_locked(st)
+	st.config_host = strings.clone(host, st.allocator)
+	st.config_map_key = strings.clone(map_key, st.allocator)
 }
 
 @(private)
@@ -329,8 +348,6 @@ shared_session_rpc_handler :: proc(
 		}
 
 		peer := u32(message.sender)
-		completed: []u8
-		completed_hash: u64
 		sync.mutex_lock(&st.mutex)
 		shared_session_ensure_locked(st)
 		peer_slot := -1
@@ -373,15 +390,18 @@ shared_session_rpc_handler :: proc(
 		slot.received += u32(len(chunk))
 		if slot.received == slot.total {
 			if shared_session_hash(slot.buffer[:]) == slot.hash {
-				completed = make([]u8, int(slot.total), st.allocator)
-				copy(completed, slot.buffer[:])
-				completed_hash = slot.hash
-				append(&st.pending_snapshots, Shared_Session_Pending_Snapshot{
-					sender = peer,
-					hash   = completed_hash,
-					data   = completed,
-				})
-				st.bytes_received += u64(len(completed))
+				if len(st.pending_snapshots) >= SHARED_SESSION_MAX_PENDING_SNAPSHOTS {
+					shared_session_note_error(st, "snapshot queue full")
+				} else {
+					completed := make([]u8, int(slot.total), st.allocator)
+					copy(completed, slot.buffer[:])
+					append(&st.pending_snapshots, Shared_Session_Pending_Snapshot{
+						sender = peer,
+						hash   = slot.hash,
+						data   = completed,
+					})
+					st.bytes_received += u64(len(completed))
+				}
 			} else {
 				shared_session_note_error(st, "snapshot checksum mismatch")
 			}
@@ -414,7 +434,7 @@ shared_session_send_snapshot :: proc(data: []u8) -> bool {
 
 	header_size := SHARED_SESSION_HEADER_SIZE
 	frame := make([]u8, header_size + SHARED_SESSION_CHUNK_DATA_MAX, st.allocator)
-	defer delete(frame)
+	defer delete(frame, st.allocator)
 	target: Core.Replication_RPC_Target = role == .Host ? .Multicast : .Server
 
 	sent_ok := true
@@ -460,6 +480,7 @@ shared_session_stop_direct :: proc() {
 	_ = Core.engine_replication_stop()
 	sync.mutex_lock(&st.mutex)
 	st.role = .Offline
+	shared_session_free_config_locked(st)
 	shared_session_clear_error(st)
 	shared_session_reset_sync_locked(st)
 	sync.mutex_unlock(&st.mutex)
@@ -490,16 +511,20 @@ shared_session_apply_host :: proc(host: string, port: u16) -> bool {
 	}
 	config := Core.session_config_default()
 	config.mode = .Dedicated_Server
-	config.host = bind_host
 	config.port = port
 	config.max_players = SHARED_SESSION_MAX_PLAYERS
 	config.server_name = "Shared Session"
-	config.map_key = filepath.stem(LEVEL_DOC_VALUE.path)
 	config.local_only = false
+	sync.mutex_lock(&st.mutex)
+	shared_session_set_config_locked(st, bind_host, filepath.stem(LEVEL_DOC_VALUE.path))
+	config.host = st.config_host
+	config.map_key = st.config_map_key
+	sync.mutex_unlock(&st.mutex)
 	if !Core.engine_replication_start_dedicated_server(config) {
 		message := fmt.tprintf("could not host shared session on %s:%d", bind_host, int(port))
 		sync.mutex_lock(&st.mutex)
 		st.role = .Offline
+		shared_session_free_config_locked(st)
 		shared_session_note_error(st, message)
 		sync.mutex_unlock(&st.mutex)
 		return false
@@ -539,15 +564,19 @@ shared_session_apply_join :: proc(host: string, port: u16) -> bool {
 	}
 	config := Core.session_config_default()
 	config.mode = .Client
-	config.host = host
 	config.port = port
 	config.max_players = 1
-	config.map_key = filepath.stem(LEVEL_DOC_VALUE.path)
 	config.local_only = false
+	sync.mutex_lock(&st.mutex)
+	shared_session_set_config_locked(st, host, filepath.stem(LEVEL_DOC_VALUE.path))
+	config.host = st.config_host
+	config.map_key = st.config_map_key
+	sync.mutex_unlock(&st.mutex)
 	if !Core.engine_replication_connect_client(config) {
 		message := fmt.tprintf("could not join shared session at %s:%d", host, int(port))
 		sync.mutex_lock(&st.mutex)
 		st.role = .Offline
+		shared_session_free_config_locked(st)
 		shared_session_note_error(st, message)
 		sync.mutex_unlock(&st.mutex)
 		return false
@@ -832,6 +861,7 @@ shared_session_shutdown :: proc() {
 	}
 	sync.mutex_lock(&st.mutex)
 	st.role = .Offline
+	shared_session_free_config_locked(st)
 	shared_session_reset_sync_locked(st)
 	for &slot in st.reassembly {
 		if len(slot.buffer) > 0 do delete(slot.buffer)

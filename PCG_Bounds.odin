@@ -620,9 +620,9 @@ level_pcg_graph_resolve_ref :: proc(
 	}
 	base_path := level_pcg_resolve_graph_path(base_graph_path, context.temp_allocator)
 	if len(base_path) > 0 {
-		if joined, err := filepath.join({filepath.dir(base_path), ref}, allocator);
-		   err == nil && os.exists(joined) {
-			return joined
+		if joined, err := filepath.join({filepath.dir(base_path), ref}, allocator); err == nil {
+			if os.exists(joined) do return joined
+			delete(joined, allocator)
 		}
 	}
 	joined := level_pcg_resolve_graph_path(ref, allocator)
@@ -747,7 +747,7 @@ level_pcg_graph_asset_info_resolve :: proc(
 	graph_path: string,
 	allocator := context.allocator,
 ) -> LEVEL_PCG_GRAPH_ASSET_INFO {
-	visited := make(map[string]bool)
+	visited := make(map[string]bool, allocator)
 	defer delete(visited)
 	return level_pcg_graph_info_resolve_recursive(graph_path, &visited, allocator)
 }
@@ -1025,7 +1025,6 @@ level_pcg_refresh_graph_changes :: proc(allow_async := true) -> int {
 	for i in 0 ..< len(LEVEL_DOC_VALUE.generators) {
 		record := &LEVEL_DOC_VALUE.generators[i]
 		if record.last_status == .Pending do continue
-		if record.last_graph_hash == 0 && record.last_status != .Ok do continue
 		if job := level_pcg_job_find(record.id); job != nil &&
 		   EditorJob.editor_job_running(&job.job) {
 			continue

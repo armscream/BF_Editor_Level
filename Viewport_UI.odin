@@ -12,11 +12,15 @@ ICON_SIZE :: 20
 @(private)
 ICON_PIXELS :: ICON_SIZE * ICON_SIZE * 4
 @(private)
-ICON_PAD :: f32(8)
+ICON_PAD :: f32(6)
 @(private)
-ICON_BUTTON :: f32(28)
+ICON_BUTTON :: f32(24)
 @(private)
-ICON_GAP :: f32(4)
+ICON_GAP :: f32(2)
+// Room reserved at the top of the viewport for the host's Godot-style
+// "Perspective" projection pill so the mode bar starts below it.
+@(private)
+LEVEL_VIEWPORT_TOP_INSET :: f32(30)
 
 @(private)
 ICON_INK := [4]u8{228, 233, 242, 255}
@@ -40,7 +44,7 @@ LEVEL_ICON_BUTTON_STYLE := CoreUI.UI_Widget_Style {
 	bg           = {0.08, 0.09, 0.11, 0.88},
 	border       = {0.34, 0.37, 0.43, 0.95},
 	border_width = 1,
-	corner_radius = 4,
+	corner_radius = 2,
 	no_margin    = true,
 	text         = {align = 1, valign = 1},
 }
@@ -53,7 +57,7 @@ LEVEL_ICON_BUTTON_ACTIVE_STYLE := CoreUI.UI_Widget_Style {
 	bg           = {0.19, 0.42, 0.78, 0.95},
 	border       = {0.62, 0.83, 1.0, 1.0},
 	border_width = 1,
-	corner_radius = 4,
+	corner_radius = 2,
 	no_margin    = true,
 	text         = {align = 1, valign = 1},
 }
@@ -369,7 +373,7 @@ level_stateless_icon_button :: proc(
 	if texture != CoreUI.UI_ICON_NONE {
 		img := level_make_texture_rect(
 			btn, fmt.tprintf("%s.icon", name),
-			{4, 4, -4, -4}, &LEVEL_ICON_IMAGE_STYLE, texture,
+			{2, 2, -2, -2}, &LEVEL_ICON_IMAGE_STYLE, texture,
 		)
 		level_set_mouse_filter(img, .Ignore)
 	}
@@ -486,7 +490,7 @@ level_viewport_controls_step :: proc() {
 	level_viewport_controls_refresh()
 
 	x0 := ICON_PAD
-	y0 := ICON_PAD
+	y0 := ICON_PAD + LEVEL_VIEWPORT_TOP_INSET
 	for i in 0 ..< LEVEL_MODE_COUNT {
 		btn := LEVEL.mode_buttons[i]
 		if btn == 0 do continue

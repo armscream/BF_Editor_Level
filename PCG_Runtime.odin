@@ -62,7 +62,7 @@ level_pcg_bake_partition_result_free :: proc(
 	allocator := context.allocator,
 ) {
 	if result == nil do return
-	if len(result.message) > 0 do delete(result.message)
+	if len(result.message) > 0 do delete(result.message, allocator)
 	if len(result.manifest_path) > 0 do delete(result.manifest_path, allocator)
 	for &batch in result.batches {
 		if len(batch.model_path) > 0 do delete(batch.model_path, allocator)
@@ -80,7 +80,7 @@ level_pcg_partition_result_error :: proc(
 	message: string,
 	allocator: mem.Allocator,
 ) {
-	if len(result.message) > 0 do delete(result.message)
+	if len(result.message) > 0 do delete(result.message, allocator)
 	result.message = strings.clone(message, allocator)
 	result.ok = false
 }
@@ -243,6 +243,7 @@ level_pcg_bake_partitioned :: proc(
 	text := level_pcg_partition_manifest_text(stem, effective_cell, result.batches[:], allocator)
 	defer delete(text, allocator)
 	if err := os.write_entire_file(manifest_path, transmute([]byte)text); err != nil {
+		delete(manifest_path, allocator)
 		level_pcg_partition_result_error(&result, fmt.tprintf("could not write manifest: %v", err), allocator)
 		return result
 	}

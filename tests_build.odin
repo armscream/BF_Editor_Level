@@ -75,7 +75,7 @@ test_build_writes_brush_collision_nav_and_manifest :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
 
 	env: BUILD_TEST_ENV
-	build_test_begin(t, &env)
+	build_test_begin(t, cast(^BUILD_TEST_ENV)rawptr(&env))
 	defer build_test_end(&env)
 
 	terrain := &LEVEL_DOC_VALUE.terrain
@@ -168,7 +168,7 @@ test_build_is_deterministic_and_skips_hidden_brushes :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
 
 	env: BUILD_TEST_ENV
-	build_test_begin(t, &env)
+	build_test_begin(t, cast(^BUILD_TEST_ENV)rawptr(&env))
 	defer build_test_end(&env)
 
 	terrain := &LEVEL_DOC_VALUE.terrain
@@ -230,7 +230,7 @@ test_build_rejects_validation_errors :: proc(t: ^testing.T) {
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
 
 	env: BUILD_TEST_ENV
-	build_test_begin(t, &env)
+	build_test_begin(t, cast(^BUILD_TEST_ENV)rawptr(&env))
 	defer build_test_end(&env)
 
 	terrain := &LEVEL_DOC_VALUE.terrain

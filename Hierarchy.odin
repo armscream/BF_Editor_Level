@@ -27,20 +27,17 @@ LEVEL_HIER_BUTTON_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
 	anchors     = {0, 0, 0, 0},
 	has_margin  = true,
-	margin      = {4, 1, 4, 1},
+	margin      = {3, 0, 3, 0},
 	text        = {size = 11},
 }
 
 @(private)
 LEVEL_HIER_MENU_STYLE := CoreUI.UI_Widget_Style {
-	has_anchors    = true,
-	anchors        = {0, 0, 0, 0},
-	has_box        = true,
-	bg             = {0.10, 0.11, 0.13, 0.98},
-	border         = {0.35, 0.37, 0.42, 1},
-	border_width   = 1,
-	content_margin = 0,
-	no_margin      = true,
+	has_anchors = true,
+	anchors     = {0, 0, 0, 0},
+	no_margin   = true,
+	square      = true,
+	variation   = "menu_panel",
 }
 
 @(private)
@@ -48,9 +45,26 @@ LEVEL_HIER_MENU_ITEM_STYLE := CoreUI.UI_Widget_Style {
 	has_anchors = true,
 	anchors     = {0, 0, 0, 0},
 	has_margin  = true,
-	margin      = {4, 1, 4, 1},
+	margin      = {3, 0, 3, 0},
+	square      = true,
+	variation   = "menu_item",
 	text        = {size = 11},
 }
+
+@(private)
+LEVEL_HIER_ADD_TREE_STYLE := CoreUI.UI_Widget_Style {
+	has_anchors = true,
+	anchors     = {0, 0, 1, 1},
+	no_margin   = true,
+	text        = {size = 11},
+}
+
+@(private)
+LEVEL_HIER_ADD_PANEL_W :: f32(220)
+@(private)
+LEVEL_HIER_ADD_ROW :: f32(18)
+@(private)
+LEVEL_HIER_ADD_MAX_ROWS :: 18
 
 @(private)
 LEVEL_HIER_ADD_W :: f32(64)
@@ -70,7 +84,7 @@ LEVEL_HIER_MENU_PAD :: f32(2)
 @(private)
 LEVEL_HIER_SEARCH_TOP :: LEVEL_PAD + LEVEL_HIER_ADD_H + 2
 @(private)
-LEVEL_HIER_SEARCH_H :: f32(28)
+LEVEL_HIER_SEARCH_H :: f32(20)
 @(private)
 LEVEL_HIER_TREE_TOP :: LEVEL_HIER_SEARCH_TOP + LEVEL_HIER_SEARCH_H + 4
 
@@ -143,21 +157,23 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 		parent, "level.hierarchy.add", "+ Add",
 		&LEVEL_HIER_BUTTON_STYLE, level_hierarchy_add_pressed,
 	)
-	level_tip(LEVEL.hierarchy_add, "Adds a new empty entity or places the model selected in the Asset Browser.")
+	level_tip(LEVEL.hierarchy_add, "Opens the Add menu: empty entity, entity types, primitives, lights, GUI layers, objects and volumes.")
 	level_set_offsets(LEVEL.hierarchy_add, {
 		LEVEL_PAD, LEVEL_PAD, LEVEL_PAD + LEVEL_HIER_ADD_W, LEVEL_PAD + LEVEL_HIER_ADD_H,
 	})
 
-	LEVEL.hierarchy_add_menu = level_panel(
-		parent, "level.hierarchy.addmenu", {0, 0, 0, 0}, &LEVEL_HIER_MENU_STYLE,
+	LEVEL.hierarchy_add_popup = level_popup_panel(
+		parent, "level.hierarchy.addpopup", {0, 0, 0, 0}, &LEVEL_HIER_MENU_STYLE,
 	)
-	LEVEL.hierarchy_add_entity = level_button(
-		LEVEL.hierarchy_add_menu, "level.hierarchy.add.entity", "Entity",
-		&LEVEL_HIER_MENU_ITEM_STYLE, level_hierarchy_add_entity_pressed,
+	LEVEL.hierarchy_add_tree = level_tree(
+		LEVEL.hierarchy_add_popup, "level.hierarchy.add.tree",
+		{
+			LEVEL_HIER_MENU_PAD, LEVEL_HIER_MENU_PAD,
+			-LEVEL_HIER_MENU_PAD, -LEVEL_HIER_MENU_PAD,
+		},
+		&LEVEL_HIER_ADD_TREE_STYLE,
 	)
-	level_tip(LEVEL.hierarchy_add_entity, "Adds an empty Node entity under the map root.")
-	level_hierarchy_layout_menu(LEVEL.hierarchy_add_menu, LEVEL.hierarchy_add_entity, 0, 1)
-	level_set_visible(LEVEL.hierarchy_add_menu, false)
+	level_set_visible(LEVEL.hierarchy_add_popup, false)
 
 	LEVEL.hierarchy_context = level_panel(
 		parent, "level.hierarchy.context", {0, 0, 0, 0}, &LEVEL_HIER_MENU_STYLE,
@@ -672,14 +688,36 @@ level_hierarchy_drag_step :: proc(tree: u64) {
 	}
 }
 
-// level_hierarchy_menus_step opens the Add dropdown and the right-click context
+// level_hierarchy_menus_step opens the Add popup and the right-click context
 // menu and closes them on an outside press. It runs at .PostUpdate so the
 // pointer edges dispatched at .PreUpdate are already settled.
 @(private)
 level_hierarchy_menus_step :: proc(tree: u64) {
 	// Only while the Scene Hierarchy tab owns the host; the menu rects would
 	// otherwise overlap the Level Tools tab.
-	if LEVEL.hierarchy_tabs != 0 && level_tab_active(LEVEL.hierarchy_tabs) != 1 do return
+	if LEVEL.hierarchy_tabs != 0 && level_tab_active(LEVEL.hierarchy_tabs) != 1 {
+		if LEVEL.hierarchy_add_open do level_hierarchy_close_add_popup()
+		return
+	}
+
+	if LEVEL.hierarchy_add_open && LEVEL.hierarchy_add_tree != 0 {
+		selected := level_tree_selected(LEVEL.hierarchy_add_tree)
+		if selected >= 0 {
+			index := int(selected)
+			if index < len(LEVEL.hierarchy_add_entries) {
+				entry := LEVEL.hierarchy_add_entries[index]
+				if entry.kind == .Folder {
+					level_tree_set_selected(LEVEL.hierarchy_add_tree, -1)
+				} else {
+					level_hierarchy_add_entry_run(entry)
+					level_hierarchy_close_add_popup()
+				}
+			} else {
+				level_tree_set_selected(LEVEL.hierarchy_add_tree, -1)
+			}
+		}
+		if LEVEL.hierarchy_add_open do level_hierarchy_add_update_layout()
+	}
 
 	ptr := level_pointer()
 	if !ptr.known do return
@@ -694,8 +732,8 @@ level_hierarchy_menus_step :: proc(tree: u64) {
 				entity := LEVEL.hierarchy_entities[int(LEVEL.hierarchy_selected)]
 				if level_layer_entity_editable(entity) {
 					LEVEL.hierarchy_context_entity = entity
+					if LEVEL.hierarchy_add_open do level_hierarchy_close_add_popup()
 					level_hierarchy_open_context(ptr.x, ptr.y)
-					level_set_visible(LEVEL.hierarchy_add_menu, false)
 				}
 			}
 		}
@@ -705,14 +743,18 @@ level_hierarchy_menus_step :: proc(tree: u64) {
 	// opened the context menu must not immediately close it.
 	if ptr.pressed && !ptr.right_pressed {
 		level_hierarchy_close_if_outside(LEVEL.hierarchy_context, ptr.x, ptr.y)
-		// A press on the Add button itself is the dropdown's own toggle; closing
+		// A press on the Add button itself is the popup's own toggle; closing
 		// here would make the following release re-open it.
 		over_add := false
 		if rect, ok := level_rect(LEVEL.hierarchy_add); ok {
 			over_add = level_point_in_rect(ptr.x, ptr.y, rect)
 		}
-		if !over_add {
-			level_hierarchy_close_if_outside(LEVEL.hierarchy_add_menu, ptr.x, ptr.y)
+		if LEVEL.hierarchy_add_open && !over_add {
+			inside := false
+			if rect, ok := level_rect(LEVEL.hierarchy_add_popup); ok {
+				inside = level_point_in_rect(ptr.x, ptr.y, rect)
+			}
+			if !inside do level_hierarchy_close_add_popup()
 		}
 	}
 }
@@ -746,34 +788,7 @@ level_hierarchy_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
 	_ = widget
-	if level_widget_visible(LEVEL.hierarchy_add_menu) {
-		level_set_visible(LEVEL.hierarchy_add_menu, false)
-		return
-	}
-	level_set_visible(LEVEL.hierarchy_context, false)
-	level_set_offsets(LEVEL.hierarchy_add_menu, {
-		LEVEL_PAD, LEVEL_PAD + LEVEL_HIER_ADD_H + 2,
-		LEVEL_PAD + LEVEL_HIER_MENU_W,
-		LEVEL_PAD + LEVEL_HIER_ADD_H + 2 + LEVEL_HIER_MENU_PAD * 2 +
-			LEVEL_HIER_MENU_ROW * 1,
-	})
-	level_set_visible(LEVEL.hierarchy_add_menu, true)
-}
-
-@(private = "file")
-level_hierarchy_add_entity_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	_ = user
-	_ = widget
-	level_set_visible(LEVEL.hierarchy_add_menu, false)
-	ep := EXT.ep
-	if ep == nil || ep.add_entity == nil do return
-	name := "Entity"
-	_ = ep.add_entity(
-		ep.instance,
-		CoreEditor.Editor_String{data = raw_data(name), len = u32(len(name))},
-		nil,
-	)
+	level_hierarchy_add_popup_toggle()
 }
 
 
@@ -1741,6 +1756,12 @@ level_brush_kind_name :: proc(kind: LEVEL_BRUSH_KIND) -> string {
 	case .Cylinder: return "Cylinder"
 	case .Stairs:   return "Stairs"
 	case .Convex:   return "Convex"
+	case .Plane:    return "Plane"
+	case .Sphere:   return "Sphere"
+	case .Capsule:  return "Capsule"
+	case .Cone:     return "Cone"
+	case .Wedge:    return "Wedge"
+	case .Quad:     return "Quad"
 	}
 	return "Brush"
 }
@@ -1817,6 +1838,14 @@ level_hierarchy_free :: proc() {
 	// this call during teardown.
 	level_tree_clear(LEVEL.hierarchy_tree)
 	level_hierarchy_clear_names()
+	level_tree_clear(LEVEL.hierarchy_add_tree)
+	level_hierarchy_add_entries_free(&LEVEL.hierarchy_add_entries, EXT.allocator)
+	LEVEL.hierarchy_add_popup = 0
+	LEVEL.hierarchy_add_tree = 0
+	LEVEL.hierarchy_add_open = false
+	LEVEL.hierarchy_add_rows = 0
+	LEVEL.hierarchy_add_layout = {}
+	LEVEL.hierarchy_add_layout_valid = false
 	level_brush_gizmo_release()
 	level_brush_viewport_release()
 	delete(LEVEL.brush_viewport_start_states)

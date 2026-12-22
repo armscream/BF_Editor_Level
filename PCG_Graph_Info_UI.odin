@@ -20,7 +20,7 @@ level_pcg_graph_info_label :: proc(
 			name         = name,
 			size_flags_h = {.Fill, .Expand},
 			size_flags_v = {.Fill},
-			min_size     = {0, 20},
+			min_size     = {0, 18},
 			use_theme    = true,
 			style        = CGUI.Style{text = CGUI.Text_Style {
 				colour  = CGUI.RGBA(0.72, 0.78, 0.86, 1),
@@ -61,8 +61,8 @@ level_pcg_graph_info_ui_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			name         = "level.pcg.validation.row",
 			size_flags_h = {.Fill},
 			size_flags_v = {.Fill},
-			min_size     = {0, 24},
-			separation   = 6,
+			min_size     = {0, 20},
+			separation   = 4,
 			use_theme    = true,
 		},
 	})
@@ -100,8 +100,8 @@ level_pcg_graph_info_ui_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			name         = "level.pcg.info.edit1",
 			size_flags_h = {.Fill},
 			size_flags_v = {.Fill},
-			min_size     = {0, 24},
-			separation   = 6,
+			min_size     = {0, 20},
+			separation   = 4,
 		},
 	})
 	LEVEL_PCG_GRAPH.info_row1 = row1
@@ -128,8 +128,8 @@ level_pcg_graph_info_ui_build :: proc(gui: ^CGUI.GUI, root: CGUI.Widget_ID) {
 			name         = "level.pcg.info.edit2",
 			size_flags_h = {.Fill},
 			size_flags_v = {.Fill},
-			min_size     = {0, 24},
-			separation   = 6,
+			min_size     = {0, 20},
+			separation   = 4,
 		},
 	})
 	LEVEL_PCG_GRAPH.info_row2 = row2
