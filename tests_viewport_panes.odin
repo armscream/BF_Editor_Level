@@ -103,6 +103,31 @@ test_viewport_pane_routing_uses_pane_info_and_view_proj :: proc(t: ^testing.T) {
 	testing.expect(t, abs(origin_a[0] - origin_b[0]) > 1e-3, "pane matrices change the ray")
 }
 
+@(test)
+test_viewport_placement_uses_focused_pane_center :: proc(t: ^testing.T) {
+	state := VIEWPORT_PANE_TEST_STATE {
+		count = 1,
+		rects = {{0, 0, 800, 600}, {}},
+		vps   = {mth.MAT4_IDENTITY, {}},
+	}
+	state.positions[0] = {1, 2, 3}
+
+	old_ep := EXT.ep
+	defer EXT.ep = old_ep
+	EXT.ep = &CoreEditor.Editor_Extension_Point {
+		instance           = rawptr(&state),
+		api_version        = 28,
+		viewport_count     = viewport_test_count,
+		viewport_info      = viewport_test_info,
+		viewport_view_proj = viewport_test_view_proj,
+	}
+
+	position := level_viewport_placement_position(6)
+	testing.expect(t, abs(position[0] - 1) < 1e-4, "x at camera plane")
+	testing.expect(t, abs(position[1] - 2) < 1e-4, "y at camera plane")
+	testing.expect(t, abs(position[2] - 9) < 1e-4, "z six metres in front of the camera")
+}
+
 @(private)
 viewport_test_find_icon :: proc(
 	entries: []CoreEditor.Editor_Icon_Entry,

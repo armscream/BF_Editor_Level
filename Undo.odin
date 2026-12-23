@@ -734,7 +734,7 @@ level_undo_push_brush_add :: proc(index: int) -> bool {
 		index = index,
 		brush = level_brush_clone(&surface.brushes[index], EXT.allocator),
 	}
-	return level_undo_push(command, "Add brush")
+	return level_undo_push(command, "Add primitive")
 }
 
 @(private)
@@ -746,12 +746,12 @@ level_undo_push_brush_remove :: proc(index: int) -> bool {
 		index = index,
 		brush = level_brush_clone(&surface.brushes[index], EXT.allocator),
 	}
-	return level_undo_push(command, "Delete brush")
+	return level_undo_push(command, "Delete primitive")
 }
 
 @(private)
 level_undo_push_brush_group :: proc(
-	before, after: []LEVEL_BRUSH_STATE, label := "Transform brushes",
+	before, after: []LEVEL_BRUSH_STATE, label := "Transform primitives",
 ) -> bool {
 	if len(before) == 0 || len(before) != len(after) {
 		level_undo_free_brush_states(before)
@@ -771,13 +771,13 @@ level_undo_push_brush_remove_many :: proc(entries: []LEVEL_UNDO_BRUSH_ENTRY) -> 
 	}
 	command := new(LEVEL_UNDO_COMMAND, EXT.allocator)
 	command^ = LEVEL_UNDO_BRUSH_REMOVE_MANY{entries = entries}
-	return level_undo_push(command, "Delete brushes")
+	return level_undo_push(command, "Delete primitives")
 }
 
 @(private)
 level_undo_push_brush_add_many :: proc(
 	entries: []LEVEL_UNDO_BRUSH_ENTRY,
-	label := "Duplicate brushes",
+	label := "Duplicate primitives",
 ) -> bool {
 	if len(entries) == 0 {
 		if entries != nil do delete(entries, EXT.allocator)

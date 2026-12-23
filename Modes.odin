@@ -10,21 +10,22 @@ import "../../Core"
 import CoreUI "../../Core/UI"
 import CoreEditor "../../Core/Editor"
 LEVEL_MODE :: enum u8 {
-	Select,
+	Object,
 	Terrain,
 	Sculpt,
 	Splat,
 	Geometry,
+	Socket,
+	UV,
 }
-LEVEL_MODE_COUNT :: 5
+LEVEL_MODE_COUNT :: 7
 
 @(private)
 LEVEL_MODE_DESC :: struct {
-	label:          string,
-	implemented:    bool,
-	needs_document: bool,
-	has_section:    bool,
-	section:        LEVEL_SECTION,
+	label:       string,
+	implemented: bool,
+	has_section: bool,
+	section:     LEVEL_SECTION,
 }
 
 @(private)
@@ -44,28 +45,49 @@ LEVEL_MODES: LEVEL_MODE_REGISTRY
 level_modes_init :: proc() {
 	LEVEL_MODES = {
 		modes = {
-			{label = "Select",   implemented = true},
+			{label = "Object",   implemented = true},
 			{label = "Terrain",  implemented = true, has_section = true, section = .Terrain},
 			{label = "Sculpt",   implemented = true},
 			{label = "Splat",    implemented = true, has_section = true, section = .Splat},
-			{label = "Geometry", implemented = true, has_section = true, section = .Geometry},
+			{label = "Geometry", implemented = true},
+			{label = "Socket",   implemented = true},
+			{label = "UV",       implemented = true},
 		},
-		active = .Select,
+		active = .Object,
 	}
-}
-
-// level_mode_selectable is the condition to enter a mode; level_mode_implemented
-// additionally decides whether its action buttons work.
-@(private)
-level_mode_selectable :: proc(mode: LEVEL_MODE) -> bool {
-	d := LEVEL_MODES.modes[int(mode)]
-	if d.needs_document && !level_doc_open() do return false
-	return true
 }
 
 @(private)
 level_mode_implemented :: proc(mode: LEVEL_MODE) -> bool {
 	return LEVEL_MODES.modes[int(mode)].implemented
+}
+
+// level_brush_selection_available covers the authoring modes where the level
+// extension owns object selection and viewport geometry context actions.
+@(private)
+level_brush_selection_available :: proc() -> bool {
+	switch LEVEL_MODES.active {
+	case .Terrain, .Sculpt, .Splat: return false
+	case .Object, .Geometry, .Socket, .UV:
+	}
+	return true
+}
+
+// level_brush_press_owns_miss decides whether an empty viewport press starts a
+// box selection or clear instead of falling through to the active tool. Paint
+// modes and Object-mode object picking keep the fallback path.
+@(private)
+level_brush_press_owns_miss :: proc() -> bool {
+	switch LEVEL_MODES.active {
+	case .Terrain, .Sculpt, .Splat: return false
+	case .Geometry, .Socket, .UV:   return true
+	case .Object:
+		if LEVEL.select_method != .Single do return true
+		return LEVEL.brush_select_mode == .Vertex ||
+			LEVEL.brush_select_mode == .Edge ||
+			LEVEL.brush_select_mode == .Face
+	}
+	return false
 }
 
 @(private)
@@ -89,18 +111,25 @@ level_mode_view_follow :: proc(prev, mode: LEVEL_MODE) {
 @(private)
 level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 	d := &LEVEL_MODES.modes[int(mode)]
-	if !level_mode_selectable(mode) {
-		level_log(fmt.tprintf("mode: %s needs an open level\n", d.label))
-		return false
-	}
+	if !level_mode_implemented(mode) do return false
 	if LEVEL_MODES.active != mode {
-		prev := LEVEL_MODES.active
+			if LEVEL_OPERATOR.active do level_geometry_operator_finish(true)
+			prev := LEVEL_MODES.active
 		LEVEL_MODES.active = mode
 		level_log(fmt.tprintf("mode: %s\n", d.label))
 		level_mode_view_follow(prev, mode)
-		// Entering Geometry mode reloads the face material picker library so
+		// Entering Geometry/UV mode reloads the face material picker library so
 		// newly baked materials show up without restarting the editor.
-		if mode == .Geometry do level_material_palette_refresh()
+		if mode == .Geometry || mode == .UV do level_material_palette_refresh()
+		level_geometry_marquee_cancel()
+		level_brush_handle_cancel()
+		level_brush_viewport_cancel()
+		if mode == .UV && LEVEL.brush_select_mode != .Face {
+			LEVEL.brush_elem_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+			level_brush_elements_clear()
+			LEVEL.brush_select_mode = .Face
+			level_viewport_controls_refresh()
+		}
 	}
 	// Each mode owns one Level panel section: fold the others away, open the
 	// active section and bring its header to the top of the panel.
@@ -111,6 +140,8 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 	}
 	if d.has_section do level_section_scroll_request(d.section)
 	if mode == .Sculpt do level_select_sculpt_inspector()
+	if mode == .Socket do level_select_socket_inspector()
+	if mode == .UV do level_select_uv_inspector()
 	level_viewport_controls_refresh()
 	level_modes_gate()
 	return true
@@ -123,7 +154,6 @@ level_modes_gate :: proc() {
 	level_mode_gate_group(LEVEL.terrain_live[:], .Terrain)
 	level_mode_gate_group(LEVEL.sculpt_tools[:], .Sculpt)
 	level_mode_gate_group(LEVEL.splat_tools[:], .Splat)
-	level_mode_gate_group(LEVEL.geometry_tools[:], .Geometry)
 }
 
 @(private)
@@ -150,11 +180,13 @@ LEVEL_MODE_HOTKEYS := [LEVEL_MODE_COUNT]struct {
 	key, label, default_spec: string,
 	mode: LEVEL_MODE,
 } {
-	{"level_mode_select", "Level: Select mode", "1", .Select},
+	{"level_mode_select", "Level: Object mode", "1", .Object},
 	{"level_mode_terrain", "Level: Terrain mode", "2", .Terrain},
 	{"level_mode_sculpt", "Level: Sculpt mode", "3", .Sculpt},
 	{"level_mode_splat", "Level: Splat mode", "4", .Splat},
 	{"level_mode_geometry", "Level: Geometry mode", "5", .Geometry},
+	{"level_mode_socket", "Level: Socket mode", "6", .Socket},
+	{"level_mode_uv", "Level: UV mode", "7", .UV},
 }
 
 // level_register_hotkeys adds the Blender-style 1..5 mode shortcuts and the
@@ -200,10 +232,3 @@ level_remove_hotkeys :: proc() {
 	}
 }
 
-// level_modes_step keeps the active mode valid when the level document closes.
-@(private)
-level_modes_step :: proc() {
-	if !level_mode_selectable(LEVEL_MODES.active) {
-		level_mode_activate(.Select)
-	}
-}

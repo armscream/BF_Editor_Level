@@ -17,6 +17,7 @@ LEVEL_SOCKET :: struct {
 	id:               CoreEditor.Level_Object_ID,
 	owner:            CoreEditor.Level_Object_ID, // authoring object id; invalid = world
 	name:             string, // owned
+	preview_mesh:     string, // owned .bmodel/.bmesh shown at the socket in the editor
 	position:         [3]f32,
 	rotation:         quaternion128,
 	scale:            [3]f32,
@@ -82,6 +83,7 @@ level_socket_default :: proc(
 level_socket_free :: proc(socket: ^LEVEL_SOCKET, allocator := context.allocator) {
 	if socket == nil do return
 	if len(socket.name) > 0 do delete(socket.name, allocator)
+	if len(socket.preview_mesh) > 0 do delete(socket.preview_mesh, allocator)
 	if len(socket.category) > 0 do delete(socket.category, allocator)
 	if len(socket.tags) > 0 do delete(socket.tags, allocator)
 	if len(socket.accept_tags) > 0 do delete(socket.accept_tags, allocator)
@@ -93,11 +95,13 @@ level_socket_free :: proc(socket: ^LEVEL_SOCKET, allocator := context.allocator)
 level_socket_clone :: proc(src: ^LEVEL_SOCKET, allocator := context.allocator) -> LEVEL_SOCKET {
 	out := src^
 	out.name = ""
+	out.preview_mesh = ""
 	out.category = ""
 	out.tags = ""
 	out.accept_tags = ""
 	out.reject_tags = ""
 	if len(src.name) > 0 do out.name = strings.clone(src.name, allocator)
+	if len(src.preview_mesh) > 0 do out.preview_mesh = strings.clone(src.preview_mesh, allocator)
 	if len(src.category) > 0 do out.category = strings.clone(src.category, allocator)
 	if len(src.tags) > 0 do out.tags = strings.clone(src.tags, allocator)
 	if len(src.accept_tags) > 0 do out.accept_tags = strings.clone(src.accept_tags, allocator)
@@ -566,40 +570,54 @@ level_socket_clear_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 		renderer.overlay_layer_lines_clear(4)
 		LEVEL_SOCKET_STATE_VALUE.overlay_active = false
 	}
+	if LEVEL_SOCKET_PREVIEW.mesh_active && renderer.overlay_layer_mesh_clear != nil {
+		renderer.overlay_layer_mesh_clear(4)
+		LEVEL_SOCKET_PREVIEW.mesh_active = false
+	}
 }
 
-// level_sockets_sync_overlay draws authored socket frames on overlay line layer 4.
+// level_sockets_sync_overlay draws authored socket frames on overlay line layer 4
+// and optional preview meshes on mesh layer 4.
 @(private)
 level_sockets_sync_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	if renderer == nil do return
 	level_socket_state_ensure()
-	if !LEVEL_SOCKET_STATE_VALUE.show_frames || len(LEVEL_DOC_VALUE.sockets) == 0 ||
-	   renderer.overlay_layer_lines_set == nil {
+	if len(LEVEL_DOC_VALUE.sockets) == 0 {
 		level_socket_clear_overlay(renderer)
 		return
 	}
-	count := 0
-	for &socket in LEVEL_DOC_VALUE.sockets {
-		if !level_layer_object_visible(socket.id) do continue
-		origin, x, y, z, ok := level_socket_world_axes(&socket)
-		if !ok do continue
-		selected := socket.id == LEVEL.selected_socket_id
-		length := f32(0.4) * (selected ? 1.35 : 1.0)
-		level_socket_overlay_line(origin, origin + x * length, {1.8, 0.3, 0.3, 1}, &count)
-		level_socket_overlay_line(origin, origin + y * length, {0.35, 1.6, 0.35, 1}, &count)
-		level_socket_overlay_line(origin, origin + z * length, {0.35, 0.65, 1.9, 1}, &count)
-		half := f32(0.06)
-		level_socket_overlay_line(origin - x * half, origin + x * half, {2.2, 1.6, 0.35, 1}, &count)
-		level_socket_overlay_line(origin - y * half, origin + y * half, {2.2, 1.6, 0.35, 1}, &count)
-		level_socket_overlay_line(origin - z * half, origin + z * half, {2.2, 1.6, 0.35, 1}, &count)
-	}
-	if count > 0 {
-		if renderer.overlay_layer_lines_set(4, &LEVEL_SOCKET_OVERLAY_VERTS[0], u32(count)) {
-			LEVEL_SOCKET_STATE_VALUE.overlay_active = true
+	if !LEVEL_SOCKET_STATE_VALUE.show_frames || renderer.overlay_layer_lines_set == nil {
+		if LEVEL_SOCKET_STATE_VALUE.overlay_active && renderer.overlay_layer_lines_clear != nil {
+			renderer.overlay_layer_lines_clear(4)
+			LEVEL_SOCKET_STATE_VALUE.overlay_active = false
 		}
 	} else {
-		level_socket_clear_overlay(renderer)
+		count := 0
+		for &socket in LEVEL_DOC_VALUE.sockets {
+			if !level_layer_object_visible(socket.id) do continue
+			origin, x, y, z, ok := level_socket_world_axes(&socket)
+			if !ok do continue
+			selected := socket.id == LEVEL.selected_socket_id
+			length := f32(0.4) * (selected ? 1.35 : 1.0)
+			level_socket_overlay_line(origin, origin + x * length, {1.8, 0.3, 0.3, 1}, &count)
+			level_socket_overlay_line(origin, origin + y * length, {0.35, 1.6, 0.35, 1}, &count)
+			level_socket_overlay_line(origin, origin + z * length, {0.35, 0.65, 1.9, 1}, &count)
+			half := f32(0.06)
+			level_socket_overlay_line(origin - x * half, origin + x * half, {2.2, 1.6, 0.35, 1}, &count)
+			level_socket_overlay_line(origin - y * half, origin + y * half, {2.2, 1.6, 0.35, 1}, &count)
+			level_socket_overlay_line(origin - z * half, origin + z * half, {2.2, 1.6, 0.35, 1}, &count)
+		}
+		if count > 0 {
+			if renderer.overlay_layer_lines_set(4, &LEVEL_SOCKET_OVERLAY_VERTS[0], u32(count)) {
+				LEVEL_SOCKET_STATE_VALUE.overlay_active = true
+			}
+		} else if LEVEL_SOCKET_STATE_VALUE.overlay_active &&
+		          renderer.overlay_layer_lines_clear != nil {
+			renderer.overlay_layer_lines_clear(4)
+			LEVEL_SOCKET_STATE_VALUE.overlay_active = false
+		}
 	}
+	level_socket_preview_sync(renderer)
 }
 
 level_socket_label :: proc(socket: ^LEVEL_SOCKET, allocator := context.temp_allocator) -> string {

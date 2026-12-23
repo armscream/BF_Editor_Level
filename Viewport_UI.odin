@@ -199,6 +199,22 @@ icon_triangle :: proc(buf: ^[ICON_PIXELS]u8, ax, ay, bx, by, cx, cy: int, colour
 	icon_line(buf, 10, 2, 10, 12, ICON_ACCENT, 1)
 }
 
+@(private) icon_mode_socket :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_circle(buf, 10, 10, 6, ICON_INK, true)
+	icon_rect(buf, 9, 9, 12, 12, ICON_ACCENT)
+	icon_line(buf, 10, 2, 10, 5, ICON_ACCENT, 1)
+	icon_line(buf, 10, 15, 10, 18, ICON_ACCENT, 1)
+	icon_line(buf, 2, 10, 5, 10, ICON_ACCENT, 1)
+	icon_line(buf, 15, 10, 18, 10, ICON_ACCENT, 1)
+}
+
+@(private) icon_mode_uv :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_rect_outline(buf, 3, 3, 18, 18, ICON_INK, 1)
+	icon_line(buf, 10, 4, 10, 17, ICON_ACCENT, 1)
+	icon_line(buf, 4, 10, 17, 10, ICON_ACCENT, 1)
+	icon_line(buf, 3, 13, 18, 13, ICON_INK, 1)
+}
+
 @(private) icon_brush_mode_object :: proc(buf: ^[ICON_PIXELS]u8) {
 	icon_line(buf, 10, 2, 17, 6, ICON_INK, 1)
 	icon_line(buf, 17, 6, 17, 14, ICON_INK, 1)
@@ -209,6 +225,15 @@ icon_triangle :: proc(buf: ^[ICON_PIXELS]u8, ax, ay, bx, by, cx, cy: int, colour
 	icon_line(buf, 3, 6, 10, 10, ICON_ACCENT, 1)
 	icon_line(buf, 10, 10, 17, 6, ICON_ACCENT, 1)
 	icon_line(buf, 10, 10, 10, 18, ICON_ACCENT, 1)
+}
+
+@(private) icon_brush_mode_pivot :: proc(buf: ^[ICON_PIXELS]u8) {
+	icon_circle(buf, 10, 10, 6, ICON_INK, true)
+	icon_rect(buf, 9, 9, 12, 12, ICON_ACCENT)
+	icon_line(buf, 10, 1, 10, 4, ICON_ACCENT, 1)
+	icon_line(buf, 10, 16, 10, 19, ICON_ACCENT, 1)
+	icon_line(buf, 1, 10, 4, 10, ICON_ACCENT, 1)
+	icon_line(buf, 16, 10, 19, 10, ICON_ACCENT, 1)
 }
 
 @(private) icon_brush_mode_vertex :: proc(buf: ^[ICON_PIXELS]u8) {
@@ -342,11 +367,13 @@ level_icon_texture :: proc(painter: proc(buf: ^[ICON_PIXELS]u8)) -> u32 {
 @(private)
 level_mode_icon_painter :: proc(mode: LEVEL_MODE) -> proc(buf: ^[ICON_PIXELS]u8) {
 	switch mode {
-	case .Select:   return icon_mode_select
+	case .Object:   return icon_mode_select
 	case .Terrain:  return icon_mode_terrain
 	case .Sculpt:   return icon_mode_sculpt
 	case .Splat:    return icon_mode_splat
 	case .Geometry: return icon_mode_geometry
+	case .Socket:   return icon_mode_socket
+	case .UV:       return icon_mode_uv
 	}
 	return icon_mode_select
 }
@@ -355,6 +382,7 @@ level_mode_icon_painter :: proc(mode: LEVEL_MODE) -> proc(buf: ^[ICON_PIXELS]u8)
 level_brush_mode_icon_painter :: proc(mode: LEVEL_BRUSH_SELECT_MODE) -> proc(buf: ^[ICON_PIXELS]u8) {
 	switch mode {
 	case .Object: return icon_brush_mode_object
+	case .Pivot:  return icon_brush_mode_pivot
 	case .Vertex: return icon_brush_mode_vertex
 	case .Edge:   return icon_brush_mode_edge
 	case .Face:   return icon_brush_mode_face
@@ -395,17 +423,99 @@ level_mode_button_pressed :: proc "c" (user: rawptr, widget: u64) {
 }
 
 @(private)
+level_brush_select_mode_set :: proc(mode: LEVEL_BRUSH_SELECT_MODE) {
+	if mode == LEVEL.brush_select_mode do return
+	level_brush_handle_cancel()
+	level_brush_viewport_release()
+	level_geometry_marquee_cancel()
+	level_brush_elements_clear()
+	LEVEL.brush_select_mode = mode
+	LEVEL.brush_face_fields.face_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+	LEVEL.brush_face_fields.face_id = 0
+	LEVEL.brush_face_fields.face_last = -1
+	level_viewport_controls_refresh()
+}
+
+@(private)
+level_select_method_set :: proc(method: LEVEL_BRUSH_SELECT_METHOD) {
+	if method == LEVEL.select_method do return
+	level_geometry_marquee_cancel()
+	LEVEL.select_method = method
+	level_viewport_controls_refresh()
+}
+
+@(private)
+level_select_method_menu_item :: proc(index: int) -> CoreUI.UI_Menu_Item {
+	label := LEVEL_BRUSH_SELECT_METHOD_LABELS[index]
+	flags: u32
+	if LEVEL_BRUSH_SELECT_METHOD(index) == LEVEL.select_method {
+		flags |= CoreUI.UI_MENU_ITEM_CHECKED
+	}
+	return CoreUI.UI_Menu_Item {
+		text     = cast([^]u8)raw_data(label),
+		text_len = u32(len(label)),
+		flags    = flags,
+		icon     = CoreUI.UI_ICON_NONE,
+	}
+}
+
+@(private)
+level_select_method_context_build :: proc() {
+	if LEVEL.select_method_context != 0 do return
+	ep := EXT.ep
+	if ep == nil || ep.root == nil || EXT.widgets == nil || EXT.ui_ctx == nil do return
+	root := ep.root(ep.instance)
+	if root == 0 do return
+	LEVEL.select_method_context = level_context_menu(
+		root, "level.viewport.select_method.context", &LEVEL_GEOMETRY_CONTEXT_STYLE,
+		level_select_method_context_selected, nil,
+	)
+}
+
+@(private)
+level_select_method_context_open :: proc() {
+	if LEVEL.select_method_context == 0 do return
+	items: [LEVEL_BRUSH_SELECT_METHOD_COUNT]CoreUI.UI_Menu_Item
+	for i in 0 ..< LEVEL_BRUSH_SELECT_METHOD_COUNT {
+		items[i] = level_select_method_menu_item(i)
+	}
+	level_context_menu_set_items(LEVEL.select_method_context, items[:])
+	x := LEVEL.select_method_rect[0]
+	y := LEVEL.select_method_rect[3]
+	level_context_menu_open(LEVEL.select_method_context, x, y)
+}
+
+@(private)
+level_select_method_button_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !EXT.built do return
+	if LEVEL.select_method_context != 0 &&
+	   level_context_menu_is_open(LEVEL.select_method_context) {
+		level_context_menu_close(LEVEL.select_method_context)
+		return
+	}
+	level_select_method_context_open()
+}
+
+@(private)
+level_select_method_context_selected :: proc "c" (user: rawptr, widget: u64, index: i32) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	if !EXT.built || index < 0 || index >= LEVEL_BRUSH_SELECT_METHOD_COUNT do return
+	level_select_method_set(LEVEL_BRUSH_SELECT_METHOD(index))
+}
+
+@(private)
 level_brush_mode_button_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = widget
 	if !EXT.built do return
 	index := int(uintptr(user))
 	if index < 0 || index >= LEVEL_BRUSH_SELECT_MODE_COUNT do return
-	mode := LEVEL_BRUSH_SELECT_MODE(index)
-	if mode == LEVEL.brush_select_mode do return
-	level_brush_handle_cancel()
-	LEVEL.brush_select_mode = mode
-	level_viewport_controls_refresh()
+	level_brush_select_mode_set(LEVEL_BRUSH_SELECT_MODE(index))
 }
 
 @(private)
@@ -454,6 +564,23 @@ level_viewport_controls_build :: proc() {
 	level_set_mouse_filter(overlay, .Ignore)
 	LEVEL.viewport_overlay = overlay
 
+	marquee_style := CoreUI.UI_Widget_Style {
+		has_anchors = true,
+		anchors     = {0, 0, 0, 0},
+		blank       = true,
+		no_margin   = true,
+		square      = true,
+		z_index     = 50,
+	}
+	LEVEL.brush_marquee_widget = level_color_rect(
+		root, "level.viewport.marquee", {0, 0, 0, 0}, &marquee_style,
+		{0.35, 0.65, 1.0, 0.18},
+	)
+	if LEVEL.brush_marquee_widget != 0 {
+		level_set_mouse_filter(LEVEL.brush_marquee_widget, .Ignore)
+		level_set_visible(LEVEL.brush_marquee_widget, false)
+	}
+
 	// Mode icons across the top-left of the viewport.
 	for i in 0 ..< LEVEL_MODE_COUNT {
 		mode := LEVEL_MODE(i)
@@ -468,8 +595,8 @@ level_viewport_controls_build :: proc() {
 		LEVEL.mode_buttons[i] = btn
 	}
 
-	// Geometry edit-mode buttons form a second row under the mode bar while
-	// Geometry mode is active.
+	// Edit-mode icons (Object/Pivot/Vertex/Edge/Face) form a second row under
+	// the mode bar while selection authoring is active.
 	for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
 		mode := LEVEL_BRUSH_SELECT_MODE(i)
 		tex := level_icon_texture(level_brush_mode_icon_painter(mode))
@@ -482,6 +609,14 @@ level_viewport_controls_build :: proc() {
 		LEVEL.brush_mode_buttons[i] = btn
 		level_set_visible(btn, false)
 	}
+	LEVEL.select_method_button = level_button(
+		overlay, "level.viewport.select_method", "Select: Single",
+		&LEVEL_ICON_BUTTON_STYLE, level_select_method_button_pressed, nil,
+	)
+	level_tip(
+		LEVEL.select_method_button,
+		"Selection tool (Single, Box, Marquee, Loop). Shift adds, Ctrl toggles, Alt subtracts.",
+	)
 
 	// Sculpt tool icons descend the left edge below the mode bar.
 	for i in 0 ..< LEVEL_SCULPT_TOOL_COUNT {
@@ -501,8 +636,11 @@ level_viewport_controls_build :: proc() {
 	LEVEL.viewport_overlay_ready = true
 	LEVEL.mode_button_last = LEVEL_MODE(255)
 	LEVEL.sculpt_button_last = LEVEL_SCULPT_TOOL(255)
+	LEVEL.select_method_button_last = -1
 	LEVEL.brush_mode_button_last = -1
 	level_geometry_context_build()
+	level_select_method_context_build()
+	level_geometry_operator_popup_build()
 	level_viewport_controls_refresh()
 }
 
@@ -518,7 +656,7 @@ level_viewport_controls_refresh :: proc() {
 			on := LEVEL_MODE(i) == active_mode
 			style := on ? &LEVEL_ICON_BUTTON_ACTIVE_STYLE : &LEVEL_ICON_BUTTON_STYLE
 			level_set_style(btn, style)
-			level_set_enabled(btn, level_mode_selectable(LEVEL_MODE(i)))
+			level_set_enabled(btn, level_mode_implemented(LEVEL_MODE(i)))
 		}
 		sculpt_on := active_mode == .Sculpt
 		for i in 0 ..< LEVEL_SCULPT_TOOL_COUNT {
@@ -527,7 +665,7 @@ level_viewport_controls_refresh :: proc() {
 			level_set_visible(btn, sculpt_on)
 			level_set_enabled(btn, sculpt_on)
 		}
-		geometry_on := active_mode == .Geometry
+		geometry_on := level_brush_selection_available()
 		if !geometry_on do level_geometry_context_close()
 		for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
 			btn := LEVEL.brush_mode_buttons[i]
@@ -547,6 +685,17 @@ level_viewport_controls_refresh :: proc() {
 			on := i32(i) == mode_index
 			style := on ? &LEVEL_ICON_BUTTON_ACTIVE_STYLE : &LEVEL_ICON_BUTTON_STYLE
 			level_set_style(btn, style)
+		}
+	}
+	method_index := i32(LEVEL.select_method)
+	if method_index != LEVEL.select_method_button_last {
+		LEVEL.select_method_button_last = method_index
+		if LEVEL.select_method_button != 0 {
+			index := clamp(int(method_index), 0, LEVEL_BRUSH_SELECT_METHOD_COUNT - 1)
+			level_set_text(
+				LEVEL.select_method_button,
+				fmt.tprintf("Select: %s", LEVEL_BRUSH_SELECT_METHOD_LABELS[index]),
+			)
 		}
 	}
 	tool := LEVEL.sculpt_tool_active
@@ -569,6 +718,7 @@ level_viewport_controls_step :: proc() {
 	LEVEL.mode_bar_rect = {}
 	LEVEL.sculpt_bar_rect = {}
 	LEVEL.brush_bar_rect = {}
+	LEVEL.select_method_rect = {}
 	rect, ok := level_viewport_rect()
 	if !ok || !level_viewport_shown() {
 		if LEVEL.viewport_overlay_shown {
@@ -613,7 +763,7 @@ level_viewport_controls_step :: proc() {
 			rect[1] + top + f32(LEVEL_SCULPT_TOOL_COUNT) * (ICON_BUTTON + ICON_GAP) - ICON_GAP,
 		}
 	}
-	if LEVEL_MODES.active == .Geometry {
+	if level_brush_selection_available() {
 		top := y0 + ICON_BUTTON + ICON_GAP
 		for i in 0 ..< LEVEL_BRUSH_SELECT_MODE_COUNT {
 			btn := LEVEL.brush_mode_buttons[i]
@@ -628,12 +778,27 @@ level_viewport_controls_step :: proc() {
 			rect[1] + top + ICON_BUTTON,
 		}
 	}
+	select_x := x0 + f32(LEVEL_MODE_COUNT) * (ICON_BUTTON + ICON_GAP) + ICON_GAP
+	select_w := f32(104)
+	if LEVEL.select_method_button != 0 {
+		level_set_offsets(
+			LEVEL.select_method_button,
+			{select_x, y0, select_x + select_w, y0 + ICON_BUTTON},
+		)
+	}
+	LEVEL.select_method_rect = {
+		rect[0] + select_x,
+		rect[1] + y0,
+		rect[0] + select_x + select_w,
+		rect[1] + y0 + ICON_BUTTON,
+	}
 }
 
 @(private)
 level_pointer_over_controls :: proc(x, y: f32) -> bool {
 	if !LEVEL.viewport_overlay_shown do return false
-	for r in ([3][4]f32{LEVEL.mode_bar_rect, LEVEL.sculpt_bar_rect, LEVEL.brush_bar_rect}) {
+	if level_geometry_operator_pointer_blocked(x, y) do return true
+for r in ([4][4]f32{LEVEL.mode_bar_rect, LEVEL.sculpt_bar_rect, LEVEL.brush_bar_rect, LEVEL.select_method_rect}) {
 		if r[2] <= r[0] || r[3] <= r[1] do continue
 		if x >= r[0] - ICON_GAP && x <= r[2] + ICON_GAP &&
 		   y >= r[1] - ICON_GAP && y <= r[3] + ICON_GAP {

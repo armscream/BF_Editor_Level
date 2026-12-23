@@ -84,6 +84,64 @@ level_sync_publishes_one_instance_per_region :: proc(t: ^testing.T) {
 // pins the editor's generate -> visible-surface contract at the max authoring
 // size (64 chunks of 16 cells).
 @(test)
+level_sync_respects_terrain_entity_visibility :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	LEVEL_DOC_VALUE = {}
+	defer test_regions_cleanup()
+	old_allocator := EXT.allocator
+	EXT.allocator = context.allocator
+	defer EXT.allocator = old_allocator
+	old_mapdb := EXT.mapdb
+	defer EXT.mapdb = old_mapdb
+	defer LAYER_TEST_ENTITIES = {}
+	defer {
+		LEVEL.mesh_active = false
+		LEVEL.mesh_hidden = false
+		LEVEL.mesh_signature = 0
+		LEVEL.mesh_version = 0
+	}
+
+	LEVEL_DOC_VALUE.open = true
+	testing.expect(t, level_terrain_reserve(&LEVEL_DOC_VALUE.terrain, 8, 1.0, 8.0, {0, 0, 0}))
+
+	LAYER_TEST_ENTITIES = {}
+	LAYER_TEST_ENTITIES.present[3] = true
+	LAYER_TEST_ENTITIES.names[3] = "Terrain"
+	LAYER_TEST_ENTITIES.flags[3] = {.Visible, .Enabled}
+	svc := layer_test_mapdb()
+	EXT.mapdb = &svc
+	LEVEL_DOC_VALUE.terrain.entity = 3
+	LEVEL_DOC_VALUE.terrain.has_entity = true
+
+	renderer: Core.Renderer_Service_ABI
+	renderer.terrain_mesh_set_at = test_terrain_instance_set_at
+	renderer.terrain_mesh_clear_at = test_terrain_instance_clear_at
+	renderer.terrain_mesh_clear = test_terrain_instance_clear_all
+	TEST_TERRAIN_INSTANCE_ACTIVE = {}
+
+	LEVEL.mesh_active = false
+	LEVEL.mesh_hidden = false
+	LEVEL.mesh_signature = 0
+	LEVEL.mesh_version = 0
+	level_sync_terrain_mesh(&renderer, true)
+	testing.expect(t, TEST_TERRAIN_INSTANCE_ACTIVE[0], "visible terrain published")
+	testing.expect(t, LEVEL.mesh_active, "visible terrain active")
+
+	LAYER_TEST_ENTITIES.flags[3] -= {.Visible}
+	level_sync_terrain_mesh(&renderer, true)
+	testing.expect(t, !TEST_TERRAIN_INSTANCE_ACTIVE[0], "hidden terrain instance cleared")
+	testing.expect(t, !LEVEL.mesh_active, "hidden terrain inactive")
+	testing.expect(t, LEVEL.mesh_hidden, "hidden terrain cached")
+
+	LAYER_TEST_ENTITIES.flags[3] += {.Visible}
+	level_sync_terrain_mesh(&renderer, true)
+	testing.expect(t, TEST_TERRAIN_INSTANCE_ACTIVE[0], "shown terrain republished")
+	testing.expect(t, LEVEL.mesh_active, "shown terrain active")
+	testing.expect(t, !LEVEL.mesh_hidden, "shown terrain not hidden")
+}
+
+@(test)
 level_sync_publishes_generated_terrain_desc :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)

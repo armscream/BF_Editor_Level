@@ -604,7 +604,7 @@ level_mesh_primitive_build :: proc(
 	case .Custom_Mesh:
 		generated = level_mesh_primitive_build_custom(&mesh, brush.source, allocator)
 	case .Box, .Cylinder, .Stairs, .Convex, .Plane, .Sphere, .Capsule, .Cone, .Wedge, .Quad,
-	     .Chamfer_Box, .Half_Cylinder:
+	     .Chamfer_Box, .Half_Cylinder, .Mesh:
 	}
 	if !generated || len(mesh.positions) == 0 || len(mesh.indices) < 3 {
 		level_mesh_primitive_free(&mesh)

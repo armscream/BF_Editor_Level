@@ -172,10 +172,7 @@ level_layer_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
 	_ = widget
-	if !level_doc_open() {
-		level_log("layer: open a level first\n", reveal = true)
-		return
-	}
+	if !EXT.built do return
 	before := level_layers_clone_list(LEVEL_DOC_VALUE.layers[:], EXT.allocator)
 	name := fmt.tprintf("Layer %d", len(LEVEL_DOC_VALUE.layers) + 1)
 	index := level_layer_add_default(name, EXT.allocator)
@@ -380,10 +377,10 @@ level_layers_sync :: proc() {
 	level_layer_selection_prune()
 	layers := &LEVEL_DOC_VALUE.layers
 	selected_index := level_layer_index_by_id(layers, LEVEL.selected_layer_id)
-	level_set_enabled(LEVEL.layer_add, level_doc_open())
+	level_set_enabled(LEVEL.layer_add, true)
 	level_set_enabled(LEVEL.layer_remove, selected_index >= 0)
 	level_set_enabled(LEVEL.layer_assign, selected_index >= 0)
-	level_set_enabled(LEVEL.layer_clear_assign, level_doc_open())
+	level_set_enabled(LEVEL.layer_clear_assign, true)
 	level_set_enabled(LEVEL.layer_name_box, selected_index >= 0)
 	level_set_enabled(LEVEL.layer_visible_check, selected_index >= 0)
 	level_set_enabled(LEVEL.layer_locked_check, selected_index >= 0)

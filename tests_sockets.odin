@@ -6,6 +6,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import CoreEditor "../../Core/Editor"
+import CoreUI "../../Core/UI"
 
 @(test)
 test_socket_connection_rules_and_limits :: proc(t: ^testing.T) {
@@ -121,6 +122,7 @@ test_sockets_blevel_roundtrip :: proc(t: ^testing.T) {
 	socket.id = CoreEditor.Level_Object_ID(level_id_next())
 	socket.rotation = quaternion(w = 0, x = 0, y = 1, z = 0)
 	socket.scale = {1.5, 1.5, 1.5}
+	socket.preview_mesh = strings.clone("props/lever.bmodel", EXT.allocator)
 	socket.category = strings.clone("door", EXT.allocator)
 	socket.tags = strings.clone("wood, front", EXT.allocator)
 	socket.accept_tags = strings.clone("door, handle", EXT.allocator)
@@ -151,6 +153,7 @@ test_sockets_blevel_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, loaded.id, socket_id)
 		testing.expect_value(t, loaded.owner, CoreEditor.Level_Object_ID(42))
 		testing.expect_value(t, loaded.name, "Door Socket")
+		testing.expect_value(t, loaded.preview_mesh, "props/lever.bmodel")
 		testing.expect_value(t, loaded.category, "door")
 		testing.expect_value(t, loaded.tags, "wood, front")
 		testing.expect_value(t, loaded.accept_tags, "door, handle")
@@ -197,4 +200,55 @@ test_socket_validation_reports_missing_owner_and_bad_scale :: proc(t: ^testing.T
 	testing.expect(t, level_validation_has_code(&result, "socket_owner_missing"))
 	testing.expect(t, level_validation_has_code(&result, "socket_scale_invalid"))
 	testing.expect(t, level_validation_has_code(&result, "socket_rules_conflict"))
+}
+
+@(test)
+test_socket_viewport_pick_and_transform_gizmo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_overlay := LEVEL.viewport_overlay_shown
+	defer LEVEL.viewport_overlay_shown = old_overlay
+
+	state := VIEWPORT_BRUSH_TEST_STATE {pointer = viewport_brush_test_default_pointer()}
+	service: CoreUI.UI_Widget_Service
+	ep: CoreEditor.Editor_Extension_Point
+	viewport_brush_test_install(&state, &service, &ep)
+	LEVEL_MODES.active = .Socket
+
+	index := level_socket_add_default(
+		CoreEditor.LEVEL_OBJECT_ID_INVALID, "Mount", {0, 0, 2}, context.allocator,
+	)
+	testing.expect(t, index >= 0)
+	socket_id := LEVEL_DOC_VALUE.sockets[index].id
+
+	testing.expect(t, level_geometry_viewport_press(nil, 400, 300, 0), "socket picked")
+	testing.expect_value(t, LEVEL.selected_socket_id, socket_id)
+
+	pivot, rotation, scale, pose_ok := level_socket_gizmo_pose()
+	testing.expect(t, pose_ok, "socket gizmo pose")
+	testing.expect(t, abs(pivot[2] - 2) < 1e-4, "pose at socket world position")
+	LEVEL_SOCKET_VIEW.gizmo_pivot = pivot
+	LEVEL_SOCKET_VIEW.gizmo_rotation = rotation
+	LEVEL_SOCKET_VIEW.gizmo_scale = scale
+	level_socket_gizmo_begin(nil)
+	gizmo_state := CoreUI.UI_Gizmo3D_State {
+		position = {1, 2, 2},
+		rotation = rotation,
+		scale    = scale,
+	}
+	level_socket_gizmo_update(nil, &gizmo_state)
+	socket := &LEVEL_DOC_VALUE.sockets[index]
+	testing.expect(t, abs(socket.position[0] - 1) < 1e-4, "gizmo moves socket x")
+	testing.expect(t, abs(socket.position[1] - 2) < 1e-4, "gizmo moves socket y")
+	testing.expect(t, abs(socket.position[2] - 2) < 1e-4, "gizmo keeps socket z")
+	level_socket_gizmo_end(nil)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
 }

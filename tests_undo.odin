@@ -87,6 +87,8 @@ test_undo_teardown :: proc(old_ep: ^CoreEditor.Editor_Extension_Point, old_alloc
 	LEVEL.selected_brush_ids = nil
 	LEVEL.selected_spline_points = nil
 	LEVEL.spline_gizmo_point_indices = nil
+	level_brush_elements_free()
+	LEVEL.brush_elem_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
 	level_doc_reset_layers()
 	LEVEL_DOC_VALUE = {}
 	LEVEL_AUTHORING_REVISION = 0
@@ -721,7 +723,7 @@ test_level_brush_clip_selection_and_undo :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_level_brush_subdivide_selection_and_undo :: proc(t: ^testing.T) {
+test_level_subdivide_in_place_and_undo :: proc(t: ^testing.T) {
 	sync.mutex_lock(&TEST_SERVICE_MUTEX)
 	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
 
@@ -736,22 +738,18 @@ test_level_brush_subdivide_selection_and_undo :: proc(t: ^testing.T) {
 	original_id := surface.brushes[0].id
 	level_brush_selection_set(original_id)
 
-	produced, failed := level_brush_subdivide_selected()
-	testing.expect_value(t, produced, 8)
-	testing.expect_value(t, failed, 0)
-	testing.expect_value(t, len(surface.brushes), 8)
-	volume_total := f32(0)
-	seen_ids := make(map[CoreEditor.Level_Object_ID]bool, 8, context.allocator)
-	defer delete(seen_ids)
-	for &piece in surface.brushes {
-		seen_ids[piece.id] = true
-		topology, err := level_brush_topology(&piece, context.allocator)
-		testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
-		volume_total += brush_test_volume(&topology)
-		level_brush_topology_free(&topology)
-	}
-	testing.expect(t, surface.brushes[0].id != original_id, "subdivide assigns fresh ids")
-	testing.expect_value(t, len(seen_ids), 8)
+	testing.expect(t, level_geometry_operator_begin(.Subdivide), "start subdivide")
+	level_geometry_operator_finish(true)
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) != 1 do return
+	mesh := &surface.brushes[0]
+	testing.expect_value(t, mesh.id, original_id)
+	testing.expect_value(t, mesh.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(mesh.faces), 24)
+	topology, err := level_brush_topology(mesh, context.allocator)
+	testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+	volume_total := brush_test_volume(&topology)
+	level_brush_topology_free(&topology)
 	testing.expect(t, abs(volume_total - 8) < 1e-2, "subdivide preserves volume")
 	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
 	if len(TEST_UNDO_STACK) != 1 do return
@@ -759,9 +757,311 @@ test_level_brush_subdivide_selection_and_undo :: proc(t: ^testing.T) {
 	command := TEST_UNDO_STACK[0]
 	testing.expect(t, command.revert(command.user), "revert subdivide")
 	testing.expect_value(t, len(surface.brushes), 1)
-	if len(surface.brushes) == 1 do testing.expect_value(t, surface.brushes[0].id, original_id)
+	if len(surface.brushes) == 1 {
+		testing.expect_value(t, surface.brushes[0].id, original_id)
+		testing.expect_value(t, surface.brushes[0].kind, LEVEL_BRUSH_KIND.Box)
+	}
 	testing.expect(t, command.apply(command.user), "redo subdivide")
-	testing.expect_value(t, len(surface.brushes), 8)
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 {
+		testing.expect_value(t, surface.brushes[0].kind, LEVEL_BRUSH_KIND.Mesh)
+		testing.expect_value(t, len(surface.brushes[0].faces), 24)
+	}
+}
+
+@(test)
+test_level_loop_cut_in_place_slide_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	defer level_brush_elements_clear()
+	defer if LEVEL_OPERATOR.active do level_geometry_operator_finish(false)
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	original_id := surface.brushes[0].id
+	level_brush_selection_set(original_id)
+
+	topology, err := level_brush_local_topology(&surface.brushes[0], context.temp_allocator)
+	defer if err == .None do level_brush_topology_free(&topology)
+	testing.expect_value(t, err, BRUSH_TOPOLOGY_ERROR.None)
+	vertical_edge := -1
+	for edge, edge_index in topology.edges {
+		if int(edge[0]) >= len(topology.vertices) || int(edge[1]) >= len(topology.vertices) {
+			continue
+		}
+		a := topology.vertices[edge[0]]
+		b := topology.vertices[edge[1]]
+		if abs(a.x - b.x) < 1e-4 && abs(a.z - b.z) < 1e-4 && abs(a.y - b.y) > 1 {
+			vertical_edge = edge_index
+			break
+		}
+	}
+	testing.expect(t, vertical_edge >= 0, "box has a vertical edge")
+	if vertical_edge < 0 do return
+
+	LEVEL.brush_select_mode = .Edge
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = original_id
+	level_brush_elements_add_edge(vertical_edge)
+
+	testing.expect(t, level_geometry_operator_begin(.Loop_Cut), "start loop cut")
+	LEVEL_OPERATOR.cuts = 2
+	LEVEL_OPERATOR.slide = 0.25
+	testing.expect(t, level_operator_apply_current(), "apply slide preview")
+	level_geometry_operator_finish(true)
+
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) != 1 do return
+	mesh := &surface.brushes[0]
+	testing.expect_value(t, mesh.id, original_id)
+	testing.expect_value(t, mesh.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(mesh.faces), 14)
+	testing.expect_value(t, len(LEVEL.brush_elem_edges), 8)
+
+	mesh_topology, mesh_err := level_brush_local_topology(mesh, context.temp_allocator)
+	defer if mesh_err == .None do level_brush_topology_free(&mesh_topology)
+	testing.expect_value(t, mesh_err, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect_value(t, len(mesh_topology.vertices), 16)
+	spacing := f32(1.0 / 3.0)
+	offset := f32(0.25) * (spacing * f32(0.98))
+	found_shift := false
+	for sign in ([2]f32{-1, 1}) {
+		expected_first := f32(-1) + f32(2) * (spacing + sign * offset)
+		expected_second := f32(-1) + f32(2) * (spacing * f32(2) + sign * offset)
+		found_first := false
+		found_second := false
+		for vertex in mesh_topology.vertices {
+			if abs(vertex.y - expected_first) < 1e-3 do found_first = true
+			if abs(vertex.y - expected_second) < 1e-3 do found_second = true
+		}
+		if found_first && found_second do found_shift = true
+	}
+	testing.expect(t, found_shift, "slide offsets both loop cuts")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert loop cut")
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 {
+		testing.expect_value(t, surface.brushes[0].kind, LEVEL_BRUSH_KIND.Box)
+		testing.expect_value(t, len(surface.brushes[0].faces), 6)
+	}
+	testing.expect(t, command.apply(command.user), "redo loop cut")
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 {
+		testing.expect_value(t, surface.brushes[0].kind, LEVEL_BRUSH_KIND.Mesh)
+		testing.expect_value(t, len(surface.brushes[0].faces), 14)
+	}
+}
+
+@(test)
+test_level_loop_cut_on_open_quad_strip :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	defer level_brush_elements_clear()
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_surface_init(surface, context.allocator)
+	vertices := make([][3]f32, 8, context.allocator)
+	copy(vertices[:], [][3]f32 {
+		{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
+		{1, 0, 0}, {2, 0, 0}, {2, 1, 0}, {1, 1, 0},
+	})
+	faces := make([]LEVEL_BRUSH_FACE, 2, context.allocator)
+	faces[0] = LEVEL_BRUSH_FACE{id = 1, first = 0, count = 4}
+	faces[1] = LEVEL_BRUSH_FACE{id = 2, first = 4, count = 4}
+	append(&surface.brushes, LEVEL_BRUSH {
+		id            = level_id_next(),
+		kind          = .Mesh,
+		rotation      = quaternion(w = 1, x = 0, y = 0, z = 0),
+		faces         = faces,
+		face_vertices = vertices,
+	})
+	defer level_brush_free(&surface.brushes[0], context.allocator)
+	defer if LEVEL_OPERATOR.active do level_geometry_operator_finish(false)
+
+	brush := &surface.brushes[0]
+	level_brush_selection_set(brush.id)
+	LEVEL.brush_select_mode = .Edge
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = brush.id
+
+	topology, topo_error := level_brush_local_topology(brush, context.temp_allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	shared := -1
+	for edge_index, i in topology.edges {
+		a := topology.vertices[edge_index[0]]
+		b := topology.vertices[edge_index[1]]
+		if (abs(a.x - 1) < 1e-4 && abs(a.y) < 1e-4 && abs(b.x - 1) < 1e-4 && abs(b.y - 1) < 1e-4) ||
+		   (abs(b.x - 1) < 1e-4 && abs(b.y) < 1e-4 && abs(a.x - 1) < 1e-4 && abs(a.y - 1) < 1e-4) {
+			shared = i
+			break
+		}
+	}
+	level_brush_topology_free(&topology)
+	testing.expect(t, shared >= 0, "shared edge exists")
+	if shared < 0 do return
+	level_brush_elements_add_edge(shared)
+
+	testing.expect(t, level_geometry_operator_begin(.Loop_Cut), "loop cut starts on open strip")
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 {
+		testing.expect_value(t, len(surface.brushes[0].faces), 4)
+		testing.expect_value(t, len(LEVEL.brush_elem_edges), 2)
+	}
+	level_geometry_operator_finish(false)
+	testing.expect_value(t, len(surface.brushes), 1)
+	if len(surface.brushes) == 1 {
+		testing.expect_value(t, len(surface.brushes[0].faces), 2)
+	}
+}
+
+@(test)
+test_level_loop_cut_face_axis_swap :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	defer level_brush_elements_clear()
+	defer if LEVEL_OPERATOR.active do level_geometry_operator_finish(false)
+	EXT.built = true
+	LEVEL.brush_face_fields = {}
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	brush := &surface.brushes[0]
+	level_brush_selection_set(brush.id)
+	LEVEL.brush_select_mode = .Face
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = brush.id
+	level_brush_elements_add_face(brush.faces[0].id)
+
+	testing.expect(t, level_geometry_operator_begin(.Loop_Cut), "start face loop cut")
+	testing.expect(t, LEVEL_OPERATOR.has_loop_edge, "primary loop axis captured")
+	testing.expect(t, LEVEL_OPERATOR.has_alt_loop_edge, "alternate loop axis captured")
+	primary_a := LEVEL_OPERATOR.loop_edge_a
+	primary_b := LEVEL_OPERATOR.loop_edge_b
+	alt_a := LEVEL_OPERATOR.alt_loop_edge_a
+	alt_b := LEVEL_OPERATOR.alt_loop_edge_b
+	d1, d1_ok := level_operator_edge_direction(primary_a, primary_b)
+	d2, d2_ok := level_operator_edge_direction(alt_a, alt_b)
+	testing.expect(t, d1_ok && d2_ok, "both loop axes have directions")
+	testing.expect(t, abs(brush_dot3(d1, d2)) < 0.5, "alternate axis is perpendicular")
+	testing.expect_value(t, len(surface.brushes[0].faces), 10)
+
+	level_geometry_operator_flip_pressed(nil, 0)
+	testing.expect(
+		t,
+		LEVEL_OPERATOR.loop_edge_a == alt_a && LEVEL_OPERATOR.loop_edge_b == alt_b,
+		"swap selects the alternate loop axis",
+	)
+	testing.expect(
+		t,
+		LEVEL_OPERATOR.alt_loop_edge_a == primary_a && LEVEL_OPERATOR.alt_loop_edge_b == primary_b,
+		"swap preserves the previous loop axis",
+	)
+	testing.expect_value(t, len(surface.brushes[0].faces), 10)
+
+	level_geometry_operator_finish(false)
+	testing.expect_value(t, len(surface.brushes[0].faces), 6)
+}
+
+@(test)
+test_level_brush_delete_selected_elements_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	defer level_brush_elements_clear()
+	LEVEL.brush_select_mode = .Vertex
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	original_id := surface.brushes[0].id
+	level_brush_selection_set(original_id)
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = original_id
+	level_brush_elements_add_vertex(0)
+
+	volume_before := level_brush_volume(&surface.brushes[0], context.allocator)
+	testing.expect(t, level_brush_delete_selected_elements(), "delete selected vertex")
+	testing.expect_value(t, len(surface.brushes), 1)
+	volume_after := level_brush_volume(&surface.brushes[0], context.allocator)
+	testing.expect(t, volume_after > 1e-3 && volume_after < volume_before - 1e-3,
+		"vertex delete shrinks the convex brush")
+	testing.expect_value(t, len(LEVEL.brush_elem_vertices), 0)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+	if len(TEST_UNDO_STACK) != 1 do return
+
+	command := TEST_UNDO_STACK[0]
+	testing.expect(t, command.revert(command.user), "revert element delete")
+	restored := level_brush_volume(&surface.brushes[0], context.allocator)
+	testing.expect(t, abs(restored - volume_before) < 1e-4, "undo restores full volume")
+	testing.expect(t, command.apply(command.user), "redo element delete")
+	redone := level_brush_volume(&surface.brushes[0], context.allocator)
+	testing.expect(t, abs(redone - volume_after) < 1e-4, "redo shrinks again")
+}
+
+@(test)
+test_level_brush_delete_face_element_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	defer level_brush_elements_clear()
+	LEVEL.brush_select_mode = .Face
+
+	surface := &LEVEL_DOC_VALUE.surface
+	level_brush_add_primitive(
+		surface, .Box, {0, 0, 0}, quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0,
+		context.allocator,
+	)
+	brush := &surface.brushes[0]
+	level_brush_selection_set(brush.id)
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = brush.id
+	face_id := brush.faces[0].id
+	level_brush_elements_add_face(face_id)
+
+	testing.expect(t, level_brush_delete_selected_elements(), "delete selected face")
+	testing.expect_value(t, len(surface.brushes), 1)
+	volume := level_brush_volume(&surface.brushes[0], context.allocator)
+	testing.expect(t, volume > 1 && volume < 7.9, "face collapse shrinks the brush")
+	testing.expect_value(t, len(surface.brushes[0].faces), 5)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
 }
 
 @(test)

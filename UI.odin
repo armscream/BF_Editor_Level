@@ -40,6 +40,7 @@ LEVEL_DIALOG_PREFAB_SAVE   :: "level/prefab_save"
 LEVEL_DIALOG_PREFAB_SOURCE :: "level/prefab_source"
 LEVEL_DIALOG_SLAYER        :: "level/slayer"
 LEVEL_DIALOG_BRUSH_SOURCE  :: "level/brush_source"
+LEVEL_DIALOG_SOCKET_PREVIEW :: "level/socket_preview"
 
 @(private)
 LEVEL_SCROLL_STYLE := CoreUI.UI_Widget_Style {
@@ -245,7 +246,6 @@ LEVEL_SECTION :: enum u8 {
 	Terrain,
 	Splat,
 	Sculpting,
-	Geometry,
 	Splines,
 	PCG,
 	Prefabs,
@@ -253,7 +253,7 @@ LEVEL_SECTION :: enum u8 {
 	Validation,
 	Optics,
 }
-LEVEL_SECTION_COUNT :: 13
+LEVEL_SECTION_COUNT :: 12
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -338,6 +338,11 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	uv_rot_box:      u64,
 	apply_all:       u64,
 	reset_uv:        u64,
+	rotate_left:     u64,
+	rotate_right:    u64,
+	flip_u:          u64,
+	flip_v:          u64,
+	fit_uv:          u64,
 }
 
 // LEVEL_BRUSH_EDIT_FIELDS holds the selected sub-element indices of the single
@@ -493,6 +498,18 @@ LEVEL_UI :: struct {
 	sculpt_column:       u64,
 	sculpt_last_content_w: f32,
 
+	// Inspector tab for brush material and planar UV editing.
+	uv_page:           u64,
+	uv_scroll:         u64,
+	uv_column:         u64,
+	uv_last_content_w: f32,
+
+	// Inspector tab for level socket authoring.
+	socket_page:           u64,
+	socket_scroll:         u64,
+	socket_column:         u64,
+	socket_last_content_w: f32,
+
 	// Inspector tab for Culling Portal cull lists.
 	portal_page:           u64,
 	portal_scroll:         u64,
@@ -524,19 +541,26 @@ LEVEL_UI :: struct {
 	sculpt_tools:    [23]u64,
 	decal_stamp:     u64,
 	decal_clear:     u64,
-	geometry_tools:  [18]u64,
 	geometry_context: u64,
+	geometry_context_pointer:     [2]f32,
+	geometry_context_has_pointer: bool,
 	brush_select_mode: LEVEL_BRUSH_SELECT_MODE,
-	brush_mode_buttons:       [LEVEL_BRUSH_SELECT_MODE_COUNT]u64,
-	brush_mode_icon_textures: [LEVEL_BRUSH_SELECT_MODE_COUNT]u32,
-	brush_mode_button_last:   i32,
-	brush_bar_rect:           [4]f32,
+	select_method: LEVEL_BRUSH_SELECT_METHOD,
+	select_method_button:       u64,
+	select_method_context:      u64,
+	select_method_button_last:  i32,
+	select_method_rect:         [4]f32,
+	brush_mode_buttons:         [LEVEL_BRUSH_SELECT_MODE_COUNT]u64,
+	brush_mode_icon_textures:   [LEVEL_BRUSH_SELECT_MODE_COUNT]u32,
+	brush_mode_button_last:     i32,
+	brush_bar_rect:             [4]f32,
 	// Brush material picker source: names parsed from the project's materials.bmat.
 	material_palette:        [dynamic]string,
 	material_palette_loaded: bool,
 	brush_fields:      LEVEL_BRUSH_FIELDS,
 	brush_face_fields: LEVEL_BRUSH_FACE_FIELDS,
 	brush_edit_fields: LEVEL_BRUSH_EDIT_FIELDS,
+	socket_fields: LEVEL_SOCKET_FIELDS,
 	brush_elem_brush_id: CoreEditor.Level_Object_ID,
 	brush_elem_vertices: [dynamic]int,
 	brush_elem_edges:    [dynamic]int,
@@ -570,6 +594,7 @@ LEVEL_UI :: struct {
 	brush_handle_face_fallback:     f32,
 	brush_handle_start_state:       LEVEL_BRUSH_STATE,
 	brush_handle_start_state_valid: bool,
+	brush_handle_local_delta:       [3]f32,
 	brush_marquee_pending:          bool,
 	brush_marquee_active:           bool,
 	brush_marquee_widget:           u64,
@@ -580,6 +605,8 @@ LEVEL_UI :: struct {
 	brush_marquee_additive:         bool,
 	brush_marquee_toggle:           bool,
 	brush_marquee_subtract:         bool,
+	brush_lasso_points:             [LEVEL_BRUSH_LASSO_MAX_POINTS][2]f32,
+	brush_lasso_count:              int,
 
 	// PCG authoring section.
 	hierarchy_generator_signature: u64,
@@ -874,6 +901,7 @@ LEVEL_UI :: struct {
 	// Indexed terrain mega mesh cache: rebuilt when the document identity or
 	// the heightfield revision changes. LOD selection is renderer-side.
 	mesh_active:   bool,
+	mesh_hidden:   bool,
 	mesh_version:  u64,
 	mesh_signature: u64,
 
@@ -1086,6 +1114,10 @@ LEVEL_UI :: struct {
 	selected_spline_point: int,
 	selected_spline_points: [dynamic]int,
 
+	// True while another tool owns the map-free viewport preview. A rising
+	// edge clears the level selection so it cannot linger behind that preview.
+	preview_mode_seen:          bool,
+
 	// Shared group gizmo published for the selected brushes.
 	brush_gizmo_published:      bool,
 	brush_gizmo_dragging:       bool,
@@ -1099,6 +1131,7 @@ LEVEL_UI :: struct {
 	brush_gizmo_elem_active:    bool,
 	brush_gizmo_elem_mode:      LEVEL_BRUSH_SELECT_MODE,
 	brush_gizmo_brush_id:       CoreEditor.Level_Object_ID,
+	brush_gizmo_local_delta:    [3]f32,
 	brush_gizmo_vertices:       [dynamic]int,
 	brush_gizmo_edges:          [dynamic]int,
 	brush_gizmo_faces:          [dynamic]u32,
@@ -1340,6 +1373,19 @@ level_scroll_max :: proc(scroll: u64) -> f32 {
 @(private)
 level_panel :: proc(parent: u64, name: string, offsets: [4]f32, style: ^CoreUI.UI_Widget_Style) -> u64 {
 	return CoreUI.ui_editor_make_panel(level_widgets(), EXT.ui_ctx, parent, name, offsets, style)
+}
+
+@(private)
+level_color_rect :: proc(
+	parent: u64, name: string, offsets: [4]f32,
+	style: ^CoreUI.UI_Widget_Style, colour: [4]f32,
+) -> u64 {
+	w := level_widgets()
+	if w == nil || w.make_color_rect == nil || parent == 0 do return 0
+	return w.make_color_rect(
+		w.instance, EXT.ui_ctx, parent,
+		raw_data(name), u32(len(name)), offsets, style, colour,
+	)
 }
 
 @(private)
@@ -1862,7 +1908,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	case .Terrain:     return "Terrain"
 	case .Splat:       return "Splat Map"
 	case .Sculpting:   return "Sculpting"
-	case .Geometry:    return "Geometry"
+
 	case .Splines:     return "Splines"
 	case .PCG:         return "PCG"
 	case .Prefabs:     return "Prefabs"
@@ -1888,8 +1934,7 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Paint material layers over the reserved base (no splat). Left-drag over the terrain in Splat mode."
 	case .Sculpting:
 		return "Sculpt the heightfield with deterministic brushes. Left-drag over the terrain in Sculpt mode."
-	case .Geometry:
-		return "Brush materials and face UVs. Select a brush, pick Object/Vertex/Edge/Face in the viewport toolbar, and right-click the viewport for mesh operations."
+
 	case .Splines:
 		return "Cubic Bezier splines. Create a spline, edit points and tangents, and select points in Scene Hierarchy for the shared gizmo."
 	case .PCG:
@@ -2137,7 +2182,7 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 level_set_brush_face_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_face_fields
 	f.visible = visible
-	for widget in ([38]u64{
+	for widget in ([43]u64{
 		f.combo_label, f.face_combo,
 		f.material_label, f.material_box,
 		f.material_combo_label, f.material_combo,
@@ -2151,6 +2196,7 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 		f.uv_offset_axis[0], f.uv_offset_axis[1],
 		f.uv_rot_label, f.uv_rot_box,
 		f.apply_all, f.reset_uv,
+		f.rotate_left, f.rotate_right, f.flip_u, f.flip_v, f.fit_uv,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -2177,7 +2223,7 @@ level_brush_source_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = widget
 	level_dialog_request(
 		LEVEL_DIALOG_BRUSH_SOURCE, LEVEL_MESH_SOURCE_FILTERS[:],
-		level_dialog_location("assets"), "brush source: ",
+		level_dialog_location("assets"), "primitive source: ",
 	)
 }
 
@@ -2231,7 +2277,7 @@ level_brush_edit_finish :: proc() {
 	after_slice := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
 	before_slice[0] = before
 	after_slice[0] = after
-	_ = level_undo_push_brush_group(before_slice, after_slice, "Edit brush")
+	_ = level_undo_push_brush_group(before_slice, after_slice, "Edit primitive")
 }
 
 @(private)
@@ -2594,6 +2640,7 @@ level_shared_init :: proc() {
 	LEVEL.hierarchy_selected = -1
 	LEVEL.sculpt_tool_active = .Raise
 	LEVEL.brush_select_mode = .Object
+	LEVEL.select_method = .Single
 	LEVEL.sculpt_tool_button_last = .Raise
 	level_modes_init()
 	level_pcg_state_ensure()
@@ -2665,7 +2712,6 @@ level_build_panel :: proc "c" (
 	level_build_chunks(LEVEL.column)
 	level_build_terrain(LEVEL.column)
 	level_build_splat(LEVEL.column)
-	level_build_geometry(LEVEL.column)
 	level_build_splines(LEVEL.column)
 	level_build_prefabs(LEVEL.column)
 	level_layers_build(LEVEL.column)
@@ -3781,21 +3827,19 @@ level_build_sculpt_inspector :: proc(parent: u64) {
 }
 
 @(private)
-level_build_geometry :: proc(parent: u64) {
-	body := level_section(parent, .Geometry, false)
-	LEVEL.geometry_status = level_label(body, "level.geometry.status", "", &LEVEL_NOTE_STYLE)
+level_build_uv_panel :: proc(body: u64) {
+	LEVEL.geometry_status = level_label(body, "level.uv.status", "", &LEVEL_NOTE_STYLE)
 	level_label_tip(
-		body, "level.geometry.note",
-		"Select a brush in Scene Hierarchy, pick Object / Vertex / Edge / Face in the viewport toolbar, and right-click the viewport for geometry operations.",
+		body, "level.uv.note",
+		"Select a primitive and faces in the viewport Face mode, then edit material and planar UV projection here.",
 		&LEVEL_NOTE_STYLE,
-		"Add primitives from Scene Hierarchy (+ Add > Primitives). Subdivide, loop cut, extrude, inset, bevel, join and booleans live in the viewport right-click menu.",
+		"UV mode (7) opens this Inspector tab. Box/Ctrl selection works in the viewport; right-click for geometry operations.",
 	)
 
-	// Default material and per-face material / planar UV editing. Geometry
-	// creation and mesh operations stay in the viewport and Scene Hierarchy.
+	// Default material and per-face material / planar UV editing.
 	fields := &LEVEL.brush_fields
 	fields.texture_label = level_label_tip(
-		body, "level.brush.texture.label", "Brush material / texture", &LEVEL_LABEL_STYLE,
+		body, "level.brush.texture.label", "Primitive material / texture", &LEVEL_LABEL_STYLE,
 		"Default material path or key for every face without its own material. Empty uses the default material.",
 	)
 	fields.texture_box = level_text_box_tip(
@@ -3804,16 +3848,16 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	fields.source_label = level_label_tip(
 		body, "level.brush.source.label", "Mesh source (.bmodel / .bmesh)", &LEVEL_LABEL_STYLE,
-		"Path to an existing cooked model or mesh for a Custom Mesh brush. Relative to the asset root or project root; absolute paths also work.",
+		"Path to an existing cooked model or mesh for a Custom Mesh primitive. Relative to the asset root or project root; absolute paths also work.",
 	)
 	fields.source_box = level_text_box_tip(
 		body, "level.brush.source", "", &LEVEL_FIELD_STYLE, 256,
-		"Path to an existing cooked model or mesh for a Custom Mesh brush.",
+		"Path to an existing cooked model or mesh for a Custom Mesh primitive.",
 	)
 	fields.source_browse = level_button_tip(
 		body, "level.brush.source.browse", "Browse...", &LEVEL_BUTTON_STYLE,
 		level_brush_source_browse_pressed, nil,
-		"Picks an existing cooked .bmodel or .bmesh for the selected Custom Mesh brush.",
+		"Picks an existing cooked .bmodel or .bmesh for the selected Custom Mesh primitive.",
 	)
 
 	ff := &LEVEL.brush_face_fields
@@ -3836,17 +3880,17 @@ level_build_geometry :: proc(parent: u64) {
 	ff.material_combo = level_combo(
 		body, "level.brush.face.material_pick", &LEVEL_CONTROL_STYLE, empty_material_items[:], -1,
 	)
-	level_tip(ff.material_combo, "Pick a project material for the selected face. The first entry uses the brush's material.")
+	level_tip(ff.material_combo, "Pick a project material for the selected face. The first entry uses the primitive's material.")
 	ff.material_last = -1
 	ff.material_sig = ~u64(0)
 
 	ff.material_label = level_label_tip(
 		body, "level.brush.face.material.label", "Face material", &LEVEL_LABEL_STYLE,
-		"Material path or key for the selected face. Empty falls back to the brush's material.",
+		"Material path or key for the selected face. Empty falls back to the primitive's material.",
 	)
 	ff.material_box = level_text_box_tip(
 		body, "level.brush.face.material", "", &LEVEL_FIELD_STYLE, 256,
-		"Material path or key for the selected face. Empty falls back to the brush's material.",
+		"Material path or key for the selected face. Empty falls back to the primitive's material.",
 	)
 
 	level_label_tip(
@@ -3855,7 +3899,7 @@ level_build_geometry :: proc(parent: u64) {
 	)
 	ff.uv_u_label = level_label_tip(
 		body, "level.brush.face.uv_u.label", "UV U axis (x, y, z)", &LEVEL_LABEL_STYLE,
-		"Planar UV U direction in brush-local space.",
+		"Planar UV U direction in primitive-local space.",
 	)
 	ff.uv_u_row = level_hbox(body, "level.brush.face.uv_u.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
@@ -3866,7 +3910,7 @@ level_build_geometry :: proc(parent: u64) {
 	}
 	ff.uv_v_label = level_label_tip(
 		body, "level.brush.face.uv_v.label", "UV V axis (x, y, z)", &LEVEL_LABEL_STYLE,
-		"Planar UV V direction in brush-local space.",
+		"Planar UV V direction in primitive-local space.",
 	)
 	ff.uv_v_row = level_hbox(body, "level.brush.face.uv_v.row", &LEVEL_ROW_STYLE)
 	for i in 0 ..< 3 {
@@ -3905,6 +3949,32 @@ level_build_geometry :: proc(parent: u64) {
 		body, "level.brush.face.uv_rot", "", &LEVEL_FIELD_STYLE, 24,
 		"Rotation in radians applied to the planar UV axes before scale and offset.",
 	)
+	uv_actions := level_hbox(body, "level.uv.actions", &LEVEL_ROW_STYLE)
+	ff.rotate_left = level_button_tip(
+		uv_actions, "level.uv.rotate_left", "Rotate -90", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Rotate_Left)),
+		"Rotate the selected faces' texture by -90 degrees.",
+	)
+	ff.rotate_right = level_button_tip(
+		uv_actions, "level.uv.rotate_right", "Rotate +90", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Rotate_Right)),
+		"Rotate the selected faces' texture by +90 degrees.",
+	)
+	ff.flip_u = level_button_tip(
+		uv_actions, "level.uv.flip_u", "Flip U", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Flip_U)),
+		"Mirror the selected faces' texture along U.",
+	)
+	ff.flip_v = level_button_tip(
+		uv_actions, "level.uv.flip_v", "Flip V", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Flip_V)),
+		"Mirror the selected faces' texture along V.",
+	)
+	ff.fit_uv = level_button_tip(
+		uv_actions, "level.uv.fit", "Fit UV", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Fit_UV)),
+		"Fit the selected faces' planar UV projection to the 0..1 texture square.",
+	)
 	ff.reset_uv = level_button_tip(
 		body, "level.brush.face.uv_reset", "Reset Face UV", &LEVEL_BUTTON_STYLE,
 		level_brush_face_reset_uv_pressed, nil,
@@ -3913,23 +3983,9 @@ level_build_geometry :: proc(parent: u64) {
 	ff.apply_all = level_button_tip(
 		body, "level.brush.face.apply_all", "Apply Material to All Faces", &LEVEL_BUTTON_STYLE,
 		level_brush_face_apply_all_pressed, nil,
-		"Copies the selected face's material to every face of the selected brush.",
+		"Copies the selected face's material to every face of the selected primitive.",
 	)
 
-	LEVEL.geometry_tools = [18]u64{
-		fields.texture_box,
-		fields.source_box,
-		ff.face_combo,
-		ff.material_combo,
-		ff.material_box,
-		ff.uv_u[0], ff.uv_u[1], ff.uv_u[2],
-		ff.uv_v[0], ff.uv_v[1], ff.uv_v[2],
-		ff.uv_scale[0], ff.uv_scale[1],
-		ff.uv_offset[0], ff.uv_offset[1],
-		ff.uv_rot_box,
-		ff.reset_uv,
-		ff.apply_all,
-	}
 	fields.source_visible = false
 	LEVEL.brush_edit_fields = {
 		brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID,
@@ -4017,13 +4073,13 @@ level_build_splines :: proc(parent: u64) {
 		"Moves the selected point's Y to the active terrain height at its XZ position.",
 	)
 	LEVEL.spline_snap_mesh = level_button_tip(
-		body, "level.spline.snap_mesh", "Snap Point to Brush Mesh", &LEVEL_BUTTON_STYLE,
+		body, "level.spline.snap_mesh", "Snap Point to Primitive Mesh", &LEVEL_BUTTON_STYLE,
 		level_spline_snap_mesh_pressed, nil,
-		"Moves selected points onto the nearest visible brush surface within the mesh snap radius.",
+		"Moves selected points onto the nearest visible primitive surface within the mesh snap radius.",
 	)
 	LEVEL.spline_mesh_radius = level_labeled_field(
 		body, "level.spline.mesh_radius", "Mesh snap radius (m)", "1.0",
-		"Maximum distance in metres from a selected spline point to a visible brush surface for mesh snapping.", 8,
+		"Maximum distance in metres from a selected spline point to a visible primitive surface for mesh snapping.", 8,
 	)
 	terrain_mode_items: [5]CoreUI.UI_Widget_String
 	level_combo_item("Flatten to spline", 0, terrain_mode_items[:])
@@ -4829,12 +4885,8 @@ level_prefab_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 	context = runtime.default_context()
 	_ = user
 	if path_len == 0 do return
-	if !level_doc_open() {
-		level_log("prefab: open a level first\n", reveal = true)
-		return
-	}
 	source := level_pcg_project_relative(string(path[:path_len]))
-	position: [3]f32
+	position := level_viewport_placement_position()
 	if LEVEL.prefab_place_have do position = LEVEL.prefab_place_point
 	id, ok := level_prefab_instance_place(source, "", position, nil)
 	if !ok {
@@ -5024,7 +5076,7 @@ level_build_validation :: proc(parent: u64) {
 		body, "level.validation.note",
 		"Checks missing/failed asset references, graph files, terrain dimensions, degenerate spline segments, generator inputs/mappings and prefab sources. The full report goes to the terminal.",
 		&LEVEL_NOTE_STYLE,
-		"Build Level validates first, cooks visible brushes to mesh/model and collision hulls, bakes the nav grid and writes a deterministic manifest under levels/<level>/.",
+		"Build Level validates first, cooks visible primitives to mesh/model and collision hulls, bakes the nav grid and writes a deterministic manifest under levels/<level>/.",
 	)
 	LEVEL.validation_run = level_button_tip(
 		body, "level.validation.run", "Validate Level", &LEVEL_BUTTON_STYLE,
@@ -5037,7 +5089,7 @@ level_build_validation :: proc(parent: u64) {
 	LEVEL.validation_build = level_button_tip(
 		body, "level.validation.build", "Build Level", &LEVEL_BUTTON_STYLE,
 		level_build_level_pressed, nil,
-		"Validates, cooks visible brushes and collision hulls, bakes the nav grid and writes levels/<level>/level.bbuild. Fails on validation errors.",
+		"Validates, cooks visible primitives and collision hulls, bakes the nav grid and writes levels/<level>/level.bbuild. Fails on validation errors.",
 	)
 }
 
@@ -5075,7 +5127,7 @@ level_build_level_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	level_log(
 		fmt.tprintf(
-			"build: %s -> %s (%d artifact(s), %d brush(es), %d tri, %d hull(s), nav %dx%d %d walkable)\n",
+			"build: %s -> %s (%d artifact(s), %d primitive(s), %d tri, %d hull(s), nav %dx%d %d walkable)\n",
 			result.message, result.output_dir, result.artifact_count, result.brush_count,
 			result.brush_triangle_count, result.collider_hull_count,
 			result.nav_grid_width, result.nav_grid_height, result.nav_walkable_count,
@@ -5775,7 +5827,7 @@ level_sync_pcg_status :: proc() {
 	}
 	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
 	has_selected := index >= 0
-	level_set_enabled(LEVEL.pcg_add, level_doc_open())
+	level_set_enabled(LEVEL.pcg_add, true)
 	level_set_enabled(LEVEL.pcg_delete, has_selected)
 	level_set_enabled(LEVEL.pcg_duplicate, has_selected)
 	level_set_enabled(LEVEL.pcg_evaluate, has_selected)
@@ -6758,6 +6810,9 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	// panel is toggled off, so they refresh before the visibility gate.
 	if level_doc_refresh() do level_modes_gate()
 	shared_session_step()
+	preview_active := level_preview_mode_active()
+	if preview_active && !LEVEL.preview_mode_seen do level_clear_selection_for_preview()
+	LEVEL.preview_mode_seen = preview_active
 	if level_doc_version() != LEVEL.post_doc_version {
 		level_load_post()
 	}
@@ -6785,8 +6840,9 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_hierarchy_step()
 	level_brush_viewport_step()
 	level_brush_handle_step()
+	level_geometry_marquee_step()
+	level_geometry_operator_step()
 	level_sync_brush_gizmo()
-	level_modes_step()
 	level_graph_step()
 	level_material_graph_step()
 	level_material_file_step()
@@ -6824,6 +6880,8 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_sync_panel_width(LEVEL.pcg_scroll, LEVEL.pcg_column, &LEVEL.pcg_last_content_w)
 	level_sync_panel_width(LEVEL.sculpt_scroll, LEVEL.sculpt_column, &LEVEL.sculpt_last_content_w)
 	level_sync_panel_width(LEVEL.portal_scroll, LEVEL.portal_column, &LEVEL.portal_last_content_w)
+	level_sync_panel_width(LEVEL.uv_scroll, LEVEL.uv_column, &LEVEL.uv_last_content_w)
+	level_sync_panel_width(LEVEL.socket_scroll, LEVEL.socket_column, &LEVEL.socket_last_content_w)
 	level_sync_hdr()
 	level_sync_post()
 	level_sync_optics()
@@ -6837,6 +6895,7 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_brush_elements_sync()
 	level_sync_brush_fields()
 	level_sync_brush_faces()
+	level_sync_socket_fields()
 	level_sync_spline_status()
 	level_sync_spline_fields()
 	level_sync_pcg_status()
@@ -6860,14 +6919,17 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 level_visible :: proc() -> bool {
 	w := level_widgets()
 	if w == nil || (w.get_visible == nil && w.get_shown == nil) do return true
-	if EXT.panel == 0 && EXT.panel_pcg == 0 && LEVEL.sculpt_page == 0 && LEVEL.portal_page == 0 {
-		return true
+	pages := [?]u64 {
+		EXT.panel, EXT.panel_pcg, LEVEL.sculpt_page, LEVEL.portal_page,
+		LEVEL.uv_page, LEVEL.socket_page,
 	}
-	for panel in ([2]u64{EXT.panel, EXT.panel_pcg}) {
-		if panel != 0 && level_widget_shown(panel) do return true
+	has_page := false
+	for panel in pages {
+		if panel == 0 do continue
+		has_page = true
+		if level_widget_shown(panel) do return true
 	}
-	if LEVEL.sculpt_page != 0 && level_widget_shown(LEVEL.sculpt_page) do return true
-	return LEVEL.portal_page != 0 && level_widget_shown(LEVEL.portal_page)
+	return !has_page
 }
 
 // level_sync_content_width pins the content column to the scroll viewport. A
@@ -6938,8 +7000,8 @@ level_sync_layer_status :: proc() {
 		count := len(LEVEL_DOC_VALUE.surface.brushes)
 		if count != LEVEL.geometry_status_key {
 			LEVEL.geometry_status_key = count
-			text := "Brushes: none"
-			if count > 0 do text = fmt.tprintf("Brushes: %d", count)
+			text := "Primitives: none"
+			if count > 0 do text = fmt.tprintf("Primitives: %d", count)
 			level_set_text(LEVEL.geometry_status, text)
 		}
 	}
@@ -6953,6 +7015,12 @@ level_brush_gizmo_release :: proc() {
 	}
 	LEVEL.brush_gizmo_published = false
 	LEVEL.brush_gizmo_dragging = false
+	LEVEL.brush_gizmo_elem_active = false
+	LEVEL.brush_gizmo_local_delta = {}
+	clear(&LEVEL.brush_gizmo_vertices)
+	clear(&LEVEL.brush_gizmo_edges)
+	clear(&LEVEL.brush_gizmo_faces)
+	clear(&LEVEL.brush_gizmo_face_normals)
 	for &state in LEVEL.brush_gizmo_start_states {
 		level_brush_state_free(&state, EXT.allocator)
 	}
@@ -6961,6 +7029,14 @@ level_brush_gizmo_release :: proc() {
 
 @(private)
 level_brush_gizmo_pose :: proc() -> (pivot: [3]f32, rotation: quaternion128, ok: bool) {
+	if LEVEL.brush_select_mode == .Vertex || LEVEL.brush_select_mode == .Edge ||
+	   LEVEL.brush_select_mode == .Face {
+		brush, has_brush := level_brush_edit_single_brush()
+		if !has_brush do return {}, {}, false
+		center, centroid_ok := level_brush_elements_centroid_world(brush)
+		if !centroid_ok do return {}, {}, false
+		return center, level_brush_quat_normalize(brush.rotation), true
+	}
 	count := 0
 	sum: [3]f32
 	rotation = quaternion(w = 1, x = 0, y = 0, z = 0)
@@ -6983,6 +7059,12 @@ level_brush_gizmo_begin :: proc "c" (user: rawptr) {
 	context = runtime.default_context()
 	_ = user
 	LEVEL.brush_gizmo_dragging = true
+	LEVEL.brush_gizmo_elem_active = false
+	LEVEL.brush_gizmo_local_delta = {}
+	clear(&LEVEL.brush_gizmo_vertices)
+	clear(&LEVEL.brush_gizmo_edges)
+	clear(&LEVEL.brush_gizmo_faces)
+	clear(&LEVEL.brush_gizmo_face_normals)
 	for &state in LEVEL.brush_gizmo_start_states {
 		level_brush_state_free(&state, EXT.allocator)
 	}
@@ -7003,6 +7085,32 @@ level_brush_gizmo_begin :: proc "c" (user: rawptr) {
 			level_brush_state_capture(&LEVEL_DOC_VALUE.surface.brushes[index], EXT.allocator),
 		)
 	}
+	mode := LEVEL.brush_select_mode
+	if (mode == .Vertex || mode == .Edge || mode == .Face) && len(LEVEL.selected_brush_ids) == 1 {
+		index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
+		if index >= 0 {
+			brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+			if level_brush_kind_is_editable(brush.kind) {
+				LEVEL.brush_gizmo_elem_active = true
+				LEVEL.brush_gizmo_elem_mode = mode
+				LEVEL.brush_gizmo_brush_id = brush.id
+				if mode == .Vertex {
+					for v in LEVEL.brush_elem_vertices do append(&LEVEL.brush_gizmo_vertices, v)
+				} else if mode == .Edge {
+					for e in LEVEL.brush_elem_edges do append(&LEVEL.brush_gizmo_edges, e)
+				} else {
+					for id in LEVEL.brush_elem_faces {
+						face_index := level_brush_face_index_by_id(brush, id)
+						if face_index < 0 do continue
+						plane, plane_ok := level_brush_face_world_plane(brush, brush.faces[face_index])
+						if !plane_ok do continue
+						append(&LEVEL.brush_gizmo_faces, id)
+						append(&LEVEL.brush_gizmo_face_normals, plane.normal)
+					}
+				}
+			}
+		}
+	}
 }
 
 @(private)
@@ -7014,6 +7122,48 @@ level_brush_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_St
 	start_pivot := LEVEL.brush_gizmo_start_pivot
 	delta: [3]f32
 	for axis in 0 ..< 3 do delta[axis] = state.position[axis] - start_pivot[axis]
+
+	if LEVEL.brush_gizmo_elem_active {
+		index := level_brush_index_by_id(LEVEL.brush_gizmo_brush_id)
+		if index < 0 do return
+		start: ^LEVEL_BRUSH_STATE
+		for &candidate in LEVEL.brush_gizmo_start_states {
+			if candidate.id == LEVEL.brush_gizmo_brush_id {
+				start = &candidate
+				break
+			}
+		}
+		if start == nil do return
+		brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+		level_brush_state_apply(brush, start^, EXT.allocator)
+		local_delta := brush_quat_inverse_rotate(start.rotation, delta)
+		LEVEL.brush_gizmo_local_delta = local_delta
+		moved := false
+		switch LEVEL.brush_gizmo_elem_mode {
+		case .Vertex:
+			_, moved = level_brush_vertices_translate(
+				brush, LEVEL.brush_gizmo_vertices[:], local_delta, EXT.allocator,
+			)
+		case .Edge:
+			_, moved = level_brush_edges_translate(
+				brush, LEVEL.brush_gizmo_edges[:], local_delta, EXT.allocator,
+			)
+		case .Face:
+			if len(LEVEL.brush_gizmo_faces) > 0 {
+				offsets := make([dynamic]f32, 0, len(LEVEL.brush_gizmo_faces), EXT.allocator)
+				defer delete(offsets)
+				for normal in LEVEL.brush_gizmo_face_normals {
+					append(&offsets, brush_dot3(delta, normal))
+				}
+				_, moved = level_brush_faces_push_offsets(
+					brush, LEVEL.brush_gizmo_faces[:], offsets[:], EXT.allocator,
+				)
+			}
+		case .Object, .Pivot:
+		}
+		if moved do level_touch_authoring()
+		return
+	}
 
 	rotation := level_brush_quat_normalize(
 		mth.quat_mul(state.rotation, mth.quat_conjugate(LEVEL.brush_gizmo_start_rotation)),
@@ -7045,7 +7195,16 @@ level_brush_gizmo_update :: proc "c" (user: rawptr, state: ^CoreUI.UI_Gizmo3D_St
 level_brush_gizmo_end :: proc "c" (user: rawptr) {
 	context = runtime.default_context()
 	_ = user
+	elem_active := LEVEL.brush_gizmo_elem_active
+	elem_brush_id := LEVEL.brush_gizmo_brush_id
+	elem_delta := LEVEL.brush_gizmo_local_delta
 	LEVEL.brush_gizmo_dragging = false
+	LEVEL.brush_gizmo_elem_active = false
+	LEVEL.brush_gizmo_local_delta = {}
+	clear(&LEVEL.brush_gizmo_vertices)
+	clear(&LEVEL.brush_gizmo_edges)
+	clear(&LEVEL.brush_gizmo_faces)
+	clear(&LEVEL.brush_gizmo_face_normals)
 	if len(LEVEL.brush_gizmo_start_states) == 0 do return
 
 	existing := 0
@@ -7087,6 +7246,18 @@ level_brush_gizmo_end :: proc "c" (user: rawptr) {
 		delete(before, EXT.allocator)
 		delete(after, EXT.allocator)
 		return
+	}
+	if elem_active {
+		index := level_brush_index_by_id(elem_brush_id)
+		if index >= 0 {
+			for i in 0 ..< filled {
+				if before[i].id != elem_brush_id do continue
+				level_brush_elements_remap(
+					&LEVEL_DOC_VALUE.surface.brushes[index], &before[i], elem_delta,
+				)
+				break
+			}
+		}
 	}
 	_ = level_undo_push_brush_group(before, after)
 }
@@ -7576,9 +7747,11 @@ level_sync_pcg_gizmo :: proc() {
 		if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 			level_pcg_gizmo_release()
 		}
+		level_sync_socket_gizmo()
 		return
 	}
 	if ep.set_gizmo_object == nil || LEVEL.pcg_gizmo_dragging do return
+	level_socket_gizmo_release()
 	pivot, rotation, ok := level_pcg_gizmo_pose()
 	if !ok {
 		if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
@@ -7619,6 +7792,7 @@ level_sync_prefab_gizmo :: proc() {
 	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 		level_pcg_gizmo_release()
 	}
+	level_socket_gizmo_release()
 	if LEVEL.prefab_gizmo_dragging do return
 	instance := &LEVEL_DOC_VALUE.prefabs[index]
 	pivot := instance.transform.position
@@ -7658,6 +7832,7 @@ level_sync_spline_gizmo :: proc() {
 	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 		level_pcg_gizmo_release()
 	}
+	level_socket_gizmo_release()
 	if LEVEL.spline_gizmo_dragging do return
 	pivot, rotation, ok := level_spline_gizmo_pose()
 	if !ok {
@@ -7689,8 +7864,17 @@ level_sync_brush_gizmo :: proc() {
 	level_brush_selection_prune()
 	level_spline_selection_prune()
 	level_pcg_selection_prune()
+	level_socket_selection_prune()
 	ep := EXT.ep
 	if ep == nil do return
+	if !level_viewport_shown() {
+		if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging do level_brush_gizmo_release()
+		if LEVEL.spline_gizmo_published || LEVEL.spline_gizmo_dragging do level_spline_gizmo_release()
+		if LEVEL.prefab_gizmo_published || LEVEL.prefab_gizmo_dragging do level_prefab_gizmo_release()
+		if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging do level_pcg_gizmo_release()
+		level_socket_gizmo_release()
+		return
+	}
 
 	// One gizmo at a time: an entity selection wins over authoring objects, and
 	// brush selection wins over spline selection.
@@ -7712,6 +7896,7 @@ level_sync_brush_gizmo :: proc() {
 			if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 				level_pcg_gizmo_release()
 			}
+			level_socket_gizmo_release()
 			return
 		}
 	}
@@ -7732,10 +7917,16 @@ level_sync_brush_gizmo :: proc() {
 	if LEVEL.pcg_gizmo_published || LEVEL.pcg_gizmo_dragging {
 		level_pcg_gizmo_release()
 	}
+	level_socket_gizmo_release()
 	if LEVEL.brush_gizmo_dragging do return
 
 	pivot, rotation, ok := level_brush_gizmo_pose()
-	if !ok do return
+	if !ok {
+		if LEVEL.brush_gizmo_published || LEVEL.brush_gizmo_dragging {
+			level_brush_gizmo_release()
+		}
+		return
+	}
 	state := CoreUI.UI_Gizmo3D_State {
 		position = pivot,
 		rotation = rotation,
@@ -7770,7 +7961,7 @@ level_sync_spline_status :: proc() {
 			split_ok = point_index > 0 && point_index < len(spline.points) - 1
 		}
 	}
-	if LEVEL.spline_add != 0 do level_set_enabled(LEVEL.spline_add, level_doc_open())
+	if LEVEL.spline_add != 0 do level_set_enabled(LEVEL.spline_add, true)
 	for widget in ([5]u64{
 		LEVEL.spline_add_point,
 		LEVEL.spline_close,
@@ -8220,31 +8411,27 @@ level_sync_brush_faces :: proc() {
 		}
 		level_set_combo_items(ff.face_combo, names[:])
 		ff.face_sig = sig
-		face_index := level_brush_face_index_by_id(brush, ff.face_id)
-		if face_index < 0 {
-			face_index = 0
-			ff.face_id = brush.faces[0].id
-		}
-		ff.face_last = i32(face_index)
-		level_set_selected(ff.face_combo, ff.face_last)
-	} else {
-		selected := level_get_selected(ff.face_combo)
-		if selected != ff.face_last {
-			if selected >= 0 && int(selected) < len(brush.faces) {
-				ff.face_last = selected
-				ff.face_id = brush.faces[int(selected)].id
-			} else {
-				level_set_selected(ff.face_combo, ff.face_last)
-			}
+	}
+	face_index := level_brush_face_index_by_id(brush, ff.face_id)
+	selected := level_get_selected(ff.face_combo)
+	if selected != ff.face_last {
+		if selected >= 0 && int(selected) < len(brush.faces) {
+			face_index = int(selected)
+			ff.face_id = brush.faces[face_index].id
+			LEVEL.brush_elem_brush_id = brush.id
+			clear(&LEVEL.brush_elem_faces)
+			level_brush_elements_add_face(ff.face_id)
+		} else if ff.face_last >= 0 {
+			level_set_selected(ff.face_combo, ff.face_last)
 		}
 	}
-
-	face_index := level_brush_face_index_by_id(brush, ff.face_id)
 	if face_index < 0 {
 		face_index = 0
 		ff.face_id = brush.faces[0].id
-		ff.face_last = 0
-		level_set_selected(ff.face_combo, 0)
+	}
+	ff.face_last = i32(face_index)
+	if level_get_selected(ff.face_combo) != ff.face_last {
+		level_set_selected(ff.face_combo, ff.face_last)
 	}
 	face := &brush.faces[face_index]
 	focused := level_focused()
@@ -8305,14 +8492,28 @@ level_sync_brush_faces :: proc() {
 
 	if !changed && !material_changed do return
 	level_brush_edit_begin(brush)
-	face = &brush.faces[face_index]
-	if material_changed do level_string_own(&face.material, material_text, EXT.allocator)
-	if changed {
-		face.uv_u = uv_u
-		face.uv_v = uv_v
-		face.uv_scale = uv_scale
-		face.uv_offset = uv_offset
-		face.uv_rotation = uv_rotation
+	selected_indices := make([dynamic]int, 0, len(LEVEL.brush_elem_faces) + 1, EXT.allocator)
+	defer delete(selected_indices)
+	for id in LEVEL.brush_elem_faces {
+		index := level_brush_face_index_by_id(brush, id)
+		if index < 0 do continue
+		seen := false
+		for existing in selected_indices {
+			if existing == index do seen = true
+		}
+		if !seen do append(&selected_indices, index)
+	}
+	if len(selected_indices) == 0 do append(&selected_indices, face_index)
+	for index in selected_indices {
+		target := &brush.faces[index]
+		if material_changed do level_string_own(&target.material, material_text, EXT.allocator)
+		if changed {
+			target.uv_u = uv_u
+			target.uv_v = uv_v
+			target.uv_scale = uv_scale
+			target.uv_offset = uv_offset
+			target.uv_rotation = uv_rotation
+		}
 	}
 	level_touch_authoring()
 }
@@ -8347,19 +8548,32 @@ level_brush_edit_commit_undo :: proc(
 level_brush_face_push_apply :: proc(extrude: bool, offset: f32) -> bool {
 	brush, has_brush := level_brush_edit_single_brush()
 	if !has_brush {
-		level_log("geometry: select one brush first\n", true)
+		level_log("geometry: select one primitive first\n", true)
 		return false
 	}
-	face_id := LEVEL.brush_face_fields.face_id
-	if face_id == 0 {
+	ids := make([dynamic]u32, 0, len(LEVEL.brush_elem_faces) + 1, EXT.allocator)
+	defer delete(ids)
+	for id in LEVEL.brush_elem_faces {
+		if level_brush_face_index_by_id(brush, id) >= 0 do append(&ids, id)
+	}
+	if len(ids) == 0 {
+		face_id := LEVEL.brush_face_fields.face_id
+		if face_id != 0 && level_brush_face_index_by_id(brush, face_id) >= 0 {
+			append(&ids, face_id)
+		}
+	}
+	if len(ids) == 0 {
 		level_log("geometry: select a face first\n", true)
 		return false
 	}
 	if !(offset > 0) do return false
 	move := extrude ? offset : -offset
+	offsets := make([dynamic]f32, 0, len(ids), EXT.allocator)
+	defer delete(offsets)
+	for _ in ids do append(&offsets, move)
 	level_brush_edit_finish()
 	before := level_brush_state_capture(brush, EXT.allocator)
-	error, pushed := level_brush_face_push(brush, face_id, move, EXT.allocator)
+	error, pushed := level_brush_faces_push_offsets(brush, ids[:], offsets[:], EXT.allocator)
 	if !pushed {
 		level_brush_state_free(&before, EXT.allocator)
 		level_log(
@@ -8369,11 +8583,12 @@ level_brush_face_push_apply :: proc(extrude: bool, offset: f32) -> bool {
 		return false
 	}
 	level_brush_edit_commit_undo(
-		brush, before, extrude ? "Extrude brush face" : "Inset brush face",
+		brush, before, extrude ? "Extrude primitive faces" : "Inset primitive faces",
 	)
 	level_log(
 		fmt.tprintf(
-			"geometry: %s face by %.2f m\n", extrude ? "extruded" : "inset", abs(move),
+			"geometry: %s %d face(s) by %.2f m\n",
+			extrude ? "extruded" : "inset", len(ids), abs(move),
 		),
 		true,
 	)
@@ -8387,18 +8602,30 @@ level_brush_face_reset_uv_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = widget
 	brush, has_brush := level_brush_edit_single_brush()
 	if !has_brush {
-		level_log("geometry: select one brush first\n", true)
+		level_log("geometry: select one primitive first\n", true)
 		return
 	}
-	face_id := LEVEL.brush_face_fields.face_id
-	face_index := level_brush_face_index_by_id(brush, face_id)
-	if face_index < 0 {
+	indices := make([dynamic]int, 0, len(LEVEL.brush_elem_faces) + 1, EXT.allocator)
+	defer delete(indices)
+	for id in LEVEL.brush_elem_faces {
+		index := level_brush_face_index_by_id(brush, id)
+		if index >= 0 do append(&indices, index)
+	}
+	if len(indices) == 0 {
+		face_index := level_brush_face_index_by_id(brush, LEVEL.brush_face_fields.face_id)
+		if face_index >= 0 do append(&indices, face_index)
+	}
+	if len(indices) == 0 {
 		level_log("geometry: select a face first\n", true)
 		return
 	}
 	level_brush_edit_finish()
 	before := level_brush_state_capture(brush, EXT.allocator)
-	if !level_brush_face_reset_uv(brush, face_index) {
+	reset_any := false
+	for index in indices {
+		if index >= 0 && level_brush_face_reset_uv(brush, index) do reset_any = true
+	}
+	if !reset_any {
 		level_brush_state_free(&before, EXT.allocator)
 		level_log("geometry: could not reset the face UV projection\n", true)
 		return
@@ -8414,7 +8641,7 @@ level_brush_face_apply_all_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = widget
 	brush, has_brush := level_brush_edit_single_brush()
 	if !has_brush {
-		level_log("geometry: select one brush first\n", true)
+		level_log("geometry: select one primitive first\n", true)
 		return
 	}
 	face_id := LEVEL.brush_face_fields.face_id
@@ -8436,7 +8663,7 @@ level_brush_face_apply_all_pressed :: proc "c" (user: rawptr, widget: u64) {
 level_brush_edge_bevel_apply :: proc(depth: f32) -> bool {
 	brush, has_brush := level_brush_edit_single_brush()
 	if !has_brush {
-		level_log("geometry: select one brush first\n", true)
+		level_log("geometry: select one primitive first\n", true)
 		return false
 	}
 	edge_index := int(LEVEL.brush_edit_fields.edge_last)
@@ -8456,7 +8683,7 @@ level_brush_edge_bevel_apply :: proc(depth: f32) -> bool {
 		)
 		return false
 	}
-	level_brush_edit_commit_undo(brush, before, "Bevel brush edge")
+	level_brush_edit_commit_undo(brush, before, "Bevel primitive edge")
 	level_log(fmt.tprintf("geometry: bevelled edge %d by %.2f m\n", edge_index + 1, depth), true)
 	return true
 }
@@ -8512,67 +8739,6 @@ level_brush_replace_selected_with_split :: proc(
 	return true
 }
 
-@(private)
-level_brush_loop_cut_apply :: proc() -> bool {
-	brush, has_brush := level_brush_edit_single_brush()
-	if !has_brush {
-		level_log("geometry: select one brush first\n", true)
-		return false
-	}
-	level_brush_edit_finish()
-	mode := LEVEL.brush_select_mode
-	split: BRUSH_SPLIT
-	if mode == .Face {
-		face_id := LEVEL.brush_face_fields.face_id
-		face_index := level_brush_face_index_by_id(brush, face_id)
-		if face_index < 0 {
-			level_log("geometry: select a face first\n", true)
-			return false
-		}
-		plane, plane_ok := level_brush_face_world_plane(brush, brush.faces[face_index])
-		center, center_ok := level_brush_world_center(brush, EXT.allocator)
-		if !plane_ok || !center_ok {
-			level_log("geometry: could not derive the loop cut plane\n", true)
-			return false
-		}
-		center_plane := LEVEL_PLANE {
-			normal   = plane.normal,
-			distance = brush_dot3(plane.normal, center),
-		}
-		split_ok: bool
-		split, split_ok = level_brush_clip(brush, center_plane, EXT.allocator)
-		if !split_ok || !split.front_valid || !split.back_valid {
-			if split.front_valid do level_brush_free(&split.front, EXT.allocator)
-			if split.back_valid do level_brush_free(&split.back, EXT.allocator)
-			level_log("geometry: loop cut plane does not split the brush\n", true)
-			return false
-		}
-	} else {
-		edge_index := int(LEVEL.brush_edit_fields.edge_last)
-		if edge_index < 0 {
-			level_log("geometry: select an edge first\n", true)
-			return false
-		}
-		error: LEVEL_BRUSH_EDIT_ERROR
-		split_ok: bool
-		split, error, split_ok = level_brush_edge_split(brush, edge_index, EXT.allocator)
-		if !split_ok {
-			level_log(
-				fmt.tprintf("geometry: loop cut failed: %s\n", level_brush_edit_error_text(error)),
-				true,
-			)
-			return false
-		}
-	}
-	index := level_brush_index_by_id(brush.id)
-	if !level_brush_replace_selected_with_split(index, &split, "Loop cut brush") {
-		if split.front_valid do level_brush_free(&split.front, EXT.allocator)
-		if split.back_valid do level_brush_free(&split.back, EXT.allocator)
-		level_log("geometry: loop cut failed: could not replace brush\n", true)
-		return false
-	}
-	return true
-}
 
 @(private)
 level_asset_output_root :: proc(allocator: mem.Allocator) -> (string, bool) {
@@ -8667,7 +8833,7 @@ level_brush_mirror_selected :: proc(axis: int, offset: f32) -> int {
 	}
 
 	level_touch_authoring()
-	_ = level_undo_push_brush_add_many(entries[:], "Mirror brushes")
+	_ = level_undo_push_brush_add_many(entries[:], "Mirror primitives")
 	level_brush_selection_clear()
 	for id in added_ids do _ = level_brush_selection_add(id)
 	LEVEL.geometry_status_key = -1
@@ -8710,7 +8876,7 @@ level_brush_array_selected :: proc(axis: int, spacing: f32, copies: int) -> int 
 	}
 
 	level_touch_authoring()
-	_ = level_undo_push_brush_add_many(entries[:], "Array brushes")
+	_ = level_undo_push_brush_add_many(entries[:], "Array primitives")
 	level_brush_selection_clear()
 	for id in added_ids do _ = level_brush_selection_add(id)
 	LEVEL.geometry_status_key = -1
@@ -8749,7 +8915,7 @@ level_brush_delete_selected :: proc() -> int {
 	LEVEL.geometry_status_key = -1
 	level_log(
 		fmt.tprintf(
-			"geometry: deleted %d brushes (%d brushes)\n",
+			"geometry: deleted %d primitives (%d primitives)\n",
 			selected_count, len(surface.brushes),
 		),
 		true,
@@ -8852,7 +9018,7 @@ level_brush_clip_selected :: proc(
 	}
 
 	level_touch_authoring()
-	_ = level_undo_push_brush_replace(entries[:], "Clip brushes")
+	_ = level_undo_push_brush_replace(entries[:], "Clip primitives")
 	level_brush_selection_clear()
 	for id in produced_ids do _ = level_brush_selection_add(id)
 	for id in failed_ids do _ = level_brush_selection_add(id)
@@ -8933,7 +9099,7 @@ level_brush_hollow_selected :: proc(thickness: f32) -> (replaced, produced, fail
 	}
 
 	level_touch_authoring()
-	_ = level_undo_push_brush_replace(entries[:], "Hollow brushes")
+	_ = level_undo_push_brush_replace(entries[:], "Hollow primitives")
 	level_brush_selection_clear()
 	for id in produced_ids do _ = level_brush_selection_add(id)
 	for id in failed_ids do _ = level_brush_selection_add(id)
@@ -9014,7 +9180,7 @@ level_brush_subtract_selected :: proc() -> (produced: int, ok: bool) {
 		after        = after,
 	}
 	level_touch_authoring()
-	_ = level_undo_push_brush_replace(entries[:], "Subtract brushes")
+	_ = level_undo_push_brush_replace(entries[:], "Subtract primitives")
 	level_brush_selection_clear()
 	for id in produced_ids do _ = level_brush_selection_add(id)
 	LEVEL.geometry_status_key = -1
@@ -9027,13 +9193,13 @@ level_brush_csg_diagnostic_text :: proc(diagnostic: BRUSH_CSG_DIAGNOSTIC) -> str
 	case .None:
 		return "ok"
 	case .Unsupported_Kind:
-		return "This brush kind has no convex solid"
+		return "This primitive kind has no convex solid"
 	case .No_Overlap:
-		return "brushes do not overlap"
+		return "primitives do not overlap"
 	case .Limit_Exceeded:
 		return "too many convex pieces"
 	case .Invalid_Input:
-		return "invalid convex brush"
+		return "invalid convex primitive"
 	}
 	return "unknown CSG error"
 }
@@ -9151,7 +9317,7 @@ level_brush_union_selected :: proc() -> (produced, consumed: int, ok: bool) {
 	}
 
 	level_touch_authoring()
-	_ = level_undo_push_brush_replace(entries[:], "Union brushes")
+	_ = level_undo_push_brush_replace(entries[:], "Union primitives")
 	level_brush_selection_clear()
 	for &piece in current do _ = level_brush_selection_add(piece.id)
 	LEVEL.geometry_status_key = -1
@@ -9228,7 +9394,7 @@ level_brush_intersect_selected :: proc() -> (diagnostic: BRUSH_CSG_DIAGNOSTIC, o
 	}
 
 	level_touch_authoring()
-	_ = level_undo_push_brush_replace(entries[:], "Intersect brushes")
+	_ = level_undo_push_brush_replace(entries[:], "Intersect primitives")
 	level_brush_selection_clear()
 	_ = level_brush_selection_add(current.id)
 	LEVEL.geometry_status_key = -1
@@ -9258,7 +9424,7 @@ level_brush_visibility_toggle_selected :: proc() -> int {
 		filled += 1
 	}
 	level_touch_authoring()
-	_ = level_undo_push_brush_group(before, after, "Toggle brush visibility")
+	_ = level_undo_push_brush_group(before, after, "Toggle primitive visibility")
 	LEVEL.geometry_status_key = -1
 	return count
 }
@@ -9330,89 +9496,12 @@ level_geometry_context_close :: proc() {
 	}
 }
 
-@(private)
-level_brush_subdivide_selected :: proc() -> (produced, failed: int) {
-	level_brush_selection_prune()
-	if len(LEVEL.selected_brush_ids) == 0 do return 0, 0
-	surface := &LEVEL_DOC_VALUE.surface
-	indices := make([dynamic]int, 0, len(LEVEL.selected_brush_ids), EXT.allocator)
-	defer delete(indices)
-	for &brush, index in surface.brushes {
-		if level_brush_selection_has(brush.id) do append(&indices, index)
-	}
-	if len(indices) == 0 do return 0, 0
-
-	entries := make([dynamic]LEVEL_UNDO_BRUSH_REPLACE_ENTRY, 0, len(indices), EXT.allocator)
-	produced_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(indices) * 8, EXT.allocator)
-	defer delete(produced_ids)
-	failed_ids := make([dynamic]CoreEditor.Level_Object_ID, 0, len(indices), EXT.allocator)
-	defer delete(failed_ids)
-
-	for ii := len(indices) - 1; ii >= 0; ii -= 1 {
-		index := indices[ii]
-		if index < 0 || index >= len(surface.brushes) do continue
-		brush := &surface.brushes[index]
-		brush_id := brush.id
-		pieces, ok := level_brush_subdivide(brush, EXT.allocator)
-		if !ok {
-			append(&failed_ids, brush_id)
-			failed += 1
-			continue
-		}
-		before := level_brush_clone(brush, EXT.allocator)
-		after := make([]LEVEL_BRUSH, len(pieces), EXT.allocator)
-		for &piece, i in pieces do after[i] = level_brush_clone(&piece, EXT.allocator)
-		if !level_brush_replace_span(surface, index, 1, pieces, EXT.allocator) {
-			level_brush_free(&before, EXT.allocator)
-			for &piece in after do level_brush_free(&piece, EXT.allocator)
-			delete(after, EXT.allocator)
-			for &piece in pieces do level_brush_free(&piece, EXT.allocator)
-			delete(pieces, EXT.allocator)
-			append(&failed_ids, brush_id)
-			failed += 1
-			continue
-		}
-		for &piece in pieces {
-			append(&produced_ids, piece.id)
-			level_brush_free(&piece, EXT.allocator)
-		}
-		delete(pieces, EXT.allocator)
-		append(&entries, LEVEL_UNDO_BRUSH_REPLACE_ENTRY {
-			before_index = index,
-			before       = before,
-			after        = after,
-		})
-		produced += len(after)
-	}
-
-	if len(entries) == 0 {
-		delete(entries)
-		return 0, failed
-	}
-
-	for i in 0 ..< len(entries) / 2 {
-		j := len(entries) - 1 - i
-		entries[i], entries[j] = entries[j], entries[i]
-	}
-	delta := 0
-	for &entry in entries {
-		entry.after_index = entry.before_index + delta
-		delta += len(entry.after) - 1
-	}
-
-	level_touch_authoring()
-	_ = level_undo_push_brush_replace(entries[:], "Subdivide brushes")
-	level_brush_selection_clear()
-	for id in produced_ids do _ = level_brush_selection_add(id)
-	for id in failed_ids do _ = level_brush_selection_add(id)
-	LEVEL.geometry_status_key = -1
-	return produced, failed
-}
 
 @(private)
 level_geometry_context_open :: proc(x, y: f32) -> bool {
 	if LEVEL.geometry_context == 0 do return false
 	level_brush_selection_prune()
+	level_brush_elements_sync()
 	single_brush: ^LEVEL_BRUSH
 	if len(LEVEL.selected_brush_ids) == 1 {
 		index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
@@ -9424,14 +9513,25 @@ level_geometry_context_open :: proc(x, y: f32) -> bool {
 	edge_ready := false
 	if editable_single {
 		ff := &LEVEL.brush_face_fields
-		face_ready = ff.face_id != 0 && level_brush_face_index_by_id(single_brush, ff.face_id) >= 0
-		edge_ready = int(LEVEL.brush_edit_fields.edge_last) >= 0
+		face_ready = len(LEVEL.brush_elem_faces) > 0 ||
+			(ff.face_id != 0 && level_brush_face_index_by_id(single_brush, ff.face_id) >= 0)
+		edge_ready = len(LEVEL.brush_elem_edges) > 0 ||
+			int(LEVEL.brush_edit_fields.edge_last) >= 0
 	}
 	mode := LEVEL.brush_select_mode
 	extrude_ready := editable_single && face_ready && mode == .Face
 	bevel_ready := editable_single && edge_ready && mode == .Edge
 	loop_cut_ready := editable_single &&
 		((mode == .Face && face_ready) || (mode == .Edge && edge_ready))
+	delete_ready := selected_count > 0
+	#partial switch mode {
+	case .Vertex:
+		delete_ready = editable_single && len(LEVEL.brush_elem_vertices) > 0
+	case .Edge:
+		delete_ready = editable_single && len(LEVEL.brush_elem_edges) > 0
+	case .Face:
+		delete_ready = editable_single && len(LEVEL.brush_elem_faces) > 0
+	}
 	subdivide_ready := false
 	for &brush in LEVEL_DOC_VALUE.surface.brushes {
 		if level_brush_selection_has(brush.id) && level_brush_kind_is_editable(brush.kind) {
@@ -9479,12 +9579,14 @@ level_geometry_context_open :: proc(x, y: f32) -> bool {
 		"Duplicate", selected_count > 0,
 	)
 	items[int(LEVEL_GEOMETRY_CONTEXT_ITEM.Delete)] = level_geometry_context_item(
-		"Delete", selected_count > 0,
+		"Delete", delete_ready,
 	)
 	items[int(LEVEL_GEOMETRY_CONTEXT_ITEM.Toggle_Visibility)] = level_geometry_context_item(
 		"Toggle Visibility", selected_count > 0,
 	)
 
+	LEVEL.geometry_context_pointer = {x, y}
+	LEVEL.geometry_context_has_pointer = true
 	level_context_menu_set_items(LEVEL.geometry_context, items[:])
 	level_context_menu_open(LEVEL.geometry_context, x, y)
 	return true
@@ -9498,19 +9600,9 @@ level_geometry_context_selected :: proc "c" (user: rawptr, widget: u64, index: i
 	if !EXT.built || index < 0 || index >= i32(LEVEL_GEOMETRY_CONTEXT_ITEM.Count) do return
 	#partial switch LEVEL_GEOMETRY_CONTEXT_ITEM(index) {
 	case .Subdivide:
-		produced, failed := level_brush_subdivide_selected()
-		if produced == 0 && failed == 0 {
-			level_log("geometry: select a convex-capable brush to subdivide\n", true)
-		} else {
-			level_log(
-				fmt.tprintf(
-					"geometry: subdivided into %d piece(s) (%d failed)\n", produced, failed,
-				),
-				true,
-			)
-		}
+		_ = level_geometry_operator_begin(.Subdivide)
 	case .Loop_Cut:
-		if level_brush_loop_cut_apply() do level_log("geometry: loop cut the brush\n", true)
+		_ = level_geometry_operator_begin(.Loop_Cut)
 	case .Extrude_Face:
 		_ = level_brush_face_push_apply(true, LEVEL_BRUSH_DEFAULT_EXTRUDE)
 	case .Inset_Face:
@@ -9521,13 +9613,13 @@ level_geometry_context_selected :: proc "c" (user: rawptr, widget: u64, index: i
 		produced, consumed, ok := level_brush_union_selected()
 		if !ok {
 			level_log(
-				"geometry: join needs two or more selected convex brushes; Stairs and mesh primitives are unsupported\n",
+				"geometry: join needs two or more selected convex primitives; Stairs and mesh primitives are unsupported\n",
 				true,
 			)
 		} else {
 			level_log(
 				fmt.tprintf(
-					"geometry: joined %d brush(es) into %d convex piece(s)\n", consumed, produced,
+					"geometry: joined %d primitive(s) into %d convex piece(s)\n", consumed, produced,
 				),
 				true,
 			)
@@ -9536,7 +9628,7 @@ level_geometry_context_selected :: proc "c" (user: rawptr, widget: u64, index: i
 		produced, ok := level_brush_subtract_selected()
 		if !ok {
 			level_log(
-				"geometry: subtract needs two or more selected convex brushes; the first selected is the target\n",
+				"geometry: subtract needs two or more selected convex primitives; the first selected is the target\n",
 				true,
 			)
 		} else {
@@ -9555,27 +9647,27 @@ level_geometry_context_selected :: proc "c" (user: rawptr, widget: u64, index: i
 				true,
 			)
 		} else {
-			level_log("geometry: intersected selected brushes into one convex brush\n", true)
+			level_log("geometry: intersected selected primitives into one convex primitive\n", true)
 		}
 	case .Duplicate:
 		count := level_brush_duplicate_selected()
 		if count == 0 {
-			level_log("geometry: select a brush to duplicate\n", true)
+			level_log("geometry: select a primitive to duplicate\n", true)
 		} else {
 			level_log(
 				fmt.tprintf(
-					"geometry: duplicated %d brush(es) (%d brushes)\n",
+					"geometry: duplicated %d primitive(s) (%d primitives)\n",
 					count, len(LEVEL_DOC_VALUE.surface.brushes),
 				),
 				true,
 			)
 		}
 	case .Delete:
-		_ = level_brush_delete_selected()
+		_ = level_brush_delete_selected_elements()
 	case .Toggle_Visibility:
 		count := level_brush_visibility_toggle_selected()
 		if count > 0 {
-			level_log(fmt.tprintf("geometry: toggled visibility for %d brush(es)\n", count), true)
+			level_log(fmt.tprintf("geometry: toggled visibility for %d primitive(s)\n", count), true)
 		}
 	}
 }
@@ -9591,7 +9683,7 @@ level_geometry_viewport_context_pane :: proc "c" (
 	_ = user
 	_ = pane
 	_ = mods
-	if !EXT.built || LEVEL_MODES.active != .Geometry || !level_doc_open() do return false
+	if !EXT.built || !level_brush_selection_available() do return false
 	if level_pointer_over_controls(x, y) do return false
 	if _, _, in_viewport := level_viewport_rect_for_point(x, y); !in_viewport do return false
 	if LEVEL.brush_handle_pending || LEVEL.brush_handle_dragging ||
@@ -9607,7 +9699,9 @@ level_geometry_viewport_pointer_blocked :: proc "c" (user: rawptr, x, y: f32) ->
 	_ = user
 	if !EXT.built do return false
 	if LEVEL.geometry_context != 0 && level_context_menu_is_open(LEVEL.geometry_context) do return true
-	if LEVEL_MODES.active == .Geometry && level_pointer_over_controls(x, y) do return true
+	if LEVEL.select_method_context != 0 && level_context_menu_is_open(LEVEL.select_method_context) do return true
+	if level_geometry_operator_is_open() do return true
+	if level_brush_selection_available() && level_pointer_over_controls(x, y) do return true
 	return false
 }
 
@@ -9627,8 +9721,7 @@ level_spline_push_difference :: proc(before: LEVEL_SPLINE, spline: ^LEVEL_SPLINE
 
 @(private)
 level_spline_add_default_entry :: proc() -> int {
-	if !level_doc_open() do return -1
-	position := [3]f32{0, 0, f32(len(LEVEL_DOC_VALUE.splines)) * 5}
+	position := level_viewport_placement_position()
 	index := level_spline_add_default(&LEVEL_DOC_VALUE.splines, position, EXT.allocator)
 	if index < 0 do return -1
 	_ = level_undo_push_spline_add(index)
@@ -10367,7 +10460,7 @@ level_spline_snap_selected_point_to_mesh :: proc() -> bool {
 		}
 		return false
 	}
-	label := snapped > 1 ? "Snap spline points to brush mesh" : "Snap spline point to brush mesh"
+	label := snapped > 1 ? "Snap spline points to primitive mesh" : "Snap spline point to primitive mesh"
 	if has_branches {
 		spline_id := spline.id
 		moved := make([dynamic]int, 0, snapped, context.temp_allocator)
@@ -10603,7 +10696,7 @@ level_spline_snap_mesh_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = user
 	_ = widget
 	if !level_spline_snap_selected_point_to_mesh() {
-		level_log("splines: select a point near a visible brush surface\n", true)
+		level_log("splines: select a point near a visible primitive surface\n", true)
 	}
 }
 
@@ -10674,11 +10767,37 @@ level_spline_delete_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if !level_spline_delete_selected() do level_log("splines: select a spline first\n", true)
 }
 
+@(private)
+level_preview_mode_active :: proc() -> bool {
+	ep := EXT.ep
+	if ep == nil || ep.preview_mode == nil do return false
+	return ep.preview_mode(ep.instance)
+}
+
+// level_clear_selection_for_preview drops every level authoring selection when
+// another tool's map-free preview takes over the viewport, matching the editor
+// rule that switching viewports deselects the previous viewport's objects.
+@(private)
+level_clear_selection_for_preview :: proc() {
+	level_brush_selection_clear()
+	level_spline_selection_clear()
+	level_pcg_selection_clear()
+	level_prefab_selection_clear()
+	level_socket_selection_clear()
+	LEVEL.hierarchy_selected = -1
+	level_tree_set_selected(LEVEL.hierarchy_tree, -1)
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
+}
+
 // level_viewport_shown reports whether the Viewport tab is the active tab of
-// the viewport cell. A graph editor covering the cell must suppress the world
-// overlays, or its panels let the wireframes and terrain show through.
+// the viewport cell and no other tool owns the map-free preview. A graph editor
+// covering the cell or a map-free tool preview must suppress the world overlays,
+// or its panels let the wireframes and terrain show through.
 @(private)
 level_viewport_shown :: proc() -> bool {
+	if level_preview_mode_active() do return false
 	ep := EXT.ep
 	if ep == nil || ep.viewport_active == nil do return true
 	return ep.viewport_active(ep.instance)
@@ -10727,6 +10846,7 @@ level_clear_overlays :: proc(renderer: ^Core.Renderer_Service_ABI) {
 		renderer.terrain_mesh_clear()
 		LEVEL.mesh_active = false
 	}
+	LEVEL.mesh_hidden = false
 	if LEVEL.brush_mesh_active && renderer.overlay_layer_mesh_clear != nil {
 		renderer.overlay_layer_mesh_clear(1)
 		LEVEL.brush_mesh_active = false
@@ -10821,7 +10941,7 @@ level_brush_material_items :: proc(
 	face_material: string,
 ) -> (names: [dynamic]string, selected: i32, sig: u64) {
 	names = make([dynamic]string, 0, 16, context.temp_allocator)
-	append(&names, "(brush material)")
+	append(&names, "(primitive material)")
 	sig = u64(14695981039346656037)
 	for name in names {
 		for c in name do sig = (sig ~ u64(c)) * 1099511628211
@@ -11072,18 +11192,44 @@ level_rebuild_brush_wire :: proc() {
 @(private)
 level_overlay_brush_handles :: proc(count: ^int) {
 	mode := LEVEL.brush_select_mode
-	if mode == .Object do return
+	if mode == .Object || mode == .Pivot {
+		for &brush in LEVEL_DOC_VALUE.surface.brushes {
+			if brush.hidden || !level_layer_object_visible(brush.id) do continue
+			selected := level_brush_selection_has(brush.id)
+			if mode == .Object && !selected do continue
+			color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.4, 1.6, 2.2, 1}
+			size := selected ? f32(0.16) : f32(0.09)
+			pivot := brush.position
+			level_overlay_line(count, pivot - {size, 0, 0}, pivot + {size, 0, 0}, color)
+			level_overlay_line(count, pivot - {0, size, 0}, pivot + {0, size, 0}, color)
+			level_overlay_line(count, pivot - {0, 0, size}, pivot + {0, 0, size}, color)
+			level_overlay_line(
+				count, pivot - {size, size, 0}, pivot + {size, size, 0}, color,
+			)
+			level_overlay_line(
+				count, pivot - {size, -size, 0}, pivot + {size, -size, 0}, color,
+			)
+		}
+		return
+	}
 	if len(LEVEL.selected_brush_ids) != 1 do return
 	index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
 	if index < 0 do return
 	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+	{
+		pivot := brush.position
+		color := [4]f32{1.0, 0.75, 0.25, 1}
+		size := f32(0.07)
+		level_overlay_line(count, pivot - {size, 0, 0}, pivot + {size, 0, 0}, color)
+		level_overlay_line(count, pivot - {0, size, 0}, pivot + {0, size, 0}, color)
+		level_overlay_line(count, pivot - {0, 0, size}, pivot + {0, 0, size}, color)
+	}
 
 	if mode == .Face {
-		selected_face_id := LEVEL.brush_face_fields.face_id
 		for face in brush.faces {
 			centroid, centroid_ok := level_brush_face_centroid(brush, face)
 			if !centroid_ok do continue
-			selected := face.id != 0 && face.id == selected_face_id
+			selected := face.id != 0 && level_brush_elements_has_face(face.id)
 			color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.45, 1.5, 2.2, 1}
 			size := selected ? f32(0.16) : f32(0.09)
 			level_overlay_line(count, centroid - {size, 0, 0}, centroid + {size, 0, 0}, color)
@@ -11109,7 +11255,8 @@ level_overlay_brush_handles :: proc(count: ^int) {
 		selected_vertex := int(LEVEL.brush_edit_fields.vertex_last)
 		for vertex, vertex_index in topology.vertices {
 			world := level_brush_local_to_world(brush, vertex)
-			selected := vertex_index == selected_vertex
+			selected := level_brush_elements_has_vertex(vertex_index) ||
+				vertex_index == selected_vertex
 			color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{0.4, 1.6, 2.2, 1}
 			size := selected ? f32(0.14) : f32(0.08)
 			level_overlay_line(count, world - {size, 0, 0}, world + {size, 0, 0}, color)
@@ -11119,7 +11266,7 @@ level_overlay_brush_handles :: proc(count: ^int) {
 		return
 	}
 
-	// Edge mode: highlight the selected edge and mark every edge midpoint.
+	// Edge mode: highlight selected edges and mark every edge midpoint.
 	selected_edge := int(LEVEL.brush_edit_fields.edge_last)
 	for edge, edge_index in topology.edges {
 		if int(edge[0]) >= len(topology.vertices) || int(edge[1]) >= len(topology.vertices) {
@@ -11127,7 +11274,7 @@ level_overlay_brush_handles :: proc(count: ^int) {
 		}
 		a_world := level_brush_local_to_world(brush, topology.vertices[edge[0]])
 		b_world := level_brush_local_to_world(brush, topology.vertices[edge[1]])
-		selected := edge_index == selected_edge
+		selected := level_brush_elements_has_edge(edge_index) || edge_index == selected_edge
 		color := selected ? [4]f32{2.6, 1.0, 0.25, 1} : [4]f32{1.6, 1.0, 0.4, 1}
 		if selected do level_overlay_line(count, a_world, b_world, color)
 		mid := (a_world + b_world) * 0.5
@@ -11144,6 +11291,13 @@ level_overlay_brush_handles :: proc(count: ^int) {
 level_sync_splat_render :: proc(renderer: ^Core.Renderer_Service_ABI) {
 	if renderer == nil || renderer.terrain_splat_set == nil do return
 	terrain := &LEVEL_DOC_VALUE.terrain
+	if !level_terrain_entity_visible(terrain) {
+		if LEVEL.splat_sent_valid {
+			if renderer.terrain_splat_clear != nil do renderer.terrain_splat_clear()
+			LEVEL.splat_sent_valid = false
+		}
+		return
+	}
 	if terrain.splat.texels == nil || terrain.splat.width == 0 || terrain.splat.height == 0 {
 		if LEVEL.splat_sent_valid {
 			if renderer.terrain_splat_clear != nil do renderer.terrain_splat_clear()
@@ -11207,6 +11361,7 @@ level_sync_overlay :: proc() {
 
 	terrain := &LEVEL_DOC_VALUE.terrain
 	surface := &LEVEL_DOC_VALUE.surface
+	terrain_visible := level_terrain_entity_visible(terrain)
 	// has_field is a real authored grid; has_surface also covers a paged tiled
 	// source, which the renderer can draw but the overlays cannot sample.
 	has_field := terrain.cells > 0 && terrain.heights != nil
@@ -11239,7 +11394,7 @@ level_sync_overlay :: proc() {
 	// The explicit grid checkbox wins in any view; the Wireframe fallback only
 	// draws when the editor toggle is off and the runtime mesh is not drawing
 	// the heightfield (otherwise it would paint over occlusion-culled chunks).
-	if layer_pass && has_field &&
+	if layer_pass && terrain_visible && has_field &&
 	   (show_terrain_grid || (debug_view == .Wireframe && !LEVEL.mesh_active)) {
 		level_overlay_terrain_grid(&count, terrain)
 	}
@@ -11259,16 +11414,16 @@ level_sync_overlay :: proc() {
 			)
 		}
 	}
-	if layer_pass && has_brushes && LEVEL_MODES.active == .Geometry {
+	if layer_pass && has_brushes && level_brush_selection_available() {
 		level_brush_preview_sync()
 		level_overlay_brush_handles(&count)
 	}
 
-	if layer_pass && LEVEL.sculpt_hit && LEVEL_MODES.active == .Sculpt {
+	if layer_pass && terrain_visible && LEVEL.sculpt_hit && LEVEL_MODES.active == .Sculpt {
 		level_overlay_brush_ring(&count, terrain)
 	}
 
-	if layer_pass && LEVEL.splat_hit && LEVEL_MODES.active == .Splat {
+	if layer_pass && terrain_visible && LEVEL.splat_hit && LEVEL_MODES.active == .Splat {
 		radius := level_get_slider(LEVEL.splat_radius.slider)
 		level_overlay_brush_ring_at(
 			&count, terrain, LEVEL.splat_point, radius, {0.4, 1.6, 2.2, 1.0},
@@ -11305,6 +11460,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 			renderer.terrain_mesh_clear()
 			LEVEL.mesh_active = false
 		}
+		LEVEL.mesh_hidden = false
 		LEVEL_MESH_REGION0_SOURCE = false
 		return
 	}
@@ -11318,7 +11474,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	if len(test_cells) > 0 && test_cells != "0" do return
 
 	signature := level_terrain_regions_signature()
-	if LEVEL.mesh_active &&
+	if (LEVEL.mesh_active || LEVEL.mesh_hidden) &&
 	   LEVEL.mesh_version == LEVEL_DOC_VALUE.version &&
 	   LEVEL.mesh_signature == signature {
 		return
@@ -11347,6 +11503,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 
 	count := level_terrain_region_count()
 	published := 0
+	any_visible := false
 	for i in 0 ..< count {
 		if i >= Core.TERRAIN_MAX_INSTANCES do break
 		region := level_terrain_region_at(i)
@@ -11354,6 +11511,11 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 			renderer.terrain_mesh_clear_at(u32(i))
 			continue
 		}
+		if !level_terrain_entity_visible(region) {
+			renderer.terrain_mesh_clear_at(u32(i))
+			continue
+		}
+		any_visible = true
 		if region.source_tiled {
 			// A paged tiled region: hand the renderer the .bmap source directly.
 			src: Core.Terrain_Source_Desc
@@ -11415,6 +11577,7 @@ level_sync_terrain_mesh :: proc(renderer: ^Core.Renderer_Service_ABI, wanted: bo
 	LEVEL.mesh_version = LEVEL_DOC_VALUE.version
 	LEVEL.mesh_signature = signature
 	LEVEL.mesh_active = published > 0
+	LEVEL.mesh_hidden = published == 0 && !any_visible && count > 0
 	level_decals_invalidate()
 }
 
@@ -12282,6 +12445,7 @@ level_terrain_pick_entity :: proc "c" (
 		if terrain == nil || !terrain.has_entity || terrain.cells == 0 || terrain.heights == nil {
 			continue
 		}
+		if !level_terrain_entity_visible(terrain) do continue
 		limit := max_distance
 		if !(limit > 0) {
 			// The editor passes 0 for "unbounded". Bound the march to the grid's
@@ -13275,15 +13439,14 @@ level_terrain_graph_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32
 	_ = level_material_bind_graph_path(string(path[:path_len]))
 }
 
-// level_geometry_add places the brush type at `type_index` next to the existing
-// brushes. `param` overrides the type's default cylinder sides or stair step
-// count when positive. Returns false for a bad index.
+// level_geometry_add places the brush type at `type_index` at the centre of the
+// viewport in front of the camera. `param` overrides the type's default
+// cylinder sides or stair step count when positive. Returns false for a bad index.
 @(private)
 level_geometry_add :: proc(type_index: int, param: u32 = 0) -> bool {
 	if type_index < 0 || type_index >= LEVEL_BRUSH_TYPE_COUNT do return false
 	t := LEVEL_BRUSH_TYPES[type_index]
-	index := len(LEVEL_DOC_VALUE.surface.brushes)
-	position := [3]f32{f32(index) * (t.size.x + 1), 0, 0}
+	position := level_viewport_placement_position()
 	rotation: quaternion128 = quaternion(w = 1, x = 0, y = 0, z = 0)
 	added := -1
 	if t.kind == .Convex {

@@ -635,11 +635,25 @@ test_brush_vertex_move_and_planarity_guard :: proc(t: ^testing.T) {
 
 	box := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
 	defer level_brush_free(&box, context.allocator)
+	box_topology, box_topo_error := level_brush_topology(&box, context.allocator)
+	testing.expect_value(t, box_topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	box_old_volume := brush_test_volume(&box_topology)
+	level_brush_topology_free(&box_topology)
 	err, ok = level_brush_vertex_move(&box, 0, {0.5, 0.5, -0.5}, context.allocator)
-	testing.expect(t, !ok, "moving a box corner inside the remaining hull removes the vertex")
-	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.Topology_Changed)
-	testing.expect_value(t, box.kind, LEVEL_BRUSH_KIND.Box)
-	testing.expect_value(t, len(box.planes), 0)
+	testing.expect(t, ok, "moving a box corner inward deforms the mesh")
+	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
+	testing.expect_value(t, box.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(box.faces), 6)
+	box_topology, box_topo_error = level_brush_local_topology(&box, context.allocator)
+	testing.expect_value(t, box_topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	box_inward_found := false
+	for vertex in box_topology.vertices {
+		if mth.vec3_len(vertex - {0.5, 0.5, -0.5}) < 1e-3 do box_inward_found = true
+	}
+	box_volume := brush_test_volume(&box_topology)
+	level_brush_topology_free(&box_topology)
+	testing.expect(t, box_inward_found, "moved corner sits at the requested position")
+	testing.expect(t, box_volume < box_old_volume, "inward corner move shrinks the mesh")
 
 	outward := brush_test_make(.Box, {0, 0, 0}, {2, 2, 2}, 0)
 	defer level_brush_free(&outward, context.allocator)
@@ -652,10 +666,11 @@ test_brush_vertex_move_and_planarity_guard :: proc(t: ^testing.T) {
 	defer delete(out_positions, context.allocator)
 	target := out_positions[0] * 1.5
 	err, ok = level_brush_vertex_move(&outward, 0, target, context.allocator)
-	testing.expect(t, ok, "non-planar corner move falls back to a convex hull")
+	testing.expect(t, ok, "outward corner move deforms the mesh")
 	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
-	testing.expect_value(t, outward.kind, LEVEL_BRUSH_KIND.Convex)
-	out_topology, out_topo_error = level_brush_topology(&outward, context.allocator)
+	testing.expect_value(t, outward.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(outward.faces), 6)
+	out_topology, out_topo_error = level_brush_local_topology(&outward, context.allocator)
 	testing.expect_value(t, out_topo_error, BRUSH_TOPOLOGY_ERROR.None)
 	out_new_volume := brush_test_volume(&out_topology)
 	moved_found := false
@@ -664,7 +679,7 @@ test_brush_vertex_move_and_planarity_guard :: proc(t: ^testing.T) {
 	}
 	level_brush_topology_free(&out_topology)
 	testing.expect(t, out_new_volume > out_old_volume, "outward corner move grows volume")
-	testing.expect(t, moved_found, "moved corner remains a hull vertex")
+	testing.expect(t, moved_found, "moved corner sits at the requested position")
 }
 
 @(test)
@@ -685,9 +700,10 @@ test_brush_edge_translate_and_hull_fallback :: proc(t: ^testing.T) {
 
 	delta := [3]f32{0.3, 0.3, 0.3}
 	err, ok := level_brush_edge_translate(&brush, 0, delta, context.allocator)
-	testing.expect(t, ok, "edge translate falls back to a convex hull")
+	testing.expect(t, ok, "edge translate deforms the mesh")
 	testing.expect_value(t, err, LEVEL_BRUSH_EDIT_ERROR.None)
-	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Convex)
+	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(brush.faces), 6)
 	topology, topo_error := level_brush_local_topology(&brush, context.allocator)
 	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
 	new_volume := brush_test_volume(&topology)
@@ -698,8 +714,8 @@ test_brush_edge_translate_and_hull_fallback :: proc(t: ^testing.T) {
 		if mth.vec3_len(vertex - (old_b + delta)) < 1e-3 do b_found = true
 	}
 	level_brush_topology_free(&topology)
-	testing.expect(t, new_volume > old_volume, "moved edge grows the brush")
-	testing.expect(t, a_found && b_found, "both edge endpoints remain hull vertices")
+	testing.expect(t, abs(new_volume - old_volume) > 1e-4, "edge translate changes volume")
+	testing.expect(t, a_found && b_found, "both edge endpoints moved by the delta")
 
 	_, invalid := level_brush_edge_translate(&brush, 99, delta, context.allocator)
 	testing.expect(t, !invalid, "invalid edge index is rejected")

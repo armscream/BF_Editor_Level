@@ -1,6 +1,6 @@
 // Geometry viewport authoring: ray picking, direct translation drags and
 // grid/vertex snapping for convex brushes. The editor claims viewport presses
-// through the extension point's press handler while Geometry mode is active.
+// through the extension point's press handler while Geometry/UV mode is active.
 package BF_Editor_Level
 
 import "base:runtime"
@@ -40,6 +40,34 @@ LEVEL_BRUSH_SELECT_MODE_LABELS := [LEVEL_BRUSH_SELECT_MODE_COUNT]string{
 	"Object", "Pivot", "Vertex", "Edge", "Face",
 }
 
+// LEVEL_BRUSH_SELECT_METHOD chooses the viewport selection tool: Single
+// picks one element, Box requires the whole shape inside the drag rectangle,
+// Marquee selects anything the rectangle touches, and Loop is a freehand
+// lasso drag.
+LEVEL_BRUSH_SELECT_METHOD :: enum u8 {
+	Single,
+	Box,
+	Marquee,
+	Loop,
+}
+
+@(private)
+LEVEL_BRUSH_SELECT_METHOD_COUNT :: 4
+
+@(private)
+LEVEL_BRUSH_SELECT_METHOD_LABELS := [LEVEL_BRUSH_SELECT_METHOD_COUNT]string{
+	"Single", "Box", "Marquee", "Loop",
+}
+
+@(private)
+level_brush_select_method_drags :: proc() -> bool {
+	switch LEVEL.select_method {
+	case .Single: return false
+	case .Box, .Marquee, .Loop: return true
+	}
+	return false
+}
+
 @(private)
 LEVEL_BRUSH_HANDLE_PICK_PIXELS :: f32(10)
 
@@ -64,8 +92,7 @@ level_brush_handle_release :: proc() {
 	LEVEL.brush_handle_face_normal = {}
 	LEVEL.brush_handle_face_screen = {}
 	LEVEL.brush_handle_face_fallback = 0
-	LEVEL.brush_handle_face_screen = {}
-	LEVEL.brush_handle_face_fallback = 0
+	LEVEL.brush_handle_local_delta = {}
 	LEVEL.brush_handle_pane = -1
 	LEVEL.brush_handle_rect = {}
 	if LEVEL.brush_handle_start_state_valid {
@@ -185,29 +212,110 @@ level_brush_viewport_pick_handle :: proc(
 	return
 }
 
+// level_brush_viewport_select_handle updates the active mode's element
+// selection. Returns false when a toggle removed the clicked element.
 @(private)
-level_brush_viewport_select_handle :: proc(kind: LEVEL_BRUSH_HANDLE_KIND, index: int) {
+level_brush_viewport_select_handle :: proc(
+	kind: LEVEL_BRUSH_HANDLE_KIND,
+	index: int,
+	additive, toggle: bool,
+) -> bool {
+	level_brush_elements_sync()
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush do return false
 	if kind == .Vertex {
-		LEVEL.brush_edit_fields.vertex_last = i32(index)
-	} else if kind == .Edge {
-		LEVEL.brush_edit_fields.edge_last = i32(index)
-	} else if kind == .Face {
-		ff := &LEVEL.brush_face_fields
-		ff.face_last = i32(index)
-		if len(LEVEL.selected_brush_ids) == 1 {
-			brush_index := level_brush_index_by_id(LEVEL.selected_brush_ids[0])
-			if brush_index >= 0 {
-				brush := &LEVEL_DOC_VALUE.surface.brushes[brush_index]
-				if index >= 0 && index < len(brush.faces) {
-					ff.face_id = brush.faces[index].id
-					ff.face_brush_id = brush.id
-				}
-			}
-		}
-		if ff.face_combo != 0 {
-			level_set_selected(ff.face_combo, i32(index))
-		}
+		return level_brush_elements_select_vertex(index, additive, toggle)
 	}
+	if kind == .Edge {
+		if LEVEL.select_method == .Loop {
+			return level_brush_elements_select_edge_loop(index, additive, toggle)
+		}
+		return level_brush_elements_select_edge(index, additive, toggle)
+	}
+	if kind == .Face {
+		if index < 0 || index >= len(brush.faces) do return false
+		face := brush.faces[index]
+		LEVEL.brush_face_fields.face_brush_id = brush.id
+		LEVEL.brush_face_fields.face_last = i32(index)
+		if LEVEL.brush_face_fields.face_combo != 0 {
+			level_set_selected(LEVEL.brush_face_fields.face_combo, i32(index))
+		}
+		return level_brush_elements_select_face(face.id, additive, toggle)
+	}
+	return false
+}
+
+@(private)
+level_brush_viewport_pick_pivot :: proc(
+	x, y: f32,
+	rect: [4]f32,
+	pane: int,
+) -> (index: int, world: [3]f32, ok: bool) {
+	index = -1
+	best_sq := LEVEL_BRUSH_HANDLE_PICK_PIXELS * LEVEL_BRUSH_HANDLE_PICK_PIXELS
+	for &brush, i in LEVEL_DOC_VALUE.surface.brushes {
+		if brush.hidden || !level_layer_object_visible(brush.id) do continue
+		pivot := brush.position
+		sx, sy, projected := level_brush_viewport_project(pivot, rect, pane)
+		if !projected do continue
+		dx := sx - x
+		dy := sy - y
+		dist_sq := dx * dx + dy * dy
+		if dist_sq > best_sq do continue
+		best_sq = dist_sq
+		index = i
+		world = pivot
+		ok = true
+	}
+	return
+}
+
+@(private)
+level_brush_viewport_pick_face_handle :: proc(
+	x, y: f32,
+	rect: [4]f32,
+	pane: int,
+) -> (face_index: int, world: [3]f32, ok: bool) {
+	face_index = -1
+	brush, has_brush := level_brush_edit_single_brush()
+	if !has_brush do return
+	best_sq := LEVEL_BRUSH_HANDLE_PICK_PIXELS * LEVEL_BRUSH_HANDLE_PICK_PIXELS
+	for face, i in brush.faces {
+		centroid, centroid_ok := level_brush_face_centroid(brush, face)
+		if !centroid_ok do continue
+		sx, sy, projected := level_brush_viewport_project(centroid, rect, pane)
+		if !projected do continue
+		dx := sx - x
+		dy := sy - y
+		dist_sq := dx * dx + dy * dy
+		if dist_sq > best_sq do continue
+		best_sq = dist_sq
+		face_index = i
+		world = centroid
+		ok = true
+	}
+	return
+}
+
+@(private)
+level_brush_viewport_select_brush :: proc(id: CoreEditor.Level_Object_ID, additive, toggle: bool) {
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
+	level_socket_selection_clear()
+	if toggle {
+		_ = level_brush_selection_toggle(id)
+		return
+	}
+	if additive {
+		_ = level_brush_selection_add(id)
+		return
+	}
+	if level_brush_selection_has(id) {
+		LEVEL.selected_brush_id = id
+		return
+	}
+	level_brush_selection_set(id)
 }
 
 @(private)
@@ -335,6 +443,7 @@ level_brush_handle_arm :: proc(
 	LEVEL.brush_handle_start_state_valid = true
 	LEVEL.brush_handle_pending = true
 	LEVEL.brush_handle_dragging = false
+	LEVEL.brush_handle_local_delta = {}
 	return true
 }
 
@@ -344,7 +453,7 @@ level_brush_handle_step :: proc() {
 	   !LEVEL.brush_handle_start_state_valid {
 		return
 	}
-	if LEVEL_MODES.active != .Geometry || !level_doc_open() {
+	if !level_brush_selection_available() {
 		level_brush_handle_cancel()
 		return
 	}
@@ -389,9 +498,18 @@ level_brush_handle_step :: proc() {
 		if grid_snap && grid_step > 0 {
 			offset = math.round(offset / grid_step) * grid_step
 		}
-		_, moved := level_brush_face_push(
-			brush, LEVEL.brush_handle_face_id, offset, EXT.allocator,
-		)
+		ids := make([dynamic]u32, 0, len(LEVEL.brush_elem_faces) + 1, EXT.allocator)
+		defer delete(ids)
+		for id in LEVEL.brush_elem_faces {
+			if level_brush_face_index_by_id(brush, id) >= 0 {
+				append(&ids, id)
+			}
+		}
+		if len(ids) == 0 do append(&ids, LEVEL.brush_handle_face_id)
+		offsets := make([dynamic]f32, 0, len(ids), EXT.allocator)
+		defer delete(offsets)
+		for _ in ids do append(&offsets, offset)
+		_, moved := level_brush_faces_push_offsets(brush, ids[:], offsets[:], EXT.allocator)
 		if moved do level_touch_authoring()
 		return
 	}
@@ -411,23 +529,56 @@ level_brush_handle_step :: proc() {
 	}
 	local_delta := brush_quat_inverse_rotate(LEVEL.brush_handle_start_state.rotation, delta_world)
 	moved := false
-	if LEVEL.brush_handle_kind == .Vertex {
-		target := LEVEL.brush_handle_start_local_a + local_delta
-		if grid_snap && grid_step > 0 {
-			for axis in 0 ..< 3 {
-				target[axis] = math.round(target[axis] / grid_step) * grid_step
-			}
+	if grid_snap && grid_step > 0 && len(LEVEL.brush_elem_vertices) != 1 {
+		for axis in 0 ..< 3 {
+			local_delta[axis] = math.round(local_delta[axis] / grid_step) * grid_step
 		}
-		_, moved = level_brush_vertex_move(
-			brush, LEVEL.brush_handle_index, target, EXT.allocator,
-		)
+	}
+	LEVEL.brush_handle_local_delta = local_delta
+	if LEVEL.brush_handle_kind == .Vertex {
+		if len(LEVEL.brush_elem_vertices) > 0 {
+			if grid_snap && grid_step > 0 && len(LEVEL.brush_elem_vertices) == 1 {
+				target := LEVEL.brush_handle_start_local_a + local_delta
+				for axis in 0 ..< 3 {
+					target[axis] = math.round(target[axis] / grid_step) * grid_step
+				}
+				local_delta = target - LEVEL.brush_handle_start_local_a
+				LEVEL.brush_handle_local_delta = local_delta
+				indices := [1]int{int(LEVEL.brush_elem_vertices[0])}
+				_, moved = level_brush_vertex_move(
+					brush, indices[0], target, EXT.allocator,
+				)
+			} else {
+				_, moved = level_brush_vertices_translate(
+					brush, LEVEL.brush_elem_vertices[:], local_delta, EXT.allocator,
+				)
+			}
+		} else {
+			target := LEVEL.brush_handle_start_local_a + local_delta
+			if grid_snap && grid_step > 0 {
+				for axis in 0 ..< 3 {
+					target[axis] = math.round(target[axis] / grid_step) * grid_step
+				}
+			}
+			LEVEL.brush_handle_local_delta = target - LEVEL.brush_handle_start_local_a
+			_, moved = level_brush_vertex_move(
+				brush, LEVEL.brush_handle_index, target, EXT.allocator,
+			)
+		}
 	} else if LEVEL.brush_handle_kind == .Edge {
 		if grid_snap && grid_step > 0 {
 			local_delta = level_brush_grid_snap_delta(local_delta, grid_step)
+			LEVEL.brush_handle_local_delta = local_delta
 		}
-		_, moved = level_brush_edge_translate(
-			brush, LEVEL.brush_handle_index, local_delta, EXT.allocator,
-		)
+		if len(LEVEL.brush_elem_edges) > 0 {
+			_, moved = level_brush_edges_translate(
+				brush, LEVEL.brush_elem_edges[:], local_delta, EXT.allocator,
+			)
+		} else {
+			_, moved = level_brush_edge_translate(
+				brush, LEVEL.brush_handle_index, local_delta, EXT.allocator,
+			)
+		}
 	}
 	if moved do level_touch_authoring()
 }
@@ -453,16 +604,21 @@ level_brush_handle_finish :: proc() {
 		level_brush_handle_release()
 		return
 	}
+	if kind == .Vertex || kind == .Edge {
+		level_brush_elements_remap(
+			brush, &LEVEL.brush_handle_start_state, LEVEL.brush_handle_local_delta,
+		)
+	}
 	before := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
 	before[0] = LEVEL.brush_handle_start_state
 	LEVEL.brush_handle_start_state = {}
 	LEVEL.brush_handle_start_state_valid = false
 	after_slice := make([]LEVEL_BRUSH_STATE, 1, EXT.allocator)
 	after_slice[0] = after
-	label := "Move brush vertex"
+	label := "Move primitive vertex"
 	#partial switch kind {
-	case .Edge: label = "Move brush edge"
-	case .Face: label = "Move brush face"
+	case .Edge: label = "Move primitive edge"
+	case .Face: label = "Move primitive face"
 	}
 	_ = level_undo_push_brush_group(before, after_slice, label)
 	level_brush_handle_release()
@@ -597,7 +753,7 @@ level_brush_viewport_arm :: proc(
 }
 
 // level_geometry_viewport_press is registered through extension point v20. In
-// Geometry mode it owns the unblocked viewport press: a brush hit selects it
+// Geometry/UV mode it owns the unblocked viewport press: a brush hit selects it
 // (Shift add, Ctrl toggle) and arms a direct drag; a miss clears the brush
 // selection so terrain picking does not steal the click.
 @(private)
@@ -609,7 +765,7 @@ level_geometry_viewport_press :: proc "c" (
 	context = runtime.default_context()
 	_ = user
 	if !EXT.built do return false
-	if LEVEL_MODES.active != .Geometry || !level_doc_open() do return false
+	if !level_brush_selection_available() do return false
 
 	rect, pane, has_rect := level_viewport_rect_for_point(x, y)
 	if !has_rect do return false
@@ -620,26 +776,85 @@ level_geometry_viewport_press :: proc "c" (
 	ptr := level_pointer()
 	if !ptr.known do return false
 
+	if LEVEL_MODES.active == .Socket {
+		if socket_id, socket_ok := level_socket_viewport_pick(x, y, rect, pane); socket_ok {
+			level_brush_viewport_release()
+			level_brush_handle_release()
+			level_geometry_marquee_cancel()
+			_ = level_socket_viewport_select(socket_id)
+			return true
+		}
+	}
+
 	origin, direction, ray_ok := level_brush_viewport_ray(x, y, rect, pane)
 	if !ray_ok do return false
 
 	mode := LEVEL.brush_select_mode
+	additive := (mods & (CoreUI.UI_MOD_SHIFT | CoreUI.UI_MOD_CTRL)) != 0
+	toggle := (mods & CoreUI.UI_MOD_CTRL) != 0
+
+	// Pivot mode picks visible brush origins before surfaces.
+	if mode == .Pivot {
+		if pivot_index, pivot_world, pivot_ok := level_brush_viewport_pick_pivot(x, y, rect, pane);
+		   pivot_ok {
+			brush_index := pivot_index
+			if brush_index >= 0 && brush_index < len(LEVEL_DOC_VALUE.surface.brushes) {
+				level_brush_viewport_select_brush(
+					LEVEL_DOC_VALUE.surface.brushes[brush_index].id, additive, toggle,
+				)
+				if len(LEVEL.selected_brush_ids) > 0 {
+					t := brush_dot3(
+						[3]f32 {
+							pivot_world[0] - origin[0],
+							pivot_world[1] - origin[1],
+							pivot_world[2] - origin[2],
+						},
+						direction,
+					)
+					if t < 0 do t = 1
+					_ = level_brush_viewport_arm(x, y, origin, direction, t, pane, rect)
+				}
+				level_geometry_marquee_cancel()
+				return true
+			}
+		}
+	}
 
 	// Sub-element handles take priority on the single selected brush so a vertex,
 	// edge or face can be grabbed even when its projected position is just off
 	// the silhouette.
-	if mode == .Vertex || mode == .Edge {
+	if mode == .Face {
+		if face_index, face_world, face_ok := level_brush_viewport_pick_face_handle(x, y, rect, pane);
+		   face_ok {
+			brush, has_brush := level_brush_edit_single_brush()
+			if has_brush && face_index >= 0 && face_index < len(brush.faces) {
+				if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+					ep.clear_selection(ep.instance)
+				}
+				selected := level_brush_viewport_select_handle(.Face, face_index, additive, toggle)
+				if selected {
+					_ = level_brush_handle_arm(
+						.Face, face_index, x, y, origin, direction, face_world, pane, rect,
+					)
+				}
+				level_geometry_marquee_cancel()
+				return true
+			}
+		}
+	} else if mode == .Vertex || mode == .Edge {
 		if handle_kind, handle_index, handle_world, handle_ok :=
 		   level_brush_viewport_pick_handle(x, y, rect, pane, mode); handle_ok {
 			if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
 				ep.clear_selection(ep.instance)
 			}
-			level_brush_viewport_select_handle(handle_kind, handle_index)
-			if level_brush_handle_arm(
-				handle_kind, handle_index, x, y, origin, direction, handle_world, pane, rect,
-			) {
-				return true
+			selected := level_brush_viewport_select_handle(handle_kind, handle_index, additive, toggle)
+			if selected {
+				_ = level_brush_handle_arm(
+					handle_kind, handle_index, x, y, origin, direction, handle_world, pane, rect,
+				)
 			}
+			level_geometry_marquee_cancel()
+			return true
 		}
 	}
 
@@ -648,41 +863,31 @@ level_geometry_viewport_press :: proc "c" (
 	)
 	if !hit {
 		level_brush_viewport_release()
-		// Sub-element modes stay on the current brush when the click misses so
-		// handles remain visible; Object mode clears the selection as before.
-		if mode == .Object {
-			level_brush_selection_clear()
-			LEVEL.selected_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
-			if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
-				ep.clear_selection(ep.instance)
-			}
-		}
-		return true
+		level_brush_handle_release()
+		return level_geometry_press_miss(rect, pane, x, y, mods)
 	}
 
-	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
-		ep.clear_selection(ep.instance)
-	}
+	sub_element := mode == .Vertex || mode == .Edge || mode == .Face
 	id := LEVEL_DOC_VALUE.surface.brushes[index].id
-	if (mods & CoreUI.UI_MOD_CTRL) != 0 {
-		_ = level_brush_selection_toggle(id)
-	} else if (mods & CoreUI.UI_MOD_SHIFT) != 0 {
-		_ = level_brush_selection_add(id)
-	} else if mode != .Object {
-		// Sub-element editing works on one brush; a plain click collapses any
-		// multi-selection onto the clicked brush.
-		level_brush_selection_set(id)
-	} else if !level_brush_selection_has(id) {
-		level_brush_selection_set(id)
+	if sub_element {
+		if len(LEVEL.selected_brush_ids) == 1 && LEVEL.selected_brush_ids[0] == id {
+			// Keep the active brush; modifiers belong to element selection.
+		} else if level_brush_selection_has(id) && len(LEVEL.selected_brush_ids) > 1 {
+			// Collapse a leftover multi-selection so element editing targets the
+			// clicked mesh instead of rejecting the press.
+			level_brush_selection_set(id)
+		} else {
+			level_brush_viewport_select_brush(id, false, false)
+		}
 	} else {
-		LEVEL.selected_brush_id = id
+		level_brush_viewport_select_brush(id, additive, toggle)
 	}
 	if len(LEVEL.selected_brush_ids) == 0 {
 		level_brush_viewport_release()
-		return true
+		return level_geometry_press_miss(rect, pane, x, y, mods)
 	}
 
-	if mode != .Object {
+	if sub_element {
 		if len(LEVEL.selected_brush_ids) != 1 {
 			level_brush_viewport_release()
 			return true
@@ -693,31 +898,43 @@ level_geometry_viewport_press :: proc "c" (
 			return true
 		}
 		brush := &LEVEL_DOC_VALUE.surface.brushes[brush_index]
+		level_brush_elements_sync()
 		if mode == .Face {
 			face_index, _, face_hit, face_ok := level_brush_face_raycast(brush, origin, direction)
 			if face_ok {
-				level_brush_viewport_select_handle(.Face, face_index)
-				if level_brush_handle_arm(
-					.Face, face_index, x, y, origin, direction, face_hit, pane, rect,
-				) {
-					return true
+				selected := level_brush_viewport_select_handle(.Face, face_index, additive, toggle)
+				if selected {
+					_ = level_brush_handle_arm(
+						.Face, face_index, x, y, origin, direction, face_hit, pane, rect,
+					)
 				}
+				level_geometry_marquee_cancel()
+				return true
 			}
 		} else if handle_kind, handle_index, handle_world, handle_ok :=
 		   level_brush_viewport_pick_handle(x, y, rect, pane, mode); handle_ok {
-			level_brush_viewport_select_handle(handle_kind, handle_index)
-			if level_brush_handle_arm(
-				handle_kind, handle_index, x, y, origin, direction, handle_world, pane, rect,
-			) {
-				return true
+			selected := level_brush_viewport_select_handle(
+				handle_kind, handle_index, additive, toggle,
+			)
+			if selected {
+				_ = level_brush_handle_arm(
+					handle_kind, handle_index, x, y, origin, direction, handle_world, pane, rect,
+				)
 			}
+			level_geometry_marquee_cancel()
+			return true
 		}
-		// A sub-element mode does not start a whole-brush drag.
+		// A sub-element mode does not start a whole-brush drag; allow a box
+		// selection over the rest of the surface instead.
 		level_brush_viewport_release()
-		return true
+		return level_geometry_press_miss(rect, pane, x, y, mods)
 	}
 
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
 	_ = level_brush_viewport_arm(x, y, origin, direction, distance, pane, rect)
+	level_geometry_marquee_cancel()
 	return true
 }
 
@@ -740,7 +957,7 @@ level_brush_viewport_step :: proc() {
 	   len(LEVEL.brush_viewport_start_states) == 0 {
 		return
 	}
-	if LEVEL_MODES.active != .Geometry || !level_doc_open() {
+	if !level_brush_selection_available() {
 		level_brush_viewport_cancel()
 		return
 	}
@@ -860,5 +1077,5 @@ level_brush_viewport_finish :: proc() {
 		delete(after, EXT.allocator)
 		return
 	}
-	_ = level_undo_push_brush_group(before, after, "Move brushes")
+	_ = level_undo_push_brush_group(before, after, "Move primitives")
 }

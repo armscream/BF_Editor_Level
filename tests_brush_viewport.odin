@@ -444,7 +444,7 @@ test_brush_material_items_pick_library :: proc(t: ^testing.T) {
 	sig_stone: u64
 	sig_custom: u64
 	testing.expect_value(t, len(names), 3)
-	testing.expect_value(t, names[0], "(brush material)")
+	testing.expect_value(t, names[0], "(primitive material)")
 	testing.expect_value(t, names[1], "wood")
 	testing.expect_value(t, names[2], "stone")
 	testing.expect_value(t, selected, i32(0))
@@ -511,4 +511,491 @@ test_viewport_shift_click_adds_brush_to_selection :: proc(t: ^testing.T) {
 	testing.expect(t, level_geometry_viewport_press(nil, 680, 300, CoreUI.UI_MOD_CTRL), "ctrl toggles second")
 	testing.expect_value(t, len(LEVEL.selected_brush_ids), 1)
 	testing.expect(t, level_brush_selection_has(first.id), "first brush remains")
+}
+
+@(private)
+viewport_test_release_handle :: proc(state: ^VIEWPORT_BRUSH_TEST_STATE) {
+	state.pointer.released = true
+	state.pointer.down = false
+	state.pointer.pressed = false
+	level_brush_handle_step()
+	state.pointer = {
+		x       = state.pointer.x,
+		y       = state.pointer.y,
+		width   = 800,
+		height  = 600,
+		known   = true,
+		pressed = true,
+		down    = true,
+	}
+}
+
+@(test)
+test_viewport_vertex_ctrl_multiselect_and_element_gizmo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer viewport_brush_test_release_states()
+	defer level_brush_elements_clear()
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_overlay := LEVEL.viewport_overlay_shown
+	defer LEVEL.viewport_overlay_shown = old_overlay
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_gizmo_pivot := LEVEL.brush_gizmo_pivot
+	defer LEVEL.brush_gizmo_pivot = old_gizmo_pivot
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+
+	LEVEL.brush_face_fields = {}
+	level_brush_elements_clear()
+	state := VIEWPORT_BRUSH_TEST_STATE {pointer = viewport_brush_test_default_pointer()}
+	service: CoreUI.UI_Widget_Service
+	ep: CoreEditor.Editor_Extension_Point
+	viewport_brush_test_install(&state, &service, &ep)
+	LEVEL.brush_select_mode = .Vertex
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	brush.position = {0, 0, 2}
+	brush.size = {1, 1, 1}
+	_ = level_brush_sync_faces(brush, EXT.allocator)
+	level_brush_selection_set(brush.id)
+	level_brush_elements_sync()
+
+	state.pointer.x = 200
+	state.pointer.y = 150
+	testing.expect(t, level_geometry_viewport_press(nil, 200, 150, 0), "pick vertex handle")
+	testing.expect_value(t, len(LEVEL.brush_elem_vertices), 1)
+	viewport_test_release_handle(&state)
+
+	state.pointer.x = 600
+	state.pointer.y = 150
+	state.pointer.mods = CoreUI.UI_MOD_CTRL
+	testing.expect(t, level_geometry_viewport_press(nil, 600, 150, CoreUI.UI_MOD_CTRL), "ctrl add vertex")
+	testing.expect_value(t, len(LEVEL.brush_elem_vertices), 2)
+	viewport_test_release_handle(&state)
+
+	pivot, _, pose_ok := level_brush_gizmo_pose()
+	testing.expect(t, pose_ok, "element gizmo pose")
+	testing.expect(t, abs(pivot.x) < 1e-3 && abs(pivot.y - 0.5) < 1e-3, "pose at selected vertex median")
+
+	topology_before, topo_ok := level_brush_local_topology(brush, context.temp_allocator)
+	testing.expect_value(t, topo_ok, BRUSH_TOPOLOGY_ERROR.None)
+	max_before := f32(-1e30)
+	for vertex in topology_before.vertices do max_before = max(max_before, vertex.x)
+	selected_before := make(
+		[dynamic][3]f32, 0, len(LEVEL.brush_elem_vertices), context.temp_allocator,
+	)
+	for index in LEVEL.brush_elem_vertices do append(&selected_before, topology_before.vertices[index])
+	level_brush_topology_free(&topology_before)
+
+	LEVEL.brush_gizmo_pivot = pivot
+	level_brush_gizmo_begin(nil)
+	gizmo_state := CoreUI.UI_Gizmo3D_State {
+		position = {pivot.x + 0.25, pivot.y, pivot.z},
+		rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+		scale    = {1, 1, 1},
+	}
+	level_brush_gizmo_update(nil, &gizmo_state)
+	level_brush_gizmo_end(nil)
+	topology_after, after_ok := level_brush_local_topology(brush, context.temp_allocator)
+	testing.expect_value(t, after_ok, BRUSH_TOPOLOGY_ERROR.None)
+	max_after := f32(-1e30)
+	for vertex in topology_after.vertices do max_after = max(max_after, vertex.x)
+	testing.expect_value(t, len(LEVEL.brush_elem_vertices), len(selected_before))
+	for target, i in selected_before {
+		if i >= len(LEVEL.brush_elem_vertices) do break
+		index := LEVEL.brush_elem_vertices[i]
+		if index < 0 || index >= len(topology_after.vertices) do continue
+		vertex := topology_after.vertices[index]
+		testing.expect(
+			t,
+			abs(vertex[0] - (target[0] + 0.25)) < 1e-3 &&
+			abs(vertex[1] - target[1]) < 1e-3 && abs(vertex[2] - target[2]) < 1e-3,
+			"selection follows moved vertex",
+		)
+	}
+	level_brush_topology_free(&topology_after)
+	testing.expect(t, abs((max_after - max_before) - 0.25) < 1e-4, "gizmo translated selected vertices")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+}
+
+@(test)
+test_viewport_face_handle_ctrl_multiselect_and_pivot_mode :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer viewport_brush_test_release_states()
+	defer level_brush_elements_clear()
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_overlay := LEVEL.viewport_overlay_shown
+	defer LEVEL.viewport_overlay_shown = old_overlay
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+
+	LEVEL.brush_face_fields = {}
+	level_brush_elements_clear()
+	state := VIEWPORT_BRUSH_TEST_STATE {pointer = viewport_brush_test_default_pointer()}
+	service: CoreUI.UI_Widget_Service
+	ep: CoreEditor.Editor_Extension_Point
+	viewport_brush_test_install(&state, &service, &ep)
+	LEVEL.brush_select_mode = .Face
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	brush.position = {0, 0, 2}
+	brush.size = {1, 1, 1}
+	_ = level_brush_sync_faces(brush, EXT.allocator)
+	level_brush_selection_set(brush.id)
+	level_brush_elements_sync()
+
+	state.pointer.x = 600
+	state.pointer.y = 300
+	testing.expect(t, level_geometry_viewport_press(nil, 600, 300, 0), "pick +X face handle")
+	testing.expect_value(t, len(LEVEL.brush_elem_faces), 1)
+	viewport_test_release_handle(&state)
+
+	state.pointer.x = 200
+	state.pointer.y = 300
+	state.pointer.mods = CoreUI.UI_MOD_CTRL
+	testing.expect(t, level_geometry_viewport_press(nil, 200, 300, CoreUI.UI_MOD_CTRL), "ctrl add -X face")
+	testing.expect_value(t, len(LEVEL.brush_elem_faces), 2)
+	viewport_test_release_handle(&state)
+
+	LEVEL.brush_select_mode = .Pivot
+	level_brush_selection_clear()
+	level_brush_selection_prune()
+	state.pointer = viewport_brush_test_default_pointer()
+	testing.expect(t, level_geometry_viewport_press(nil, 400, 300, 0), "pivot press handled")
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 1)
+	testing.expect(t, LEVEL.brush_viewport_pending, "pivot press arms whole-brush drag")
+	viewport_brush_test_release_states()
+}
+
+@(test)
+test_viewport_marquee_selects_object_and_vertex :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer viewport_brush_test_release_states()
+	defer level_brush_elements_clear()
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_overlay := LEVEL.viewport_overlay_shown
+	defer LEVEL.viewport_overlay_shown = old_overlay
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_method := LEVEL.select_method
+	defer LEVEL.select_method = old_method
+	LEVEL.select_method = .Box
+
+	level_brush_elements_clear()
+	state := VIEWPORT_BRUSH_TEST_STATE {pointer = viewport_brush_test_default_pointer()}
+	service: CoreUI.UI_Widget_Service
+	ep: CoreEditor.Editor_Extension_Point
+	viewport_brush_test_install(&state, &service, &ep)
+	LEVEL.brush_select_mode = .Object
+	LEVEL.brush_marquee_widget = 0
+
+	testing.expect(t, level_geometry_add(0), "add left box")
+	testing.expect(t, level_geometry_add(0), "add right box")
+	left := &LEVEL_DOC_VALUE.surface.brushes[0]
+	right := &LEVEL_DOC_VALUE.surface.brushes[1]
+	left.position = {-0.7, 0, 2}
+	left.size = {0.4, 0.4, 0.4}
+	right.position = {0.7, 0, 2}
+	right.size = {0.4, 0.4, 0.4}
+	_ = level_brush_sync_faces(left, EXT.allocator)
+	_ = level_brush_sync_faces(right, EXT.allocator)
+
+	// Empty-space press then drag across the left box only.
+	state.pointer = {
+		x = 300, y = 50, width = 800, height = 600,
+		known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 300, 50, 0), "marquee press handled")
+	testing.expect(t, LEVEL.brush_marquee_pending, "miss arms marquee")
+	state.pointer.x = 10
+	state.pointer.y = 500
+	state.pointer.pressed = false
+	level_geometry_marquee_step()
+	testing.expect(t, LEVEL.brush_marquee_active, "drag activates marquee")
+	state.pointer.released = true
+	state.pointer.down = false
+	level_geometry_marquee_step()
+	testing.expect(t, !LEVEL.brush_marquee_active && !LEVEL.brush_marquee_pending, "marquee finishes")
+	testing.expect(t, level_brush_selection_has(left.id), "left brush selected by marquee")
+	testing.expect(t, !level_brush_selection_has(right.id), "right brush outside marquee")
+
+	// Vertex mode box select covers only the top-left corner vertex.
+	LEVEL.brush_select_mode = .Vertex
+	level_brush_selection_set(left.id)
+	level_brush_elements_clear()
+	level_brush_elements_sync()
+	left.position = {0, 0, 2}
+	left.size = {1, 1, 1}
+	_ = level_brush_sync_faces(left, EXT.allocator)
+	state.pointer = {
+		x = 100, y = 100, width = 800, height = 600,
+		known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 100, 100, 0), "vertex marquee press")
+	state.pointer.x = 250
+	state.pointer.y = 200
+	state.pointer.pressed = false
+	level_geometry_marquee_step()
+	state.pointer.released = true
+	state.pointer.down = false
+	level_geometry_marquee_step()
+	testing.expect_value(t, len(LEVEL.brush_elem_vertices), 2)
+}
+
+@(test)
+test_uv_actions_edit_selected_faces_and_undo :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_brush_elements_clear()
+	old_ep_built := EXT.built
+	defer EXT.built = old_ep_built
+	EXT.built = true
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	LEVEL.brush_face_fields = {}
+	level_brush_elements_clear()
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	level_brush_selection_set(brush.id)
+	LEVEL.brush_elem_brush_id = brush.id
+	face := &brush.faces[0]
+	face.uv_scale = {2, 3}
+	face.uv_rotation = 0
+	level_brush_elements_add_face(face.id)
+
+	level_uv_action_pressed(rawptr(uintptr(LEVEL_UV_ACTION.Flip_U)), 0)
+	face = &brush.faces[level_brush_face_index_by_id(brush, face.id)]
+	testing.expect_value(t, face.uv_scale[0], f32(-2))
+	level_uv_action_pressed(rawptr(uintptr(LEVEL_UV_ACTION.Rotate_Left)), 0)
+	testing.expect(t, abs(face.uv_rotation - 1.5707963) < 1e-4, "rotate left by 90 degrees")
+	level_uv_action_pressed(rawptr(uintptr(LEVEL_UV_ACTION.Fit_UV)), 0)
+	face = &brush.faces[level_brush_face_index_by_id(brush, face.id)]
+	testing.expect(t, face.uv_scale[0] > 0 && face.uv_scale[1] > 0, "fit keeps positive scale")
+	testing.expect_value(t, len(TEST_UNDO_STACK), 4) // add brush + 3 UV actions
+}
+
+@(test)
+test_viewport_edge_and_face_edit_after_vertex_move :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer viewport_brush_test_release_states()
+	defer level_brush_elements_clear()
+	defer if LEVEL_OPERATOR.active do level_geometry_operator_finish(false)
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_overlay := LEVEL.viewport_overlay_shown
+	defer LEVEL.viewport_overlay_shown = old_overlay
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	LEVEL.brush_face_fields = {}
+
+	state := VIEWPORT_BRUSH_TEST_STATE {pointer = viewport_brush_test_default_pointer()}
+	service: CoreUI.UI_Widget_Service
+	ep: CoreEditor.Editor_Extension_Point
+	viewport_brush_test_install(&state, &service, &ep)
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	brush.position = {0, 0, 2}
+	brush.size = {1, 1, 1}
+	_ = level_brush_sync_faces(brush, EXT.allocator)
+	original_id := brush.id
+	level_brush_selection_set(original_id)
+	LEVEL.brush_elem_brush_id = original_id
+	LEVEL.brush_select_mode = .Vertex
+	level_brush_elements_clear()
+
+	_, moved := level_brush_vertices_translate(
+		brush, []int{0}, {0.35, 0.25, 0.1}, context.allocator,
+	)
+	testing.expect(t, moved, "vertex move deforms the box")
+	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(brush.faces), 6)
+	for face in brush.faces {
+		testing.expect_value(t, face.count, u32(4))
+	}
+
+	LEVEL.brush_select_mode = .Edge
+	level_brush_elements_clear()
+	topology, topo_error := level_brush_local_topology(brush, context.temp_allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect(t, len(topology.edges) > 0)
+	edge := topology.edges[0]
+	a_world := level_brush_local_to_world(brush, topology.vertices[edge[0]])
+	b_world := level_brush_local_to_world(brush, topology.vertices[edge[1]])
+	level_brush_topology_free(&topology)
+	mid := [3]f32{(a_world.x + b_world.x) * 0.5, (a_world.y + b_world.y) * 0.5, (a_world.z + b_world.z) * 0.5}
+	sx, sy, projected := level_brush_viewport_project(mid, [4]f32{0, 0, 800, 600}, 0)
+	testing.expect(t, projected, "edge midpoint projects")
+	state.pointer = {
+		x = sx, y = sy, width = 800, height = 600, known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, sx, sy, 0), "edge press picks handle")
+	testing.expect_value(t, len(LEVEL.brush_elem_edges), 1)
+	viewport_test_release_handle(&state)
+
+	_, edge_moved := level_brush_edges_translate(
+		brush, LEVEL.brush_elem_edges[:], {0.1, 0, 0}, context.allocator,
+	)
+	testing.expect(t, edge_moved, "edge transforms after vertex move")
+
+	LEVEL.brush_select_mode = .Face
+	level_brush_elements_clear()
+	state.pointer = {
+		x = 400, y = 300, width = 800, height = 600, known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 400, 300, 0), "face press picks handle")
+	testing.expect_value(t, len(LEVEL.brush_elem_faces), 1)
+	viewport_test_release_handle(&state)
+
+	offsets := []f32{0.2}
+	_, face_pushed := level_brush_faces_push_offsets(
+		brush, LEVEL.brush_elem_faces[:], offsets, context.allocator,
+	)
+	testing.expect(t, face_pushed, "face transforms after vertex move")
+	testing.expect_value(t, brush.kind, LEVEL_BRUSH_KIND.Mesh)
+	testing.expect_value(t, len(brush.faces), 6)
+	for face in brush.faces {
+		testing.expect_value(t, face.count, u32(4))
+	}
+
+	LEVEL.brush_select_mode = .Edge
+	level_brush_elements_clear()
+	LEVEL.brush_elem_brush_id = original_id
+	topology, topo_error = level_brush_local_topology(brush, context.temp_allocator)
+	testing.expect_value(t, topo_error, BRUSH_TOPOLOGY_ERROR.None)
+	testing.expect(t, len(topology.edges) > 0)
+	level_brush_elements_add_edge(0)
+	level_brush_topology_free(&topology)
+	testing.expect(t, level_geometry_operator_begin(.Loop_Cut), "loop cut starts after mesh edits")
+	level_geometry_operator_finish(false)
+	testing.expect_value(t, brush.id, original_id)
+	testing.expect_value(t, len(brush.faces), 6)
+}
+
+@(test)
+test_viewport_reselect_after_subdivide_edit :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer viewport_brush_test_release_states()
+	defer level_brush_elements_clear()
+	defer if LEVEL_OPERATOR.active do level_geometry_operator_finish(false)
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_overlay := LEVEL.viewport_overlay_shown
+	defer LEVEL.viewport_overlay_shown = old_overlay
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_select_method := LEVEL.select_method
+	defer LEVEL.select_method = old_select_method
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	LEVEL.brush_face_fields = {}
+	LEVEL.select_method = .Single
+
+	state := VIEWPORT_BRUSH_TEST_STATE {pointer = viewport_brush_test_default_pointer()}
+	service: CoreUI.UI_Widget_Service
+	ep: CoreEditor.Editor_Extension_Point
+	viewport_brush_test_install(&state, &service, &ep)
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	brush.position = {0, 0, 2}
+	brush.size = {1, 1, 1}
+	_ = level_brush_sync_faces(brush, EXT.allocator)
+	original_id := brush.id
+	level_brush_selection_set(original_id)
+
+	LEVEL.brush_select_mode = .Vertex
+	level_brush_elements_clear()
+	testing.expect(t, level_geometry_operator_begin(.Subdivide), "subdivide the box")
+	level_geometry_operator_finish(true)
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.surface.brushes), 1)
+	testing.expect_value(t, LEVEL_DOC_VALUE.surface.brushes[0].id, original_id)
+
+	// Subdividing a 1 m box keeps all corner vertices projected on the same
+	// 200..600 x 150..450 rectangle; re-selecting aspects must still work.
+	state.pointer = {
+		x = 200, y = 450, width = 800, height = 600, known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 200, 450, 0), "vertex press handled")
+	testing.expect_value(t, len(LEVEL.brush_elem_vertices), 1)
+	viewport_test_release_handle(&state)
+
+	LEVEL.brush_select_mode = .Edge
+	level_brush_elements_clear()
+	state.pointer = {
+		x = 400, y = 450, width = 800, height = 600, known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 400, 450, 0), "edge press handled")
+	testing.expect_value(t, len(LEVEL.brush_elem_edges), 1)
+	viewport_test_release_handle(&state)
+
+	LEVEL.brush_select_mode = .Face
+	level_brush_elements_clear()
+	state.pointer = {
+		x = 400, y = 300, width = 800, height = 600, known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 400, 300, 0), "face press handled")
+	testing.expect_value(t, len(LEVEL.brush_elem_faces), 1)
+	viewport_test_release_handle(&state)
+
+	LEVEL.brush_select_mode = .Object
+	level_brush_selection_clear()
+	state.pointer = {
+		x = 400, y = 300, width = 800, height = 600, known = true, pressed = true, down = true,
+	}
+	testing.expect(t, level_geometry_viewport_press(nil, 400, 300, 0), "object press handled")
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 1)
+	testing.expect(t, level_brush_selection_has(original_id), "edited object stays one selectable object")
+	viewport_test_release_handle(&state)
 }

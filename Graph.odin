@@ -85,17 +85,39 @@ level_graph_make_shell :: proc(
 	return EG.make_shell(gui, panel, root_name, toolbar_name, EG.Graph_Shell_Opts{pad = LEVEL_PAD})
 }
 
+LEVEL_GRAPH_INSPECTOR_KEY :: "level_terrain_graph_node"
+
+@(private)
+LEVEL_GRAPH_INSPECTOR_TARGET :: struct {
+	name:      string,
+	graph:     ^CGUI.Widget_ID,
+	inspector: ^CGUI.Widget_ID,
+}
+
 @(private)
 level_graph_make_canvas :: proc(
 	gui: ^CGUI.GUI,
 	root: CGUI.Widget_ID,
-	area_name, canvas_name, inspector_name: string,
-	inspector_min: f32,
-) -> (graph, inspector: CGUI.Widget_ID) {
-	return EG.make_canvas(
-		gui, root, area_name, canvas_name, inspector_name,
-		EG.Graph_Canvas_Opts{canvas_min_w = 0, inspector_min_w = inspector_min, inspector_max_w = 0},
-	)
+	area_name, canvas_name: string,
+) -> CGUI.Widget_ID {
+	return EG.make_canvas(gui, root, area_name, canvas_name, 0)
+}
+
+@(private)
+level_graph_inspector_page_build :: proc "c" (
+	user: rawptr,
+	panel: u64,
+	ui_ctx: rawptr,
+	widgets: ^CoreUI.UI_Widget_Service,
+) {
+	context = runtime.default_context()
+	EXT.ui_ctx = ui_ctx
+	EXT.widgets = widgets
+	target := cast(^LEVEL_GRAPH_INSPECTOR_TARGET)user
+	if target == nil || target.graph == nil || target.inspector == nil do return
+	gui := level_graph_gui()
+	if gui == nil do return
+	target.inspector^ = EG.make_inspector(gui, panel, target.name, target.graph^)
 }
 
 @(private)
@@ -162,8 +184,8 @@ level_graph_build :: proc "c" (
 	LEVEL_GRAPH.status = level_graph_status_label(
 		gui, toolbar, "level.graph.status", "Editor-time generation only.", 11,
 	)
-	LEVEL_GRAPH.graph, LEVEL_GRAPH.inspector = level_graph_make_canvas(
-		gui, root, "level.graph.area", "level.graph.canvas", "level.graph.inspector", 240,
+	LEVEL_GRAPH.graph = level_graph_make_canvas(
+		gui, root, "level.graph.area", "level.graph.canvas",
 	)
 
 	level_graph_configure(gui)

@@ -180,6 +180,46 @@ level_brush_colliders_build :: proc(
 			append(&colliders, collider)
 			continue
 		}
+		if brush.kind == .Mesh {
+			topology, topo_error := level_brush_topology(&brush, allocator)
+			if topo_error != .None || len(topology.vertices) == 0 {
+				level_brush_topology_free(&topology)
+				level_brush_colliders_free(&colliders, allocator)
+				return nil, false
+			}
+			lo := [3]f32{1e30, 1e30, 1e30}
+			hi := [3]f32{-1e30, -1e30, -1e30}
+			for vertex in topology.vertices {
+				for axis in 0 ..< 3 {
+					lo[axis] = min(lo[axis], vertex[axis])
+					hi[axis] = max(hi[axis], vertex[axis])
+				}
+			}
+			level_brush_topology_free(&topology)
+			box := LEVEL_BRUSH {
+				kind     = .Box,
+				position = {
+					(lo[0] + hi[0]) * 0.5,
+					(lo[1] + hi[1]) * 0.5,
+					(lo[2] + hi[2]) * 0.5,
+				},
+				rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
+				size     = {
+					max(hi[0] - lo[0], 0.01),
+					max(hi[1] - lo[1], 0.01),
+					max(hi[2] - lo[2], 0.01),
+				},
+			}
+			collider: LEVEL_BRUSH_COLLIDER
+			if !level_brush_collider_build_one(&collider, &box, allocator) {
+				if collider.vertices != nil do delete(collider.vertices, allocator)
+				if collider.planes != nil do delete(collider.planes, allocator)
+				level_brush_colliders_free(&colliders, allocator)
+				return nil, false
+			}
+			append(&colliders, collider)
+			continue
+		}
 		collider: LEVEL_BRUSH_COLLIDER
 		if !level_brush_collider_build_one(&collider, &brush, allocator) {
 			if collider.vertices != nil do delete(collider.vertices, allocator)
@@ -385,6 +425,69 @@ level_brush_mesh_add_mesh_primitive :: proc(
 }
 
 @(private)
+level_brush_mesh_add_explicit :: proc(
+	mesh: ^LEVEL_BRUSH_MESH,
+	brush: ^LEVEL_BRUSH,
+	default_material: string,
+	allocator: mem.Allocator,
+) -> bool {
+	if len(brush.faces) == 0 do return false
+	for face in brush.faces {
+		loop := brush_face_loop(brush, face)
+		if len(loop) < 3 do continue
+		plane, plane_ok := brush_face_local_plane(brush, face)
+		if !plane_ok do return false
+		material := len(face.material) > 0 ? face.material : brush.texture
+		if len(material) == 0 do material = default_material
+		if len(material) == 0 do material = "default"
+		group_index := level_brush_mesh_group_index(mesh, material, allocator)
+		group := &mesh.groups[group_index]
+
+		normal := brush_quat_rotate(brush.rotation, plane.normal)
+		normal_len := math.sqrt(brush_dot3(normal, normal))
+		if normal_len > 1e-6 {
+			normal = {normal[0] / normal_len, normal[1] / normal_len, normal[2] / normal_len}
+		} else {
+			normal = {0, 1, 0}
+		}
+		tangent_local := face.uv_u
+		if brush_dot3(tangent_local, tangent_local) <= 1e-8 {
+			tangent_local, _ = brush_plane_basis(plane.normal)
+		}
+		tangent_axis := brush_quat_rotate(brush.rotation, tangent_local)
+		tangent_len := math.sqrt(brush_dot3(tangent_axis, tangent_axis))
+		if tangent_len > 1e-6 {
+			tangent_axis = {
+				tangent_axis[0] / tangent_len,
+				tangent_axis[1] / tangent_len,
+				tangent_axis[2] / tangent_len,
+			}
+		}
+		tangent := [4]f32{tangent_axis[0], tangent_axis[1], tangent_axis[2], 1}
+
+		base := u32(len(group.records))
+		for local in loop {
+			world := level_brush_local_to_world(brush, local)
+			append(&group.records, cook.Vertex_Record {
+				position = world,
+				normal   = normal,
+				uv       = level_brush_face_uv(face, local),
+				tangent  = tangent,
+			})
+			level_brush_mesh_expand_bounds(mesh, world)
+			mesh.vertex_count += 1
+		}
+		for i in 1 ..< len(loop) - 1 {
+			append(&group.indices, base)
+			append(&group.indices, base + u32(i))
+			append(&group.indices, base + u32(i + 1))
+			mesh.triangle_count += 1
+		}
+	}
+	return true
+}
+
+@(private)
 level_brush_mesh_build :: proc(
 	brushes: []LEVEL_BRUSH,
 	allocator := context.allocator,
@@ -400,6 +503,13 @@ level_brush_mesh_build :: proc(
 					level_brush_mesh_free(&mesh, allocator)
 					return {}, false
 				}
+			}
+			continue
+		}
+		if brush.kind == .Mesh {
+			if !level_brush_mesh_add_explicit(&mesh, &brush, brush.texture, allocator) {
+				level_brush_mesh_free(&mesh, allocator)
+				return {}, false
 			}
 			continue
 		}
@@ -444,7 +554,7 @@ level_brush_bake :: proc(
 	context.allocator = allocator
 	defer context.allocator = old_allocator
 	if len(brushes) == 0 {
-		level_brush_bake_set_error(&result, "no brushes selected", allocator)
+		level_brush_bake_set_error(&result, "no primitives selected", allocator)
 		return result
 	}
 	if len(mesh_path) == 0 || len(model_path) == 0 || len(collider_path) == 0 {
@@ -454,14 +564,14 @@ level_brush_bake :: proc(
 
 	mesh, mesh_ok := level_brush_mesh_build(brushes, allocator)
 	if !mesh_ok {
-		level_brush_bake_set_error(&result, "brush geometry is empty or invalid", allocator)
+		level_brush_bake_set_error(&result, "primitive geometry is empty or invalid", allocator)
 		return result
 	}
 	defer level_brush_mesh_free(&mesh, allocator)
 
 	colliders, colliders_ok := level_brush_colliders_build(brushes, allocator)
 	if !colliders_ok {
-		level_brush_bake_set_error(&result, "brush collision conversion failed", allocator)
+		level_brush_bake_set_error(&result, "primitive collision conversion failed", allocator)
 		return result
 	}
 	defer level_brush_colliders_free(&colliders, allocator)

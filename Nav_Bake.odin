@@ -121,7 +121,7 @@ level_nav_bake :: proc(
 		if brush.hidden do continue
 		if !level_layer_object_visible(brush.id) do continue
 		if !level_nav_collect_obstacle(&brush, &obstacles, allocator) {
-			return {}, nil, "nav bake: brush obstacle geometry is invalid"
+			return {}, nil, "nav bake: primitive obstacle geometry is invalid"
 		}
 	}
 

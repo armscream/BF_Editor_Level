@@ -719,7 +719,7 @@ level_validation_check_sockets :: proc(
 			level_validation_push(
 				result, .Warning, "socket_owner_missing",
 				fmt.tprintf(
-					"socket %s owner #%v is not a brush, spline, generator or prefab instance",
+					"socket %s owner #%v is not a primitive, spline, generator or prefab instance",
 					label, u64(socket.owner),
 				),
 				allocator,

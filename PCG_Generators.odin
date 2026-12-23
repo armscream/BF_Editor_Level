@@ -1253,11 +1253,13 @@ level_pcg_status_name :: proc(status: LEVEL_PCG_STATUS) -> string {
 // Generator authoring helpers shared by the panel and undo commands.
 @(private)
 level_pcg_add_default_generator_entry :: proc() -> int {
-	if !level_doc_open() do return -1
 	index := level_pcg_generator_add_default(&LEVEL_DOC_VALUE.generators, EXT.allocator)
 	if index < 0 do return -1
 	record := &LEVEL_DOC_VALUE.generators[index]
-	level_pcg_bounds_apply_default_box(record, {})
+	distance := max(LEVEL_PCG_BOUNDS_DEFAULT_HALF_X * 2.5, LEVEL_VIEWPORT_PLACEMENT_DISTANCE)
+	position := level_viewport_placement_position(distance)
+	position.y -= LEVEL_PCG_BOUNDS_DEFAULT_HALF_Y
+	level_pcg_bounds_apply_default_box(record, position)
 	level_pcg_selection_set(record.id)
 	_ = level_undo_push_pcg_add(index)
 	return index
@@ -1270,7 +1272,6 @@ level_pcg_generator_is_selected :: proc(id: CoreEditor.Level_Object_ID) -> bool 
 
 @(private)
 level_pcg_delete_selected_generator :: proc() -> bool {
-	if !level_doc_open() do return false
 	level_pcg_selection_prune()
 	indices := make([dynamic]int, 0, 4, EXT.allocator)
 	defer delete(indices)

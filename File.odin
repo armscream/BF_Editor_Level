@@ -95,6 +95,10 @@ LEVEL_FILE_SECTION_PCG_BOUNDS_EXTRA :: u32(30)
 // Additive Custom Mesh brush source paths, aligned with BRUSHES order.
 LEVEL_FILE_SECTION_BRUSH_SOURCES :: u32(31)
 
+// Owned `.bmodel`/`.bmesh` preview meshes shown at authored sockets, aligned with
+// SOCKETS order. Absent when every socket uses the frame overlay only.
+LEVEL_FILE_SECTION_SOCKET_PREVIEWS :: u32(32)
+
 LEVEL_FILE_MAX_REGIONS :: u32(256)
 
 LEVEL_FILE_MAX_TERRAIN_SAMPLES :: u32(1 << 22)
@@ -1676,7 +1680,7 @@ level_file_read_brushes :: proc(
 		id_low, low_ok := level_reader_u64(r)
 		id_high, high_ok := level_reader_u64(r)
 		kind, kind_ok := level_reader_u8(r)
-		if !low_ok || !high_ok || !kind_ok || int(kind) >= int(LEVEL_BRUSH_KIND.Custom_Mesh) + 1 {
+		if !low_ok || !high_ok || !kind_ok || int(kind) > int(LEVEL_BRUSH_KIND.Mesh) {
 			return {}, false
 		}
 
@@ -2319,6 +2323,23 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		sockets_writer: LEVEL_WRITER
 		level_file_write_sockets(&sockets_writer, LEVEL_DOC_VALUE.sockets[:])
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_SOCKETS, &sockets_writer)
+		has_preview := false
+		for &socket in LEVEL_DOC_VALUE.sockets {
+			if len(socket.preview_mesh) > 0 {
+				has_preview = true
+				break
+			}
+		}
+		if has_preview {
+			preview_writer: LEVEL_WRITER
+			level_writer_u32(&preview_writer, u32(len(LEVEL_DOC_VALUE.sockets)))
+			for &socket in LEVEL_DOC_VALUE.sockets {
+				level_writer_string(&preview_writer, socket.preview_mesh)
+			}
+			level_file_push_section(
+				&sections, LEVEL_FILE_SECTION_SOCKET_PREVIEWS, &preview_writer,
+			)
+		}
 	}
 	if len(LEVEL_DOC_VALUE.layers) > 0 {
 		layers_writer: LEVEL_WRITER
@@ -2568,6 +2589,17 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		value, ok := level_file_read_sockets(&reader, EXT.allocator)
 		if !ok do return false
 		sockets = value
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_SOCKET_PREVIEWS); bytes != nil {
+		reader := LEVEL_READER{data = bytes}
+		count, count_ok := level_reader_u32(&reader)
+		if !count_ok || int(count) != len(sockets) do return false
+		for &socket in sockets {
+			preview, preview_ok := level_reader_string(&reader, EXT.allocator)
+			if !preview_ok do return false
+			if len(socket.preview_mesh) > 0 do delete(socket.preview_mesh, EXT.allocator)
+			socket.preview_mesh = preview
+		}
 	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_LAYERS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}

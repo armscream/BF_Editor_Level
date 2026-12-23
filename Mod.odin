@@ -54,6 +54,22 @@ IDENTITY :: Core.Lib_Descriptor {
 LEVEL_PCG_TOOL_KEY :: "level_pcg"
 LEVEL_TOOL_KEY     :: "level_editor"
 
+LEVEL_MATERIAL_GRAPH_INSPECTOR_KEY      :: "level_terrain_material_graph_node"
+LEVEL_MATERIAL_FILE_INSPECTOR_KEY       :: "level_material_graph_node"
+LEVEL_PCG_GRAPH_INSPECTOR_KEY           :: "level_pcg_graph_node"
+LEVEL_SCRIPT_GRAPH_INSPECTOR_KEY        :: "level_script_graph_node"
+
+@(private)
+level_terrain_graph_inspector_target: LEVEL_GRAPH_INSPECTOR_TARGET
+@(private)
+level_material_graph_inspector_target: LEVEL_GRAPH_INSPECTOR_TARGET
+@(private)
+level_material_file_inspector_target: LEVEL_GRAPH_INSPECTOR_TARGET
+@(private)
+level_pcg_graph_inspector_target: LEVEL_GRAPH_INSPECTOR_TARGET
+@(private)
+level_script_graph_inspector_target: LEVEL_GRAPH_INSPECTOR_TARGET
+
 // Target_Decl mirrors the manifest target shape (module name + version range).
 @(private)
 Target_Decl :: CoreEditor.Target_Decl
@@ -128,6 +144,7 @@ EXT_STATE :: struct {
 	slayer_dialog_registered:       bool,
 	pcg_slayer_dialog_registered:   bool,
 	brush_source_dialog_registered: bool,
+	socket_preview_dialog_registered: bool,
 }
 
 EXT := EXT_STATE{}
@@ -169,6 +186,9 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 	if EXT.ep == nil {
 		log.warn("[BF_Editor_Level] editor extension point not found; Level Tools is disabled")
 	} else {
+		if EXT.ep.api_version >= 37 && EXT.ep.set_preview_provider != nil {
+			_ = EXT.ep.set_preview_provider(EXT.ep, rawptr(&EXT), level_preview_material_provider)
+		}
 		level_register_hotkeys()
 		level_register_cancel_handler()
 		level_register_delete_handler()
@@ -226,7 +246,7 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	// selecting the Viewport tab, restored from the Tools menu. The terrain graph
 	// opens from the Terrain section.
 	if level_add_tool(
-		LEVEL_GRAPH_TOOL_KEY, "Terrain Graph", "Terrain Graph", .Center, true, 0, level_graph_build,
+		LEVEL_GRAPH_TOOL_KEY, "Terrain Graph", "Terrain Graph", .Center, false, 0, level_graph_build,
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Terrain Graph panel")
 	}
@@ -273,6 +293,26 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		if EXT.ep.add_tool_tab(EXT.ep, &portal) == 0 {
 			log.warn("[BF_Editor_Level] failed to register the Culling Portal inspector page")
 		}
+		uv := CoreEditor.Editor_Tool_Tab_Desc {
+			host_key = CoreEditor.editor_string("inspector"),
+			key      = CoreEditor.editor_string("level_uv"),
+			title    = CoreEditor.editor_string("UV"),
+			build    = level_build_uv_page,
+			user     = rawptr(&EXT),
+		}
+		if EXT.ep.add_tool_tab(EXT.ep, &uv) == 0 {
+			log.warn("[BF_Editor_Level] failed to register the UV inspector page")
+		}
+		sockets := CoreEditor.Editor_Tool_Tab_Desc {
+			host_key = CoreEditor.editor_string("inspector"),
+			key      = CoreEditor.editor_string("level_socket"),
+			title    = CoreEditor.editor_string("Sockets"),
+			build    = level_build_socket_page,
+			user     = rawptr(&EXT),
+		}
+		if EXT.ep.add_tool_tab(EXT.ep, &sockets) == 0 {
+			log.warn("[BF_Editor_Level] failed to register the Socket inspector page")
+		}
 	}
 	log.info("[BF_Editor_Level] activate: PCG Graph")
 	if level_add_tool(
@@ -287,6 +327,52 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 		level_script_graph_build,
 	) == 0 {
 		log.warn("[BF_Editor_Level] failed to register the Script Graph panel")
+	}
+	log.info("[BF_Editor_Level] activate: graph node inspectors")
+	if EXT.ep.api_version >= 25 && EXT.ep.add_tool_tab != nil {
+		level_terrain_graph_inspector_target = LEVEL_GRAPH_INSPECTOR_TARGET {
+			name      = "level.terrain.inspector",
+			graph     = &LEVEL_GRAPH.graph,
+			inspector = &LEVEL_GRAPH.inspector,
+		}
+		level_material_graph_inspector_target = LEVEL_GRAPH_INSPECTOR_TARGET {
+			name      = "level.mat.inspector",
+			graph     = &LEVEL_MATERIAL.graph,
+			inspector = &LEVEL_MATERIAL.inspector,
+		}
+		level_material_file_inspector_target = LEVEL_GRAPH_INSPECTOR_TARGET {
+			name      = "level.matfile.inspector",
+			graph     = &LEVEL_MATERIAL_FILE.graph,
+			inspector = &LEVEL_MATERIAL_FILE.inspector,
+		}
+		level_pcg_graph_inspector_target = LEVEL_GRAPH_INSPECTOR_TARGET {
+			name      = "level.pcg.inspector",
+			graph     = &LEVEL_PCG_GRAPH.graph,
+			inspector = &LEVEL_PCG_GRAPH.inspector,
+		}
+		level_script_graph_inspector_target = LEVEL_GRAPH_INSPECTOR_TARGET {
+			name      = "level.script.inspector",
+			graph     = &LEVEL_SCRIPT.graph,
+			inspector = &LEVEL_SCRIPT.inspector,
+		}
+		level_register_graph_inspector_tab(
+			LEVEL_GRAPH_INSPECTOR_KEY, "Terrain Graph Node", &level_terrain_graph_inspector_target,
+		)
+		level_register_graph_inspector_tab(
+			LEVEL_MATERIAL_GRAPH_INSPECTOR_KEY, "Terrain Material Node",
+			&level_material_graph_inspector_target,
+		)
+		level_register_graph_inspector_tab(
+			LEVEL_MATERIAL_FILE_INSPECTOR_KEY, "Material Node",
+			&level_material_file_inspector_target,
+		)
+		level_register_graph_inspector_tab(
+			LEVEL_PCG_GRAPH_INSPECTOR_KEY, "PCG Graph Node", &level_pcg_graph_inspector_target,
+		)
+		level_register_graph_inspector_tab(
+			LEVEL_SCRIPT_GRAPH_INSPECTOR_KEY, "Script Graph Node",
+			&level_script_graph_inspector_target,
+		)
 	}
 	log.info("[BF_Editor_Level] activate: workspaces")
 	level_register_workspaces()
@@ -344,6 +430,9 @@ module_activate :: proc(ctx: ^Core.Lib_Context) -> bool {
 	)
 	EXT.brush_source_dialog_registered = level_add_dialog(
 		LEVEL_DIALOG_BRUSH_SOURCE, level_brush_source_dialog,
+	)
+	EXT.socket_preview_dialog_registered = level_add_dialog(
+		LEVEL_DIALOG_SOCKET_PREVIEW, level_socket_preview_dialog,
 	)
 	if !level_io_register() {
 		log.warn("[BF_Editor_Level] .blevel sidecar hook unavailable")
@@ -431,6 +520,9 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	if EXT.ep != nil && EXT.ep.api_version >= 30 && EXT.ep.set_asset_open_handler != nil {
 		_ = EXT.ep.set_asset_open_handler(EXT.ep, rawptr(&EXT), nil)
 	}
+	if EXT.ep != nil && EXT.ep.api_version >= 37 && EXT.ep.set_preview_provider != nil {
+		_ = EXT.ep.set_preview_provider(EXT.ep, rawptr(&EXT), nil)
+	}
 	if EXT.ep != nil && EXT.ep.api_version >= 27 && EXT.ep.set_terrain_material_graph_handler != nil {
 		_ = EXT.ep.set_terrain_material_graph_handler(EXT.ep, nil)
 	}
@@ -455,6 +547,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_SLAYER, &EXT.slayer_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_PCG_SLAYER, &EXT.pcg_slayer_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_BRUSH_SOURCE, &EXT.brush_source_dialog_registered)
+	level_remove_dialog(LEVEL_DIALOG_SOCKET_PREVIEW, &EXT.socket_preview_dialog_registered)
 	level_destroy_viewport_icons()
 	level_free_all()
 }
@@ -505,6 +598,7 @@ level_register_workspaces :: proc() {
 		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 1),
 		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "level_sculpt"),
 		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "level_portal"),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_LEFT, LEVEL_TOOL_KEY),
 		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
 		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 1),
 	}
@@ -517,46 +611,69 @@ level_register_workspaces :: proc() {
 		EXT.ep, level_viewport_triggers[:], level_viewports[:], level_side_tabs[:],
 	)
 
-	level_side_tabs_default := [?]CoreEditor.Editor_Tab_Ref {
-		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
-		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 0),
-	}
 	level_graph_triggers := [?]CoreEditor.Editor_Tab_Ref {
 		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_GRAPH_TOOL_KEY),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_GRAPH_INSPECTOR_KEY),
 	}
 	terrain_viewports := [?]string{LEVEL_GRAPH_TOOL_KEY}
+	terrain_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_GRAPH_INSPECTOR_KEY),
+	}
 	_ = CoreEditor.editor_add_workspace(
-		EXT.ep, level_graph_triggers[:], terrain_viewports[:], level_side_tabs_default[:],
+		EXT.ep, level_graph_triggers[:], terrain_viewports[:], terrain_side_tabs[:],
 	)
 
 	material_triggers := [?]CoreEditor.Editor_Tab_Ref {
 		CoreEditor.editor_tab_ref(
 			CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_MATERIAL_GRAPH_TOOL_KEY,
 		),
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_MATERIAL_GRAPH_INSPECTOR_KEY,
+		),
 	}
 	material_viewports := [?]string{LEVEL_MATERIAL_GRAPH_TOOL_KEY}
+	material_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_LEFT, CoreEditor.EDITOR_PREVIEW_TOOL_KEY),
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_MATERIAL_GRAPH_INSPECTOR_KEY,
+		),
+	}
 	_ = CoreEditor.editor_add_workspace(
-		EXT.ep, material_triggers[:], material_viewports[:], level_side_tabs_default[:],
+		EXT.ep, material_triggers[:], material_viewports[:], material_side_tabs[:],
 	)
 
 	material_file_triggers := [?]CoreEditor.Editor_Tab_Ref {
 		CoreEditor.editor_tab_ref(
 			CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_MATERIAL_FILE_TOOL_KEY,
 		),
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_MATERIAL_FILE_INSPECTOR_KEY,
+		),
 	}
 	material_file_viewports := [?]string{LEVEL_MATERIAL_FILE_TOOL_KEY}
+	material_file_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_LEFT, CoreEditor.EDITOR_PREVIEW_TOOL_KEY),
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_MATERIAL_FILE_INSPECTOR_KEY,
+		),
+	}
 	_ = CoreEditor.editor_add_workspace(
-		EXT.ep, material_file_triggers[:], material_file_viewports[:], level_side_tabs_default[:],
+		EXT.ep, material_file_triggers[:], material_file_viewports[:],
+		material_file_side_tabs[:],
 	)
 
 	pcg_triggers := [?]CoreEditor.Editor_Tab_Ref {
 		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_PCG_GRAPH_TOOL_KEY),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_PCG_GRAPH_INSPECTOR_KEY),
 		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, LEVEL_PCG_TOOL_KEY),
 	}
 	pcg_viewports := [?]string{LEVEL_PCG_GRAPH_TOOL_KEY}
 	pcg_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
 		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, LEVEL_PCG_TOOL_KEY),
-		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, "", 0),
+		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_PCG_GRAPH_INSPECTOR_KEY),
 	}
 	_ = CoreEditor.editor_add_workspace(
 		EXT.ep, pcg_triggers[:], pcg_viewports[:], pcg_side_tabs[:],
@@ -564,11 +681,38 @@ level_register_workspaces :: proc() {
 
 	script_triggers := [?]CoreEditor.Editor_Tab_Ref {
 		CoreEditor.editor_tab_ref(CoreEditor.EDITOR_TAB_HOST_VIEWPORT, LEVEL_SCRIPT_GRAPH_TOOL_KEY),
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_SCRIPT_GRAPH_INSPECTOR_KEY,
+		),
 	}
 	script_viewports := [?]string{LEVEL_SCRIPT_GRAPH_TOOL_KEY}
+	script_side_tabs := [?]CoreEditor.Editor_Tab_Ref {
+		CoreEditor.editor_tab_ref(LEVEL_TOOL_KEY, "", 0),
+		CoreEditor.editor_tab_ref(
+			CoreEditor.EDITOR_TAB_HOST_INSPECTOR, LEVEL_SCRIPT_GRAPH_INSPECTOR_KEY,
+		),
+	}
 	_ = CoreEditor.editor_add_workspace(
-		EXT.ep, script_triggers[:], script_viewports[:], level_side_tabs_default[:],
+		EXT.ep, script_triggers[:], script_viewports[:], script_side_tabs[:],
 	)
+}
+
+@(private)
+level_register_graph_inspector_tab :: proc(
+	key, title: string,
+	target: ^LEVEL_GRAPH_INSPECTOR_TARGET,
+) {
+	if EXT.ep == nil || EXT.ep.add_tool_tab == nil do return
+	desc := CoreEditor.Editor_Tool_Tab_Desc {
+		host_key = CoreEditor.editor_string("inspector"),
+		key      = CoreEditor.editor_string(key),
+		title    = CoreEditor.editor_string(title),
+		build    = level_graph_inspector_page_build,
+		user     = rawptr(target),
+	}
+	if EXT.ep.add_tool_tab(EXT.ep, &desc) == 0 {
+		log.warnf("[BF_Editor_Level] failed to register the %s inspector page", title)
+	}
 }
 
 @(private)
@@ -627,11 +771,22 @@ level_free_all :: proc() {
 	LEVEL.viewport_overlay_shown = false
 	LEVEL.mode_buttons = {}
 	LEVEL.sculpt_tool_buttons = {}
+	LEVEL.select_method_button = 0
+	LEVEL.select_method_context = 0
+	LEVEL.select_method_button_last = -1
+	LEVEL.select_method_rect = {}
 	LEVEL.brush_mode_buttons = {}
+	LEVEL.brush_mode_button_last = -1
+	level_geometry_operator_shutdown()
 	LEVEL.geometry_context = 0
-	LEVEL.geometry_tools = {}
 	LEVEL.brush_bar_rect = {}
 	LEVEL.sculpt_page = 0
+	LEVEL.uv_page = 0
+	LEVEL.uv_scroll = 0
+	LEVEL.uv_column = 0
+	LEVEL.socket_page = 0
+	LEVEL.socket_scroll = 0
+	LEVEL.socket_column = 0
 	LEVEL.portal_page = 0
 	LEVEL.portal_scroll = 0
 	LEVEL.portal_column = 0
@@ -652,6 +807,7 @@ level_free_all :: proc() {
 	LEVEL.portal_object_mode = false
 	EXT.panel_pcg = 0
 	level_hierarchy_free()
+	level_preview_material_cache_free()
 	level_free_presets()
 	level_free_brush_wire()
 	level_doc_free()
@@ -663,5 +819,6 @@ level_free_all :: proc() {
 	level_pcg_state_free_all()
 	level_prefab_author_release()
 	level_prefab_override_release()
+	level_socket_fields_release()
 	level_brush_elements_free()
 }

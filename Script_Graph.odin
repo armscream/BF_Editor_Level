@@ -169,8 +169,8 @@ level_script_graph_build :: proc "c" (
 	LEVEL_SCRIPT.status = level_graph_status_label(
 		gui, toolbar, "level.script.status", "Runs once the Script runtime lands.", 11,
 	)
-	LEVEL_SCRIPT.graph, LEVEL_SCRIPT.inspector = level_graph_make_canvas(
-		gui, root, "level.script.area", "level.script.canvas", "level.script.inspector", 260,
+	LEVEL_SCRIPT.graph = level_graph_make_canvas(
+		gui, root, "level.script.area", "level.script.canvas",
 	)
 	level_script_graph_configure(gui)
 	level_script_graph_resolve_path()

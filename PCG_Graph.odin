@@ -179,8 +179,8 @@ level_pcg_graph_build :: proc "c" (
 	)
 	level_pcg_graph_parameters_build(gui, root)
 	level_pcg_graph_info_ui_build(gui, root)
-	LEVEL_PCG_GRAPH.graph, LEVEL_PCG_GRAPH.inspector = level_graph_make_canvas(
-		gui, root, "level.pcg.area", "level.pcg.canvas", "level.pcg.inspector", 260,
+	LEVEL_PCG_GRAPH.graph = level_graph_make_canvas(
+		gui, root, "level.pcg.area", "level.pcg.canvas",
 	)
 	level_pcg_graph_configure(gui)
 	LEVEL_PCG_GRAPH.splat_ports_hash = 0

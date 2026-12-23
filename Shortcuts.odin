@@ -97,11 +97,10 @@ level_delete_handler :: proc "c" (user: rawptr) -> bool {
 	context = runtime.default_context()
 	_ = user
 	if !EXT.built do return false
-	if !level_doc_open() do return false
 
 	level_brush_selection_prune()
 	if len(LEVEL.selected_brush_ids) > 0 {
-		return level_brush_delete_selected() > 0
+		return level_brush_delete_selected_elements()
 	}
 
 	if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
@@ -233,6 +232,8 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		level_brush_handle_cancel()
 	}
 
+	if LEVEL_OPERATOR.active do level_geometry_operator_cancel()
+
 	if LEVEL.brush_gizmo_dragging || len(LEVEL.brush_gizmo_start_states) > 0 {
 		restored := false
 		for state in LEVEL.brush_gizmo_start_states {
@@ -242,6 +243,11 @@ level_cancel_action :: proc "c" (user: rawptr) {
 			restored = true
 		}
 		LEVEL.brush_gizmo_dragging = false
+		LEVEL.brush_gizmo_elem_active = false
+		clear(&LEVEL.brush_gizmo_vertices)
+		clear(&LEVEL.brush_gizmo_edges)
+		clear(&LEVEL.brush_gizmo_faces)
+		clear(&LEVEL.brush_gizmo_face_normals)
 		for &state in LEVEL.brush_gizmo_start_states {
 			level_brush_state_free(&state, EXT.allocator)
 		}

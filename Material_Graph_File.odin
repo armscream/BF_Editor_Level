@@ -172,8 +172,8 @@ level_material_file_build :: proc "c" (
 		gui, toolbar, "level.matfile.status", "Imported PBR material graph.", 11,
 	)
 
-	LEVEL_MATERIAL_FILE.graph, LEVEL_MATERIAL_FILE.inspector = level_graph_make_canvas(
-		gui, root, "level.matfile.area", "level.matfile.canvas", "level.matfile.inspector", 260,
+	LEVEL_MATERIAL_FILE.graph = level_graph_make_canvas(
+		gui, root, "level.matfile.area", "level.matfile.canvas",
 	)
 	LEVEL_MATERIAL_FILE.model = CGUI.node_graph_model(gui, LEVEL_MATERIAL_FILE.graph)
 

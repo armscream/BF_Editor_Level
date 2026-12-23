@@ -318,8 +318,8 @@ level_brush_local_planes :: proc(
 		planes = make([]LEVEL_PLANE, len(brush.planes), allocator)
 		copy(planes, brush.planes)
 		return planes, true
-	case .Stairs, .Torus, .Arch, .Pipe, .Rounded_Box, .Custom_Mesh:
-		// Stairs is a composite of boxes; the rest are mesh primitives.
+	case .Stairs, .Torus, .Arch, .Pipe, .Rounded_Box, .Custom_Mesh, .Mesh:
+		// Stairs is a composite of boxes; the rest are mesh primitives or explicit meshes.
 		return nil, false
 	}
 	return nil, false
@@ -450,6 +450,7 @@ brush_plane_match :: proc(a, b: LEVEL_PLANE) -> bool {
 @(private)
 level_brush_sync_faces :: proc(brush: ^LEVEL_BRUSH, allocator := context.allocator) -> bool {
 	if brush == nil do return false
+	if brush.kind == .Mesh do return len(brush.faces) > 0
 	topology, error := level_brush_topology(brush, allocator)
 	defer level_brush_topology_free(&topology)
 	if error != .None {
@@ -884,6 +885,68 @@ level_brush_topology_build :: proc(
 	return topology, .None
 }
 
+// level_brush_mesh_topology_build derives a topology from an explicit mesh
+// brush's authored face loops. Face order matches brush.faces so face indices
+// stay interchangeable with authored face records.
+@(private)
+level_brush_mesh_topology_build :: proc(
+	brush: ^LEVEL_BRUSH,
+	world: bool,
+	allocator := context.allocator,
+) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
+	if brush == nil || len(brush.faces) == 0 do return {}, .Too_Few_Planes
+	topology.allocator = allocator
+	topology.vertices = make([dynamic][3]f32, allocator)
+	topology.indices = make([dynamic]u32, allocator)
+	topology.faces = make([dynamic]BRUSH_FACE, allocator)
+	topology.edges = make([dynamic][2]u32, allocator)
+	eps2 := BRUSH_TOPOLOGY_EPSILON * BRUSH_TOPOLOGY_EPSILON
+
+	for face, face_index in brush.faces {
+		loop := brush_face_loop(brush, face)
+		if len(loop) < 3 {
+			level_brush_topology_free(&topology)
+			return {}, .Open_Solid
+		}
+		first := len(topology.indices)
+		for local in loop {
+			point := local
+			if world do point = level_brush_local_to_world(brush, local)
+			found := -1
+			for vertex, vertex_index in topology.vertices {
+				dx := point[0] - vertex[0]
+				dy := point[1] - vertex[1]
+				dz := point[2] - vertex[2]
+				if dx * dx + dy * dy + dz * dz <= eps2 {
+					found = vertex_index
+					break
+				}
+			}
+			if found < 0 {
+				append(&topology.vertices, point)
+				found = len(topology.vertices) - 1
+			}
+			append(&topology.indices, u32(found))
+		}
+		count := len(loop)
+		append(&topology.faces, BRUSH_FACE {
+			plane_index = face_index,
+			first       = first,
+			count       = count,
+		})
+		for k in 0 ..< count {
+			a := topology.indices[first + k]
+			b := topology.indices[first + (k + 1) % count]
+			brush_topology_add_edge(&topology.edges, a, b)
+		}
+	}
+	if len(topology.faces) == 0 || len(topology.vertices) < 3 {
+		level_brush_topology_free(&topology)
+		return {}, .No_Vertices
+	}
+	return topology, .None
+}
+
 // level_brush_world_planes returns the brush's outward half-spaces in world
 // space. The caller owns the slice.
 @(private)
@@ -1302,6 +1365,9 @@ level_brush_topology :: proc(
 	brush: ^LEVEL_BRUSH,
 	allocator := context.allocator,
 ) -> (topology: BRUSH_TOPOLOGY, error: BRUSH_TOPOLOGY_ERROR) {
+	if brush != nil && brush.kind == .Mesh {
+		return level_brush_mesh_topology_build(brush, true, allocator)
+	}
 	world, ok := level_brush_world_planes(brush, allocator)
 	if !ok {
 		if brush.kind == .Stairs || level_brush_kind_is_mesh_primitive(brush.kind) {
@@ -1364,6 +1430,24 @@ level_brush_ray_intersect :: proc(
 	}
 	local_origin := brush_quat_inverse_rotate(brush.rotation, relative)
 	local_dir := brush_quat_inverse_rotate(brush.rotation, dir)
+
+	if brush.kind == .Mesh {
+		best := limit
+		found := false
+		for face in brush.faces {
+			loop := brush_face_loop(brush, face)
+			if len(loop) < 3 do continue
+			for i in 1 ..< len(loop) - 1 {
+				t, tri_hit := brush_ray_triangle(
+					local_origin, local_dir, loop[0], loop[i], loop[i + 1],
+				)
+				if !tri_hit || t >= best do continue
+				best = t
+				found = true
+			}
+		}
+		return best, found
+	}
 
 	if level_brush_kind_is_mesh_primitive(brush.kind) {
 		mesh, built := level_mesh_primitive_build(brush, allocator)

@@ -161,6 +161,8 @@ level_doc_reset_layers :: proc() {
 	level_prefab_selection_clear()
 	level_prefab_instances_clear(&LEVEL_DOC_VALUE.prefabs, EXT.allocator)
 	level_socket_selection_clear()
+	level_socket_gizmo_release()
+	level_socket_preview_clear()
 	level_socket_clear(&LEVEL_DOC_VALUE.sockets, EXT.allocator)
 	level_layer_selection_clear()
 	level_layers_clear(&LEVEL_DOC_VALUE.layers, EXT.allocator)
@@ -385,6 +387,18 @@ level_terrain_entity_find_unclaimed :: proc() -> (u32, bool) {
 		return root, true
 	}
 	return 0, false
+}
+
+// level_terrain_entity_visible reports the backing MapDB node's Visible flag.
+// Terrain renders through its own renderer path, so it must be checked here
+// instead of relying on scene extraction to skip hidden entities. A region with
+// no backing node (no map open) is always visible.
+@(private)
+level_terrain_entity_visible :: proc(terrain: ^LEVEL_TERRAIN) -> bool {
+	if terrain == nil || !terrain.has_entity do return true
+	info: Core.Map_DB_Entity_Info
+	if !level_layer_mapdb_get_entity(terrain.entity, &info) do return true
+	return .Visible in info.flags
 }
 
 @(private)
@@ -1204,6 +1218,7 @@ level_terrain_regions_signature :: proc() -> u64 {
 		level_hash_mix(&h, u64(transmute(u32)region.origin.y))
 		level_hash_mix(&h, u64(transmute(u32)region.origin.z))
 		level_hash_mix(&h, region.revision)
+		level_hash_mix(&h, level_terrain_entity_visible(region) ? u64(1) : u64(0))
 	}
 	return h
 }
@@ -1606,6 +1621,7 @@ LEVEL_BRUSH_KIND :: enum u8 {
 	Chamfer_Box,
 	Half_Cylinder,
 	Custom_Mesh,
+	Mesh,
 }
 
 // LEVEL_BRUSH_CLIP_KEEP selects which half of a clip survives.
@@ -1875,11 +1891,35 @@ level_brush_transform_apply :: proc(
 		pivot[1] + rotated[1] + delta[1],
 		pivot[2] + rotated[2] + delta[2],
 	}
+	brush.kind = start.kind
 	brush.rotation = level_brush_quat_normalize(mth.quat_mul(rotation, start.rotation))
 	brush.size = {
 		start.size[0] * factor[0],
 		start.size[1] * factor[1],
 		start.size[2] * factor[2],
+	}
+
+	if start.kind == .Mesh {
+		if brush.planes != nil do delete(brush.planes, allocator)
+		brush.planes = nil
+		level_brush_faces_free(brush, allocator)
+		if len(start.faces) > 0 {
+			brush.faces = make([]LEVEL_BRUSH_FACE, len(start.faces), allocator)
+			for face, i in start.faces {
+				brush.faces[i] = level_brush_face_clone(face, allocator)
+			}
+		}
+		if len(start.face_vertices) > 0 {
+			brush.face_vertices = make([][3]f32, len(start.face_vertices), allocator)
+			for vertex, i in start.face_vertices {
+				brush.face_vertices[i] = {
+					vertex[0] * factor[0],
+					vertex[1] * factor[1],
+					vertex[2] * factor[2],
+				}
+			}
+		}
+		return
 	}
 
 	if len(start.planes) > 0 {
@@ -2065,8 +2105,8 @@ level_surface_sync_faces :: proc(surface: ^LEVEL_SURFACE, allocator := context.a
 	for &brush in surface.brushes do level_brush_sync_faces(&brush, allocator)
 }
 
-// LEVEL_BRUSH_TYPE is one entry of the geometry type menu. The Geometry section
-// builds its combo from this list and adds by index.
+// LEVEL_BRUSH_TYPE is one entry of the geometry type menu. Add-brush actions
+// select a type by index.
 @(private)
 LEVEL_BRUSH_TYPE :: struct {
 	label: string,

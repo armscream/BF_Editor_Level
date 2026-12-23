@@ -376,13 +376,13 @@ level_build_document :: proc(
 	if !options.skip_brushes && len(visible_brushes) > 0 {
 		mesh_path, mesh_join_error := filepath.join({output_dir, "brushes.bmesh"}, allocator)
 		if mesh_join_error != nil {
-			level_build_fail(&result, "could not resolve the brush mesh path", allocator)
+			level_build_fail(&result, "could not resolve the primitive mesh path", allocator)
 			return result
 		}
 		defer delete(mesh_path, allocator)
 		model_path, model_join_error := filepath.join({output_dir, "brushes.bmodel"}, allocator)
 		if model_join_error != nil {
-			level_build_fail(&result, "could not resolve the brush model path", allocator)
+			level_build_fail(&result, "could not resolve the primitive model path", allocator)
 			return result
 		}
 		defer delete(model_path, allocator)
@@ -401,7 +401,7 @@ level_build_document :: proc(
 		)
 		defer level_brush_bake_result_free(&bake, allocator)
 		if !bake.ok {
-			level_build_fail(&result, fmt.tprintf("brush bake failed: %s", bake.message), allocator)
+			level_build_fail(&result, fmt.tprintf("primitive bake failed: %s", bake.message), allocator)
 			return result
 		}
 		result.brush_count = len(visible_brushes)

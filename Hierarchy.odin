@@ -146,7 +146,7 @@ level_build_hierarchy :: proc(parent: u64) -> u64 {
 	LEVEL.hierarchy_selected_entities = make([dynamic]u32, 0, 8, EXT.allocator)
 	level_tip(
 		LEVEL.hierarchy_tree,
-		"The loaded map's entities plus authored brushes. A press selects the object; Shift adds and Ctrl toggles entity multi-selection.",
+		"The loaded map's entities plus authored geometry. A press selects the object; Shift adds and Ctrl toggles entity multi-selection.",
 	)
 	LEVEL.hierarchy_search = level_search_field(
 		parent, "level.hierarchy.search", "", "Filter hierarchy...",
@@ -981,7 +981,7 @@ level_hierarchy_rebuild :: proc() {
 				continue
 			}
 			if group < 0 {
-				group_label := "Brushes"
+				group_label := "Primitives"
 				group = level_tree_add(tree, group_label, -1)
 				if group < 0 {
 					delete(label, EXT.allocator)
@@ -1778,8 +1778,9 @@ level_brush_kind_name :: proc(kind: LEVEL_BRUSH_KIND) -> string {
 	case .Chamfer_Box: return "Chamfer Box"
 	case .Half_Cylinder: return "Half-Cylinder"
 	case .Custom_Mesh: return "Custom Mesh"
+	case .Mesh:        return "Mesh"
 	}
-	return "Brush"
+	return "Primitive"
 }
 
 // level_brush_index_by_id finds a brush by its stable object id.

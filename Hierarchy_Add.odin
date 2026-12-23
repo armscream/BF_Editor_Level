@@ -423,36 +423,11 @@ level_hierarchy_add_identity_transform :: proc(position: [3]f32 = {}) -> Core.Ma
 	}
 }
 
-// level_hierarchy_add_placement_position mirrors the Add Light button: the
-// selected entity's position, else the scene bounds centre, plus a Y offset.
+// level_hierarchy_add_placement_position places added objects at the centre of
+// the focused viewport in front of the camera.
 @(private)
-level_hierarchy_add_placement_position :: proc(y_offset: f32) -> [3]f32 {
-	position: [3]f32
-	have_position := false
-	if EXT.ep != nil && EXT.ep.selected_entity != nil {
-		selected: u32
-		if EXT.ep.selected_entity(EXT.ep.instance, &selected) {
-			info: Core.Map_DB_Entity_Info
-			if Core.engine_mapdb_get_entity(selected, &info).error == .None {
-				position = info.has_world ? info.world_position : info.transform.position
-				have_position = true
-			}
-		}
-	}
-	if !have_position && EXT.renderer != nil && EXT.renderer.scene_bounds != nil {
-		lo, hi: [3]f32
-		if EXT.renderer.scene_bounds(&lo, &hi) {
-			position = {
-				(lo[0] + hi[0]) * 0.5,
-				(lo[1] + hi[1]) * 0.5,
-				(lo[2] + hi[2]) * 0.5,
-			}
-			have_position = true
-		}
-	}
-	if !have_position do position = {0, 3, 0}
-	position.y += y_offset
-	return position
+level_hierarchy_add_placement_position :: proc() -> [3]f32 {
+	return level_viewport_placement_position()
 }
 
 @(private)
@@ -549,14 +524,13 @@ level_hierarchy_add_entity :: proc(spec: LEVEL_HIER_ADD_SPEC) -> int {
 
 @(private)
 level_hierarchy_add_empty_entity :: proc() {
-	ep := EXT.ep
-	if ep == nil || ep.add_entity == nil do return
-	name := "Entity"
-	_ = ep.add_entity(
-		ep.instance,
-		CoreEditor.Editor_String{data = raw_data(name), len = u32(len(name))},
-		nil,
-	)
+	_ = level_hierarchy_add_entity(LEVEL_HIER_ADD_SPEC {
+		name          = "Entity",
+		transform     = level_hierarchy_add_identity_transform(
+			level_hierarchy_add_placement_position(),
+		),
+		has_transform = true,
+	})
 }
 
 @(private)
@@ -589,7 +563,9 @@ level_hierarchy_add_archetype :: proc(key: string) {
 
 	_ = level_hierarchy_add_entity(LEVEL_HIER_ADD_SPEC {
 		name          = name,
-		transform     = level_hierarchy_add_identity_transform(),
+		transform     = level_hierarchy_add_identity_transform(
+			level_hierarchy_add_placement_position(),
+		),
 		has_transform = true,
 		archetype     = archetype.key,
 		components    = components,
@@ -638,7 +614,7 @@ level_hierarchy_add_light :: proc(kind: Core.Map_DB_Light_Kind, name: string) {
 	_ = level_hierarchy_add_entity(LEVEL_HIER_ADD_SPEC {
 		name          = name,
 		transform     = level_hierarchy_add_identity_transform(
-			level_hierarchy_add_placement_position(1.5),
+			level_hierarchy_add_placement_position(),
 		),
 		has_transform = true,
 		components    = components[:],
@@ -678,7 +654,7 @@ level_hierarchy_add_object_info :: proc(
 
 @(private)
 level_hierarchy_add_object :: proc(kind: LEVEL_HIER_ADD_OBJECT) {
-	name, type_key, y_offset := level_hierarchy_add_object_info(kind)
+	name, type_key, _ := level_hierarchy_add_object_info(kind)
 	if len(name) == 0 do return
 	fields := level_hierarchy_add_component_fields(type_key, nil, EXT.allocator)
 	defer if fields != nil do delete(fields, EXT.allocator)
@@ -688,7 +664,7 @@ level_hierarchy_add_object :: proc(kind: LEVEL_HIER_ADD_OBJECT) {
 	_ = level_hierarchy_add_entity(LEVEL_HIER_ADD_SPEC {
 		name          = name,
 		transform     = level_hierarchy_add_identity_transform(
-			level_hierarchy_add_placement_position(y_offset),
+			level_hierarchy_add_placement_position(),
 		),
 		has_transform = true,
 		components    = components[:],
@@ -759,7 +735,7 @@ level_hierarchy_add_volume :: proc(kind: LEVEL_HIER_ADD_VOLUME) {
 	_ = level_hierarchy_add_entity(LEVEL_HIER_ADD_SPEC {
 		name                = name,
 		transform           = level_hierarchy_add_identity_transform(
-			level_hierarchy_add_placement_position(1.0),
+			level_hierarchy_add_placement_position(),
 		),
 		has_transform       = true,
 		has_physics         = true,

@@ -104,3 +104,79 @@ level_viewport_pointer_ray :: proc(
 	if !vp_ok do return {}, {}, false
 	return level_view_proj_ray(vp, x, y, cell)
 }
+
+// level_viewport_placement_distance is the default depth in front of the camera
+// for newly added brushes and authoring objects.
+@(private)
+LEVEL_VIEWPORT_PLACEMENT_DISTANCE :: f32(6)
+
+// level_viewport_placement_position returns the point at the centre of the
+// focused viewport in front of the camera so added objects land framed by the
+// view instead of at the camera or world origin.
+@(private)
+level_viewport_placement_position :: proc(
+	distance := LEVEL_VIEWPORT_PLACEMENT_DISTANCE,
+) -> [3]f32 {
+	ep := EXT.ep
+	rect: [4]f32
+	pane := -1
+	rect_ok := false
+	if r, ok := level_viewport_rect(); ok {
+		rect = r
+		rect_ok = true
+		pane = level_viewport_pane_at(rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+	}
+	if !rect_ok && ep != nil && ep.viewport_count != nil && ep.viewport_info != nil {
+		count := min(int(ep.viewport_count(ep.instance)), LEVEL_VIEWPORT_PANE_CAP)
+		for i in 0 ..< count {
+			info: CoreEditor.Editor_Viewport_Info
+			if !ep.viewport_info(ep.instance, u32(i), &info) || !info.visible do break
+			if info.rect[2] <= 1 || info.rect[3] <= 1 do continue
+			rect = info.rect
+			pane = i
+			rect_ok = true
+			if info.focused do break
+		}
+	}
+	if rect_ok {
+		cx := rect[0] + rect[2] * 0.5
+		cy := rect[1] + rect[3] * 0.5
+		vp, position, vp_ok := level_viewport_view_proj(pane)
+		if vp_ok {
+			_, direction, ray_ok := level_view_proj_ray(vp, cx, cy, rect)
+			if ray_ok {
+				length := mth.vec3_len(direction)
+				if length > 1e-6 {
+					scale := distance / length
+					return {
+						position[0] + direction[0] * scale,
+						position[1] + direction[1] * scale,
+						position[2] + direction[2] * scale,
+					}
+				}
+			}
+		}
+	}
+	if ep != nil && ep.get_camera_pose != nil {
+		position, target: [3]f32
+		if ep.get_camera_pose(ep.instance, &position, &target) {
+			direction := [3]f32 {
+				target[0] - position[0],
+				target[1] - position[1],
+				target[2] - position[2],
+			}
+			length := mth.vec3_len(direction)
+			if length <= 1e-6 {
+				direction = {0, 0, -1}
+				length = 1
+			}
+			scale := distance / length
+			return {
+				position[0] + direction[0] * scale,
+				position[1] + direction[1] * scale,
+				position[2] + direction[2] * scale,
+			}
+		}
+	}
+	return {0, 0, -distance}
+}

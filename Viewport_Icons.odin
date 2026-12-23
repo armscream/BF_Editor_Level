@@ -1,6 +1,6 @@
-// Extension viewport icons: spline and generator glyphs projected by the host
-// per pane through the v28 icon provider. Clicks route back through the shared
-// authoring selection so the hierarchy, gizmo and undo stay in sync.
+// Extension viewport icons: spline, generator and socket glyphs projected by the
+// host per pane through the v28 icon provider. Clicks route back through the
+// shared authoring selection so the hierarchy, gizmo and undo stay in sync.
 package BF_Editor_Level
 
 import "base:runtime"
@@ -13,6 +13,9 @@ LEVEL_ICON_KIND_SPLINE :: u8(1)
 LEVEL_ICON_KIND_GENERATOR :: u8(2)
 
 @(private)
+LEVEL_ICON_KIND_SOCKET :: u8(3)
+
+@(private)
 level_icon_provider :: proc "c" (
 	user: rawptr,
 	pane: u32,
@@ -22,7 +25,7 @@ level_icon_provider :: proc "c" (
 	context = runtime.default_context()
 	_ = user
 	_ = pane
-	if out == nil || capacity == 0 || !level_doc_open() do return 0
+	if out == nil || capacity == 0 do return 0
 	count := 0
 	limit := int(capacity)
 
@@ -67,6 +70,29 @@ level_icon_provider :: proc "c" (
 		count += 1
 	}
 
+	if LEVEL_MODES.active == .Socket {
+		for &socket in LEVEL_DOC_VALUE.sockets {
+			if count >= limit do break
+			if !level_layer_object_visible(socket.id) do continue
+			if socket.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
+			   !level_layer_object_visible(socket.owner) {
+				continue
+			}
+			position, position_ok := level_socket_world_position(&socket)
+			if !position_ok do continue
+			label := len(socket.name) > 0 ? socket.name : "Socket"
+			out[count] = CoreEditor.Editor_Icon_Entry {
+				position = position,
+				glyph    = 'O',
+				kind     = LEVEL_ICON_KIND_SOCKET,
+				selected = LEVEL.selected_socket_id == socket.id,
+				id       = socket.id,
+				label    = CoreEditor.editor_string(label),
+			}
+			count += 1
+		}
+	}
+
 	return u32(count)
 }
 
@@ -80,7 +106,6 @@ level_icon_click :: proc "c" (
 ) -> bool {
 	context = runtime.default_context()
 	_ = user
-	if !level_doc_open() do return false
 	matched := false
 	switch kind {
 	case LEVEL_ICON_KIND_SPLINE:
@@ -106,6 +131,8 @@ level_icon_click :: proc "c" (
 		} else {
 			matched = level_pcg_selection_set(id)
 		}
+	case LEVEL_ICON_KIND_SOCKET:
+		matched = level_socket_viewport_select(id)
 	case:
 		return false
 	}

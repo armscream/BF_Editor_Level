@@ -27,9 +27,9 @@ LEVEL_DIALOG_MATERIAL_GRAPH :: "level/material_graph"
 LEVEL_DIALOG_MATERIAL_TEXTURE :: "level/material_texture"
 LEVEL_DIALOG_MATERIAL_GRAPH_SAVE :: "level/material_graph_save"
 
-LEVEL_MATERIAL_GRAPH_KIND :: "Terrain Material"
+LEVEL_MATERIAL_GRAPH_KIND :: formats.TERRAIN_MATERIAL_GRAPH_KIND
 LEVEL_MATERIAL_PBR_KIND :: formats.MATERIAL_GRAPH_KIND
-LEVEL_MATERIAL_GRAPH_OUTPUT :: "Terrain Material Output"
+LEVEL_MATERIAL_GRAPH_OUTPUT :: formats.TERRAIN_MATERIAL_GRAPH_OUTPUT_TYPE
 LEVEL_MATERIAL_PBR_OUTPUT :: "PBR Material Output"
 LEVEL_MATERIAL_GRAPH_FILE :: "terrain_material.bgraph"
 
@@ -266,8 +266,8 @@ level_material_graph_build :: proc "c" (
 		gui, settings, "level.mat.settings.note", "", 10,
 	)
 
-	LEVEL_MATERIAL.graph, LEVEL_MATERIAL.inspector = level_graph_make_canvas(
-		gui, root, "level.mat.area", "level.mat.canvas", "level.mat.inspector", 260,
+	LEVEL_MATERIAL.graph = level_graph_make_canvas(
+		gui, root, "level.mat.area", "level.mat.canvas",
 	)
 	LEVEL_MATERIAL.model = CGUI.node_graph_model(gui, LEVEL_MATERIAL.graph)
 
