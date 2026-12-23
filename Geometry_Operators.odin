@@ -556,7 +556,7 @@ level_operator_apply_loop_cut :: proc(
 	ring_edge := make(map[u64]bool, 64, allocator)
 	defer delete(ring_edge)
 	ring_face := make([]bool, face_count, allocator)
-	defer delete(ring_face)
+	defer delete(ring_face, allocator)
 	visited := make(map[u64]bool, 64, allocator)
 	defer delete(visited)
 	queue := make([dynamic][2]int, 0, 16, allocator)
@@ -902,13 +902,16 @@ level_operator_capture_loop_cut_context :: proc(
 		}
 		for id in face_ids {
 			face_index := level_brush_face_index_by_id(brush, id)
-			if face_index < 0 do continue
-			loop := brush_face_loop(brush, brush.faces[face_index])
-			if len(loop) < 3 do continue
-			for k in 0 ..< len(loop) {
+			if face_index < 0 || face_index >= len(topology.faces) do continue
+			ids := level_operator_face_vertex_ids(&topology, face_index)
+			if ids == nil do continue
+			for k in 0 ..< len(ids) {
+				u := int(ids[k])
+				v := int(ids[(k + 1) % len(ids)])
+				if u >= len(topology.vertices) || v >= len(topology.vertices) do continue
 				level_operator_loop_candidate_append(
 					&candidates, brush, &topology,
-					loop[k], loop[(k + 1) % len(loop)],
+					topology.vertices[u], topology.vertices[v],
 					has_pointer, rect, pane, px, py,
 				)
 			}
