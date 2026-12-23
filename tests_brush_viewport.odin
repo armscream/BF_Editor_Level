@@ -1,6 +1,7 @@
 // Viewport brush interaction tests (geometry mode click-select, drag, handles).
 package BF_Editor_Level
 
+import "core:math"
 import "core:os"
 import "core:path/filepath"
 import "core:sync"
@@ -807,6 +808,117 @@ test_uv_actions_edit_selected_faces_and_undo :: proc(t: ^testing.T) {
 	face = &brush.faces[level_brush_face_index_by_id(brush, face.id)]
 	testing.expect(t, face.uv_scale[0] > 0 && face.uv_scale[1] > 0, "fit keeps positive scale")
 	testing.expect_value(t, len(TEST_UNDO_STACK), 4) // add brush + 3 UV actions
+}
+
+@(test)
+test_uv_fit_align_justify_helpers :: proc(t: ^testing.T) {
+	brush := brush_test_make(.Box, {0, 0, 0}, {2, 4, 6}, 0)
+	defer level_brush_free(&brush, context.allocator)
+	testing.expect(t, level_brush_sync_faces(&brush, context.allocator))
+	if len(brush.faces) == 0 do return
+	face := &brush.faces[0]
+	loop := brush_face_loop(&brush, face^)
+	if len(loop) < 3 do return
+
+	// Stretch fit fills the 0..1 square on both axes.
+	face.uv_rotation = 0
+	testing.expect(t, level_brush_face_uv_fit(face, loop, false), "stretch fit")
+	min_u, max_u, min_v, max_v := f32(1e30), f32(-1e30), f32(1e30), f32(-1e30)
+	for point in loop {
+		uv := level_brush_face_uv(face^, point)
+		min_u = min(min_u, uv[0])
+		max_u = max(max_u, uv[0])
+		min_v = min(min_v, uv[1])
+		max_v = max(max_v, uv[1])
+	}
+	testing.expect(t, abs(min_u) < 1e-4 && abs(max_u - 1) < 1e-4, "fit fills U 0..1")
+	testing.expect(t, abs(min_v) < 1e-4 && abs(max_v - 1) < 1e-4, "fit fills V 0..1")
+
+	// Aspect fit keeps a uniform scale.
+	testing.expect(t, level_brush_face_uv_fit(face, loop, true), "aspect fit")
+	testing.expect(t, abs(face.uv_scale[0] - face.uv_scale[1]) < 1e-6, "aspect fit is uniform")
+
+	// Justify shifts the texture so the minimum sits at 0.
+	face.uv_offset = {0.37, -0.21}
+	testing.expect(t, level_brush_face_uv_justify(face, loop, 0), "justify U")
+	min_u = 1e30
+	for point in loop do min_u = min(min_u, level_brush_face_uv(face^, point)[0])
+	testing.expect(t, abs(min_u) < 1e-4, "justify U starts at 0")
+	testing.expect(t, level_brush_face_uv_justify(face, loop, 1), "justify V")
+	min_v = 1e30
+	for point in loop do min_v = min(min_v, level_brush_face_uv(face^, point)[1])
+	testing.expect(t, abs(min_v) < 1e-4, "justify V starts at 0")
+
+	// Align rebuilds the axes from the face plane: rotation 0 and orthogonal axes.
+	face.uv_rotation = 0.7
+	testing.expect(t, level_brush_face_uv_align(&brush, face, loop), "align")
+	testing.expect(t, abs(face.uv_rotation) < 1e-6, "align resets rotation")
+	testing.expect(t, abs(brush_dot3(face.uv_u, face.uv_v)) < 1e-4, "align axes orthogonal")
+	u_len := math.sqrt(brush_dot3(face.uv_u, face.uv_u))
+	v_len := math.sqrt(brush_dot3(face.uv_v, face.uv_v))
+	testing.expect(t, abs(u_len - 1) < 1e-4 && abs(v_len - 1) < 1e-4, "align axes unit length")
+	plane, plane_ok := brush_face_local_plane(&brush, face^)
+	testing.expect(t, plane_ok, "face plane")
+	if plane_ok {
+		testing.expect(t, abs(brush_dot3(face.uv_u, plane.normal)) < 1e-4, "U in face plane")
+		testing.expect(t, abs(brush_dot3(face.uv_v, plane.normal)) < 1e-4, "V in face plane")
+	}
+}
+
+@(private)
+uv_drag_test_face :: proc() -> (LEVEL_BRUSH_FACE, LEVEL_UV_FACE_ORIG) {
+	f := LEVEL_BRUSH_FACE {
+		uv_scale    = {1, 1},
+		uv_offset   = {0, 0},
+		uv_rotation = 0,
+	}
+	o := LEVEL_UV_FACE_ORIG {
+		index       = 0,
+		uv_scale    = {1, 1},
+		uv_offset   = {0, 0},
+		uv_rotation = 0,
+	}
+	return f, o
+}
+
+@(test)
+test_uv_drag_translate_scale_rotate :: proc(t: ^testing.T) {
+	face: LEVEL_BRUSH_FACE
+	orig: LEVEL_UV_FACE_ORIG
+
+	// Translate without snap.
+	face, orig = uv_drag_test_face()
+	testing.expect(
+		t, level_uv_drag_apply(&face, orig, .Translate, {0, 0}, {0.2, 0.3}, {1, 0}, false),
+		"translate changes offset",
+	)
+	testing.expect(t, abs(face.uv_offset[0] - 0.2) < 1e-5 && abs(face.uv_offset[1] - 0.3) < 1e-5)
+
+	// Translate with 1/16 snap.
+	face, orig = uv_drag_test_face()
+	testing.expect(
+		t, level_uv_drag_apply(&face, orig, .Translate, {0, 0}, {0.2, 0.3}, {1, 0}, true),
+		"translate snap changes offset",
+	)
+	testing.expect(t, abs(face.uv_offset[0] - 0.1875) < 1e-5, "snap U to 3/16")
+	testing.expect(t, abs(face.uv_offset[1] - 0.3125) < 1e-5, "snap V to 5/16")
+
+	// Scale U via the U handle.
+	face, orig = uv_drag_test_face()
+	testing.expect(
+		t, level_uv_drag_apply(&face, orig, .Scale_U, {1, 0}, {2, 0}, {1, 0}, false),
+		"scale U",
+	)
+	testing.expect(t, abs(face.uv_scale[0] - 2) < 1e-5, "U scale doubles")
+	testing.expect(t, abs(face.uv_scale[1] - 1) < 1e-5, "V scale untouched")
+
+	// Rotate 90 degrees via Ctrl+drag.
+	face, orig = uv_drag_test_face()
+	testing.expect(
+		t, level_uv_drag_apply(&face, orig, .Rotate, {1, 0}, {0, 1}, {1, 0}, false),
+		"rotate",
+	)
+	testing.expect(t, abs(face.uv_rotation - math.PI * 0.5) < 1e-5, "rotation quarter turn")
 }
 
 @(test)

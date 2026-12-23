@@ -124,9 +124,15 @@ level_asset_drag :: proc "c" (
 	_ = user
 	if source.len == 0 || source.data == nil {
 		level_pcg_drag_clear()
+		level_uv_drop_hover_clear()
 		return
 	}
 	level_pcg_drag_hover_update(string(source.data[:source.len]), position, active)
+	uv_active := active
+	if ptr := level_pointer(); ptr.known && level_uv_editor_pointer_in_canvas(ptr.x, ptr.y) {
+		uv_active = true
+	}
+	level_uv_drop_hover_update(string(source.data[:source.len]), uv_active)
 }
 
 @(private)
@@ -147,6 +153,10 @@ level_asset_drop :: proc "c" (
 		project_source := level_asset_drop_project_source(asset_source, EXT.allocator)
 		defer delete(project_source, EXT.allocator)
 		return level_pcg_bounds_place_from_graph(project_source, position)
+	}
+	if level_uv_asset_is_material_or_texture(asset_source) {
+		level_pcg_drag_clear()
+		return level_uv_asset_drop_material(asset_source)
 	}
 	return false
 }

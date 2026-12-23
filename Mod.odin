@@ -821,4 +821,5 @@ level_free_all :: proc() {
 	level_prefab_override_release()
 	level_socket_fields_release()
 	level_brush_elements_free()
+	level_uv_editor_free()
 }

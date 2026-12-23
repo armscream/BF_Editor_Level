@@ -14,6 +14,11 @@ LEVEL_UV_ACTION :: enum u8 {
 	Flip_U,
 	Flip_V,
 	Fit_UV,
+	Fit_Aspect,
+	Align,
+	Justify_U,
+	Justify_V,
+	Snap_To_Face,
 }
 
 
@@ -28,13 +33,8 @@ level_uv_action_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 	action := LEVEL_UV_ACTION(uintptr(user))
-	ids := make([dynamic]u32, 0, max(1, len(LEVEL.brush_elem_faces)), context.temp_allocator)
-	if len(LEVEL.brush_elem_faces) > 0 {
-		for id in LEVEL.brush_elem_faces do append(&ids, id)
-	} else if LEVEL.brush_face_fields.face_id != 0 {
-		append(&ids, LEVEL.brush_face_fields.face_id)
-	}
-	if len(ids) == 0 {
+	indices := level_uv_selected_face_indices(brush, context.temp_allocator)
+	if len(indices) == 0 {
 		level_log("uv: select a face first\n", true)
 		return
 	}
@@ -42,9 +42,8 @@ level_uv_action_pressed :: proc "c" (user: rawptr, widget: u64) {
 	level_brush_edit_finish()
 	before := level_brush_state_capture(brush, EXT.allocator)
 	changed := false
-	for id in ids {
-		face_index := level_brush_face_index_by_id(brush, id)
-		if face_index < 0 do continue
+	for face_index in indices {
+		if face_index < 0 || face_index >= len(brush.faces) do continue
 		face := &brush.faces[face_index]
 		switch action {
 		case .Rotate_Left:
@@ -59,45 +58,43 @@ level_uv_action_pressed :: proc "c" (user: rawptr, widget: u64) {
 		case .Flip_V:
 			face.uv_scale[1] = -face.uv_scale[1]
 			changed = true
-		case .Fit_UV:
+		case .Fit_UV, .Fit_Aspect:
 			loop := brush_face_loop(brush, face^)
 			if len(loop) < 3 do continue
-			c := math.cos(face.uv_rotation)
-			s := math.sin(face.uv_rotation)
-			min_u := f32(1e30)
-			max_u := f32(-1e30)
-			min_v := f32(1e30)
-			max_v := f32(-1e30)
-			for point in loop {
-				u := brush_dot3(face.uv_u, point)
-				v := brush_dot3(face.uv_v, point)
-				ru := u * c - v * s
-				rv := u * s + v * c
-				min_u = min(min_u, ru)
-				max_u = max(max_u, ru)
-				min_v = min(min_v, rv)
-				max_v = max(max_v, rv)
-			}
-			span_u := max_u - min_u
-			span_v := max_v - min_v
-			if !(span_u > 1e-5) || !(span_v > 1e-5) do continue
-			face.uv_scale = {1 / span_u, 1 / span_v}
-			face.uv_offset = {-min_u / span_u, -min_v / span_v}
-			changed = true
+			if level_brush_face_uv_fit(face, loop, action == .Fit_Aspect) do changed = true
+		case .Align:
+			loop := brush_face_loop(brush, face^)
+			if level_brush_face_uv_align(brush, face, loop) do changed = true
+		case .Justify_U:
+			loop := brush_face_loop(brush, face^)
+			if level_brush_face_uv_justify(face, loop, 0) do changed = true
+		case .Justify_V:
+			loop := brush_face_loop(brush, face^)
+			if level_brush_face_uv_justify(face, loop, 1) do changed = true
+		case .Snap_To_Face:
+			loop := brush_face_loop(brush, face^)
+			if len(loop) < 3 do continue
+			aligned := level_brush_face_uv_align(brush, face, loop)
+			fitted := level_brush_face_uv_fit(face, loop, true)
+			if aligned || fitted do changed = true
 		}
 	}
 	if !changed {
 		level_brush_state_free(&before, EXT.allocator)
 		return
 	}
-	label := "Rotate face UV"
+	label := "Edit face UV"
 	switch action {
+	case .Rotate_Left, .Rotate_Right: label = "Rotate face UV"
 	case .Flip_U, .Flip_V: label = "Flip face UV"
 	case .Fit_UV: label = "Fit face UV"
-	case .Rotate_Left, .Rotate_Right:
+	case .Fit_Aspect: label = "Fit face UV (aspect)"
+	case .Align: label = "Align face UV"
+	case .Justify_U, .Justify_V: label = "Justify face UV"
+	case .Snap_To_Face: label = "Snap face UV to face"
 	}
 	level_brush_edit_commit_undo(brush, before, label)
-	level_log(fmt.tprintf("uv: %s on %d face(s)\n", label, len(ids)), true)
+	level_log(fmt.tprintf("uv: %s on %d face(s)\n", label, len(indices)), true)
 }
 
 @(private)

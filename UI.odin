@@ -343,6 +343,11 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	flip_u:          u64,
 	flip_v:          u64,
 	fit_uv:          u64,
+	fit_aspect:      u64,
+	align_uv:        u64,
+	snap_face:       u64,
+	justify_u:       u64,
+	justify_v:       u64,
 }
 
 // LEVEL_BRUSH_EDIT_FIELDS holds the selected sub-element indices of the single
@@ -503,6 +508,7 @@ LEVEL_UI :: struct {
 	uv_scroll:         u64,
 	uv_column:         u64,
 	uv_last_content_w: f32,
+	uv_editor:         LEVEL_UV_EDITOR,
 
 	// Inspector tab for level socket authoring.
 	socket_page:           u64,
@@ -2182,7 +2188,7 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 level_set_brush_face_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_face_fields
 	f.visible = visible
-	for widget in ([43]u64{
+	for widget in ([48]u64{
 		f.combo_label, f.face_combo,
 		f.material_label, f.material_box,
 		f.material_combo_label, f.material_combo,
@@ -2197,9 +2203,17 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 		f.uv_rot_label, f.uv_rot_box,
 		f.apply_all, f.reset_uv,
 		f.rotate_left, f.rotate_right, f.flip_u, f.flip_v, f.fit_uv,
+		f.fit_aspect, f.align_uv, f.snap_face, f.justify_u, f.justify_v,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
+	level_set_uv_editor_visible(visible)
+}
+
+@(private)
+level_set_uv_editor_visible :: proc(visible: bool) {
+	e := &LEVEL.uv_editor
+	if e.snap != 0 do level_set_visible(e.snap, visible)
 }
 
 @(private)
@@ -3831,9 +3845,38 @@ level_build_uv_panel :: proc(body: u64) {
 	LEVEL.geometry_status = level_label(body, "level.uv.status", "", &LEVEL_NOTE_STYLE)
 	level_label_tip(
 		body, "level.uv.note",
-		"Select a primitive and faces in the viewport Face mode, then edit material and planar UV projection here.",
+		"Drag in the UV canvas to move, scale and rotate the selected faces' texture. Drop a texture or material from the Asset Browser onto the canvas or a brush face.",
 		&LEVEL_NOTE_STYLE,
 		"UV mode (7) opens this Inspector tab. Box/Ctrl selection works in the viewport; right-click for geometry operations.",
+	)
+
+	uv_style := CoreUI.UI_Widget_Style {
+		has_box       = true,
+		bg            = {0.05, 0.06, 0.08, 1},
+		border        = {0.25, 0.30, 0.38, 1},
+		border_width  = 1,
+		corner_radius = 2,
+		min_size      = {0, 220},
+		size_flags_h  = CoreUI.UI_SIZE_FILL,
+		size_flags_v  = CoreUI.UI_SIZE_FILL | CoreUI.UI_SIZE_EXPAND,
+		shrink_weight = 1,
+		clip          = true,
+	}
+	LEVEL.uv_editor.canvas = 0
+	if w := level_widgets(); w != nil && w.make_canvas != nil {
+		name := "level.uv.editor"
+		LEVEL.uv_editor.canvas = w.make_canvas(
+			w.instance, EXT.ui_ctx, body, raw_data(name), u32(len(name)),
+			{0, 0, 0, 0}, &uv_style, 0, level_uv_canvas_paint, nil,
+		)
+		level_tip(
+			LEVEL.uv_editor.canvas,
+			"UV canvas: drag to move the texture, red/green handles scale, yellow ring or Ctrl+drag rotates. Drop a texture or material here to assign it to the selected faces.",
+		)
+	}
+	LEVEL.uv_editor.snap = level_check_tip(
+		body, "level.uv.snap", "Snap", &LEVEL_CHECK_STYLE, true,
+		"Snaps UV translation and scale to 1/16 and rotation to 15 degree steps while dragging in the UV canvas.",
 	)
 
 	// Default material and per-face material / planar UV editing.
@@ -3974,6 +4017,33 @@ level_build_uv_panel :: proc(body: u64) {
 		uv_actions, "level.uv.fit", "Fit UV", &LEVEL_ROW_BUTTON_STYLE,
 		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Fit_UV)),
 		"Fit the selected faces' planar UV projection to the 0..1 texture square.",
+	)
+	ff.fit_aspect = level_button_tip(
+		uv_actions, "level.uv.fit_aspect", "Fit Aspect", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Fit_Aspect)),
+		"Fit the selected faces' planar UV projection to 0..1 while keeping the texture aspect ratio.",
+	)
+	uv_align_actions := level_hbox(body, "level.uv.align.actions", &LEVEL_ROW_STYLE)
+	ff.align_uv = level_button_tip(
+		uv_align_actions, "level.uv.align", "Align", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Align)),
+		"Align the selected faces' UV axes to the face plane (TrenchBroom-style face alignment).",
+	)
+	ff.justify_u = level_button_tip(
+		uv_align_actions, "level.uv.justify_u", "Justify U", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Justify_U)),
+		"Shift the selected faces' texture so the minimum U sits at 0.",
+	)
+	ff.justify_v = level_button_tip(
+		uv_align_actions, "level.uv.justify_v", "Justify V", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Justify_V)),
+		"Shift the selected faces' texture so the minimum V sits at 0.",
+	)
+	uv_snap_actions := level_hbox(body, "level.uv.snap.actions", &LEVEL_ROW_STYLE)
+	ff.snap_face = level_button_tip(
+		uv_snap_actions, "level.uv.snap_face", "Snap to Face", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Snap_To_Face)),
+		"Align the selected faces' UV axes to the face plane and fit the texture to the face.",
 	)
 	ff.reset_uv = level_button_tip(
 		body, "level.brush.face.uv_reset", "Reset Face UV", &LEVEL_BUTTON_STYLE,
@@ -6895,6 +6965,8 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_brush_elements_sync()
 	level_sync_brush_fields()
 	level_sync_brush_faces()
+	level_uv_editor_sync()
+	level_uv_editor_step()
 	level_sync_socket_fields()
 	level_sync_spline_status()
 	level_sync_spline_fields()
@@ -11242,6 +11314,18 @@ level_overlay_brush_handles :: proc(count: ^int) {
 					b := level_brush_local_to_world(brush, loop[(i + 1) % len(loop)])
 					level_overlay_line(count, a, b, color)
 				}
+				u_axis := brush_quat_rotate(brush.rotation, face.uv_u)
+				v_axis := brush_quat_rotate(brush.rotation, face.uv_v)
+				u_len := math.sqrt(brush_dot3(u_axis, u_axis))
+				v_len := math.sqrt(brush_dot3(v_axis, v_axis))
+				if u_len > 1e-6 {
+					u_axis = {u_axis[0] / u_len, u_axis[1] / u_len, u_axis[2] / u_len}
+					level_overlay_line(count, centroid, centroid + u_axis * 0.35, {1.7, 0.35, 0.35, 1})
+				}
+				if v_len > 1e-6 {
+					v_axis = {v_axis[0] / v_len, v_axis[1] / v_len, v_axis[2] / v_len}
+					level_overlay_line(count, centroid, centroid + v_axis * 0.35, {0.35, 1.7, 0.45, 1})
+				}
 			}
 		}
 		return
@@ -11417,6 +11501,9 @@ level_sync_overlay :: proc() {
 	if layer_pass && has_brushes && level_brush_selection_available() {
 		level_brush_preview_sync()
 		level_overlay_brush_handles(&count)
+	}
+	if layer_pass && has_brushes {
+		level_uv_drop_overlay(&count)
 	}
 
 	if layer_pass && terrain_visible && LEVEL.sculpt_hit && LEVEL_MODES.active == .Sculpt {

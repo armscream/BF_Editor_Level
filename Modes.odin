@@ -123,6 +123,7 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 		if mode == .Geometry || mode == .UV do level_material_palette_refresh()
 		level_geometry_marquee_cancel()
 		level_brush_handle_cancel()
+		level_uv_editor_cancel()
 		level_brush_viewport_cancel()
 		if mode == .UV && LEVEL.brush_select_mode != .Face {
 			LEVEL.brush_elem_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID

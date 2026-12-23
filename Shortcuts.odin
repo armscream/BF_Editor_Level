@@ -232,6 +232,10 @@ level_cancel_action :: proc "c" (user: rawptr) {
 		level_brush_handle_cancel()
 	}
 
+	if LEVEL.uv_editor.drag_active || LEVEL.uv_editor.drag_before_valid {
+		level_uv_editor_cancel()
+	}
+
 	if LEVEL_OPERATOR.active do level_geometry_operator_cancel()
 
 	if LEVEL.brush_gizmo_dragging || len(LEVEL.brush_gizmo_start_states) > 0 {
