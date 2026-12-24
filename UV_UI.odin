@@ -19,6 +19,7 @@ LEVEL_UV_ACTION :: enum u8 {
 	Justify_U,
 	Justify_V,
 	Snap_To_Face,
+	Unwrap,
 }
 
 
@@ -41,6 +42,19 @@ level_uv_action_pressed :: proc "c" (user: rawptr, widget: u64) {
 
 	level_brush_edit_finish()
 	before := level_brush_state_capture(brush, EXT.allocator)
+	if action == .Unwrap {
+		changed, charts := level_uv_partuv_unwrap(brush, indices[:], EXT.allocator)
+		if !changed {
+			level_brush_state_free(&before, EXT.allocator)
+			level_log("uv: unwrap failed\n", true)
+			return
+		}
+		level_brush_edit_commit_undo(brush, before, "Unwrap UVs")
+		level_log(
+			fmt.tprintf("uv: unwrapped %d face(s) into %d chart(s)\n", len(indices), charts), true,
+		)
+		return
+	}
 	changed := false
 	for face_index in indices {
 		if face_index < 0 || face_index >= len(brush.faces) do continue
@@ -77,6 +91,7 @@ level_uv_action_pressed :: proc "c" (user: rawptr, widget: u64) {
 			aligned := level_brush_face_uv_align(brush, face, loop)
 			fitted := level_brush_face_uv_fit(face, loop, true)
 			if aligned || fitted do changed = true
+		case .Unwrap:
 		}
 	}
 	if !changed {
@@ -92,6 +107,7 @@ level_uv_action_pressed :: proc "c" (user: rawptr, widget: u64) {
 	case .Align: label = "Align face UV"
 	case .Justify_U, .Justify_V: label = "Justify face UV"
 	case .Snap_To_Face: label = "Snap face UV to face"
+	case .Unwrap: label = "Unwrap UVs"
 	}
 	level_brush_edit_commit_undo(brush, before, label)
 	level_log(fmt.tprintf("uv: %s on %d face(s)\n", label, len(indices)), true)

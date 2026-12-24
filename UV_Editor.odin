@@ -1,6 +1,6 @@
 // Interactive 2D UV editor and material drop targeting for the UV inspector tab.
-// The canvas shows the selected face's texture tiled in UV space with its UV
-// polygon and TrenchBroom-style origin/axis/rotation handles.
+// The canvas shows the selected faces' texture tiled in UV space with their UV
+// polygons and a 2D transform gizmo centred on the selection.
 package BF_Editor_Level
 
 import "base:runtime"
@@ -39,6 +39,8 @@ LEVEL_UV_DRAG_MODE :: enum u8 {
 @(private)
 LEVEL_UV_FACE_ORIG :: struct {
 	index:       int,
+	uv_u:        [3]f32,
+	uv_v:        [3]f32,
 	uv_scale:    [2]f32,
 	uv_offset:   [2]f32,
 	uv_rotation: f32,
@@ -57,6 +59,7 @@ LEVEL_UV_EDITOR :: struct {
 	drag_mode:         LEVEL_UV_DRAG_MODE,
 	drag_start_uv:     [2]f32,
 	drag_axis:         [2]f32,
+	drag_pivot_uv:     [2]f32,
 	drag_active_index: int,
 	drag_before:       LEVEL_BRUSH_STATE,
 	drag_before_valid: bool,
@@ -101,24 +104,6 @@ level_uv_dist_sq :: proc(a, b: [2]f32) -> f32 {
 }
 
 @(private)
-level_uv_axes_dir :: proc(scale: [2]f32, rotation: f32) -> (u_dir, v_dir: [2]f32) {
-	c := math.cos(rotation)
-	s := math.sin(rotation)
-	u_dir = {c * scale[0], s * scale[1]}
-	v_dir = {-s * scale[0], c * scale[1]}
-	return
-}
-
-@(private)
-level_uv_dir_to_screen :: proc(square: [4]f32, dir_uv, fallback: [2]f32) -> [2]f32 {
-	dx := dir_uv[0] / LEVEL_UV_VIEW_SPAN * square[2]
-	dy := -dir_uv[1] / LEVEL_UV_VIEW_SPAN * square[3]
-	length := math.sqrt(dx * dx + dy * dy)
-	if length <= 1e-6 do return fallback
-	return {dx / length, dy / length}
-}
-
-@(private)
 level_uv_snap_enabled :: proc() -> bool {
 	e := &LEVEL.uv_editor
 	return e.snap != 0 && level_get_checked(e.snap)
@@ -146,28 +131,136 @@ level_uv_active_face_index :: proc(brush: ^LEVEL_BRUSH) -> int {
 }
 
 @(private)
+level_uv_point_equal :: proc(a, b: [3]f32) -> bool {
+	dx := a[0] - b[0]
+	dy := a[1] - b[1]
+	dz := a[2] - b[2]
+	return dx * dx + dy * dy + dz * dz <= 1e-8
+}
+
+@(private)
+level_uv_loop_has_point :: proc(loop: [][3]f32, point: [3]f32) -> bool {
+	for p in loop {
+		if level_uv_point_equal(p, point) do return true
+	}
+	return false
+}
+
+@(private)
+level_uv_loop_has_edge :: proc(loop: [][3]f32, a, b: [3]f32) -> bool {
+	n := len(loop)
+	if n < 2 do return false
+	for i in 0 ..< n {
+		p := loop[i]
+		q := loop[(i + 1) % n]
+		if level_uv_point_equal(p, a) && level_uv_point_equal(q, b) do return true
+		if level_uv_point_equal(p, b) && level_uv_point_equal(q, a) do return true
+	}
+	return false
+}
+
+// level_uv_face_append_unique appends a face index if not already present.
+@(private)
+level_uv_face_append_unique :: proc(out: ^[dynamic]int, index: int) {
+	if index < 0 do return
+	for existing in out^ do if existing == index do return
+	append(out, index)
+}
+
+// level_uv_selected_face_indices resolves the UV target faces from the active
+// viewport element selection. Whole-object or empty selection covers the mesh.
+@(private)
 level_uv_selected_face_indices :: proc(
 	brush: ^LEVEL_BRUSH,
 	allocator := context.temp_allocator,
 ) -> [dynamic]int {
 	out := make([dynamic]int, 0, max(1, len(LEVEL.brush_elem_faces)), allocator)
 	if brush == nil || len(brush.faces) == 0 do return out
-	if len(LEVEL.brush_elem_faces) > 0 {
+	switch LEVEL.brush_select_mode {
+	case .Face:
 		for id in LEVEL.brush_elem_faces {
-			index := level_brush_face_index_by_id(brush, id)
-			if index < 0 do continue
-			seen := false
-			for existing in out do if existing == index do seen = true
-			if !seen do append(&out, index)
+			level_uv_face_append_unique(&out, level_brush_face_index_by_id(brush, id))
 		}
-	} else if id := LEVEL.brush_face_fields.face_id; id != 0 {
-		if index := level_brush_face_index_by_id(brush, id); index >= 0 do append(&out, index)
+	case .Vertex:
+		if len(LEVEL.brush_elem_vertices) > 0 {
+			topology, topo_error := level_brush_local_topology(brush, allocator)
+			defer if topo_error == .None do level_brush_topology_free(&topology)
+			if topo_error == .None {
+				for face, index in brush.faces {
+					loop := brush_face_loop(brush, face)
+					if len(loop) < 3 do continue
+					for vertex_index in LEVEL.brush_elem_vertices {
+						if vertex_index < 0 || vertex_index >= len(topology.vertices) do continue
+						if level_uv_loop_has_point(loop, topology.vertices[vertex_index]) {
+							level_uv_face_append_unique(&out, index)
+							break
+						}
+					}
+				}
+			}
+		}
+	case .Edge:
+		if len(LEVEL.brush_elem_edges) > 0 {
+			topology, topo_error := level_brush_local_topology(brush, allocator)
+			defer if topo_error == .None do level_brush_topology_free(&topology)
+			if topo_error == .None {
+				for face, index in brush.faces {
+					loop := brush_face_loop(brush, face)
+					if len(loop) < 3 do continue
+					for edge_index in LEVEL.brush_elem_edges {
+						if edge_index < 0 || edge_index >= len(topology.edges) do continue
+						edge := topology.edges[edge_index]
+						if int(edge[0]) >= len(topology.vertices) ||
+						   int(edge[1]) >= len(topology.vertices) {
+							continue
+						}
+						if level_uv_loop_has_edge(
+							loop, topology.vertices[edge[0]], topology.vertices[edge[1]],
+						) {
+							level_uv_face_append_unique(&out, index)
+							break
+						}
+					}
+				}
+			}
+		}
+	case .Object, .Pivot:
+	}
+	if len(out) == 0 && len(LEVEL.brush_elem_faces) > 0 {
+		for id in LEVEL.brush_elem_faces {
+			level_uv_face_append_unique(&out, level_brush_face_index_by_id(brush, id))
+		}
 	}
 	if len(out) == 0 {
-		index := level_uv_active_face_index(brush)
-		if index >= 0 do append(&out, index)
+		for index in 0 ..< len(brush.faces) do append(&out, index)
 	}
 	return out
+}
+
+@(private)
+level_uv_selection_pivot :: proc(
+	brush: ^LEVEL_BRUSH,
+	indices: []int,
+) -> (pivot: [2]f32, ok: bool) {
+	if brush == nil || len(indices) == 0 do return {}, false
+	min_u, max_u := f32(1e30), f32(-1e30)
+	min_v, max_v := f32(1e30), f32(-1e30)
+	found := false
+	for index in indices {
+		if index < 0 || index >= len(brush.faces) do continue
+		face := brush.faces[index]
+		loop := brush_face_loop(brush, face)
+		for point in loop {
+			uv := level_brush_face_uv(face, point)
+			min_u = min(min_u, uv[0])
+			max_u = max(max_u, uv[0])
+			min_v = min(min_v, uv[1])
+			max_v = max(max_v, uv[1])
+			found = true
+		}
+	}
+	if !found do return {}, false
+	return {(min_u + max_u) * 0.5, (min_v + max_v) * 0.5}, true
 }
 
 // level_uv_face_rotated_bounds returns the face bounds before scale and offset,
@@ -289,6 +382,64 @@ level_brush_face_uv_align :: proc(
 }
 
 @(private)
+level_uv_affine_apply :: proc(
+	face: ^LEVEL_BRUSH_FACE,
+	orig: LEVEL_UV_FACE_ORIG,
+	m: [2][2]f32,
+	pivot, translation: [2]f32,
+) -> bool {
+	if face == nil do return false
+	s0 := orig.uv_scale[0]
+	s1 := orig.uv_scale[1]
+	c := math.cos(orig.uv_rotation)
+	s := math.sin(orig.uv_rotation)
+	a00 := s0 * c
+	a01 := -s0 * s
+	a10 := s1 * s
+	a11 := s1 * c
+	det := a00 * a11 - a01 * a10
+	if abs(det) < 1e-8 do return false
+
+	inv00 := a11 / det
+	inv01 := -a01 / det
+	inv10 := -a10 / det
+	inv11 := a00 / det
+
+	p00 := m[0][0] * a00 + m[0][1] * a10
+	p01 := m[0][0] * a01 + m[0][1] * a11
+	p10 := m[1][0] * a00 + m[1][1] * a10
+	p11 := m[1][0] * a01 + m[1][1] * a11
+
+	A00 := inv00 * p00 + inv01 * p10
+	A01 := inv00 * p01 + inv01 * p11
+	A10 := inv10 * p00 + inv11 * p10
+	A11 := inv10 * p01 + inv11 * p11
+
+	face.uv_u = {
+		A00 * orig.uv_u[0] + A01 * orig.uv_v[0],
+		A00 * orig.uv_u[1] + A01 * orig.uv_v[1],
+		A00 * orig.uv_u[2] + A01 * orig.uv_v[2],
+	}
+	face.uv_v = {
+		A10 * orig.uv_u[0] + A11 * orig.uv_v[0],
+		A10 * orig.uv_u[1] + A11 * orig.uv_v[1],
+		A10 * orig.uv_u[2] + A11 * orig.uv_v[2],
+	}
+	rel := [2]f32{orig.uv_offset[0] - pivot[0], orig.uv_offset[1] - pivot[1]}
+	rotated := [2]f32 {
+		m[0][0] * rel[0] + m[0][1] * rel[1],
+		m[1][0] * rel[0] + m[1][1] * rel[1],
+	}
+	face.uv_scale = orig.uv_scale
+	face.uv_rotation = orig.uv_rotation
+	face.uv_offset = {
+		rotated[0] + pivot[0] + translation[0],
+		rotated[1] + pivot[1] + translation[1],
+	}
+	return true
+}
+
+@(private)
 level_uv_drag_apply :: proc(
 	face: ^LEVEL_BRUSH_FACE,
 	orig: LEVEL_UV_FACE_ORIG,
@@ -296,8 +447,11 @@ level_uv_drag_apply :: proc(
 	start_uv, cur_uv: [2]f32,
 	axis: [2]f32,
 	snap: bool,
+	pivot := [2]f32{},
 ) -> bool {
 	if face == nil do return false
+	face.uv_u = orig.uv_u
+	face.uv_v = orig.uv_v
 	face.uv_scale = orig.uv_scale
 	face.uv_offset = orig.uv_offset
 	face.uv_rotation = orig.uv_rotation
@@ -315,14 +469,16 @@ level_uv_drag_apply :: proc(
 		face.uv_offset = {orig.uv_offset[0] + delta[0], orig.uv_offset[1] + delta[1]}
 	case .Scale_U, .Scale_V:
 		axis_index := mode == .Scale_U ? 0 : 1
-		start_proj := start_uv[0] * axis[0] + start_uv[1] * axis[1]
-		cur_proj := cur_uv[0] * axis[0] + cur_uv[1] * axis[1]
+		start_rel := [2]f32{start_uv[0] - pivot[0], start_uv[1] - pivot[1]}
+		cur_rel := [2]f32{cur_uv[0] - pivot[0], cur_uv[1] - pivot[1]}
+		start_proj := start_rel[0] * axis[0] + start_rel[1] * axis[1]
+		cur_proj := cur_rel[0] * axis[0] + cur_rel[1] * axis[1]
 		factor := f32(1)
 		if abs(start_proj) > 1e-4 {
 			factor = cur_proj / start_proj
 		} else {
-			start_len := math.sqrt(start_uv[0] * start_uv[0] + start_uv[1] * start_uv[1])
-			cur_len := math.sqrt(cur_uv[0] * cur_uv[0] + cur_uv[1] * cur_uv[1])
+			start_len := math.sqrt(start_rel[0] * start_rel[0] + start_rel[1] * start_rel[1])
+			cur_len := math.sqrt(cur_rel[0] * cur_rel[0] + cur_rel[1] * cur_rel[1])
 			if start_len > 1e-4 do factor = cur_len / start_len
 		}
 		if factor == 0 do return false
@@ -337,11 +493,18 @@ level_uv_drag_apply :: proc(
 				factor = target / orig.uv_scale[axis_index]
 			}
 		}
-		face.uv_scale[axis_index] = orig.uv_scale[axis_index] * factor
-		face.uv_offset[axis_index] = orig.uv_offset[axis_index] * factor
+		if abs(orig.uv_rotation) < 1e-6 {
+			face.uv_scale[axis_index] = orig.uv_scale[axis_index] * factor
+			face.uv_offset[axis_index] = (orig.uv_offset[axis_index] - pivot[axis_index]) * factor +
+				pivot[axis_index]
+		} else {
+			m := [2][2]f32{{1, 0}, {0, 1}}
+			m[axis_index][axis_index] = factor
+			if !level_uv_affine_apply(face, orig, m, pivot, {}) do return false
+		}
 	case .Rotate:
-		start_angle := math.atan2(start_uv[1], start_uv[0])
-		cur_angle := math.atan2(cur_uv[1], cur_uv[0])
+		start_angle := math.atan2(start_uv[1] - pivot[1], start_uv[0] - pivot[0])
+		cur_angle := math.atan2(cur_uv[1] - pivot[1], cur_uv[0] - pivot[0])
 		delta := cur_angle - start_angle
 		for delta > math.PI do delta -= 2 * math.PI
 		for delta < -math.PI do delta += 2 * math.PI
@@ -349,9 +512,25 @@ level_uv_drag_apply :: proc(
 			step := f32(math.PI / 12)
 			delta = math.round_f32(delta / step) * step
 		}
-		face.uv_rotation = orig.uv_rotation + delta
+		if abs(orig.uv_scale[0] - orig.uv_scale[1]) < 1e-5 {
+			face.uv_rotation = orig.uv_rotation + delta
+			c := math.cos(delta)
+			s := math.sin(delta)
+			rel := [2]f32{orig.uv_offset[0] - pivot[0], orig.uv_offset[1] - pivot[1]}
+			face.uv_offset = {
+				rel[0] * c - rel[1] * s + pivot[0],
+				rel[0] * s + rel[1] * c + pivot[1],
+			}
+		} else {
+			c := math.cos(delta)
+			s := math.sin(delta)
+			m := [2][2]f32{{c, -s}, {s, c}}
+			if !level_uv_affine_apply(face, orig, m, pivot, {}) do return false
+		}
 	}
-	return face.uv_scale != orig.uv_scale ||
+	return face.uv_u != orig.uv_u ||
+		face.uv_v != orig.uv_v ||
+		face.uv_scale != orig.uv_scale ||
 		face.uv_offset != orig.uv_offset ||
 		face.uv_rotation != orig.uv_rotation
 }
@@ -365,24 +544,29 @@ level_uv_drag_begin :: proc(
 	e := &LEVEL.uv_editor
 	brush, has_brush := level_uv_single_brush()
 	if !has_brush || len(brush.faces) == 0 do return
+
+	level_brush_edit_finish()
+	brush, has_brush = level_uv_single_brush()
+	if !has_brush || len(brush.faces) == 0 do return
 	active_index := level_uv_active_face_index(brush)
 	if active_index < 0 do return
 
-	face := brush.faces[active_index]
-	origin_screen := level_uv_to_screen(square, {0, 0})
-	origin_dist := math.sqrt(level_uv_dist_sq(pointer, origin_screen))
+	indices := level_uv_selected_face_indices(brush, context.temp_allocator)
+	if len(indices) == 0 do return
+	pivot, pivot_ok := level_uv_selection_pivot(brush, indices[:])
+	if !pivot_ok do pivot = {0, 0}
+	pivot_screen := level_uv_to_screen(square, pivot)
+
+	pivot_dist := math.sqrt(level_uv_dist_sq(pointer, pivot_screen))
 	mode: LEVEL_UV_DRAG_MODE = .Translate
 	ctrl := (mods & CoreUI.UI_MOD_CTRL) != 0
 	if ctrl {
-		if origin_dist > 1e-4 do mode = .Rotate
-	} else if origin_dist >= 16 && origin_dist <= 28 {
+		if pivot_dist > 1e-4 do mode = .Rotate
+	} else if pivot_dist >= 16 && pivot_dist <= 28 {
 		mode = .Rotate
 	} else {
-		u_dir, v_dir := level_uv_axes_dir(face.uv_scale, face.uv_rotation)
-		u_screen := level_uv_dir_to_screen(square, u_dir, {1, 0})
-		v_screen := level_uv_dir_to_screen(square, v_dir, {0, -1})
-		u_handle := [2]f32{origin_screen[0] + u_screen[0] * 60, origin_screen[1] + u_screen[1] * 60}
-		v_handle := [2]f32{origin_screen[0] + v_screen[0] * 60, origin_screen[1] + v_screen[1] * 60}
+		u_handle := [2]f32{pivot_screen[0] + 60, pivot_screen[1]}
+		v_handle := [2]f32{pivot_screen[0], pivot_screen[1] - 60}
 		if level_uv_dist_sq(pointer, u_handle) <= 100 {
 			mode = .Scale_U
 		} else if level_uv_dist_sq(pointer, v_handle) <= 100 {
@@ -390,24 +574,19 @@ level_uv_drag_begin :: proc(
 		}
 	}
 
-	level_brush_edit_finish()
-	brush, has_brush = level_uv_single_brush()
-	if !has_brush || len(brush.faces) == 0 do return
-	active_index = level_uv_active_face_index(brush)
-	if active_index < 0 do return
-
 	if e.drag_faces == nil do e.drag_faces = make([dynamic]int, 0, 4, EXT.allocator)
 	if e.drag_orig == nil do e.drag_orig = make([dynamic]LEVEL_UV_FACE_ORIG, 0, 4, EXT.allocator)
 	clear(&e.drag_faces)
 	clear(&e.drag_orig)
 
-	indices := level_uv_selected_face_indices(brush, context.temp_allocator)
 	for index in indices {
 		if index < 0 || index >= len(brush.faces) do continue
 		append(&e.drag_faces, index)
 		f := brush.faces[index]
 		append(&e.drag_orig, LEVEL_UV_FACE_ORIG {
 			index       = index,
+			uv_u        = f.uv_u,
+			uv_v        = f.uv_v,
 			uv_scale    = f.uv_scale,
 			uv_offset   = f.uv_offset,
 			uv_rotation = f.uv_rotation,
@@ -418,6 +597,8 @@ level_uv_drag_begin :: proc(
 		append(&e.drag_faces, active_index)
 		append(&e.drag_orig, LEVEL_UV_FACE_ORIG {
 			index       = active_index,
+			uv_u        = f.uv_u,
+			uv_v        = f.uv_v,
 			uv_scale    = f.uv_scale,
 			uv_offset   = f.uv_offset,
 			uv_rotation = f.uv_rotation,
@@ -430,20 +611,9 @@ level_uv_drag_begin :: proc(
 	e.drag_mode = mode
 	e.drag_start_uv = ptr_uv
 	e.drag_active_index = active_index
-	e.drag_axis = {1, 0}
+	e.drag_pivot_uv = pivot
+	e.drag_axis = mode == .Scale_V ? {0, 1} : {1, 0}
 	e.drag_changed = false
-	for orig in e.drag_orig {
-		if orig.index != active_index do continue
-		u_dir, v_dir := level_uv_axes_dir(orig.uv_scale, orig.uv_rotation)
-		dir := mode == .Scale_V ? v_dir : u_dir
-		length := math.sqrt(dir[0] * dir[0] + dir[1] * dir[1])
-		if length > 1e-6 {
-			e.drag_axis = {dir[0] / length, dir[1] / length}
-		} else {
-			e.drag_axis = mode == .Scale_V ? {0, 1} : {1, 0}
-		}
-		break
-	}
 	level_uv_drop_hover_clear()
 }
 
@@ -544,6 +714,7 @@ level_uv_editor_step :: proc() {
 			face := &brush.faces[orig.index]
 			if level_uv_drag_apply(
 				face, orig, e.drag_mode, e.drag_start_uv, cur_uv, e.drag_axis, snap,
+				e.drag_pivot_uv,
 			) {
 				changed = true
 			}
@@ -762,16 +933,13 @@ level_uv_canvas_paint :: proc "c" (user: rawptr, widget: u64) {
 		}
 	}
 
-	if active_index < 0 || active_index >= len(brush.faces) do return
-	active_face := brush.faces[active_index]
-	u_dir, v_dir := level_uv_axes_dir(active_face.uv_scale, active_face.uv_rotation)
-	u_screen := level_uv_dir_to_screen(square, u_dir, {1, 0})
-	v_screen := level_uv_dir_to_screen(square, v_dir, {0, -1})
-	origin := level_uv_to_screen(square, {0, 0})
-	u_handle := [2]f32{origin[0] + u_screen[0] * 60, origin[1] + u_screen[1] * 60}
-	v_handle := [2]f32{origin[0] + v_screen[0] * 60, origin[1] + v_screen[1] * 60}
+	pivot, pivot_ok := level_uv_selection_pivot(brush, indices[:])
+	if !pivot_ok do pivot = {0, 0}
+	pivot_screen := level_uv_to_screen(square, pivot)
+	u_handle := [2]f32{pivot_screen[0] + 60, pivot_screen[1]}
+	v_handle := [2]f32{pivot_screen[0], pivot_screen[1] - 60}
 
-	// Rotation ring around the material origin.
+	// Rotation ring around the selection pivot.
 	ring_radius := f32(22)
 	ring_colour := [4]f32{0.90, 0.74, 0.22, 1}
 	segments := 24
@@ -779,8 +947,8 @@ level_uv_canvas_paint :: proc "c" (user: rawptr, widget: u64) {
 	for i in 0 ..< segments {
 		angle := 2 * math.PI * f32(i) / f32(segments)
 		point := [2]f32 {
-			origin[0] + math.cos(angle) * ring_radius,
-			origin[1] + math.sin(angle) * ring_radius,
+			pivot_screen[0] + math.cos(angle) * ring_radius,
+			pivot_screen[1] + math.sin(angle) * ring_radius,
 		}
 		if i > 0 {
 			w.canvas_add_line(w.instance, EXT.ui_ctx, widget, previous_ring, point, ring_colour)
@@ -788,13 +956,13 @@ level_uv_canvas_paint :: proc "c" (user: rawptr, widget: u64) {
 		previous_ring = point
 	}
 	w.canvas_add_line(w.instance, EXT.ui_ctx, widget, previous_ring, {
-		origin[0] + ring_radius, origin[1],
+		pivot_screen[0] + ring_radius, pivot_screen[1],
 	}, ring_colour)
 
-	w.canvas_add_line(w.instance, EXT.ui_ctx, widget, origin, u_handle, {1.0, 0.30, 0.30, 1})
-	w.canvas_add_line(w.instance, EXT.ui_ctx, widget, origin, v_handle, {0.30, 1.0, 0.40, 1})
+	w.canvas_add_line(w.instance, EXT.ui_ctx, widget, pivot_screen, u_handle, {1.0, 0.30, 0.30, 1})
+	w.canvas_add_line(w.instance, EXT.ui_ctx, widget, pivot_screen, v_handle, {0.30, 1.0, 0.40, 1})
 	w.canvas_add_circle(
-		w.instance, EXT.ui_ctx, widget, {origin[0] - 4, origin[1] - 4}, {8, 8},
+		w.instance, EXT.ui_ctx, widget, {pivot_screen[0] - 4, pivot_screen[1] - 4}, {8, 8},
 		{1.0, 0.85, 0.25, 1},
 	)
 	w.canvas_add_circle(
@@ -805,30 +973,6 @@ level_uv_canvas_paint :: proc "c" (user: rawptr, widget: u64) {
 		w.instance, EXT.ui_ctx, widget, {v_handle[0] - 5, v_handle[1] - 5}, {10, 10},
 		{0.30, 1.0, 0.40, 1},
 	)
-
-	// UV axes at the face centroid show the orientation of the mapping.
-	loop := brush_face_loop(brush, active_face)
-	if len(loop) >= 3 {
-		centroid_uv := [2]f32{}
-		for point in loop {
-			uv := level_brush_face_uv(active_face, point)
-			centroid_uv[0] += uv[0]
-			centroid_uv[1] += uv[1]
-		}
-		centroid_uv[0] /= f32(len(loop))
-		centroid_uv[1] /= f32(len(loop))
-		center := level_uv_to_screen(square, centroid_uv)
-		w.canvas_add_line(
-			w.instance, EXT.ui_ctx, widget, center,
-			{center[0] + u_screen[0] * 24, center[1] + u_screen[1] * 24},
-			{1.0, 0.30, 0.30, 1},
-		)
-		w.canvas_add_line(
-			w.instance, EXT.ui_ctx, widget, center,
-			{center[0] + v_screen[0] * 24, center[1] + v_screen[1] * 24},
-			{0.30, 1.0, 0.40, 1},
-		)
-	}
 }
 
 // === Material drag and drop ===

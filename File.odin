@@ -86,6 +86,11 @@ LEVEL_FILE_SECTION_DECAL_EXTRAS :: u32(25)
 // Additive layer entity membership aligned with LAYERS: entity index and name
 // snapshot used to detect recycled entity indices.
 LEVEL_FILE_SECTION_LAYER_ENTITIES :: u32(26)
+// Per-map atmosphere/sky art direction (Hillaire LUT coefficients + cloud deck).
+// Absent when the map uses engine defaults.
+LEVEL_FILE_SECTION_ATMOSPHERE :: u32(33)
+// Per-map froxel volumetric fog configuration. Absent when the map uses defaults.
+LEVEL_FILE_SECTION_VOLUMETRIC_FOG :: u32(34)
 // Additive PCG asset variant tags produced by `.bvar` manifest expansion,
 // aligned with the PCG_GENERATORS and GENERATOR_EXTRAS asset order.
 LEVEL_FILE_SECTION_PCG_ASSET_TAGS :: u32(29)
@@ -2391,6 +2396,20 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_POST, &post_writer)
 	}
 
+	if LEVEL_DOC_VALUE.has_atmosphere {
+		atmo_writer: LEVEL_WRITER
+		encoded := Core.atmosphere_settings_encode(LEVEL_DOC_VALUE.atmosphere)
+		level_writer_bytes(&atmo_writer, encoded[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_ATMOSPHERE, &atmo_writer)
+	}
+
+	if LEVEL_DOC_VALUE.has_volumetric_fog {
+		fog_writer: LEVEL_WRITER
+		encoded := Core.volumetric_fog_settings_encode(LEVEL_DOC_VALUE.volumetric_fog)
+		level_writer_bytes(&fog_writer, encoded[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_VOLUMETRIC_FOG, &fog_writer)
+	}
+
 	if mapdb := EXT.mapdb; mapdb != nil && mapdb.has_map != nil && mapdb.has_map() {
 		physics_entries := level_physics_collect_mapdb(EXT.allocator)
 		defer level_physics_entries_free(&physics_entries, EXT.allocator)
@@ -2454,6 +2473,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	regions: [dynamic]LEVEL_TERRAIN
 	post: Core.Level_Post_Settings
 	has_post: bool
+	atmosphere: Core.Atmosphere_Settings
+	has_atmosphere: bool
+	volumetric_fog: Core.Volumetric_Fog_Settings
+	has_volumetric_fog: bool
 	physics_entries: [dynamic]LEVEL_PHYSICS_ENTITY
 	defer level_physics_entries_free(&physics_entries, EXT.allocator)
 	success := false
@@ -2658,6 +2681,18 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		post = value
 		has_post = true
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_ATMOSPHERE); bytes != nil {
+		value, ok := Core.atmosphere_settings_decode(bytes)
+		if !ok do return false
+		atmosphere = value
+		has_atmosphere = true
+	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_VOLUMETRIC_FOG); bytes != nil {
+		value, ok := Core.volumetric_fog_settings_decode(bytes)
+		if !ok do return false
+		volumetric_fog = value
+		has_volumetric_fog = true
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PHYSICS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		value, ok := level_file_read_physics(&reader, EXT.allocator)
@@ -2682,6 +2717,10 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	LEVEL_DOC_VALUE.other_terrains = regions
 	LEVEL_DOC_VALUE.post = post
 	LEVEL_DOC_VALUE.has_post = has_post
+	LEVEL_DOC_VALUE.atmosphere = atmosphere
+	LEVEL_DOC_VALUE.has_atmosphere = has_atmosphere
+	LEVEL_DOC_VALUE.volumetric_fog = volumetric_fog
+	LEVEL_DOC_VALUE.has_volumetric_fog = has_volumetric_fog
 	LEVEL_NEXT_OBJECT_ID = next_id
 	// A sidecar load replaces the authored layers. Bump the document version so
 	// the render mesh republishes and the material graph restore runs even when

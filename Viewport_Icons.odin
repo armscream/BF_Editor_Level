@@ -70,27 +70,25 @@ level_icon_provider :: proc "c" (
 		count += 1
 	}
 
-	if LEVEL_MODES.active == .Socket {
-		for &socket in LEVEL_DOC_VALUE.sockets {
-			if count >= limit do break
-			if !level_layer_object_visible(socket.id) do continue
-			if socket.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
-			   !level_layer_object_visible(socket.owner) {
-				continue
-			}
-			position, position_ok := level_socket_world_position(&socket)
-			if !position_ok do continue
-			label := len(socket.name) > 0 ? socket.name : "Socket"
-			out[count] = CoreEditor.Editor_Icon_Entry {
-				position = position,
-				glyph    = 'O',
-				kind     = LEVEL_ICON_KIND_SOCKET,
-				selected = LEVEL.selected_socket_id == socket.id,
-				id       = socket.id,
-				label    = CoreEditor.editor_string(label),
-			}
-			count += 1
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		if count >= limit do break
+		if !level_layer_object_visible(socket.id) do continue
+		if socket.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
+		   !level_layer_object_visible(socket.owner) {
+			continue
 		}
+		position, position_ok := level_socket_world_position(&socket)
+		if !position_ok do continue
+		label := len(socket.name) > 0 ? socket.name : "Socket"
+		out[count] = CoreEditor.Editor_Icon_Entry {
+			position = position,
+			glyph    = 'O',
+			kind     = LEVEL_ICON_KIND_SOCKET,
+			selected = LEVEL.selected_socket_id == socket.id,
+			id       = socket.id,
+			label    = CoreEditor.editor_string(label),
+		}
+		count += 1
 	}
 
 	return u32(count)

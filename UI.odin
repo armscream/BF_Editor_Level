@@ -241,7 +241,9 @@ LEVEL_TIGHT_FIELD_STYLE := CoreUI.UI_Widget_Style {
 
 LEVEL_SECTION :: enum u8 {
 	Environment,
+	Atmosphere,
 	Post,
+	Volumetric_Fog,
 	Chunks,
 	Terrain,
 	Splat,
@@ -253,7 +255,7 @@ LEVEL_SECTION :: enum u8 {
 	Validation,
 	Optics,
 }
-LEVEL_SECTION_COUNT :: 12
+LEVEL_SECTION_COUNT :: 14
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -348,6 +350,7 @@ LEVEL_BRUSH_FACE_FIELDS :: struct {
 	snap_face:       u64,
 	justify_u:       u64,
 	justify_v:       u64,
+	unwrap_uv:       u64,
 }
 
 // LEVEL_BRUSH_EDIT_FIELDS holds the selected sub-element indices of the single
@@ -917,6 +920,43 @@ LEVEL_UI :: struct {
 	terrain_status_key:  u64,
 	geometry_status_key: int,
 
+	// Atmosphere / sky art direction (per-map).
+	atmo_combo:                 u64,
+	atmo_rayleigh:              LEVEL_SLIDER,
+	atmo_mie:                   LEVEL_SLIDER,
+	atmo_ozone:                 LEVEL_SLIDER,
+	atmo_haze:                  LEVEL_SLIDER,
+	atmo_sun_intensity:         LEVEL_SLIDER,
+	atmo_time_of_day:           LEVEL_SLIDER,
+	atmo_sun_azimuth:           LEVEL_SLIDER,
+	atmo_ground_albedo:         LEVEL_SLIDER,
+	atmo_cloud_time_offset:     LEVEL_SLIDER,
+	atmo_wind_direction:        LEVEL_SLIDER,
+	atmo_wind_speed:            LEVEL_SLIDER,
+	atmo_layer_coverage:        [3]LEVEL_SLIDER,
+	atmo_layer_density:         [3]LEVEL_SLIDER,
+	atmo_layer_altitude:        [3]LEVEL_SLIDER,
+	atmo_layer_speed:           [3]LEVEL_SLIDER,
+	atmo_layer_scale:           [3]LEVEL_SLIDER,
+	atmo_layer_kind:            [3]u64,
+	atmo_reset:                 u64,
+	atmo_status:                u64,
+	live_atmosphere:            Core.Atmosphere_Settings,
+	atmo_loaded:                bool,
+	atmo_doc_version:           u64,
+
+	// Volumetric fog (per-map).
+	vfog_check:                 u64,
+	vfog_density_scale:         LEVEL_SLIDER,
+	vfog_sun_scatter_scale:     LEVEL_SLIDER,
+	vfog_filter_strength:       LEVEL_SLIDER,
+	vfog_height_fog_blend:      LEVEL_SLIDER,
+	vfog_reset:                 u64,
+	vfog_status:                u64,
+	live_vfog:                  Core.Volumetric_Fog_Settings,
+	vfog_loaded:                bool,
+	vfog_doc_version:           u64,
+
 	// Post chain.
 	exposure_combo: u64,
 	exposure_ev:    LEVEL_SLIDER,
@@ -962,6 +1002,8 @@ LEVEL_UI :: struct {
 	terrain_quality:       u64,
 	terrain_view:          LEVEL_SLIDER,
 	terrain_lod_bias_label: u64,
+	quality_preset_combo:   u64,
+	quality_preset_label:   u64,
 	post_save:      u64,
 	post_reset:     u64,
 	post_status:    u64,
@@ -976,13 +1018,11 @@ LEVEL_UI :: struct {
 	hdr_browse:     u64,
 	hdr_apply:      u64,
 	hdr_note:       u64,
-	add_light:      u64,
 	hdr_combo_last: i32,
 	hdr_presets:    [dynamic]string,
 	hdr_names:      [dynamic]string,
 	hdr_live:       string,
 	hdr_doc_version: u64,
-	ambient_light:  LEVEL_SLIDER,
 
 	// Project chunks.
 	chunk_box:       u64,
@@ -1093,6 +1133,7 @@ LEVEL_UI :: struct {
 	hierarchy_filter_buf: [96]u8,
 	hierarchy_filter_len: int,
 	hierarchy_revision: u64,
+	socket_icon_texture: u32,
 	hierarchy_brush_signature: u64,
 	hierarchy_spline_signature: u64,
 	hierarchy_portal_signature: u64,
@@ -1193,7 +1234,15 @@ EXPOSURE_NAMES := [3]string{"Environment", "Manual", "Auto"}
 @(private)
 TONEMAP_NAMES  := [3]string{"ACES", "Reinhard", "Neutral"}
 @(private)
-AO_NAMES       := [3]string{"Off", "SSAO", "GTAO"}
+AO_NAMES       := [4]string{"Off", "SSAO", "GTAO", "CORTAO"}
+@(private)
+ATMOSPHERE_MODE_NAMES := [3]string{"HDRI", "Hybrid", "Procedural"}
+@(private)
+CLOUD_TYPE_NAMES := [4]string{"Cumulus", "Stratus", "Cirrus", "Altocumulus"}
+@(private)
+CLOUD_LAYER_NAMES := [3]string{"Low", "Medium", "High"}
+@(private)
+QUALITY_PRESET_NAMES := [6]string{"Auto", "Low", "Medium", "High", "Epic", "Custom"}
 @(private)
 SCOPE_MODE_NAMES := [4]string{"Off", "Screen-space", "Auxiliary", "Hybrid"}
 @(private)
@@ -1492,6 +1541,22 @@ level_tree_add :: proc(tree: u64, text: string, parent: i32) -> i32 {
 	w := level_widgets()
 	if w == nil || w.tree_add == nil || tree == 0 do return -1
 	return w.tree_add(w.instance, EXT.ui_ctx, tree, raw_data(text), u32(len(text)), parent)
+}
+
+@(private)
+level_tree_set_icon :: proc(tree: u64, index: i32, texture: u32) {
+	ui := EXT.ui
+	if tree == 0 || index < 0 || texture == CoreUI.UI_ICON_NONE ||
+	   ui == nil || ui.get_gui == nil || EXT.ui_ctx == nil {
+		return
+	}
+	gui := cast(^CGUI.GUI)ui.get_gui(ui.instance, EXT.ui_ctx)
+	if gui == nil do return
+	handle := CGUI.Widget_ID {
+		index      = u32(tree & 0xFFFF_FFFF),
+		generation = u32(tree >> 32),
+	}
+	CGUI.Tree_Set_Item_Icon(gui, handle, int(index), CGUI.Texture_ID(texture))
 }
 
 @(private)
@@ -1909,7 +1974,9 @@ level_note :: proc(parent: u64, text: string) {
 level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	switch section {
 	case .Environment: return "Environment / HDR"
+	case .Atmosphere:  return "Atmosphere / Sky"
 	case .Post:        return "Post Processing"
+	case .Volumetric_Fog: return "Volumetric Fog"
 	case .Chunks:      return "Project Chunks"
 	case .Terrain:     return "Terrain"
 	case .Splat:       return "Splat Map"
@@ -1930,8 +1997,12 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 	switch section {
 	case .Environment:
 		return "Sky cubemap and interior lights. Apply rebakes the environment live."
+	case .Atmosphere:
+		return "Per-map Hillaire atmosphere and procedural cloud deck. Saved with the map, independent of project defaults."
 	case .Post:
 		return "Per-level post chain and render quality. Post saves with the level; graphics quality saves to the project."
+	case .Volumetric_Fog:
+		return "Per-map froxel volumetric fog layered on the post-chain height fog (density, sun scatter, filtering)."
 	case .Chunks:
 		return "Project-wide world grid. Changing it needs a map rebake, and saved maps need a restart."
 	case .Terrain:
@@ -2188,7 +2259,7 @@ level_set_brush_fields_visible :: proc(visible: bool) {
 level_set_brush_face_fields_visible :: proc(visible: bool) {
 	f := &LEVEL.brush_face_fields
 	f.visible = visible
-	for widget in ([48]u64{
+	for widget in ([49]u64{
 		f.combo_label, f.face_combo,
 		f.material_label, f.material_box,
 		f.material_combo_label, f.material_combo,
@@ -2203,7 +2274,7 @@ level_set_brush_face_fields_visible :: proc(visible: bool) {
 		f.uv_rot_label, f.uv_rot_box,
 		f.apply_all, f.reset_uv,
 		f.rotate_left, f.rotate_right, f.flip_u, f.flip_v, f.fit_uv,
-		f.fit_aspect, f.align_uv, f.snap_face, f.justify_u, f.justify_v,
+		f.fit_aspect, f.align_uv, f.snap_face, f.justify_u, f.justify_v, f.unwrap_uv,
 	}) {
 		if widget != 0 do level_set_visible(widget, visible)
 	}
@@ -2237,7 +2308,7 @@ level_brush_source_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = widget
 	level_dialog_request(
 		LEVEL_DIALOG_BRUSH_SOURCE, LEVEL_MESH_SOURCE_FILTERS[:],
-		level_dialog_location("assets"), "primitive source: ",
+		level_brush_source_dialog_location(), "primitive source: ",
 	)
 }
 
@@ -2640,6 +2711,8 @@ level_shared_init :: proc() {
 	LEVEL = {}
 	LEVEL.terrain_collider_enabled = true
 	LEVEL.hierarchy_revision = ~u64(0)
+	LEVEL.live_atmosphere = Core.atmosphere_settings_default()
+	LEVEL.live_vfog = Core.volumetric_fog_settings_default()
 	LEVEL.hierarchy_generator_signature = ~u64(0)
 	LEVEL.hierarchy_prefab_signature = ~u64(0)
 	LEVEL.hierarchy_socket_signature = ~u64(0)
@@ -2721,7 +2794,9 @@ level_build_panel :: proc "c" (
 
 	log.info("[BF_Editor_Level] build panel: sections")
 	level_build_hdr(LEVEL.column)
+	level_build_atmosphere(LEVEL.column)
 	level_build_post(LEVEL.column)
+	level_build_volumetric_fog(LEVEL.column)
 	level_build_optics(LEVEL.column)
 	level_build_chunks(LEVEL.column)
 	level_build_terrain(LEVEL.column)
@@ -2738,6 +2813,8 @@ level_build_panel :: proc "c" (
 	level_load_project_fields()
 	level_load_environment_field()
 	level_load_post()
+	level_load_atmosphere()
+	level_load_volumetric_fog()
 	level_viewport_controls_build()
 	log.info("[BF_Editor_Level] build panel: done")
 }
@@ -2786,63 +2863,6 @@ level_build_sculpt_page :: proc "c" (
 	level_modes_gate()
 }
 
-// level_add_light_pressed authors a light entity at the selected object (or the
-// scene centre) and selects it so the Inspector and gizmo follow immediately.
-@(private)
-level_add_light_pressed :: proc "c" (user: rawptr, widget: u64) {
-	context = runtime.default_context()
-	_ = user
-	_ = widget
-	if EXT.mapdb == nil || EXT.mapdb.add_entity == nil do return
-
-	position: [3]f32
-	have_position := false
-	if EXT.ep != nil && EXT.ep.selected_entity != nil {
-		selected: u32
-		if EXT.ep.selected_entity(EXT.ep.instance, &selected) {
-			info: Core.Map_DB_Entity_Info
-			if Core.engine_mapdb_get_entity(selected, &info).error == .None {
-				position = info.has_world ? info.world_position : info.transform.position
-				have_position = true
-			}
-		}
-	}
-	if !have_position && EXT.renderer != nil && EXT.renderer.scene_bounds != nil {
-		lo, hi: [3]f32
-		if EXT.renderer.scene_bounds(&lo, &hi) {
-			position = {(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5}
-			have_position = true
-		}
-	}
-	if !have_position do position = {0, 3, 0}
-	position.y += 1.5
-
-	res, index := EXT.mapdb.add_entity(Core.Map_DB_Entity_Desc {
-		name          = "Point Light",
-		has_transform = true,
-		transform     = {
-			position = position,
-			rotation = quaternion(w = 1, x = 0, y = 0, z = 0),
-			scale    = {1, 1, 1},
-		},
-		has_light = true,
-		light = {
-			kind      = .Point,
-			color     = {1.0, 0.82, 0.62},
-			intensity = 360,
-			range     = 11,
-		},
-	})
-	if res.error != .None {
-		level_log(fmt.tprintf("light: could not add point light: %v\n", res.error), reveal = true)
-		return
-	}
-	if EXT.ep != nil && EXT.ep.select_entity != nil {
-		_ = EXT.ep.select_entity(EXT.ep.instance, index)
-	}
-	level_log(fmt.tprintf("light: added point light #%d\n", index), reveal = true)
-}
-
 @(private)
 level_build_hdr :: proc(parent: u64) {
 	body := level_section(parent, .Environment, false)
@@ -2878,36 +2898,161 @@ level_build_hdr :: proc(parent: u64) {
 	)
 	LEVEL.hdr_note = level_label(body, "level.hdr.note", "", &LEVEL_NOTE_STYLE)
 	level_tip(LEVEL.hdr_note, "The environment source the renderer is actually using.")
+}
 
+@(private)
+level_build_atmosphere :: proc(parent: u64) {
+	body := level_section(parent, .Atmosphere, false)
 	level_label_tip(
-		body, "level.env.ambient.label", "Ambient light", &LEVEL_LABEL_STYLE,
-		"Scales the visible sky, environment IBL and environment-derived key light.",
+		body, "level.atmo.mode.label", "Sky mode", &LEVEL_LABEL_STYLE,
+		"HDRI uses the baked environment cubemap; Hybrid layers procedural clouds and aerial perspective; Procedural renders the full Hillaire LUT atmosphere.",
 	)
-	ambient_value := Core.AMBIENT_LIGHT_DEFAULT
-	if LEVEL.gfx_loaded do ambient_value = LEVEL.live_gfx.ambient_light
-	LEVEL.ambient_light = level_slider_row(
-		body, "env.ambient_light", "Environment intensity",
-		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = ambient_value, step = 0.01},
-	)
-	level_tip(
-		LEVEL.ambient_light.slider,
-		"Multiplies the sky and environment lighting. Lower it for a night HDR that reads too bright at the calibrated exposure.",
+	mode_items: [3]CoreUI.UI_Widget_String
+	level_combo_items(ATMOSPHERE_MODE_NAMES[:], mode_items[:])
+	LEVEL.atmo_combo = level_combo(
+		body, "level.atmo.mode", &LEVEL_CONTROL_STYLE, mode_items[:],
+		i32(LEVEL.live_atmosphere.mode),
 	)
 
-	level_label_tip(
-		body, "level.lights.label", "Interior lights", &LEVEL_LABEL_STYLE,
-		"Light entities authored in the level. Edit their properties in the Inspector.",
+	LEVEL.atmo_rayleigh = level_slider_row(
+		body, "atmo.rayleigh", "Rayleigh scale",
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_atmosphere.rayleigh, step = 0.01},
 	)
-	LEVEL.add_light = level_button_tip(
-		body, "level.add_light", "Add point light", &LEVEL_BUTTON_STYLE,
-		level_add_light_pressed, nil,
-		"Adds a warm point light at the selected object or the scene centre and selects it.",
+	LEVEL.atmo_mie = level_slider_row(
+		body, "atmo.mie", "Mie scale",
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_atmosphere.mie, step = 0.01},
 	)
-	level_label_tip(
-		body, "level.lights.note",
-		"Places at the selected object or the scene centre.", &LEVEL_NOTE_STYLE,
-		"The new light is selected so the Inspector and gizmo follow immediately.",
+	LEVEL.atmo_ozone = level_slider_row(
+		body, "atmo.ozone", "Ozone scale",
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_atmosphere.ozone, step = 0.01},
 	)
+	LEVEL.atmo_haze = level_slider_row(
+		body, "atmo.haze", "Haze",
+		CoreUI.UI_Slider_Opts{min = 0, max = 4, value = LEVEL.live_atmosphere.haze, step = 0.01},
+	)
+	LEVEL.atmo_sun_intensity = level_slider_row(
+		body, "atmo.sun_intensity", "Sun intensity",
+		CoreUI.UI_Slider_Opts{min = 0, max = 32, value = LEVEL.live_atmosphere.sun_intensity, step = 0.05},
+	)
+	LEVEL.atmo_time_of_day = level_slider_row(
+		body, "atmo.time_of_day", "Time of day (h)",
+		CoreUI.UI_Slider_Opts{min = 0, max = 24, value = LEVEL.live_atmosphere.time_of_day, step = 0.05},
+	)
+	LEVEL.atmo_sun_azimuth = level_slider_row(
+		body, "atmo.sun_azimuth", "Sun azimuth (rad)",
+		CoreUI.UI_Slider_Opts{min = -6.2832, max = 6.2832, value = LEVEL.live_atmosphere.sun_azimuth, step = 0.01},
+	)
+	LEVEL.atmo_ground_albedo = level_slider_row(
+		body, "atmo.ground_albedo", "Ground albedo",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = LEVEL.live_atmosphere.ground_albedo, step = 0.01},
+	)
+	LEVEL.atmo_cloud_time_offset = level_slider_row(
+		body, "atmo.cloud_time_offset", "Cloud time offset (s)",
+		CoreUI.UI_Slider_Opts{min = -3600, max = 3600, value = clamp(LEVEL.live_atmosphere.cloud_time_offset, -3600, 3600), step = 1},
+	)
+	LEVEL.atmo_wind_direction = level_slider_row(
+		body, "atmo.wind_direction", "Wind direction (rad)",
+		CoreUI.UI_Slider_Opts{min = -6.2832, max = 6.2832, value = LEVEL.live_atmosphere.wind_direction, step = 0.01},
+	)
+	LEVEL.atmo_wind_speed = level_slider_row(
+		body, "atmo.wind_speed", "Wind speed (m/s)",
+		CoreUI.UI_Slider_Opts{min = 0, max = 60, value = LEVEL.live_atmosphere.wind_speed, step = 0.5},
+	)
+
+	for i in 0 ..< 3 {
+		layer := LEVEL.live_atmosphere.cloud_layers[i]
+		name := CLOUD_LAYER_NAMES[i]
+		suffix := fmt.tprintf("%s clouds", name)
+		LEVEL.atmo_layer_coverage[i] = level_slider_row(
+			body, fmt.tprintf("atmo.layer%d.coverage", i), fmt.tprintf("%s coverage", suffix),
+			CoreUI.UI_Slider_Opts{min = 0, max = 1, value = layer.coverage, step = 0.01},
+		)
+		LEVEL.atmo_layer_density[i] = level_slider_row(
+			body, fmt.tprintf("atmo.layer%d.density", i), fmt.tprintf("%s density", suffix),
+			CoreUI.UI_Slider_Opts{min = 0, max = 4, value = layer.density, step = 0.01},
+		)
+		LEVEL.atmo_layer_altitude[i] = level_slider_row(
+			body, fmt.tprintf("atmo.layer%d.altitude", i), fmt.tprintf("%s altitude (m)", suffix),
+			CoreUI.UI_Slider_Opts{min = 100, max = 30000, value = clamp(layer.altitude, 100, 30000), step = 25},
+		)
+		LEVEL.atmo_layer_speed[i] = level_slider_row(
+			body, fmt.tprintf("atmo.layer%d.speed", i), fmt.tprintf("%s wind factor", suffix),
+			CoreUI.UI_Slider_Opts{min = 0, max = 6, value = layer.speed, step = 0.01},
+		)
+		LEVEL.atmo_layer_scale[i] = level_slider_row(
+			body, fmt.tprintf("atmo.layer%d.scale", i), fmt.tprintf("%s detail scale", suffix),
+			CoreUI.UI_Slider_Opts{min = 0.1, max = 4, value = layer.scale, step = 0.01},
+		)
+		kind_items: [4]CoreUI.UI_Widget_String
+		level_combo_items(CLOUD_TYPE_NAMES[:], kind_items[:])
+		LEVEL.atmo_layer_kind[i] = level_combo(
+			body, fmt.tprintf("level.atmo.layer%d.kind", i), &LEVEL_CONTROL_STYLE, kind_items[:],
+			i32(layer.kind),
+		)
+		level_tip(LEVEL.atmo_layer_kind[i], fmt.tprintf("%s cloud type.", name))
+		level_tip(LEVEL.atmo_layer_coverage[i].slider, fmt.tprintf("%s deck sky coverage (0 clear, 1 overcast).", name))
+		level_tip(LEVEL.atmo_layer_density[i].slider, fmt.tprintf("%s deck optical thickness.", name))
+		level_tip(LEVEL.atmo_layer_altitude[i].slider, fmt.tprintf("%s deck altitude in metres.", name))
+		level_tip(LEVEL.atmo_layer_speed[i].slider, fmt.tprintf("%s deck speed multiplier on the macro wind.", name))
+		level_tip(LEVEL.atmo_layer_scale[i].slider, fmt.tprintf("%s deck detail frequency multiplier.", name))
+	}
+
+	LEVEL.atmo_reset = level_button_tip(
+		body, "level.atmo.reset", "Reset atmosphere", &LEVEL_BUTTON_STYLE,
+		level_atmosphere_reset_pressed, nil,
+		"Clears this map's atmosphere override and returns to engine defaults.",
+	)
+	LEVEL.atmo_status = level_label(body, "level.atmo.status", "", &LEVEL_NOTE_STYLE)
+
+	level_tip(LEVEL.atmo_combo, "HDRI, Hybrid or Procedural sky.")
+	level_tip(LEVEL.atmo_rayleigh.slider, "Rayleigh scattering density multiplier.")
+	level_tip(LEVEL.atmo_mie.slider, "Mie aerosol density multiplier; raises horizon haze.")
+	level_tip(LEVEL.atmo_ozone.slider, "Ozone absorption multiplier; deepens the zenith blue.")
+	level_tip(LEVEL.atmo_haze.slider, "Extra low-altitude haze blended into the scattering coefficients.")
+	level_tip(LEVEL.atmo_sun_intensity.slider, "Sun disc/radiance multiplier.")
+	level_tip(LEVEL.atmo_time_of_day.slider, "Solar time in hours (Procedural sky): moves the sun and lighting; 06:00 sunrise, 12:00 noon, 18:00 sunset.")
+	level_tip(LEVEL.atmo_sun_azimuth.slider, "Rotates the sun arc around the vertical axis.")
+	level_tip(LEVEL.atmo_ground_albedo.slider, "Ground albedo used by multiple-scattering and aerial perspective.")
+	level_tip(LEVEL.atmo_cloud_time_offset.slider, "Static time offset into the cloud animation.")
+	level_tip(LEVEL.atmo_wind_direction.slider, "Macro wind direction (radians around +Y); drives cloud drift and the world wind field.")
+	level_tip(LEVEL.atmo_wind_speed.slider, "Macro wind speed in m/s; scaled per cloud layer and per wind-field cell.")
+}
+
+@(private)
+level_build_volumetric_fog :: proc(parent: u64) {
+	body := level_section(parent, .Volumetric_Fog, false)
+	LEVEL.vfog_check = level_check(
+		body, "level.vfog.enabled", "Enable froxel volumetric fog",
+		&LEVEL_CHECK_STYLE, LEVEL.live_vfog.enabled,
+	)
+	LEVEL.vfog_density_scale = level_slider_row(
+		body, "vfog.density_scale", "Density scale",
+		CoreUI.UI_Slider_Opts{min = 0, max = 8, value = clamp(LEVEL.live_vfog.density_scale, 0, 8), step = 0.01},
+	)
+	LEVEL.vfog_sun_scatter_scale = level_slider_row(
+		body, "vfog.sun_scatter_scale", "Sun scatter scale",
+		CoreUI.UI_Slider_Opts{min = 0, max = 8, value = clamp(LEVEL.live_vfog.sun_scatter_scale, 0, 8), step = 0.01},
+	)
+	LEVEL.vfog_filter_strength = level_slider_row(
+		body, "vfog.filter_strength", "Filter strength",
+		CoreUI.UI_Slider_Opts{min = 0, max = 2, value = clamp(LEVEL.live_vfog.filter_strength, 0, 2), step = 0.01},
+	)
+	LEVEL.vfog_height_fog_blend = level_slider_row(
+		body, "vfog.height_fog_blend", "Height fog blend",
+		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = clamp(LEVEL.live_vfog.height_fog_blend, 0, 1), step = 0.01},
+	)
+	LEVEL.vfog_reset = level_button_tip(
+		body, "level.vfog.reset", "Reset volumetric fog", &LEVEL_BUTTON_STYLE,
+		level_volumetric_fog_reset_pressed, nil,
+		"Clears this map's volumetric fog override and returns to engine defaults.",
+	)
+	LEVEL.vfog_status = level_label(body, "level.vfog.status", "", &LEVEL_NOTE_STYLE)
+
+	level_tip(LEVEL.vfog_check, "Enables the spatial froxel fog volume. Low-tier devices keep it off.")
+	level_tip(LEVEL.vfog_density_scale.slider, "Multiplies the post-chain height fog density inside the froxel grid.")
+	level_tip(LEVEL.vfog_sun_scatter_scale.slider, "Multiplies in-scattering of the key light in fog volumes.")
+	level_tip(LEVEL.vfog_filter_strength.slider, "Spatial filter blend for the volumetric result.")
+	level_tip(LEVEL.vfog_height_fog_blend.slider, "Blends the analytic post-chain height fog into the froxel fog.")
 }
 
 @(private)
@@ -2944,7 +3089,7 @@ level_build_post :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.post.ao.label", "Ambient occlusion", &LEVEL_LABEL_STYLE)
-	ao_items: [3]CoreUI.UI_Widget_String
+	ao_items: [4]CoreUI.UI_Widget_String
 	level_combo_items(AO_NAMES[:], ao_items[:])
 	LEVEL.ao_combo = level_combo(
 		body, "level.post.ao", &LEVEL_CONTROL_STYLE, ao_items[:],
@@ -3045,6 +3190,19 @@ level_build_post :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.post.graphics.label", "Graphics options (project-wide)", &LEVEL_LABEL_STYLE)
+	level_label_tip(
+		body, "level.post.quality.label", "Quality preset", &LEVEL_LABEL_STYLE,
+		"Hardware-aware tier. Auto picks Low on integrated/low-tier devices and preserves authored settings on discrete GPUs; BF_GPU_PRESET overrides at startup.",
+	)
+	preset_items: [6]CoreUI.UI_Widget_String
+	level_combo_items(QUALITY_PRESET_NAMES[:], preset_items[:])
+	LEVEL.quality_preset_combo = level_combo(
+		body, "level.post.quality_preset", &LEVEL_CONTROL_STYLE, preset_items[:],
+		i32(LEVEL.live_gfx.quality_preset),
+	)
+	LEVEL.quality_preset_label = level_label(body, "level.post.quality_resolved", "", &LEVEL_NOTE_STYLE)
+	level_tip(LEVEL.quality_preset_combo, "Applies render scale, AA, shadow taps, terrain distance, sky cube size and AO budget.")
+
 	LEVEL.gtao_slices = level_slider_row(
 		body, "post.gtao_slices", "GTAO slices",
 		CoreUI.UI_Slider_Opts{min = 1, max = 8, value = f32(LEVEL.live_gfx.gtao_slices), step = 1},
@@ -3159,7 +3317,7 @@ level_build_post :: proc(parent: u64) {
 	level_tip(LEVEL.tonemap_combo, "ACES, Reinhard or Neutral tone mapping.")
 	level_tip(LEVEL.bloom_check, "Enables the bloom stage.")
 	level_tip(LEVEL.bloom_strength.slider, "Bloom intensity multiplier.")
-	level_tip(LEVEL.ao_combo, "Off, SSAO or GTAO ambient occlusion.")
+	level_tip(LEVEL.ao_combo, "Off, SSAO, GTAO or CORTAO ambient occlusion.")
 	level_tip(LEVEL.ao_radius.slider, "World-space ambient-occlusion horizon radius in metres.")
 	level_tip(LEVEL.ao_intensity.slider, "Ambient-occlusion strength multiplier.")
 	level_tip(LEVEL.ao_power.slider, "Exponent applied to visibility; above 1 darkens creases.")
@@ -3845,7 +4003,7 @@ level_build_uv_panel :: proc(body: u64) {
 	LEVEL.geometry_status = level_label(body, "level.uv.status", "", &LEVEL_NOTE_STYLE)
 	level_label_tip(
 		body, "level.uv.note",
-		"Drag in the UV canvas to move, scale and rotate the selected faces' texture. Drop a texture or material from the Asset Browser onto the canvas or a brush face.",
+		"Drag in the UV canvas to move, scale and rotate the selected UVs (vertices, edges, faces or the whole mesh selected in the viewport). Drop a texture or material from the Asset Browser onto the canvas or a brush face.",
 		&LEVEL_NOTE_STYLE,
 		"UV mode (7) opens this Inspector tab. Box/Ctrl selection works in the viewport; right-click for geometry operations.",
 	)
@@ -3871,7 +4029,7 @@ level_build_uv_panel :: proc(body: u64) {
 		)
 		level_tip(
 			LEVEL.uv_editor.canvas,
-			"UV canvas: drag to move the texture, red/green handles scale, yellow ring or Ctrl+drag rotates. Drop a texture or material here to assign it to the selected faces.",
+			"UV canvas: drag to move the selected UVs, red/green handles scale, yellow ring or Ctrl+drag rotates around the selection. Drop a texture or material here to assign it to the selected faces.",
 		)
 	}
 	LEVEL.uv_editor.snap = level_check_tip(
@@ -4044,6 +4202,11 @@ level_build_uv_panel :: proc(body: u64) {
 		uv_snap_actions, "level.uv.snap_face", "Snap to Face", &LEVEL_ROW_BUTTON_STYLE,
 		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Snap_To_Face)),
 		"Align the selected faces' UV axes to the face plane and fit the texture to the face.",
+	)
+	ff.unwrap_uv = level_button_tip(
+		uv_snap_actions, "level.uv.unwrap", "Unwrap UVs", &LEVEL_ROW_BUTTON_STYLE,
+		level_uv_action_pressed, rawptr(uintptr(LEVEL_UV_ACTION.Unwrap)),
+		"PartUV unwrap: simplify the selected faces into part-aligned charts and pack them into one 0..1 UV atlas.",
 	)
 	ff.reset_uv = level_button_tip(
 		body, "level.brush.face.uv_reset", "Reset Face UV", &LEVEL_BUTTON_STYLE,
@@ -6886,6 +7049,12 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	if level_doc_version() != LEVEL.post_doc_version {
 		level_load_post()
 	}
+	if level_doc_version() != LEVEL.atmo_doc_version {
+		level_load_atmosphere()
+	}
+	if level_doc_version() != LEVEL.vfog_doc_version {
+		level_load_volumetric_fog()
+	}
 	if level_doc_version() != LEVEL.hdr_doc_version {
 		level_load_environment_field()
 	}
@@ -6934,6 +7103,8 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 		if visible {
 			level_load_project_fields()
 			level_load_post()
+			level_load_atmosphere()
+			level_load_volumetric_fog()
 			LEVEL.scope_loaded = false
 			LEVEL.optics_post_loaded = false
 			level_refresh_chunk_info()
@@ -6954,6 +7125,8 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_sync_panel_width(LEVEL.socket_scroll, LEVEL.socket_column, &LEVEL.socket_last_content_w)
 	level_sync_hdr()
 	level_sync_post()
+	level_sync_atmosphere()
+	level_sync_volumetric_fog()
 	level_sync_optics()
 	level_sync_gfx()
 	level_sync_terrain_size()
@@ -12764,6 +12937,237 @@ level_sync_spline_overlay :: proc(renderer: ^Core.Renderer_Service_ABI) {
 }
 
 @(private)
+level_apply_atmosphere_to_renderer :: proc(settings: ^Core.Atmosphere_Settings) {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.set_atmosphere_settings == nil do return
+	renderer.set_atmosphere_settings(settings)
+}
+
+@(private)
+level_apply_volumetric_fog_to_renderer :: proc(settings: ^Core.Volumetric_Fog_Settings) {
+	renderer := EXT.renderer
+	if renderer == nil || renderer.set_volumetric_fog_settings == nil do return
+	renderer.set_volumetric_fog_settings(settings)
+}
+
+@(private)
+level_load_atmosphere :: proc() {
+	settings := Core.atmosphere_settings_default()
+	if LEVEL_DOC_VALUE.has_atmosphere {
+		settings = LEVEL_DOC_VALUE.atmosphere
+	} else if Core.engine_mapdb_atmosphere_settings(&settings) {
+		LEVEL_DOC_VALUE.atmosphere = settings
+		LEVEL_DOC_VALUE.has_atmosphere = true
+	}
+	LEVEL.live_atmosphere = settings
+	LEVEL.atmo_loaded = true
+	LEVEL.atmo_doc_version = level_doc_version()
+	level_apply_atmosphere_to_renderer(&settings)
+	level_push_atmosphere(&settings)
+}
+
+@(private)
+level_push_atmosphere :: proc(settings: ^Core.Atmosphere_Settings) {
+	level_set_selected(LEVEL.atmo_combo, i32(settings.mode))
+	level_set_slider(LEVEL.atmo_rayleigh.slider, settings.rayleigh)
+	level_set_slider(LEVEL.atmo_mie.slider, settings.mie)
+	level_set_slider(LEVEL.atmo_ozone.slider, settings.ozone)
+	level_set_slider(LEVEL.atmo_haze.slider, settings.haze)
+	level_set_slider(LEVEL.atmo_sun_intensity.slider, settings.sun_intensity)
+	level_set_slider(LEVEL.atmo_time_of_day.slider, settings.time_of_day)
+	level_set_slider(LEVEL.atmo_sun_azimuth.slider, settings.sun_azimuth)
+	level_set_slider(LEVEL.atmo_ground_albedo.slider, settings.ground_albedo)
+	level_set_slider(LEVEL.atmo_cloud_time_offset.slider, settings.cloud_time_offset)
+	level_set_slider(LEVEL.atmo_wind_direction.slider, settings.wind_direction)
+	level_set_slider(LEVEL.atmo_wind_speed.slider, settings.wind_speed)
+	for i in 0 ..< 3 {
+		layer := settings.cloud_layers[i]
+		level_set_slider(LEVEL.atmo_layer_coverage[i].slider, layer.coverage)
+		level_set_slider(LEVEL.atmo_layer_density[i].slider, layer.density)
+		level_set_slider(LEVEL.atmo_layer_altitude[i].slider, layer.altitude)
+		level_set_slider(LEVEL.atmo_layer_speed[i].slider, layer.speed)
+		level_set_slider(LEVEL.atmo_layer_scale[i].slider, layer.scale)
+		level_set_selected(LEVEL.atmo_layer_kind[i], i32(layer.kind))
+	}
+	level_write_atmosphere_readouts(settings)
+	level_sync_atmosphere_status(settings)
+}
+
+@(private)
+level_write_atmosphere_readouts :: proc(settings: ^Core.Atmosphere_Settings) {
+	level_set_text(LEVEL.atmo_rayleigh.readout, fmt.tprintf("%.2f", settings.rayleigh))
+	level_set_text(LEVEL.atmo_mie.readout, fmt.tprintf("%.2f", settings.mie))
+	level_set_text(LEVEL.atmo_ozone.readout, fmt.tprintf("%.2f", settings.ozone))
+	level_set_text(LEVEL.atmo_haze.readout, fmt.tprintf("%.2f", settings.haze))
+	level_set_text(LEVEL.atmo_sun_intensity.readout, fmt.tprintf("%.2f", settings.sun_intensity))
+	level_set_text(LEVEL.atmo_time_of_day.readout, fmt.tprintf("%.2f h", settings.time_of_day))
+	level_set_text(LEVEL.atmo_sun_azimuth.readout, fmt.tprintf("%.2f", settings.sun_azimuth))
+	level_set_text(LEVEL.atmo_ground_albedo.readout, fmt.tprintf("%.2f", settings.ground_albedo))
+	level_set_text(LEVEL.atmo_cloud_time_offset.readout, fmt.tprintf("%.0f s", settings.cloud_time_offset))
+	level_set_text(LEVEL.atmo_wind_direction.readout, fmt.tprintf("%.2f rad", settings.wind_direction))
+	level_set_text(LEVEL.atmo_wind_speed.readout, fmt.tprintf("%.1f m/s", settings.wind_speed))
+	for i in 0 ..< 3 {
+		layer := settings.cloud_layers[i]
+		level_set_text(LEVEL.atmo_layer_coverage[i].readout, fmt.tprintf("%.2f", layer.coverage))
+		level_set_text(LEVEL.atmo_layer_density[i].readout, fmt.tprintf("%.2f", layer.density))
+		level_set_text(LEVEL.atmo_layer_altitude[i].readout, fmt.tprintf("%.0f m", layer.altitude))
+		level_set_text(LEVEL.atmo_layer_speed[i].readout, fmt.tprintf("%.2f", layer.speed))
+		level_set_text(LEVEL.atmo_layer_scale[i].readout, fmt.tprintf("%.2f", layer.scale))
+	}
+}
+
+@(private)
+level_sync_atmosphere_status :: proc(settings: ^Core.Atmosphere_Settings) {
+	_ = settings
+	if LEVEL_DOC_VALUE.has_atmosphere {
+		level_set_text(LEVEL.atmo_status, "Per-map override (saved with the map)")
+	} else {
+		level_set_text(LEVEL.atmo_status, "Using engine defaults")
+	}
+}
+
+@(private)
+level_sync_atmosphere :: proc() {
+	if !LEVEL.atmo_loaded {
+		level_load_atmosphere()
+		return
+	}
+	next := LEVEL.live_atmosphere
+	if idx := level_get_selected(LEVEL.atmo_combo); idx >= 0 && idx < i32(len(ATMOSPHERE_MODE_NAMES)) {
+		next.mode = Core.Atmosphere_Mode(idx)
+	}
+	next.rayleigh = level_get_slider(LEVEL.atmo_rayleigh.slider)
+	next.mie = level_get_slider(LEVEL.atmo_mie.slider)
+	next.ozone = level_get_slider(LEVEL.atmo_ozone.slider)
+	next.haze = level_get_slider(LEVEL.atmo_haze.slider)
+	next.sun_intensity = level_get_slider(LEVEL.atmo_sun_intensity.slider)
+	next.time_of_day = level_get_slider(LEVEL.atmo_time_of_day.slider)
+	next.sun_azimuth = level_get_slider(LEVEL.atmo_sun_azimuth.slider)
+	next.ground_albedo = level_get_slider(LEVEL.atmo_ground_albedo.slider)
+	next.cloud_time_offset = level_get_slider(LEVEL.atmo_cloud_time_offset.slider)
+	next.wind_direction = level_get_slider(LEVEL.atmo_wind_direction.slider)
+	next.wind_speed = level_get_slider(LEVEL.atmo_wind_speed.slider)
+	for i in 0 ..< 3 {
+		layer := &next.cloud_layers[i]
+		layer.coverage = level_get_slider(LEVEL.atmo_layer_coverage[i].slider)
+		layer.density = level_get_slider(LEVEL.atmo_layer_density[i].slider)
+		layer.altitude = level_get_slider(LEVEL.atmo_layer_altitude[i].slider)
+		layer.speed = level_get_slider(LEVEL.atmo_layer_speed[i].slider)
+		layer.scale = level_get_slider(LEVEL.atmo_layer_scale[i].slider)
+		if idx := level_get_selected(LEVEL.atmo_layer_kind[i]); idx >= 0 && idx < i32(len(CLOUD_TYPE_NAMES)) {
+			layer.kind = Core.Cloud_Type(idx)
+		}
+	}
+	if next == LEVEL.live_atmosphere do return
+	LEVEL.live_atmosphere = next
+	level_apply_atmosphere_to_renderer(&next)
+	if level_doc_open() {
+		_ = Core.engine_mapdb_set_atmosphere_settings(&next)
+		LEVEL_DOC_VALUE.atmosphere = next
+		LEVEL_DOC_VALUE.has_atmosphere = true
+	}
+	level_write_atmosphere_readouts(&next)
+	level_sync_atmosphere_status(&next)
+}
+
+@(private)
+level_atmosphere_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	settings := Core.atmosphere_settings_default()
+	LEVEL.live_atmosphere = settings
+	LEVEL_DOC_VALUE.atmosphere = {}
+	LEVEL_DOC_VALUE.has_atmosphere = false
+	_ = Core.engine_mapdb_set_atmosphere_settings(nil)
+	level_apply_atmosphere_to_renderer(&settings)
+	level_push_atmosphere(&settings)
+}
+
+@(private)
+level_load_volumetric_fog :: proc() {
+	settings := Core.volumetric_fog_settings_default()
+	if LEVEL_DOC_VALUE.has_volumetric_fog {
+		settings = LEVEL_DOC_VALUE.volumetric_fog
+	} else if Core.engine_mapdb_volumetric_fog_settings(&settings) {
+		LEVEL_DOC_VALUE.volumetric_fog = settings
+		LEVEL_DOC_VALUE.has_volumetric_fog = true
+	}
+	LEVEL.live_vfog = settings
+	LEVEL.vfog_loaded = true
+	LEVEL.vfog_doc_version = level_doc_version()
+	level_apply_volumetric_fog_to_renderer(&settings)
+	level_push_volumetric_fog(&settings)
+}
+
+@(private)
+level_push_volumetric_fog :: proc(settings: ^Core.Volumetric_Fog_Settings) {
+	level_set_checked(LEVEL.vfog_check, settings.enabled)
+	level_set_slider(LEVEL.vfog_density_scale.slider, settings.density_scale)
+	level_set_slider(LEVEL.vfog_sun_scatter_scale.slider, settings.sun_scatter_scale)
+	level_set_slider(LEVEL.vfog_filter_strength.slider, settings.filter_strength)
+	level_set_slider(LEVEL.vfog_height_fog_blend.slider, settings.height_fog_blend)
+	level_write_volumetric_fog_readouts(settings)
+	level_sync_volumetric_fog_status(settings)
+}
+
+@(private)
+level_write_volumetric_fog_readouts :: proc(settings: ^Core.Volumetric_Fog_Settings) {
+	level_set_text(LEVEL.vfog_density_scale.readout, fmt.tprintf("%.2f", settings.density_scale))
+	level_set_text(LEVEL.vfog_sun_scatter_scale.readout, fmt.tprintf("%.2f", settings.sun_scatter_scale))
+	level_set_text(LEVEL.vfog_filter_strength.readout, fmt.tprintf("%.2f", settings.filter_strength))
+	level_set_text(LEVEL.vfog_height_fog_blend.readout, fmt.tprintf("%.2f", settings.height_fog_blend))
+}
+
+@(private)
+level_sync_volumetric_fog_status :: proc(settings: ^Core.Volumetric_Fog_Settings) {
+	_ = settings
+	if LEVEL_DOC_VALUE.has_volumetric_fog {
+		level_set_text(LEVEL.vfog_status, "Per-map override (saved with the map)")
+	} else {
+		level_set_text(LEVEL.vfog_status, "Using engine defaults")
+	}
+}
+
+@(private)
+level_sync_volumetric_fog :: proc() {
+	if !LEVEL.vfog_loaded {
+		level_load_volumetric_fog()
+		return
+	}
+	next := LEVEL.live_vfog
+	next.enabled = level_get_checked(LEVEL.vfog_check)
+	next.density_scale = level_get_slider(LEVEL.vfog_density_scale.slider)
+	next.sun_scatter_scale = level_get_slider(LEVEL.vfog_sun_scatter_scale.slider)
+	next.filter_strength = level_get_slider(LEVEL.vfog_filter_strength.slider)
+	next.height_fog_blend = level_get_slider(LEVEL.vfog_height_fog_blend.slider)
+	if next == LEVEL.live_vfog do return
+	LEVEL.live_vfog = next
+	level_apply_volumetric_fog_to_renderer(&next)
+	if level_doc_open() {
+		_ = Core.engine_mapdb_set_volumetric_fog_settings(&next)
+		LEVEL_DOC_VALUE.volumetric_fog = next
+		LEVEL_DOC_VALUE.has_volumetric_fog = true
+	}
+	level_write_volumetric_fog_readouts(&next)
+	level_sync_volumetric_fog_status(&next)
+}
+
+@(private)
+level_volumetric_fog_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	settings := Core.volumetric_fog_settings_default()
+	LEVEL.live_vfog = settings
+	LEVEL_DOC_VALUE.volumetric_fog = {}
+	LEVEL_DOC_VALUE.has_volumetric_fog = false
+	_ = Core.engine_mapdb_set_volumetric_fog_settings(nil)
+	level_apply_volumetric_fog_to_renderer(&settings)
+	level_push_volumetric_fog(&settings)
+}
+
+@(private)
 level_apply_post_to_renderer :: proc(post: ^Core.Level_Post_Settings) {
 	renderer := EXT.renderer
 	if renderer == nil || renderer.set_post_settings == nil do return
@@ -12892,7 +13296,7 @@ level_sync_post :: proc() {
 	}
 	next.bloom = level_get_checked(LEVEL.bloom_check)
 	next.bloom_strength = level_get_slider(LEVEL.bloom_strength.slider)
-	if idx := level_get_selected(LEVEL.ao_combo); idx >= 0 && idx < 3 {
+	if idx := level_get_selected(LEVEL.ao_combo); idx >= 0 && idx < 4 {
 		next.ao_mode = Core.Ambient_Occlusion_Mode(idx)
 	}
 	next.ao_radius = level_get_slider(LEVEL.ao_radius.slider)
@@ -13088,7 +13492,7 @@ level_terrain_view_readout :: proc(metres: f32) -> string {
 
 @(private)
 level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
-	level_set_slider(LEVEL.ambient_light.slider, g.ambient_light)
+	level_set_selected(LEVEL.quality_preset_combo, i32(g.quality_preset))
 	level_set_slider(LEVEL.gtao_slices.slider, f32(g.gtao_slices))
 	level_set_slider(LEVEL.gtao_steps.slider, f32(g.gtao_steps))
 	level_set_selected(LEVEL.aa_combo, i32(g.aa))
@@ -13109,7 +13513,13 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 
 @(private)
 level_write_gfx_readouts :: proc(g: ^Core.Graphics_Settings) {
-	level_set_text(LEVEL.ambient_light.readout, fmt.tprintf("%.2f", g.ambient_light))
+	level_set_text(
+		LEVEL.quality_preset_label,
+		fmt.tprintf(
+			"Resolved: %s  |  render scale %.2f",
+			Core.quality_preset_name(g.quality_preset_resolved), g.resolution_scale,
+		),
+	)
 	level_set_text(LEVEL.gtao_slices.readout, fmt.tprintf("%d", g.gtao_slices))
 	level_set_text(LEVEL.gtao_steps.readout, fmt.tprintf("%d", g.gtao_steps))
 	level_set_text(LEVEL.cmaa2_threshold.readout, fmt.tprintf("%.3f", g.cmaa2_geometry_threshold))
@@ -13148,7 +13558,19 @@ level_sync_gfx :: proc() {
 	}
 
 	next := cur
-	next.ambient_light = level_get_slider(LEVEL.ambient_light.slider)
+	if idx := level_get_selected(LEVEL.quality_preset_combo); idx >= 0 && int(idx) < len(QUALITY_PRESET_NAMES) {
+		preset := Core.Quality_Preset(idx)
+		if preset != cur.quality_preset {
+			next.quality_preset = preset
+			renderer.set_graphics_settings(&next)
+			if renderer.graphics_settings != nil {
+				renderer.graphics_settings(&cur)
+			}
+			LEVEL.live_gfx = cur
+			level_push_gfx(&cur)
+			return
+		}
+	}
 	next.gtao_slices = level_round_u32(level_get_slider(LEVEL.gtao_slices.slider))
 	next.gtao_steps = level_round_u32(level_get_slider(LEVEL.gtao_steps.slider))
 	if idx := level_get_selected(LEVEL.aa_combo); idx >= 0 && idx < len(AA_NAMES) {
@@ -13191,9 +13613,6 @@ level_sync_gfx :: proc() {
 	if next == LEVEL.live_gfx do return
 	renderer.set_graphics_settings(&next)
 	LEVEL.live_gfx = next
-	if level_doc_open() && next.ambient_light != cur.ambient_light {
-		_ = Core.engine_mapdb_set_environment_intensity(next.ambient_light)
-	}
 	level_write_gfx_readouts(&next)
 }
 
@@ -13309,14 +13728,6 @@ level_load_environment_field :: proc() {
 	path := level_doc_open() ? Core.engine_mapdb_environment_hdr() : ""
 	level_set_text(LEVEL.hdr_box, path)
 	level_sync_hdr_selection(path)
-	// Environment intensity is authored per level (and applied on load), so
-	// mirror the live renderer value into the slider when the document changes.
-	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
-		gfx: Core.Graphics_Settings
-		renderer.graphics_settings(&gfx)
-		level_set_slider(LEVEL.ambient_light.slider, gfx.ambient_light)
-		level_set_text(LEVEL.ambient_light.readout, fmt.tprintf("%.2f", gfx.ambient_light))
-	}
 	LEVEL.hdr_doc_version = level_doc_version()
 }
 
@@ -13564,6 +13975,14 @@ level_geometry_add :: proc(type_index: int, param: u32 = 0) -> bool {
 @(private)
 level_dialog_location :: proc(subdir: string) -> cstring {
 	return CoreEditor.editor_file_dialog_location(subdir)
+}
+
+@(private)
+level_brush_source_dialog_location :: proc() -> cstring {
+	if root, ok := level_pcg_bake_root(context.temp_allocator); ok {
+		return strings.clone_to_cstring(root, context.temp_allocator)
+	}
+	return level_dialog_location("assets")
 }
 
 @(private)
@@ -14230,7 +14649,7 @@ level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
 	}
 	wrote := level_project_write({
 		set_gfx = true,
-		ambient_light = gfx.ambient_light,
+		quality_preset = gfx.quality_preset,
 		aa = gfx.aa,
 		cmaa2_extra_sharpness = gfx.cmaa2_extra_sharpness,
 		cmaa2_geometry_edges = gfx.cmaa2_geometry_edges,
@@ -14269,6 +14688,7 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	if renderer := EXT.renderer; renderer != nil && renderer.graphics_settings != nil {
 		renderer.graphics_settings(&gfx)
 	}
+	gfx.quality_preset           = ps.renderer_settings.quality_preset
 	gfx.ambient_light            = ps.renderer_settings.ambient_light
 	gfx.aa                       = ps.renderer_settings.aa
 	gfx.cmaa2_extra_sharpness    = ps.renderer_settings.cmaa2_extra_sharpness
@@ -14524,7 +14944,7 @@ Level_Project_Patch :: struct {
 
 	// Graphics-quality fields (top-level renderer settings, not the post chain).
 	set_gfx:                  bool,
-	ambient_light:            f32,
+	quality_preset:           Core.Quality_Preset,
 	aa:                       Core.Anti_Aliasing_Mode,
 	cmaa2_extra_sharpness:    bool,
 	cmaa2_geometry_edges:     bool,
@@ -14603,7 +15023,7 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.spatial_settings.cubic      = patch.cubic
 	}
 	if patch.set_gfx {
-		next.renderer_settings.ambient_light            = patch.ambient_light
+		next.renderer_settings.quality_preset           = patch.quality_preset
 		next.renderer_settings.aa                       = patch.aa
 		next.renderer_settings.cmaa2_extra_sharpness    = patch.cmaa2_extra_sharpness
 		next.renderer_settings.cmaa2_geometry_edges     = patch.cmaa2_geometry_edges

@@ -89,6 +89,15 @@ level_material_register_extended_catalog :: proc(model: ^CGUI.Node_Graph) {
 		nil,
 		[]CGUI.Graph_Port_Desc{lg_output("R", LEVEL_MATERIAL_FLOAT)},
 	))
+	CGUI.Graph_Register_Type(model, lg_type("World Wind", "Constants", "Map macro wind vector at this world position (m/s)",
+		nil,
+		[]CGUI.Graph_Port_Desc{
+			lg_output("XYZ", LEVEL_MATERIAL_VEC3),
+			lg_output("X", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[0]),
+			lg_output("Y", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[1]),
+			lg_output("Z", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_CHANNEL_COLOURS[2]),
+		},
+	))
 	CGUI.Graph_Register_Type(model, lg_type("Two Sided Sign", "Constants", "+1 on front faces, -1 on back faces",
 		nil,
 		[]CGUI.Graph_Port_Desc{lg_output("R", LEVEL_MATERIAL_FLOAT)},
@@ -565,6 +574,17 @@ level_material_ir_extended :: proc(
 
 	case "Time":
 		return shader_graph.input(b, .Time), true
+
+	case "World Wind":
+		wind := shader_graph.input(b, .Wind)
+		if port != nil {
+			switch port.name {
+			case "X": return shader_graph.split(b, wind, 0), true
+			case "Y": return shader_graph.split(b, wind, 1), true
+			case "Z": return shader_graph.split(b, wind, 2), true
+			}
+		}
+		return wind, true
 
 	case "Two Sided Sign":
 		return shader_graph.input(b, .Two_Sided_Sign), true

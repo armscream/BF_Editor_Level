@@ -5,6 +5,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import Core "../../Core"
 import CoreEditor "../../Core/Editor"
 import CoreUI "../../Core/UI"
 
@@ -251,4 +252,248 @@ test_socket_viewport_pick_and_transform_gizmo :: proc(t: ^testing.T) {
 	testing.expect(t, abs(socket.position[2] - 2) < 1e-4, "gizmo keeps socket z")
 	level_socket_gizmo_end(nil)
 	testing.expect_value(t, len(TEST_UNDO_STACK), 1)
+}
+
+@(private)
+SOCKET_PREVIEW_TEST_CAPTURE :: struct {
+	mesh_set_calls: int,
+	mesh_clear_calls: int,
+	layer:          u32,
+	count:          u32,
+	first_position: [3]f32,
+}
+
+@(private)
+SOCKET_PREVIEW_TEST_STATE: ^SOCKET_PREVIEW_TEST_CAPTURE
+
+@(private)
+socket_preview_test_set :: proc(
+	layer: u32,
+	vertices: [^]Core.Overlay_Line_Vertex,
+	count: u32,
+) -> bool {
+	if SOCKET_PREVIEW_TEST_STATE != nil {
+		SOCKET_PREVIEW_TEST_STATE.mesh_set_calls += 1
+		SOCKET_PREVIEW_TEST_STATE.layer = layer
+		SOCKET_PREVIEW_TEST_STATE.count = count
+		if vertices != nil && count > 0 {
+			SOCKET_PREVIEW_TEST_STATE.first_position = vertices[0].position
+		}
+	}
+	return true
+}
+
+@(private)
+socket_preview_test_clear :: proc(layer: u32) {
+	_ = layer
+	if SOCKET_PREVIEW_TEST_STATE != nil do SOCKET_PREVIEW_TEST_STATE.mesh_clear_calls += 1
+}
+
+@(test)
+test_socket_add_attaches_to_owner_mesh_and_selects :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_built := EXT.built
+	defer EXT.built = old_built
+	old_settings := EXT.settings
+	defer EXT.settings = old_settings
+
+	files := pcg_bake_test_setup(t)
+	defer pcg_bake_test_cleanup(&files)
+	if !pcg_bake_test_write_source(t, &files) do return
+	settings: Core.Project_Settings
+	settings.asset_root = files.root
+	settings.asset_root_absolute = files.root
+	EXT.settings = &settings
+
+	index := level_brush_add_primitive(
+		&LEVEL_DOC_VALUE.surface, .Custom_Mesh, {10, 0, 0},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	testing.expect(t, index >= 0)
+	brush := &LEVEL_DOC_VALUE.surface.brushes[index]
+	level_string_own(&brush.source, "source.bmodel", context.allocator)
+	brush_id := brush.id
+
+	position := level_socket_attach_position(brush_id)
+	testing.expectf(t, abs(position[0] - 0.5) < 1e-4, "local mesh center x %v", position[0])
+	testing.expectf(t, abs(position[1] - 0.5) < 1e-4, "local mesh center y %v", position[1])
+	testing.expectf(t, abs(position[2]) < 1e-4, "local mesh center z %v", position[2])
+
+	EXT.built = true
+	level_brush_selection_set(brush_id)
+	level_socket_add_pressed(nil, 0)
+	testing.expect_value(t, len(LEVEL_DOC_VALUE.sockets), 1)
+	if len(LEVEL_DOC_VALUE.sockets) != 1 do return
+	socket := &LEVEL_DOC_VALUE.sockets[0]
+	testing.expect_value(t, socket.owner, brush_id)
+	testing.expect(t, LEVEL.selected_socket_id == socket.id, "new socket is selected")
+	testing.expect_value(t, len(LEVEL.selected_brush_ids), 0)
+	world, world_ok := level_socket_world_position(socket)
+	testing.expect(t, world_ok)
+	testing.expectf(t, abs(world[0] - 10.5) < 1e-4, "socket world x %v", world[0])
+	testing.expectf(t, abs(world[1] - 0.5) < 1e-4, "socket world y %v", world[1])
+}
+
+@(test)
+test_socket_preview_mesh_decodes_and_publishes :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_settings := EXT.settings
+	defer EXT.settings = old_settings
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_capture := SOCKET_PREVIEW_TEST_STATE
+	defer SOCKET_PREVIEW_TEST_STATE = old_capture
+
+	files := pcg_bake_test_setup(t)
+	defer pcg_bake_test_cleanup(&files)
+	if !pcg_bake_test_write_source(t, &files) do return
+	settings: Core.Project_Settings
+	settings.asset_root = files.root
+	settings.asset_root_absolute = files.root
+	EXT.settings = &settings
+
+	level_socket_preview_clear()
+	socket_index := level_socket_add_default(
+		CoreEditor.LEVEL_OBJECT_ID_INVALID, "Mount", {1, 2, 3}, context.allocator,
+	)
+	testing.expect(t, socket_index >= 0)
+	socket := &LEVEL_DOC_VALUE.sockets[socket_index]
+	socket.preview_mesh = strings.clone("source.bmodel", EXT.allocator)
+	LEVEL_MODES.active = .Socket
+
+	capture: SOCKET_PREVIEW_TEST_CAPTURE
+	SOCKET_PREVIEW_TEST_STATE = &capture
+	renderer: Core.Renderer_Service_ABI
+	renderer.overlay_layer_mesh_set = socket_preview_test_set
+	renderer.overlay_layer_mesh_clear = socket_preview_test_clear
+	level_socket_preview_sync(&renderer)
+	SOCKET_PREVIEW_TEST_STATE = old_capture
+	testing.expect_value(t, capture.mesh_set_calls, 1)
+	testing.expect_value(t, capture.layer, u32(4))
+	testing.expect_value(t, capture.count, u32(3))
+	testing.expectf(t, abs(capture.first_position[0] - 1.0) < 1e-4, "preview x %v", capture.first_position[0])
+	testing.expectf(t, abs(capture.first_position[1] - 2.0) < 1e-4, "preview y %v", capture.first_position[1])
+	testing.expectf(t, abs(capture.first_position[2] - 3.0) < 1e-4, "preview z %v", capture.first_position[2])
+}
+
+@(private)
+HIERARCHY_TREE_TEST_ROW :: struct {
+	text:   string,
+	parent: i32,
+}
+
+@(private)
+HIERARCHY_TREE_TEST_STATE :: struct {
+	rows: [dynamic]HIERARCHY_TREE_TEST_ROW,
+}
+
+@(private)
+hierarchy_tree_test_clear :: proc(instance, ctx_raw: rawptr, widget: u64) {
+	_ = ctx_raw
+	_ = widget
+	state := cast(^HIERARCHY_TREE_TEST_STATE)instance
+	if state == nil do return
+	for row in state.rows {
+		if len(row.text) > 0 do delete(row.text, context.allocator)
+	}
+	clear(&state.rows)
+}
+
+@(private)
+hierarchy_tree_test_add :: proc(
+	instance, ctx_raw: rawptr,
+	widget: u64,
+	text: [^]u8,
+	text_len: u32,
+	parent: i32,
+) -> i32 {
+	_ = ctx_raw
+	_ = widget
+	state := cast(^HIERARCHY_TREE_TEST_STATE)instance
+	if state == nil do return -1
+	append(&state.rows, HIERARCHY_TREE_TEST_ROW {
+		text   = strings.clone(string(text[:text_len]), context.allocator),
+		parent = parent,
+	})
+	return i32(len(state.rows) - 1)
+}
+
+@(test)
+test_hierarchy_nests_socket_under_owner_primitive :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	old_widgets := EXT.widgets
+	defer EXT.widgets = old_widgets
+	old_ui_ctx := EXT.ui_ctx
+	defer EXT.ui_ctx = old_ui_ctx
+	test_state: HIERARCHY_TREE_TEST_STATE
+	service: CoreUI.UI_Widget_Service
+	service.instance = &test_state
+	service.tree_clear = hierarchy_tree_test_clear
+	service.tree_add = hierarchy_tree_test_add
+	EXT.widgets = &service
+	EXT.ui_ctx = nil
+
+	brush_index := level_brush_add_primitive(
+		&LEVEL_DOC_VALUE.surface, .Box, {0, 0, 2},
+		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 2, 2}, 0, context.allocator,
+	)
+	testing.expect(t, brush_index >= 0)
+	brush_id := LEVEL_DOC_VALUE.surface.brushes[brush_index].id
+	socket_index := level_socket_add_default(
+		brush_id, "Mount", {0, 0, 0}, context.allocator,
+	)
+	testing.expect(t, socket_index >= 0)
+	socket_id := LEVEL_DOC_VALUE.sockets[socket_index].id
+
+	LEVEL.hierarchy_tree = 1
+	LEVEL.hierarchy_selected = -1
+	level_hierarchy_rebuild()
+	defer {
+		level_hierarchy_clear_names()
+		delete(LEVEL.hierarchy_names)
+		delete(LEVEL.hierarchy_entities)
+		delete(LEVEL.hierarchy_kinds)
+		delete(LEVEL.hierarchy_object_ids)
+		delete(LEVEL.hierarchy_point_indices)
+		delete(LEVEL.hierarchy_keys)
+		delete(LEVEL.hierarchy_instances)
+		delete(LEVEL.hierarchy_has_children)
+		LEVEL.hierarchy_names = nil
+		LEVEL.hierarchy_entities = nil
+		LEVEL.hierarchy_kinds = nil
+		LEVEL.hierarchy_object_ids = nil
+		LEVEL.hierarchy_point_indices = nil
+		LEVEL.hierarchy_keys = nil
+		LEVEL.hierarchy_instances = nil
+		LEVEL.hierarchy_has_children = nil
+		LEVEL.hierarchy_tree = 0
+		LEVEL.hierarchy_selected = -1
+		hierarchy_tree_test_clear(&test_state, nil, 0)
+		delete(test_state.rows)
+	}
+
+	brush_row := -1
+	socket_row := -1
+	for row, i in test_state.rows {
+		if row.text == "Mount" do socket_row = i
+		if len(row.text) >= 3 && row.text[:3] == "Box" do brush_row = i
+	}
+	testing.expect(t, brush_row >= 0, "brush row exists")
+	testing.expect(t, socket_row >= 0, "socket row exists")
+	if brush_row < 0 || socket_row < 0 do return
+	testing.expect_value(t, test_state.rows[socket_row].parent, i32(brush_row))
+	testing.expect_value(t, LEVEL.hierarchy_kinds[socket_row], LEVEL_HIERARCHY_KIND.Socket)
+	testing.expect_value(t, LEVEL.hierarchy_object_ids[socket_row], socket_id)
 }

@@ -501,36 +501,48 @@ level_hierarchy_step :: proc() {
 		}
 	}
 
-	if ep == nil || ep.selected_entity == nil do return
-	entity: u32
-	if ep.selected_entity(ep.instance, &entity) {
-		if len(LEVEL.selected_brush_ids) > 0 do level_brush_selection_clear()
-		if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_spline_selection_clear()
-		if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_pcg_selection_clear()
-		if LEVEL.selected_prefab_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_prefab_selection_clear()
-		if LEVEL.selected_socket_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_socket_selection_clear()
-		keep_row := false
-		if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
+	if ep != nil && ep.selected_entity != nil {
+		entity: u32
+		if ep.selected_entity(ep.instance, &entity) {
+			if len(LEVEL.selected_brush_ids) > 0 do level_brush_selection_clear()
+			if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_spline_selection_clear()
+			if LEVEL.selected_generator_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_pcg_selection_clear()
+			if LEVEL.selected_prefab_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_prefab_selection_clear()
+			if LEVEL.selected_socket_id != CoreEditor.LEVEL_OBJECT_ID_INVALID do level_socket_selection_clear()
+			keep_row := false
+			if LEVEL.hierarchy_selected >= 0 && int(LEVEL.hierarchy_selected) < len(LEVEL.hierarchy_kinds) {
+				index := int(LEVEL.hierarchy_selected)
+				kind := LEVEL.hierarchy_kinds[index]
+				keep_row = (kind == .Component || kind == .System) &&
+					LEVEL.hierarchy_entities[index] == entity
+			}
+			if !keep_row {
+				if index := level_hierarchy_find(entity); index >= 0 && i32(index) != LEVEL.hierarchy_selected {
+					level_brush_selection_clear()
+					LEVEL.hierarchy_selected = i32(index)
+					level_tree_set_selected(tree, i32(index))
+				}
+			}
+		} else if LEVEL.hierarchy_selected >= 0 {
+			// The editor dropped its selection (a viewport click on empty space). An
+			// authoring row has no entity selection by design, so it keeps the highlight.
 			index := int(LEVEL.hierarchy_selected)
-			kind := LEVEL.hierarchy_kinds[index]
-			keep_row = (kind == .Component || kind == .System) &&
-				LEVEL.hierarchy_entities[index] == entity
-		}
-		if !keep_row {
-			if index := level_hierarchy_find(entity); index >= 0 && i32(index) != LEVEL.hierarchy_selected {
-				level_brush_selection_clear()
-				LEVEL.hierarchy_selected = i32(index)
-				level_tree_set_selected(tree, i32(index))
+			kind := LEVEL.hierarchy_kinds[index] if index < len(LEVEL.hierarchy_kinds) else LEVEL_HIERARCHY_KIND.Group
+			if !level_hierarchy_kind_is_authoring(kind) {
+				LEVEL.hierarchy_selected = -1
+				level_tree_set_selected(tree, -1)
 			}
 		}
-	} else if LEVEL.hierarchy_selected >= 0 {
-		// The editor dropped its selection (a viewport click on empty space). An
-		// authoring row has no entity selection by design, so it keeps the highlight.
-		index := int(LEVEL.hierarchy_selected)
-		kind := LEVEL.hierarchy_kinds[index] if index < len(LEVEL.hierarchy_kinds) else LEVEL_HIERARCHY_KIND.Group
-		if !level_hierarchy_kind_is_authoring(kind) {
-			LEVEL.hierarchy_selected = -1
-			level_tree_set_selected(tree, -1)
+	}
+
+	// Mirror authoring socket selection (viewport pick, inspector or Add Socket)
+	// into the tree row so the new socket is visibly selected under its owner.
+	if LEVEL.selected_socket_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		if row := level_hierarchy_find_row(
+			.Socket, u32(0), LEVEL.selected_socket_id, -1, "", "",
+		); row >= 0 && i32(row) != LEVEL.hierarchy_selected {
+			LEVEL.hierarchy_selected = i32(row)
+			level_tree_set_selected(tree, i32(row))
 		}
 	}
 }
@@ -893,6 +905,33 @@ level_hierarchy_find_row :: proc(
 }
 
 @(private)
+level_hierarchy_add_owner_sockets :: proc(
+	tree: u64, owner: CoreEditor.Level_Object_ID, owner_row: i32,
+) -> bool {
+	if tree == 0 || owner_row < 0 do return false
+	added := false
+	for &socket in LEVEL_DOC_VALUE.sockets {
+		if socket.owner != owner do continue
+		if !level_layer_object_visible(socket.id) do continue
+		label := level_socket_label(&socket, EXT.allocator)
+		row := level_tree_add(tree, label, owner_row)
+		if row < 0 {
+			delete(label, EXT.allocator)
+			continue
+		}
+		level_hierarchy_record(
+			label, u32(0), LEVEL_HIERARCHY_KIND.Socket,
+			socket.id, -1, "", "", false,
+		)
+		level_tree_set_icon(tree, row, level_socket_icon_texture())
+	}
+	if added && int(owner_row) < len(LEVEL.hierarchy_has_children) {
+		LEVEL.hierarchy_has_children[int(owner_row)] = true
+	}
+	return added
+}
+
+@(private)
 level_hierarchy_rebuild :: proc() {
 	tree := LEVEL.hierarchy_tree
 	if tree == 0 do return
@@ -932,6 +971,8 @@ level_hierarchy_rebuild :: proc() {
 	level_portal_collect_colors(&LEVEL.hierarchy_portal_colors, EXT.allocator)
 	LEVEL.hierarchy_selected = -1
 	filter := level_hierarchy_filter_text()
+	owner_rows := make(map[CoreEditor.Level_Object_ID]i32, EXT.allocator)
+	defer delete(owner_rows)
 
 	// Authoring objects are merged above the MapDB entities under synthetic
 	// groups, so brushes are browsable without a backing entity.
@@ -1001,6 +1042,8 @@ level_hierarchy_rebuild :: proc() {
 				label, u32(0), LEVEL_HIERARCHY_KIND.Brush,
 				brush.id, -1, "", "", false,
 			)
+			owner_rows[brush.id] = row
+			_ = level_hierarchy_add_owner_sockets(tree, brush.id, row)
 		}
 	}
 
@@ -1043,6 +1086,7 @@ level_hierarchy_rebuild :: proc() {
 				delete(label, EXT.allocator)
 				continue
 			}
+			owner_rows[spline.id] = row
 			point_visible := spline_matches || len(filter) == 0
 			if point_visible {
 				has_points := len(spline.points) > 0
@@ -1089,6 +1133,7 @@ level_hierarchy_rebuild :: proc() {
 					LEVEL.hierarchy_has_children[int(row)] = true
 				}
 			}
+			_ = level_hierarchy_add_owner_sockets(tree, spline.id, row)
 		}
 	}
 
@@ -1124,6 +1169,8 @@ level_hierarchy_rebuild :: proc() {
 				label, u32(0), LEVEL_HIERARCHY_KIND.Generator,
 				generator.id, -1, "", "", false,
 			)
+			owner_rows[generator.id] = row
+			_ = level_hierarchy_add_owner_sockets(tree, generator.id, row)
 		}
 	}
 
@@ -1157,6 +1204,8 @@ level_hierarchy_rebuild :: proc() {
 				label, u32(0), LEVEL_HIERARCHY_KIND.PrefabInstance,
 				instance.id, -1, "", "", false,
 			)
+			owner_rows[instance.id] = row
+			_ = level_hierarchy_add_owner_sockets(tree, instance.id, row)
 		}
 	}
 
@@ -1164,6 +1213,10 @@ level_hierarchy_rebuild :: proc() {
 		group := i32(-1)
 		for &socket in LEVEL_DOC_VALUE.sockets {
 			if !level_layer_object_visible(socket.id) do continue
+			if socket.owner != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+				if _, has_owner_row := owner_rows[socket.owner]; has_owner_row do continue
+				if !level_layer_object_visible(socket.owner) do continue
+			}
 			label := level_socket_label(&socket, EXT.allocator)
 			if !level_hierarchy_filter_matches(label, filter) {
 				delete(label, EXT.allocator)
@@ -1190,6 +1243,7 @@ level_hierarchy_rebuild :: proc() {
 				label, u32(0), LEVEL_HIERARCHY_KIND.Socket,
 				socket.id, -1, "", "", false,
 			)
+			level_tree_set_icon(tree, row, level_socket_icon_texture())
 		}
 	}
 

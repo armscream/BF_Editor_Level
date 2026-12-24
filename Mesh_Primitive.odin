@@ -538,9 +538,7 @@ level_mesh_primitive_build_custom :: proc(
 	defer delete(resolved, allocator)
 
 	decode_root := ""
-	if !filepath.is_abs(resolved) {
-		root, root_ok := level_pcg_bake_root(allocator)
-		if !root_ok do return false
+	if root, root_ok := level_pcg_bake_root(allocator); root_ok {
 		decode_root = root
 		defer delete(root, allocator)
 	}

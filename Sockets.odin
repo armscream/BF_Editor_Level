@@ -279,6 +279,145 @@ level_socket_owner_transform :: proc(owner: CoreEditor.Level_Object_ID) -> (mth.
 	return mth.MAT4_IDENTITY, false
 }
 
+// level_socket_brush_anchor returns the world-space point on a brush where a new
+// socket attaches: the geometry centre projected onto the visible surface from
+// the viewport camera when possible.
+@(private)
+level_socket_brush_anchor :: proc(brush: ^LEVEL_BRUSH) -> ([3]f32, bool) {
+	if brush == nil do return {}, false
+	center: [3]f32
+	have_center := false
+	topology, topo_error := level_brush_topology(brush, context.temp_allocator)
+	if topo_error == .None {
+		defer level_brush_topology_free(&topology)
+		if len(topology.vertices) > 0 {
+			lo := [3]f32{1e30, 1e30, 1e30}
+			hi := [3]f32{-1e30, -1e30, -1e30}
+			for vertex in topology.vertices {
+				for axis in 0 ..< 3 {
+					lo[axis] = min(lo[axis], vertex[axis])
+					hi[axis] = max(hi[axis], vertex[axis])
+				}
+			}
+			center = {(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5}
+			have_center = true
+		}
+	}
+	if !have_center && level_brush_kind_is_mesh_primitive(brush.kind) {
+		if lo, hi, bounds_ok := level_brush_mesh_primitive_world_bounds(
+			brush, context.temp_allocator,
+		); bounds_ok {
+			center = {(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5}
+			have_center = true
+		}
+	}
+	if !have_center {
+		centroid: [3]f32
+		centroid_count := 0
+		for face in brush.faces {
+			face_center, face_ok := level_brush_face_centroid(brush, face)
+			if !face_ok do continue
+			for axis in 0 ..< 3 do centroid[axis] += face_center[axis]
+			centroid_count += 1
+		}
+		if centroid_count > 0 {
+			scale := 1.0 / f32(centroid_count)
+			center = {centroid[0] * scale, centroid[1] * scale, centroid[2] * scale}
+			have_center = true
+		}
+	}
+	if !have_center do center = brush.position
+
+	if ep := EXT.ep; ep != nil && ep.get_camera_pose != nil {
+		camera_position, camera_target: [3]f32
+		if ep.get_camera_pose(ep.instance, &camera_position, &camera_target) {
+			to_center := [3]f32 {
+				center[0] - camera_position[0],
+				center[1] - camera_position[1],
+				center[2] - camera_position[2],
+			}
+			length := mth.vec3_len(to_center)
+			if length > 1e-4 {
+				direction := [3]f32 {
+					to_center[0] / length,
+					to_center[1] / length,
+					to_center[2] / length,
+				}
+				if distance, hit_ok := level_brush_ray_intersect(
+					brush, camera_position, direction, 0, context.temp_allocator,
+				); hit_ok && distance > 0 {
+					return {
+						camera_position[0] + direction[0] * distance,
+						camera_position[1] + direction[1] * distance,
+						camera_position[2] + direction[2] * distance,
+					}, true
+				}
+			}
+		}
+	}
+	return center, true
+}
+
+// level_socket_owner_anchor_world returns the world-space point a new socket
+// should attach to: the owner's authored mesh when available, else its
+// placement.
+@(private)
+level_socket_owner_anchor_world :: proc(owner: CoreEditor.Level_Object_ID) -> ([3]f32, bool) {
+	if owner == CoreEditor.LEVEL_OBJECT_ID_INVALID do return {}, false
+	if index := level_brush_index_by_id(owner); index >= 0 {
+		return level_socket_brush_anchor(&LEVEL_DOC_VALUE.surface.brushes[index])
+	}
+	if index := level_spline_index_by_id(owner); index >= 0 {
+		spline := &LEVEL_DOC_VALUE.splines[index]
+		if len(spline.points) > 0 {
+			return level_spline_sample_at(spline, 0.5).position, true
+		}
+		return spline.position, true
+	}
+	if index := level_pcg_generator_index_by_id(owner); index >= 0 {
+		generator := &LEVEL_DOC_VALUE.generators[index]
+		if generator.have_bounds || level_pcg_bounds_uses_transform(generator) {
+			world := level_pcg_bounds_world_aabb(generator)
+			if level_pcg_bounds_local_valid(world) {
+				return {
+					(world.min.x + world.max.x) * 0.5,
+					(world.min.y + world.max.y) * 0.5,
+					(world.min.z + world.max.z) * 0.5,
+				}, true
+			}
+		}
+		return generator.transform.position, true
+	}
+	if index := level_prefab_instance_index_by_id(owner); index >= 0 {
+		return LEVEL_DOC_VALUE.prefabs[index].transform.position, true
+	}
+	return {}, false
+}
+
+// level_socket_attach_position returns the owner-local position for a newly
+// added socket: the owner's mesh anchor converted out of world space. World
+// sockets and owners that fail to resolve land in front of the viewport camera.
+@(private)
+level_socket_attach_position :: proc(owner: CoreEditor.Level_Object_ID) -> [3]f32 {
+	world_point: [3]f32
+	anchor_ok := false
+	if owner != CoreEditor.LEVEL_OBJECT_ID_INVALID {
+		world_point, anchor_ok = level_socket_owner_anchor_world(owner)
+	}
+	if !anchor_ok {
+		if owner == CoreEditor.LEVEL_OBJECT_ID_INVALID {
+			return level_viewport_placement_position()
+		}
+		world_point = level_viewport_placement_position()
+	}
+	if owner == CoreEditor.LEVEL_OBJECT_ID_INVALID do return world_point
+	owner_world, owner_ok := level_socket_owner_transform(owner)
+	if !owner_ok do return world_point
+	inverse, inverse_ok := mth.mat4_inverse(owner_world)
+	if !inverse_ok do return world_point
+	return mth.mat4_transform_point(inverse, world_point)
+}
+
 // level_socket_world_transform composes the socket's local transform with its
 // owner's world transform. World/unowned sockets use the local transform.
 level_socket_world_transform :: proc(socket: ^LEVEL_SOCKET) -> (world: mth.Mat4, ok: bool) {

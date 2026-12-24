@@ -365,6 +365,14 @@ level_icon_texture :: proc(painter: proc(buf: ^[ICON_PIXELS]u8)) -> u32 {
 }
 
 @(private)
+level_socket_icon_texture :: proc() -> u32 {
+	if LEVEL.socket_icon_texture == CoreUI.UI_ICON_NONE {
+		LEVEL.socket_icon_texture = level_icon_texture(icon_mode_socket)
+	}
+	return LEVEL.socket_icon_texture
+}
+
+@(private)
 level_mode_icon_painter :: proc(mode: LEVEL_MODE) -> proc(buf: ^[ICON_PIXELS]u8) {
 	switch mode {
 	case .Object:   return icon_mode_select

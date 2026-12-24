@@ -762,6 +762,8 @@ level_destroy_viewport_icons :: proc() {
 		level_destroy_texture(LEVEL.brush_mode_icon_textures[i])
 		LEVEL.brush_mode_icon_textures[i] = CoreUI.UI_ICON_NONE
 	}
+	level_destroy_texture(LEVEL.socket_icon_texture)
+	LEVEL.socket_icon_texture = CoreUI.UI_ICON_NONE
 }
 
 @(private)

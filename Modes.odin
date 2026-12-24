@@ -131,6 +131,16 @@ level_mode_activate :: proc(mode: LEVEL_MODE) -> bool {
 			LEVEL.brush_select_mode = .Face
 			level_viewport_controls_refresh()
 		}
+		if mode == .Object {
+			LEVEL.brush_elem_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+			level_brush_elements_clear()
+			LEVEL.brush_select_mode = .Object
+			LEVEL.brush_face_fields.face_brush_id = CoreEditor.LEVEL_OBJECT_ID_INVALID
+			LEVEL.brush_face_fields.face_id = 0
+			LEVEL.brush_face_fields.face_last = -1
+			LEVEL.brush_mode_button_last = -1
+			level_viewport_controls_refresh()
+		}
 	}
 	// Each mode owns one Level panel section: fold the others away, open the
 	// active section and bring its header to the top of the panel.

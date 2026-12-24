@@ -78,6 +78,38 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	}
 	LEVEL_DOC_VALUE.has_post = true
 
+	atmosphere := Core.Atmosphere_Settings {
+		mode = .Procedural,
+		rayleigh = 1.25,
+		mie = 0.75,
+		ozone = 1.1,
+		haze = 0.2,
+		sun_intensity = 2.5,
+		time_of_day = 7.25,
+		sun_azimuth = 0.9,
+		ground_albedo = 0.18,
+		cloud_time_offset = 125.0,
+		wind_direction = 1.3,
+		wind_speed = 22.0,
+		cloud_layers = {
+			{coverage = 0.6, density = 0.8, altitude = 3200.0, speed = 0.4, scale = 1.2, kind = .Stratus},
+			{coverage = 0.3, density = 0.4, altitude = 6000.0, speed = 1.1, scale = 0.9, kind = .Altocumulus},
+			{coverage = 0.2, density = 0.2, altitude = 9000.0, speed = 1.7, scale = 0.7, kind = .Cirrus},
+		},
+	}
+	LEVEL_DOC_VALUE.atmosphere = atmosphere
+	LEVEL_DOC_VALUE.has_atmosphere = true
+
+	volumetric_fog := Core.Volumetric_Fog_Settings {
+		enabled = true,
+		density_scale = 1.5,
+		sun_scatter_scale = 2.0,
+		filter_strength = 0.75,
+		height_fog_blend = 0.25,
+	}
+	LEVEL_DOC_VALUE.volumetric_fog = volumetric_fog
+	LEVEL_DOC_VALUE.has_volumetric_fog = true
+
 	brush_index := level_brush_add_primitive(
 		&LEVEL_DOC_VALUE.surface, .Box, {1, 2, 3},
 		quaternion(w = 1, x = 0, y = 0, z = 0), {2, 4, 6}, 7, context.allocator,
@@ -124,6 +156,10 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect_value(t, loaded.material_graph, "assets/graphs/terrain/terrain.bgraph")
 	testing.expect(t, LEVEL_DOC_VALUE.has_post, "post section round-trips")
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.tonemap, Core.Tonemap_Mode.Reinhard)
+	testing.expect(t, LEVEL_DOC_VALUE.has_atmosphere, "atmosphere section round-trips")
+	testing.expect_value(t, LEVEL_DOC_VALUE.atmosphere, atmosphere)
+	testing.expect(t, LEVEL_DOC_VALUE.has_volumetric_fog, "volumetric fog section round-trips")
+	testing.expect_value(t, LEVEL_DOC_VALUE.volumetric_fog, volumetric_fog)
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.fog_color, [3]f32{0.4, 0.5, 0.7})
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.color_saturation, f32(1.3))
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.color_contrast, f32(1.1))

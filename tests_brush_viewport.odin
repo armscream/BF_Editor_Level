@@ -811,6 +811,137 @@ test_uv_actions_edit_selected_faces_and_undo :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_uv_selected_face_indices_covers_whole_brush :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_brush_elements_clear()
+	old_ep_built := EXT.built
+	defer EXT.built = old_ep_built
+	EXT.built = true
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	LEVEL.brush_face_fields = {}
+	level_brush_elements_clear()
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	if len(brush.faces) == 0 {
+		testing.expect(t, false, "box has faces")
+		return
+	}
+	level_brush_selection_set(brush.id)
+	LEVEL.brush_elem_brush_id = brush.id
+
+	LEVEL.brush_select_mode = .Face
+	indices := level_uv_selected_face_indices(brush, context.temp_allocator)
+	testing.expect_value(t, len(indices), len(brush.faces))
+	for index, i in indices do testing.expect_value(t, index, i)
+
+	LEVEL.brush_select_mode = .Object
+	indices = level_uv_selected_face_indices(brush, context.temp_allocator)
+	testing.expect_value(t, len(indices), len(brush.faces))
+	for index, i in indices do testing.expect_value(t, index, i)
+}
+
+@(private)
+partuv_test_expect_uvs_valid :: proc(t: ^testing.T, brush: ^LEVEL_BRUSH, label: string) {
+	if brush == nil || len(brush.faces) == 0 {
+		testing.expect(t, false, label)
+		return
+	}
+	for face in brush.faces {
+		loop := brush_face_loop(brush, face)
+		if len(loop) < 3 {
+			testing.expect(t, false, label)
+			return
+		}
+		area := f32(0)
+		previous := level_brush_face_uv(face, loop[len(loop) - 1])
+		for point in loop {
+			current := level_brush_face_uv(face, point)
+			if current[0] < -1e-4 || current[0] > 1.0 + 1e-4 ||
+			   current[1] < -1e-4 || current[1] > 1.0 + 1e-4 {
+				testing.expect(t, false, label)
+				return
+			}
+			area += previous[0] * current[1] - current[0] * previous[1]
+			previous = current
+		}
+		if area <= 1e-6 {
+			testing.expect(t, false, label)
+			return
+		}
+	}
+	testing.expect(t, true, label)
+}
+
+@(test)
+test_partuv_unwrap_box_packs_atlas_and_undoes :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_brush_elements_clear()
+	old_ep_built := EXT.built
+	defer EXT.built = old_ep_built
+	EXT.built = true
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	LEVEL.brush_face_fields = {}
+	level_brush_elements_clear()
+
+	testing.expect(t, level_geometry_add(0), "add box")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	level_brush_selection_set(brush.id)
+	LEVEL.brush_elem_brush_id = brush.id
+	LEVEL.brush_select_mode = .Face
+
+	level_uv_action_pressed(rawptr(uintptr(LEVEL_UV_ACTION.Unwrap)), 0)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+	partuv_test_expect_uvs_valid(t, brush, "box unwrap fits the unit atlas")
+}
+
+@(test)
+test_partuv_unwrap_cylinder_packs_atlas :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+	old_ep, old_alloc := test_undo_setup()
+	defer test_undo_teardown(old_ep, old_alloc)
+	defer level_brush_elements_clear()
+	old_ep_built := EXT.built
+	defer EXT.built = old_ep_built
+	EXT.built = true
+	old_active := LEVEL_MODES.active
+	defer LEVEL_MODES.active = old_active
+	old_mode := LEVEL.brush_select_mode
+	defer LEVEL.brush_select_mode = old_mode
+	old_face_fields := LEVEL.brush_face_fields
+	defer LEVEL.brush_face_fields = old_face_fields
+	LEVEL.brush_face_fields = {}
+	level_brush_elements_clear()
+
+	testing.expect(t, level_geometry_add(1, 8), "add cylinder")
+	brush := &LEVEL_DOC_VALUE.surface.brushes[0]
+	level_brush_selection_set(brush.id)
+	LEVEL.brush_elem_brush_id = brush.id
+	LEVEL.brush_select_mode = .Face
+
+	level_uv_action_pressed(rawptr(uintptr(LEVEL_UV_ACTION.Unwrap)), 0)
+	testing.expect_value(t, len(TEST_UNDO_STACK), 2)
+	partuv_test_expect_uvs_valid(t, brush, "cylinder unwrap fits the unit atlas")
+}
+
+@(test)
 test_uv_fit_align_justify_helpers :: proc(t: ^testing.T) {
 	brush := brush_test_make(.Box, {0, 0, 0}, {2, 4, 6}, 0)
 	defer level_brush_free(&brush, context.allocator)

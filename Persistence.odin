@@ -192,6 +192,8 @@ level_file_load_for_bmap :: proc(bmap_path: string, allocator: mem.Allocator) ->
 	// .bmap, so fall back to it before reporting the failure.
 	level_terrain_pull_from_bmap()
 	level_post_sync_on_load()
+	level_atmosphere_sync_on_load()
+	level_volumetric_fog_sync_on_load()
 	level_material_sync_from_mapdb_on_load()
 	// Restoring a level must put the viewport on the terrain it just loaded, not
 	// leave the camera where the editor's whole-scene auto-frame would fling it.
@@ -216,6 +218,42 @@ level_post_sync_on_load :: proc() {
 	if Core.engine_mapdb_post_settings(&post) {
 		LEVEL_DOC_VALUE.post = post
 		LEVEL_DOC_VALUE.has_post = true
+	}
+}
+
+// level_atmosphere_sync_on_load reconciles the authoring atmosphere cache with
+// the .bmap document. A sidecar section is pushed into the map and renderer;
+// without one the map's ATMOSPHERE section fills the cache, and when neither
+// has an override the engine defaults stay in effect.
+@(private)
+level_atmosphere_sync_on_load :: proc() {
+	if LEVEL_DOC_VALUE.has_atmosphere {
+		settings := LEVEL_DOC_VALUE.atmosphere
+		_ = Core.engine_mapdb_set_atmosphere_settings(&settings)
+		level_apply_atmosphere_to_renderer(&settings)
+		return
+	}
+	settings: Core.Atmosphere_Settings
+	if Core.engine_mapdb_atmosphere_settings(&settings) {
+		LEVEL_DOC_VALUE.atmosphere = settings
+		LEVEL_DOC_VALUE.has_atmosphere = true
+	}
+}
+
+// level_volumetric_fog_sync_on_load mirrors the atmosphere reconciler for the
+// froxel volumetric fog configuration.
+@(private)
+level_volumetric_fog_sync_on_load :: proc() {
+	if LEVEL_DOC_VALUE.has_volumetric_fog {
+		settings := LEVEL_DOC_VALUE.volumetric_fog
+		_ = Core.engine_mapdb_set_volumetric_fog_settings(&settings)
+		level_apply_volumetric_fog_to_renderer(&settings)
+		return
+	}
+	settings: Core.Volumetric_Fog_Settings
+	if Core.engine_mapdb_volumetric_fog_settings(&settings) {
+		LEVEL_DOC_VALUE.volumetric_fog = settings
+		LEVEL_DOC_VALUE.has_volumetric_fog = true
 	}
 }
 

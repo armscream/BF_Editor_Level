@@ -117,7 +117,11 @@ level_socket_fields_focused :: proc(f: ^LEVEL_SOCKET_FIELDS, focused: u64) -> bo
 
 @(private)
 level_socket_owner_selected :: proc() -> CoreEditor.Level_Object_ID {
-	if len(LEVEL.selected_brush_ids) == 1 do return LEVEL.selected_brush_ids[0]
+	if LEVEL.selected_brush_id != CoreEditor.LEVEL_OBJECT_ID_INVALID &&
+	   level_brush_index_by_id(LEVEL.selected_brush_id) >= 0 {
+		return LEVEL.selected_brush_id
+	}
+	if len(LEVEL.selected_brush_ids) > 0 do return LEVEL.selected_brush_ids[0]
 	if LEVEL.selected_spline_id != CoreEditor.LEVEL_OBJECT_ID_INVALID {
 		return LEVEL.selected_spline_id
 	}
@@ -138,14 +142,24 @@ level_socket_add_pressed :: proc "c" (user: rawptr, widget: u64) {
 	owner := level_socket_owner_selected()
 	name := "Socket"
 	count := len(LEVEL_DOC_VALUE.sockets)
-	index := level_socket_add_default(owner, name, {}, EXT.allocator)
+	position := level_socket_attach_position(owner)
+	index := level_socket_add_default(owner, name, position, EXT.allocator)
 	if index < 0 {
 		level_log("socket: could not add socket\n", true)
 		return
 	}
 	_ = level_undo_push_socket_add(index)
-	socket := &LEVEL_DOC_VALUE.sockets[index]
-	_ = level_socket_selection_set(socket.id)
+	socket_id := LEVEL_DOC_VALUE.sockets[index].id
+	level_brush_selection_clear()
+	level_spline_selection_clear()
+	level_pcg_selection_clear()
+	level_prefab_selection_clear()
+	if ep := EXT.ep; ep != nil && ep.clear_selection != nil {
+		ep.clear_selection(ep.instance)
+	}
+	_ = level_socket_selection_set(socket_id)
+	LEVEL.hierarchy_selected = -1
+	LEVEL.hierarchy_socket_signature = ~u64(0)
 	LEVEL.socket_fields.combo_sig = ~u64(0)
 	LEVEL.socket_fields.combo_last = -1
 	level_touch_authoring()
@@ -159,7 +173,7 @@ level_socket_preview_browse_pressed :: proc "c" (user: rawptr, widget: u64) {
 	_ = widget
 	level_dialog_request(
 		LEVEL_DIALOG_SOCKET_PREVIEW, LEVEL_MESH_SOURCE_FILTERS[:],
-		level_dialog_location("assets"), "socket preview mesh: ",
+		level_brush_source_dialog_location(), "socket preview mesh: ",
 	)
 }
 
@@ -215,13 +229,13 @@ level_build_socket_panel :: proc(parent: u64) {
 		parent, "level.socket.note",
 		"Author named connection frames on a selected primitive, spline, generator or prefab; an invalid owner is a world socket.",
 		&LEVEL_NOTE_STYLE,
-		"Socket mode (6) opens this Inspector tab. Sockets persist in .blevel and scene rows appear under Sockets in Scene Hierarchy.",
+		"Socket mode (6) opens this Inspector tab. Sockets persist in .blevel and scene rows appear under their owner in Scene Hierarchy.",
 	)
 	row := level_hbox(parent, "level.socket.actions", &LEVEL_ROW_STYLE)
 	f.add = level_button_tip(
 		row, "level.socket.add", "Add Socket", &LEVEL_ROW_BUTTON_STYLE,
 		level_socket_add_pressed, nil,
-		"Adds a socket owned by the selected authoring object, or a world socket when none is selected.",
+		"Adds a socket centered on the selected authoring object, or a world socket in front of the viewport when none is selected.",
 	)
 	f.delete = level_button_tip(
 		row, "level.socket.delete", "Delete Socket", &LEVEL_ROW_BUTTON_STYLE,
