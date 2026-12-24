@@ -1451,9 +1451,10 @@ test_anisotropy_reaches_the_ggx_term :: proc(t: ^testing.T) {
 	glsl := shader_graph.emit_terrain_fragment(mat, context.allocator)
 	defer delete(glsl, context.allocator)
 	testing.expectf(t, strings.contains(glsl, "bf_anisotropy = clamp(1"), "anisotropy value:\n%s", glsl)
-	testing.expect(t, strings.contains(glsl, "float bf_at ="))
-	testing.expect(t, strings.contains(glsl, "float bf_ab ="))
-	testing.expect(t, !strings.contains(glsl, "bf_a2"))
+	// The shared terrain lighting helper receives the anisotropy term and the
+	// tangent frame so the GGX lobe stretches along the authored direction.
+	testing.expect(t, strings.contains(glsl, "bf_anisotropy, bf_T, bf_B"))
+	testing.expect(t, strings.contains(glsl, "bf_terrain_direct(bf_ctx"))
 }
 
 // Opacity Mask must become a real alpha-test discard at the output's cutoff.

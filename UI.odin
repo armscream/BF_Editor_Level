@@ -3004,15 +3004,15 @@ level_build_atmosphere :: proc(parent: u64) {
 	)
 	LEVEL.atmo_status = level_label(body, "level.atmo.status", "", &LEVEL_NOTE_STYLE)
 
-	level_tip(LEVEL.atmo_combo, "HDRI, Hybrid or Procedural sky.")
-	level_tip(LEVEL.atmo_rayleigh.slider, "Rayleigh scattering density multiplier.")
-	level_tip(LEVEL.atmo_mie.slider, "Mie aerosol density multiplier; raises horizon haze.")
-	level_tip(LEVEL.atmo_ozone.slider, "Ozone absorption multiplier; deepens the zenith blue.")
-	level_tip(LEVEL.atmo_haze.slider, "Extra low-altitude haze blended into the scattering coefficients.")
-	level_tip(LEVEL.atmo_sun_intensity.slider, "Sun disc/radiance multiplier.")
-	level_tip(LEVEL.atmo_time_of_day.slider, "Solar time in hours (Procedural sky): moves the sun and lighting; 06:00 sunrise, 12:00 noon, 18:00 sunset.")
-	level_tip(LEVEL.atmo_sun_azimuth.slider, "Rotates the sun arc around the vertical axis.")
-	level_tip(LEVEL.atmo_ground_albedo.slider, "Ground albedo used by multiple-scattering and aerial perspective.")
+	level_tip(LEVEL.atmo_combo, "HDRI uses the baked environment sun and sky (atmosphere sliders disabled); Hybrid keeps the HDRI sun and sky, adding procedural clouds and aerial perspective (time of day, azimuth and sun intensity disabled); Procedural renders the full Hillaire LUT sky and sun.")
+	level_tip(LEVEL.atmo_rayleigh.slider, "Rayleigh scattering density (Procedural and Hybrid skies).")
+	level_tip(LEVEL.atmo_mie.slider, "Mie aerosol density; raises horizon haze (Procedural and Hybrid skies).")
+	level_tip(LEVEL.atmo_ozone.slider, "Ozone absorption; deepens the zenith blue (Procedural and Hybrid skies).")
+	level_tip(LEVEL.atmo_haze.slider, "Extra low-altitude haze blended into the scattering coefficients (Procedural and Hybrid skies).")
+	level_tip(LEVEL.atmo_sun_intensity.slider, "Procedural sky only: scales the sun disc, direct sun light and sky ambient. HDRI/Hybrid keep the environment's baked sun.")
+	level_tip(LEVEL.atmo_time_of_day.slider, "Procedural sky only: solar time in hours moves the sun and lighting (06:00 sunrise, 12:00 noon, 18:00 sunset). HDRI/Hybrid keep the environment's baked sun direction.")
+	level_tip(LEVEL.atmo_sun_azimuth.slider, "Procedural sky only: rotates the sun arc around the vertical axis.")
+	level_tip(LEVEL.atmo_ground_albedo.slider, "Ground albedo used by multiple-scattering and aerial perspective (Procedural and Hybrid skies).")
 	level_tip(LEVEL.atmo_cloud_time_offset.slider, "Static time offset into the cloud animation.")
 	level_tip(LEVEL.atmo_wind_direction.slider, "Macro wind direction (radians around +Y); drives cloud drift and the world wind field.")
 	level_tip(LEVEL.atmo_wind_speed.slider, "Macro wind speed in m/s; scaled per cloud layer and per wind-field cell.")
@@ -13026,6 +13026,31 @@ level_sync_atmosphere_status :: proc(settings: ^Core.Atmosphere_Settings) {
 	}
 }
 
+// level_sync_atmosphere_enabled disables sliders the active sky mode ignores so
+// the panel matches what the renderer actually consumes.
+@(private)
+level_sync_atmosphere_enabled :: proc(mode: Core.Atmosphere_Mode) {
+	hdri := mode == .HDRI
+	procedural := mode == .Procedural
+	level_set_enabled(LEVEL.atmo_rayleigh.slider, !hdri)
+	level_set_enabled(LEVEL.atmo_mie.slider, !hdri)
+	level_set_enabled(LEVEL.atmo_ozone.slider, !hdri)
+	level_set_enabled(LEVEL.atmo_haze.slider, !hdri)
+	level_set_enabled(LEVEL.atmo_ground_albedo.slider, !hdri)
+	level_set_enabled(LEVEL.atmo_sun_intensity.slider, procedural)
+	level_set_enabled(LEVEL.atmo_time_of_day.slider, procedural)
+	level_set_enabled(LEVEL.atmo_sun_azimuth.slider, procedural)
+	level_set_enabled(LEVEL.atmo_cloud_time_offset.slider, !hdri)
+	for i in 0 ..< 3 {
+		level_set_enabled(LEVEL.atmo_layer_coverage[i].slider, !hdri)
+		level_set_enabled(LEVEL.atmo_layer_density[i].slider, !hdri)
+		level_set_enabled(LEVEL.atmo_layer_altitude[i].slider, !hdri)
+		level_set_enabled(LEVEL.atmo_layer_speed[i].slider, !hdri)
+		level_set_enabled(LEVEL.atmo_layer_scale[i].slider, !hdri)
+		level_set_enabled(LEVEL.atmo_layer_kind[i], !hdri)
+	}
+}
+
 @(private)
 level_sync_atmosphere :: proc() {
 	if !LEVEL.atmo_loaded {
@@ -13036,6 +13061,7 @@ level_sync_atmosphere :: proc() {
 	if idx := level_get_selected(LEVEL.atmo_combo); idx >= 0 && idx < i32(len(ATMOSPHERE_MODE_NAMES)) {
 		next.mode = Core.Atmosphere_Mode(idx)
 	}
+	level_sync_atmosphere_enabled(next.mode)
 	next.rayleigh = level_get_slider(LEVEL.atmo_rayleigh.slider)
 	next.mie = level_get_slider(LEVEL.atmo_mie.slider)
 	next.ozone = level_get_slider(LEVEL.atmo_ozone.slider)
