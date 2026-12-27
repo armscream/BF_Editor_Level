@@ -259,8 +259,8 @@ level_volumetric_fog_sync_on_load :: proc() {
 }
 
 // level_climate_sync_on_load mirrors the atmosphere reconciler for the per-map
-// climate. The renderer does not consume the climate yet; the editor preview
-// and saved map sections are authoritative here.
+// climate; the map service pushes it to the renderer for day weather and the
+// solar arc.
 @(private)
 level_climate_sync_on_load :: proc() {
 	if LEVEL_DOC_VALUE.has_climate {

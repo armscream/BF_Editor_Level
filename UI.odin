@@ -13109,7 +13109,7 @@ level_write_atmosphere_readouts :: proc(settings: ^Core.Atmosphere_Settings) {
 		level_set_text(LEVEL.atmo_layer_speed[i].readout, fmt.tprintf("%.2f", layer.speed))
 		level_set_text(LEVEL.atmo_layer_scale[i].readout, fmt.tprintf("%.2f", layer.scale))
 	}
-	weather := Core.atmosphere_day_weather(settings^)
+	weather := Core.weather_day_sample(settings^, LEVEL.live_climate)
 	if settings.day_seed == 0 {
 		level_set_text(LEVEL.atmo_seed_status, "Seed 0: authored look (no day variation)")
 	} else {
