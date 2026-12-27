@@ -940,6 +940,8 @@ LEVEL_UI :: struct {
 	atmo_layer_speed:           [3]LEVEL_SLIDER,
 	atmo_layer_scale:           [3]LEVEL_SLIDER,
 	atmo_layer_kind:            [3]u64,
+	atmo_day_seed:              u64,
+	atmo_seed_status:           u64,
 	atmo_reset:                 u64,
 	atmo_status:                u64,
 	live_atmosphere:            Core.Atmosphere_Settings,
@@ -1098,8 +1100,18 @@ LEVEL_UI :: struct {
 	nvg_gain:            LEVEL_SLIDER,
 	thermal_mode_combo:  u64,
 	thermal_polarity_combo: u64,
+	thermal_sensor_combo: u64,
 	thermal_gain:        LEVEL_SLIDER,
+	thermal_fov_scale:   LEVEL_SLIDER,
 	thermal_misalignment: LEVEL_SLIDER,
+	thermal_integration: LEVEL_SLIDER,
+	thermal_hysteresis:  LEVEL_SLIDER,
+	optics_mask_attach:  u64,
+	optics_mask_clear:   u64,
+	optics_mask_status:  u64,
+	optics_mask_status_count: int,
+	optics_mask_brush_ids: [Optics.OPTICS_MAX_PLANES]CoreEditor.Level_Object_ID,
+	optics_mask_count:   int,
 	scope_settings:        Optics.Renderer_Scope_Settings,
 	scope_loaded:          bool,
 	optics_post:           Optics.Optics_Post_Settings,
@@ -1283,6 +1295,8 @@ NVG_PRESET_NAMES := [8]string{
 THERMAL_MODE_NAMES := [4]string{"Off", "Full thermal", "Patrol", "Outline"}
 @(private)
 THERMAL_POLARITY_NAMES := [2]string{"White hot", "Black hot"}
+@(private)
+THERMAL_SENSOR_NAMES := [4]string{"COTI 320x240", "ECOTI 640x480", "ENVG-B 640x480", "PSQ-42 640x512"}
 @(private)
 AA_NAMES       := [7]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "SMAA 1x + depth", "CMAA2"}
 @(private)
@@ -2987,6 +3001,12 @@ level_build_atmosphere :: proc(parent: u64) {
 		body, "atmo.wind_speed", "Wind speed (m/s)",
 		CoreUI.UI_Slider_Opts{min = 0, max = 60, value = LEVEL.live_atmosphere.wind_speed, step = 0.5},
 	)
+	LEVEL.atmo_day_seed = level_labeled_field(
+		body, "atmo.day_seed", "Day seed", "0",
+		"Deterministic daily weather seed. 0 keeps the authored look exact; non-zero varies overcast, visibility, haze, fog, clouds, moon and wind.",
+		20,
+	)
+	LEVEL.atmo_seed_status = level_label(body, "level.atmo.seed_status", "", &LEVEL_NOTE_STYLE)
 
 	for i in 0 ..< 3 {
 		layer := LEVEL.live_atmosphere.cloud_layers[i]
@@ -3481,13 +3501,46 @@ level_build_optics :: proc(parent: u64) {
 	LEVEL.thermal_polarity_combo = level_combo(
 		body, "level.optics.thermal_polarity", &LEVEL_CONTROL_STYLE, polarity_items[:], 0,
 	)
+	level_label(body, "level.optics.thermal_sensor.label", "Thermal sensor", &LEVEL_LABEL_STYLE)
+	sensor_items: [4]CoreUI.UI_Widget_String
+	level_combo_items(THERMAL_SENSOR_NAMES[:], sensor_items[:])
+	LEVEL.thermal_sensor_combo = level_combo(
+		body, "level.optics.thermal_sensor", &LEVEL_CONTROL_STYLE, sensor_items[:], 0,
+	)
 	LEVEL.thermal_gain = level_slider_row(
 		body, "optics.thermal_gain", "Thermal gain",
 		CoreUI.UI_Slider_Opts{min = 0.1, max = 10, value = 1, step = 0.05},
 	)
+	LEVEL.thermal_fov_scale = level_slider_row(
+		body, "optics.thermal_fov_scale", "Thermal FOV scale",
+		CoreUI.UI_Slider_Opts{min = 0.1, max = 4, value = 1, step = 0.01},
+	)
 	LEVEL.thermal_misalignment = level_slider_row(
 		body, "optics.thermal_misalignment", "Thermal misalignment",
 		CoreUI.UI_Slider_Opts{min = 0, max = 1, value = 0, step = 0.01},
+	)
+	LEVEL.thermal_integration = level_slider_row(
+		body, "optics.thermal_integration", "Thermal integration (s)",
+		CoreUI.UI_Slider_Opts{min = 0, max = 2, value = Optics.THERMAL_INTEGRATION_DEFAULT, step = 0.01},
+	)
+	LEVEL.thermal_hysteresis = level_slider_row(
+		body, "optics.thermal_hysteresis", "Thermal hysteresis",
+		CoreUI.UI_Slider_Opts{min = 0, max = 0.5, value = Optics.THERMAL_HYSTERESIS_DEFAULT, step = 0.005},
+	)
+
+	level_label(body, "level.optics.masks.label", "Mask planes", &LEVEL_LABEL_STYLE)
+	LEVEL.optics_mask_attach = level_button_tip(
+		body, "level.optics.mask_attach", "Attach selected plane", &LEVEL_BUTTON_STYLE,
+		level_optics_mask_attach_pressed, nil,
+		"Attaches the selected Plane/Quad/Box brush as an optics mask (NVG, thermal and scope) that tracks the brush transform. Multiple planes form multi-tube masks.",
+	)
+	LEVEL.optics_mask_clear = level_button_tip(
+		body, "level.optics.mask_clear", "Clear mask planes", &LEVEL_BUTTON_STYLE,
+		level_optics_mask_clear_pressed, nil,
+		"Detaches every attached mask plane.",
+	)
+	LEVEL.optics_mask_status = level_label(
+		body, "level.optics.mask_status", "No mask planes attached", &LEVEL_NOTE_STYLE,
 	)
 
 	level_tip(LEVEL.scope_mode, "Off, screen-space magnification, auxiliary scene view, or hybrid (screen-space below 3x, auxiliary above).")
@@ -3509,8 +3562,12 @@ level_build_optics :: proc(parent: u64) {
 	level_tip(LEVEL.nvg_gain.slider, "Manual NVG gain. Higher gain lifts shadow detail and clarity up to saturation, while adding scintillation snow and sparse photon speckle; excessive gain degrades the image.")
 	level_tip(LEVEL.thermal_mode_combo, "Thermal presentation: off, full thermal, patrol, or outline.")
 	level_tip(LEVEL.thermal_polarity_combo, "White-hot or black-hot thermal polarity.")
+	level_tip(LEVEL.thermal_sensor_combo, "Thermal sensor profile: resolution of the sensor G-buffer and its frame grid.")
 	level_tip(LEVEL.thermal_gain.slider, "Thermal sensor gain applied to the temperature field.")
+	level_tip(LEVEL.thermal_fov_scale.slider, "Crops the thermal field of view relative to the host view: 1 keeps the host FOV, smaller values zoom toward the optical axis.")
 	level_tip(LEVEL.thermal_misalignment.slider, "COTI clamp misalignment: shifts the thermal image against the NV scene at close range and converges at distance.")
+	level_tip(LEVEL.thermal_integration.slider, "Microbolometer temporal integration time constant in seconds. Higher values average sensor noise over time; 0 disables integration.")
+	level_tip(LEVEL.thermal_hysteresis.slider, "Thermal hysteresis deadband. Suppresses small frame-to-frame drift while still following real scene changes.")
 }
 
 @(private)
@@ -4666,11 +4723,11 @@ level_build_pcg :: proc(parent: u64) {
 	)
 	LEVEL.pcg_param_name_box = level_text_box_tip(
 		body, "level.pcg.param_name", "", &LEVEL_FIELD_STYLE, 64,
-		"Graph parameter name declared in .bgraph metadata (parameter:Name).",
+		"Graph parameter name declared in .bgraph metadata (parameter:Name). Built-ins Scale and Variation are always available per volume.",
 	)
 	LEVEL.pcg_param_value_box = level_text_box_tip(
 		body, "level.pcg.param_value", "", &LEVEL_FIELD_STYLE, 32,
-		"Bounds parameter override value; clamped to the declared range.",
+		"Bounds parameter override value; clamped to the declared range. Try Scale 0.4 with Variation 0.25 for a young stand, or Scale 1.8 with Variation 1.4 for old growth.",
 	)
 	LEVEL.pcg_param_set = level_button_tip(
 		body, "level.pcg.param_set", "Set Parameter", &LEVEL_BUTTON_STYLE,
@@ -5735,6 +5792,9 @@ level_pcg_param_set_pressed :: proc "c" (user: rawptr, widget: u64) {
 		return
 	}
 	defs := LEVEL_PCG_STATE_VALUE.graph_cache[cache_index].parameters[:]
+	effective_defs := level_pcg_parameter_defs_effective(defs, EXT.allocator)
+	defer level_pcg_parameter_defs_free(&effective_defs, EXT.allocator)
+	defs = effective_defs[:]
 	if len(defs) == 0 {
 		level_log("pcg: the selected graph declares no parameters\n", reveal = true)
 		return
@@ -6360,9 +6420,9 @@ level_sync_pcg_status :: proc() {
 			level_pcg_parameters_status_text(defs, generator.parameters[:]),
 		)
 	}
-	level_set_enabled(LEVEL.pcg_param_name_box, len(defs) > 0)
-	level_set_enabled(LEVEL.pcg_param_value_box, len(defs) > 0)
-	level_set_enabled(LEVEL.pcg_param_set, len(defs) > 0)
+	level_set_enabled(LEVEL.pcg_param_name_box, true)
+	level_set_enabled(LEVEL.pcg_param_value_box, true)
+	level_set_enabled(LEVEL.pcg_param_set, true)
 	level_set_enabled(LEVEL.pcg_param_reset, len(generator.parameters) > 0)
 	if LEVEL.pcg_attribute_status != 0 {
 		preview_index := level_pcg_preview_find(generator.id)
@@ -13014,6 +13074,7 @@ level_push_atmosphere :: proc(settings: ^Core.Atmosphere_Settings) {
 	level_set_slider(LEVEL.atmo_cloud_time_offset.slider, settings.cloud_time_offset)
 	level_set_slider(LEVEL.atmo_wind_direction.slider, settings.wind_direction)
 	level_set_slider(LEVEL.atmo_wind_speed.slider, settings.wind_speed)
+	level_set_text(LEVEL.atmo_day_seed, fmt.tprintf("%v", settings.day_seed))
 	for i in 0 ..< 3 {
 		layer := settings.cloud_layers[i]
 		level_set_slider(LEVEL.atmo_layer_coverage[i].slider, layer.coverage)
@@ -13047,6 +13108,19 @@ level_write_atmosphere_readouts :: proc(settings: ^Core.Atmosphere_Settings) {
 		level_set_text(LEVEL.atmo_layer_altitude[i].readout, fmt.tprintf("%.0f m", layer.altitude))
 		level_set_text(LEVEL.atmo_layer_speed[i].readout, fmt.tprintf("%.2f", layer.speed))
 		level_set_text(LEVEL.atmo_layer_scale[i].readout, fmt.tprintf("%.2f", layer.scale))
+	}
+	weather := Core.atmosphere_day_weather(settings^)
+	if settings.day_seed == 0 {
+		level_set_text(LEVEL.atmo_seed_status, "Seed 0: authored look (no day variation)")
+	} else {
+		level_set_text(
+			LEVEL.atmo_seed_status,
+			fmt.tprintf(
+				"Overcast %.2f | Visibility %.2f | Ground fog %.2f | Froxel fog %.2f | Wind %.1f m/s",
+				weather.overcast, weather.visibility, weather.ground_fog,
+				weather.froxel_fog, weather.wind_speed,
+			),
+		)
 	}
 }
 
@@ -13107,6 +13181,19 @@ level_sync_atmosphere :: proc() {
 	next.cloud_time_offset = level_get_slider(LEVEL.atmo_cloud_time_offset.slider)
 	next.wind_direction = level_get_slider(LEVEL.atmo_wind_direction.slider)
 	next.wind_speed = level_get_slider(LEVEL.atmo_wind_speed.slider)
+	if LEVEL.atmo_day_seed != 0 {
+		seed_buf: [32]u8
+		focused := level_focused()
+		seed_text := strings.trim_space(level_get_text(LEVEL.atmo_day_seed, seed_buf[:]))
+		if len(seed_text) == 0 {
+			next.day_seed = 0
+			if focused != LEVEL.atmo_day_seed do level_set_text(LEVEL.atmo_day_seed, "0")
+		} else if parsed, ok := strconv.parse_u64(seed_text, 10); ok {
+			next.day_seed = parsed
+		} else if focused != LEVEL.atmo_day_seed {
+			level_set_text(LEVEL.atmo_day_seed, fmt.tprintf("%v", LEVEL.live_atmosphere.day_seed))
+		}
+	}
 	for i in 0 ..< 3 {
 		layer := &next.cloud_layers[i]
 		layer.coverage = level_get_slider(LEVEL.atmo_layer_coverage[i].slider)
@@ -13399,6 +13486,76 @@ level_sync_post :: proc() {
 }
 
 @(private)
+level_optics_mask_attach_pressed :: proc "c" (user: rawptr, widget: u64) {
+	_ = user
+	_ = widget
+	context = runtime.default_context()
+	if len(LEVEL.selected_brush_ids) == 0 do return
+	id := LEVEL.selected_brush_ids[0]
+	idx := level_brush_index_by_id(id)
+	if idx < 0 do return
+	brush := &LEVEL_DOC_VALUE.surface.brushes[idx]
+	if brush.kind != .Plane && brush.kind != .Quad && brush.kind != .Box do return
+	for i in 0 ..< LEVEL.optics_mask_count {
+		if LEVEL.optics_mask_brush_ids[i] == id do return
+	}
+	if LEVEL.optics_mask_count >= len(LEVEL.optics_mask_brush_ids) do return
+	LEVEL.optics_mask_brush_ids[LEVEL.optics_mask_count] = id
+	LEVEL.optics_mask_count += 1
+}
+
+@(private)
+level_optics_mask_clear_pressed :: proc "c" (user: rawptr, widget: u64) {
+	_ = user
+	_ = widget
+	context = runtime.default_context()
+	LEVEL.optics_mask_count = 0
+	LEVEL.optics_mask_brush_ids = {}
+}
+
+// level_optics_plane_from_brush derives the world-space optics mask plane from a
+// Plane (X/Z), Quad or Box (X/Y) brush. The mask follows the brush transform.
+@(private)
+level_optics_plane_from_brush :: proc(brush: ^LEVEL_BRUSH) -> (mask: Optics.Optics_Plane_Mask, ok: bool) {
+	if brush == nil do return {}, false
+	right_local, up_local: [3]f32
+	hw, hh: f32
+	#partial switch brush.kind {
+	case .Plane:
+		right_local = {1, 0, 0}
+		up_local = {0, 0, 1}
+		hw = brush.size.x * 0.5
+		hh = brush.size.z * 0.5
+	case .Quad, .Box:
+		right_local = {1, 0, 0}
+		up_local = {0, 1, 0}
+		hw = brush.size.x * 0.5
+		hh = brush.size.y * 0.5
+	case:
+		return {}, false
+	}
+	if hw <= 1.0e-4 || hh <= 1.0e-4 do return {}, false
+	q := brush.rotation
+	qlen := math.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+	if qlen > 1.0e-6 {
+		q = quaternion(w = q.w / qlen, x = q.x / qlen, y = q.y / qlen, z = q.z / qlen)
+	}
+	mask = Optics.optics_plane_mask_default()
+	mask.enabled = true
+	mask.nvg = true
+	mask.thermal = true
+	mask.scope = true
+	mask.shape = .Circle
+	mask.center = brush.position
+	mask.right = brush_quat_rotate(q, right_local)
+	mask.up = brush_quat_rotate(q, up_local)
+	mask.half_width = hw
+	mask.half_height = hh
+	mask.softness = 0.06
+	return mask, true
+}
+
+@(private)
 level_write_optics_readouts :: proc(settings: ^Optics.Renderer_Scope_Settings) {
 	level_set_text(LEVEL.scope_magnification.readout, fmt.tprintf("%.1fx", settings.magnification))
 	if settings.resolution == 0 {
@@ -13423,7 +13580,10 @@ level_write_optics_readouts :: proc(settings: ^Optics.Renderer_Scope_Settings) {
 level_write_optics_post_readouts :: proc(post: ^Optics.Optics_Post_Settings) {
 	level_set_text(LEVEL.nvg_gain.readout, fmt.tprintf("%.0f", post.nvg_gain))
 	level_set_text(LEVEL.thermal_gain.readout, fmt.tprintf("%.2f", post.thermal_gain))
+	level_set_text(LEVEL.thermal_fov_scale.readout, fmt.tprintf("%.2f", post.thermal_fov_scale))
 	level_set_text(LEVEL.thermal_misalignment.readout, fmt.tprintf("%.2f", post.thermal_misalignment))
+	level_set_text(LEVEL.thermal_integration.readout, fmt.tprintf("%.2f s", post.thermal_integration))
+	level_set_text(LEVEL.thermal_hysteresis.readout, fmt.tprintf("%.3f", post.thermal_hysteresis))
 }
 
 @(private)
@@ -13432,8 +13592,12 @@ level_push_optics_post :: proc(post: ^Optics.Optics_Post_Settings) {
 	level_set_slider(LEVEL.nvg_gain.slider, post.nvg_gain)
 	level_set_selected(LEVEL.thermal_mode_combo, i32(post.thermal_mode))
 	level_set_selected(LEVEL.thermal_polarity_combo, i32(post.thermal_polarity))
+	level_set_selected(LEVEL.thermal_sensor_combo, i32(post.thermal_sensor))
 	level_set_slider(LEVEL.thermal_gain.slider, post.thermal_gain)
+	level_set_slider(LEVEL.thermal_fov_scale.slider, post.thermal_fov_scale)
 	level_set_slider(LEVEL.thermal_misalignment.slider, post.thermal_misalignment)
+	level_set_slider(LEVEL.thermal_integration.slider, post.thermal_integration)
+	level_set_slider(LEVEL.thermal_hysteresis.slider, post.thermal_hysteresis)
 	level_write_optics_post_readouts(post)
 }
 
@@ -13441,6 +13605,17 @@ level_push_optics_post :: proc(post: ^Optics.Optics_Post_Settings) {
 level_sync_optics :: proc() {
 	optics := level_optics_service()
 	if optics == nil || optics.scope_settings == nil || optics.set_scope_settings == nil do return
+	if LEVEL.optics_mask_status != 0 && LEVEL.optics_mask_status_count != LEVEL.optics_mask_count {
+		LEVEL.optics_mask_status_count = LEVEL.optics_mask_count
+		if LEVEL.optics_mask_count == 0 {
+			level_set_text(LEVEL.optics_mask_status, "No mask planes attached")
+		} else {
+			level_set_text(
+				LEVEL.optics_mask_status,
+				fmt.tprintf("%d mask plane(s) attached", LEVEL.optics_mask_count),
+			)
+		}
+	}
 	if !LEVEL.scope_loaded {
 		cur: Optics.Renderer_Scope_Settings
 		optics.scope_settings(&cur)
@@ -13521,8 +13696,35 @@ level_sync_optics :: proc() {
 	if idx := level_get_selected(LEVEL.thermal_polarity_combo); idx >= 0 && idx < i32(len(THERMAL_POLARITY_NAMES)) {
 		next_post.thermal_polarity = Optics.Thermal_Polarity(idx)
 	}
+	if idx := level_get_selected(LEVEL.thermal_sensor_combo); idx >= 0 && idx < i32(len(THERMAL_SENSOR_NAMES)) {
+		next_post.thermal_sensor = Optics.Thermal_Sensor_Preset(idx)
+	}
 	next_post.thermal_gain = level_get_slider(LEVEL.thermal_gain.slider)
+	next_post.thermal_fov_scale = level_get_slider(LEVEL.thermal_fov_scale.slider)
 	next_post.thermal_misalignment = level_get_slider(LEVEL.thermal_misalignment.slider)
+	next_post.thermal_integration = level_get_slider(LEVEL.thermal_integration.slider)
+	next_post.thermal_hysteresis = level_get_slider(LEVEL.thermal_hysteresis.slider)
+	desired_masks: [Optics.OPTICS_MAX_PLANES]Optics.Optics_Plane_Mask
+	active_masks := 0
+	for i in 0 ..< LEVEL.optics_mask_count {
+		id := LEVEL.optics_mask_brush_ids[i]
+		idx := level_brush_index_by_id(id)
+		if idx < 0 do continue
+		if mask, ok := level_optics_plane_from_brush(&LEVEL_DOC_VALUE.surface.brushes[idx]); ok {
+			if active_masks < len(desired_masks) {
+				desired_masks[active_masks] = mask
+				LEVEL.optics_mask_brush_ids[active_masks] = id
+				active_masks += 1
+			}
+		}
+	}
+	if active_masks != LEVEL.optics_mask_count {
+		for i in active_masks ..< LEVEL.optics_mask_count {
+			LEVEL.optics_mask_brush_ids[i] = CoreEditor.LEVEL_OBJECT_ID_INVALID
+		}
+		LEVEL.optics_mask_count = active_masks
+	}
+	next_post.masks = desired_masks
 	if next_post != cur_post {
 		optics.set_post_settings(&next_post)
 		LEVEL.optics_post = next_post
