@@ -91,6 +91,9 @@ LEVEL_FILE_SECTION_LAYER_ENTITIES :: u32(26)
 LEVEL_FILE_SECTION_ATMOSPHERE :: u32(33)
 // Per-map froxel volumetric fog configuration. Absent when the map uses defaults.
 LEVEL_FILE_SECTION_VOLUMETRIC_FOG :: u32(34)
+// Per-map climate geography/season that conditions the weather seed. Absent when
+// the map uses the default Temperate climate.
+LEVEL_FILE_SECTION_CLIMATE :: u32(35)
 // Additive PCG asset variant tags produced by `.bvar` manifest expansion,
 // aligned with the PCG_GENERATORS and GENERATOR_EXTRAS asset order.
 LEVEL_FILE_SECTION_PCG_ASSET_TAGS :: u32(29)
@@ -2410,6 +2413,13 @@ level_file_encode :: proc() -> (data: []u8, ok: bool) {
 		level_file_push_section(&sections, LEVEL_FILE_SECTION_VOLUMETRIC_FOG, &fog_writer)
 	}
 
+	if LEVEL_DOC_VALUE.has_climate {
+		climate_writer: LEVEL_WRITER
+		encoded := Core.climate_settings_encode(LEVEL_DOC_VALUE.climate)
+		level_writer_bytes(&climate_writer, encoded[:])
+		level_file_push_section(&sections, LEVEL_FILE_SECTION_CLIMATE, &climate_writer)
+	}
+
 	if mapdb := EXT.mapdb; mapdb != nil && mapdb.has_map != nil && mapdb.has_map() {
 		physics_entries := level_physics_collect_mapdb(EXT.allocator)
 		defer level_physics_entries_free(&physics_entries, EXT.allocator)
@@ -2477,6 +2487,8 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	has_atmosphere: bool
 	volumetric_fog: Core.Volumetric_Fog_Settings
 	has_volumetric_fog: bool
+	climate: Core.Climate_Settings
+	has_climate: bool
 	physics_entries: [dynamic]LEVEL_PHYSICS_ENTITY
 	defer level_physics_entries_free(&physics_entries, EXT.allocator)
 	success := false
@@ -2693,6 +2705,12 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 		volumetric_fog = value
 		has_volumetric_fog = true
 	}
+	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_CLIMATE); bytes != nil {
+		value, ok := Core.climate_settings_decode(bytes)
+		if !ok do return false
+		climate = value
+		has_climate = true
+	}
 	if bytes := formats.container_section(&container, LEVEL_FILE_SECTION_PHYSICS); bytes != nil {
 		reader := LEVEL_READER{data = bytes}
 		value, ok := level_file_read_physics(&reader, EXT.allocator)
@@ -2721,6 +2739,8 @@ level_file_decode :: proc(data: []u8, base_blevel_path := "") -> bool {
 	LEVEL_DOC_VALUE.has_atmosphere = has_atmosphere
 	LEVEL_DOC_VALUE.volumetric_fog = volumetric_fog
 	LEVEL_DOC_VALUE.has_volumetric_fog = has_volumetric_fog
+	LEVEL_DOC_VALUE.climate = climate
+	LEVEL_DOC_VALUE.has_climate = has_climate
 	LEVEL_NEXT_OBJECT_ID = next_id
 	// A sidecar load replaces the authored layers. Bump the document version so
 	// the render mesh republishes and the material graph restore runs even when

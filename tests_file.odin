@@ -91,6 +91,7 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 		cloud_time_offset = 125.0,
 		wind_direction = 1.3,
 		wind_speed = 22.0,
+		day_seed = 0x0123456789ABCDEF,
 		cloud_layers = {
 			{coverage = 0.6, density = 0.8, altitude = 3200.0, speed = 0.4, scale = 1.2, kind = .Stratus},
 			{coverage = 0.3, density = 0.4, altitude = 6000.0, speed = 1.1, scale = 0.9, kind = .Altocumulus},
@@ -109,6 +110,24 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	}
 	LEVEL_DOC_VALUE.volumetric_fog = volumetric_fog
 	LEVEL_DOC_VALUE.has_volumetric_fog = true
+
+	climate := Core.Climate_Settings {
+		biome           = .Coastal,
+		season          = .Autumn,
+		season_phase    = 0.4,
+		latitude_deg    = -33.5,
+		elevation_m     = 420.0,
+		world_seed      = 0x0123456789ABCDEF,
+		temp_offset_c   = 1.5,
+		precip_bias     = -0.2,
+		humidity_bias   = 0.1,
+		wind_bias       = 0.3,
+		dust_bias       = 0.05,
+		snow_line_m     = 1800.0,
+		weather_enabled = false,
+	}
+	LEVEL_DOC_VALUE.climate = climate
+	LEVEL_DOC_VALUE.has_climate = true
 
 	brush_index := level_brush_add_primitive(
 		&LEVEL_DOC_VALUE.surface, .Box, {1, 2, 3},
@@ -160,6 +179,8 @@ test_blevel_roundtrip_terrain_splat_brush :: proc(t: ^testing.T) {
 	testing.expect_value(t, LEVEL_DOC_VALUE.atmosphere, atmosphere)
 	testing.expect(t, LEVEL_DOC_VALUE.has_volumetric_fog, "volumetric fog section round-trips")
 	testing.expect_value(t, LEVEL_DOC_VALUE.volumetric_fog, volumetric_fog)
+	testing.expect(t, LEVEL_DOC_VALUE.has_climate, "climate section round-trips")
+	testing.expect_value(t, LEVEL_DOC_VALUE.climate, climate)
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.fog_color, [3]f32{0.4, 0.5, 0.7})
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.color_saturation, f32(1.3))
 	testing.expect_value(t, LEVEL_DOC_VALUE.post.color_contrast, f32(1.1))

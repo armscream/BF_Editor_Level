@@ -194,6 +194,7 @@ level_file_load_for_bmap :: proc(bmap_path: string, allocator: mem.Allocator) ->
 	level_post_sync_on_load()
 	level_atmosphere_sync_on_load()
 	level_volumetric_fog_sync_on_load()
+	level_climate_sync_on_load()
 	level_material_sync_from_mapdb_on_load()
 	// Restoring a level must put the viewport on the terrain it just loaded, not
 	// leave the camera where the editor's whole-scene auto-frame would fling it.
@@ -254,6 +255,23 @@ level_volumetric_fog_sync_on_load :: proc() {
 	if Core.engine_mapdb_volumetric_fog_settings(&settings) {
 		LEVEL_DOC_VALUE.volumetric_fog = settings
 		LEVEL_DOC_VALUE.has_volumetric_fog = true
+	}
+}
+
+// level_climate_sync_on_load mirrors the atmosphere reconciler for the per-map
+// climate. The renderer does not consume the climate yet; the editor preview
+// and saved map sections are authoritative here.
+@(private)
+level_climate_sync_on_load :: proc() {
+	if LEVEL_DOC_VALUE.has_climate {
+		settings := LEVEL_DOC_VALUE.climate
+		_ = Core.engine_mapdb_set_climate_settings(&settings)
+		return
+	}
+	settings: Core.Climate_Settings
+	if Core.engine_mapdb_climate_settings(&settings) {
+		LEVEL_DOC_VALUE.climate = settings
+		LEVEL_DOC_VALUE.has_climate = true
 	}
 }
 

@@ -242,6 +242,7 @@ LEVEL_TIGHT_FIELD_STYLE := CoreUI.UI_Widget_Style {
 LEVEL_SECTION :: enum u8 {
 	Environment,
 	Atmosphere,
+	Climate_Weather,
 	Post,
 	Volumetric_Fog,
 	Chunks,
@@ -255,7 +256,7 @@ LEVEL_SECTION :: enum u8 {
 	Validation,
 	Optics,
 }
-LEVEL_SECTION_COUNT :: 14
+LEVEL_SECTION_COUNT :: 15
 
 // LEVEL_HIERARCHY_KIND tags each tree row: MapDB entities, authoring brushes or
 // the synthetic group that holds the brushes.
@@ -956,6 +957,28 @@ LEVEL_UI :: struct {
 	live_vfog:                  Core.Volumetric_Fog_Settings,
 	vfog_loaded:                bool,
 	vfog_doc_version:           u64,
+
+	// Climate & weather conditioning (per-map).
+	clim_enabled:               u64,
+	clim_biome:                 u64,
+	clim_season:                u64,
+	clim_season_phase:          LEVEL_SLIDER,
+	clim_latitude:              LEVEL_SLIDER,
+	clim_elevation:             LEVEL_SLIDER,
+	clim_temp_offset:           LEVEL_SLIDER,
+	clim_precip_bias:           LEVEL_SLIDER,
+	clim_humidity_bias:         LEVEL_SLIDER,
+	clim_wind_bias:             LEVEL_SLIDER,
+	clim_dust_bias:             LEVEL_SLIDER,
+	clim_snow_line:             LEVEL_SLIDER,
+	clim_world_seed:            u64,
+	clim_reset:                 u64,
+	clim_status:                u64,
+	clim_readout:               u64,
+	clim_sample:                u64,
+	live_climate:               Core.Climate_Settings,
+	clim_loaded:                bool,
+	clim_doc_version:           u64,
 
 	// Post chain.
 	exposure_combo: u64,
@@ -1975,6 +1998,7 @@ level_section_title :: proc(section: LEVEL_SECTION) -> string {
 	switch section {
 	case .Environment: return "Environment / HDR"
 	case .Atmosphere:  return "Atmosphere / Sky"
+	case .Climate_Weather: return "Climate / Weather"
 	case .Post:        return "Post Processing"
 	case .Volumetric_Fog: return "Volumetric Fog"
 	case .Chunks:      return "Project Chunks"
@@ -1999,6 +2023,8 @@ level_section_tip :: proc(section: LEVEL_SECTION) -> string {
 		return "Sky cubemap and interior lights. Apply rebakes the environment live."
 	case .Atmosphere:
 		return "Per-map Hillaire atmosphere and procedural cloud deck. Saved with the map, independent of project defaults."
+	case .Climate_Weather:
+		return "Per-map biome, season, latitude and elevation that condition the procedural weather seed. Saved with the map."
 	case .Post:
 		return "Per-level post chain and render quality. Post saves with the level; graphics quality saves to the project."
 	case .Volumetric_Fog:
@@ -2713,6 +2739,7 @@ level_shared_init :: proc() {
 	LEVEL.hierarchy_revision = ~u64(0)
 	LEVEL.live_atmosphere = Core.atmosphere_settings_default()
 	LEVEL.live_vfog = Core.volumetric_fog_settings_default()
+	LEVEL.live_climate = Core.climate_settings_default()
 	LEVEL.hierarchy_generator_signature = ~u64(0)
 	LEVEL.hierarchy_prefab_signature = ~u64(0)
 	LEVEL.hierarchy_socket_signature = ~u64(0)
@@ -2795,6 +2822,7 @@ level_build_panel :: proc "c" (
 	log.info("[BF_Editor_Level] build panel: sections")
 	level_build_hdr(LEVEL.column)
 	level_build_atmosphere(LEVEL.column)
+	level_build_climate(LEVEL.column)
 	level_build_post(LEVEL.column)
 	level_build_volumetric_fog(LEVEL.column)
 	level_build_optics(LEVEL.column)
@@ -2814,6 +2842,7 @@ level_build_panel :: proc "c" (
 	level_load_environment_field()
 	level_load_post()
 	level_load_atmosphere()
+	level_load_climate()
 	level_load_volumetric_fog()
 	level_viewport_controls_build()
 	log.info("[BF_Editor_Level] build panel: done")
@@ -7055,6 +7084,9 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	if level_doc_version() != LEVEL.vfog_doc_version {
 		level_load_volumetric_fog()
 	}
+	if level_doc_version() != LEVEL.clim_doc_version {
+		level_load_climate()
+	}
 	if level_doc_version() != LEVEL.hdr_doc_version {
 		level_load_environment_field()
 	}
@@ -7104,6 +7136,7 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 			level_load_project_fields()
 			level_load_post()
 			level_load_atmosphere()
+			level_load_climate()
 			level_load_volumetric_fog()
 			LEVEL.scope_loaded = false
 			LEVEL.optics_post_loaded = false
@@ -7126,6 +7159,7 @@ level_step :: proc "c" (user: rawptr, dt: f32) {
 	level_sync_hdr()
 	level_sync_post()
 	level_sync_atmosphere()
+	level_sync_climate()
 	level_sync_volumetric_fog()
 	level_sync_optics()
 	level_sync_gfx()

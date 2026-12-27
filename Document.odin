@@ -35,12 +35,15 @@ LEVEL_DOC :: struct {
 	// defaults.
 	post:           Core.Level_Post_Settings,
 	has_post:       bool,
-	// atmosphere / volumetric_fog mirror the .bmap ATMOSPHERE and
-	// VOLUMETRIC_FOG sections. has_* is false when the map uses engine defaults.
+	// atmosphere / volumetric_fog / climate mirror the .bmap ATMOSPHERE,
+	// VOLUMETRIC_FOG and CLIMATE sections. has_* is false when the map uses
+	// engine defaults.
 	atmosphere:          Core.Atmosphere_Settings,
 	has_atmosphere:      bool,
 	volumetric_fog:      Core.Volumetric_Fog_Settings,
 	has_volumetric_fog:  bool,
+	climate:             Core.Climate_Settings,
+	has_climate:         bool,
 }
 
 @(private)
@@ -180,6 +183,8 @@ level_doc_reset_layers :: proc() {
 	LEVEL_DOC_VALUE.has_atmosphere = false
 	LEVEL_DOC_VALUE.volumetric_fog = {}
 	LEVEL_DOC_VALUE.has_volumetric_fog = false
+	LEVEL_DOC_VALUE.climate = {}
+	LEVEL_DOC_VALUE.has_climate = false
 	// A generated material belongs to the old document's surface; the new one
 	// starts on the prototype until the user applies a graph again.
 	LEVEL_MATERIAL.applied = false
