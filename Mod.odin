@@ -549,6 +549,7 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	level_remove_dialog(LEVEL_DIALOG_BRUSH_SOURCE, &EXT.brush_source_dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_SOCKET_PREVIEW, &EXT.socket_preview_dialog_registered)
 	level_destroy_viewport_icons()
+	level_climate_preview_on_deactivate()
 	level_free_all()
 }
 
