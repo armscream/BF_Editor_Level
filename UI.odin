@@ -1004,6 +1004,10 @@ LEVEL_UI :: struct {
 	live_preview:               Core.Weather_Preview_Settings,
 	clim_loaded:                bool,
 	clim_doc_version:           u64,
+	clim_readout_atmo:          Core.Atmosphere_Settings,
+	clim_readout_climate:       Core.Climate_Settings,
+	clim_readout_preview:       Core.Weather_Preview_Settings,
+	clim_readout_valid:         bool,
 
 	// Post chain.
 	exposure_combo: u64,

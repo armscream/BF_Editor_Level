@@ -249,6 +249,7 @@ level_load_climate :: proc() {
 	}
 	doc_version := level_doc_version()
 	doc_changed := !LEVEL.clim_loaded || LEVEL.clim_doc_version != doc_version
+	if doc_changed do LEVEL.clim_readout_valid = false
 	LEVEL.live_climate = settings
 	LEVEL.clim_loaded = true
 	LEVEL.clim_doc_version = doc_version
@@ -354,9 +355,21 @@ level_sync_climate_preview_enabled :: proc(preview: ^Core.Weather_Preview_Settin
 }
 
 @(private)
-level_write_climate_readouts :: proc() {
+level_write_climate_readouts :: proc(force := false) {
 	climate := &LEVEL.live_climate
 	preview := &LEVEL.live_preview
+	// Skip the day sample and formatted readouts on steady frames; the sub-day
+	// status tracks camera movement, so keep refreshing while scrubbing it.
+	if !force && !preview.time_override && LEVEL.clim_readout_valid &&
+	   LEVEL.clim_readout_climate == climate^ &&
+	   LEVEL.clim_readout_preview == preview^ &&
+	   LEVEL.clim_readout_atmo == LEVEL.live_atmosphere {
+		return
+	}
+	LEVEL.clim_readout_atmo = LEVEL.live_atmosphere
+	LEVEL.clim_readout_climate = climate^
+	LEVEL.clim_readout_preview = preview^
+	LEVEL.clim_readout_valid = true
 	level_set_text(LEVEL.clim_season_phase.readout, fmt.tprintf("%.2f", climate.season_phase))
 	level_set_text(LEVEL.clim_latitude.readout, fmt.tprintf("%.1f deg", climate.latitude_deg))
 	level_set_text(LEVEL.clim_elevation.readout, fmt.tprintf("%.0f m", climate.elevation_m))
@@ -372,8 +385,8 @@ level_write_climate_readouts :: proc() {
 	level_set_text(
 		LEVEL.clim_readout,
 		fmt.tprintf(
-			"Mean %.1f C | Snow line %.0f m | Precip %.0f%% | Storm %.0f%% | Dust %.0f%% | Wind x%.2f",
-			normals.temp_mean_c, normals.snow_line_m,
+			"Mean %.1f C | Diurnal %.1f C | Snow line %.0f m | Precip %.0f%% | Storm %.0f%% | Dust %.0f%% | Wind x%.2f",
+			normals.temp_mean_c, normals.diurnal_range_c, normals.snow_line_m,
 			normals.precip_prob * 100.0, normals.storm_prob * 100.0,
 			normals.dust_prob * 100.0, normals.wind_scale,
 		),
@@ -388,10 +401,11 @@ level_write_climate_readouts :: proc() {
 	level_set_text(
 		LEVEL.clim_sample,
 		fmt.tprintf(
-			"%s: %.1f C | Wind air %.1f C | Wind chill %.1f C | %s %.2f | Storm %.2f | Overcast %.2f",
+			"%s: %.1f C | Dew %.1f | Wind air %.1f C | Wind chill %.1f C | %s %.2f | Storm %.2f | Overcast %.2f | Cloud %.0f m | Vis %.2f | Wind %.1f m/s",
 			sample_label,
-			weather.ambient_temp_c, weather.wind_temp_c, weather.wind_chill_c,
+			weather.ambient_temp_c, weather.dew_point_c, weather.wind_temp_c, weather.wind_chill_c,
 			precip_name, weather.precip_intensity, weather.storm_intensity, weather.overcast,
+			weather.cloud_base_m, weather.visibility, weather.wind_speed,
 		),
 	)
 	level_write_climate_preview_status(weather, preview^)
