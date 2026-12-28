@@ -932,8 +932,10 @@ level_pcg_evaluate_generator :: proc(id: CoreEditor.Level_Object_ID, allow_async
 	graph_hash := graph_info.source_hash
 	generator.uses_splat_routing = graph_info.uses_splat_routing
 	level_pcg_graph_cache_store(generator, &graph_info)
+	effective_defs := level_pcg_parameter_defs_effective(graph_info.parameters[:], allocator)
+	defer level_pcg_parameter_defs_free(&effective_defs, allocator)
 	resolved_parameters := level_pcg_parameters_resolve(
-		graph_info.parameters[:], generator.parameters[:], allocator,
+		effective_defs[:], generator.parameters[:], allocator,
 	)
 	defer level_pcg_parameters_resolved_free(&resolved_parameters, allocator)
 	graph_source := len(graph_info.source) > 0 ? strings.clone(graph_info.source, allocator) : ""

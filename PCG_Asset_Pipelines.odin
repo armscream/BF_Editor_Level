@@ -67,6 +67,8 @@ LEVEL_PCG_VARIATION_RULES :: struct {
 	max_tilt_degrees:           f32,
 	sink_offset:                f32,
 	density_scale:              f32,
+	base_scale:                 f32,
+	variation_amount:           f32,
 	use_foliage_seed_semantics: bool,
 }
 
@@ -177,6 +179,8 @@ level_pcg_variation_rules_from_node :: proc(
 		max_tilt_degrees = clamp(level_pcg_config_f32(graph, node, "Max Tilt Degrees", 45), 0, 180),
 		sink_offset    = level_pcg_config_f32(graph, node, "Sink Offset", 0),
 		density_scale  = max(level_pcg_config_f32(graph, node, "Density Scale", 1), 0),
+		base_scale     = 1,
+		variation_amount = 1,
 		use_foliage_seed_semantics = level_pcg_config_bool(
 			graph, node, "Use Foliage Seed Semantics", false,
 		),
@@ -213,6 +217,12 @@ level_pcg_asset_type_value_from_node :: proc(
 ) -> (value: LEVEL_PCG_ASSET_TYPE_VALUE, ok: bool) {
 	value.input_node_id = node.id
 	value.rules = level_pcg_variation_rules_from_node(env.graph, node)
+	value.rules.base_scale = max(
+		level_pcg_parameter_value(env.input.parameters, LEVEL_PCG_BUILTIN_PARAM_SCALE, 1), 0.001,
+	)
+	value.rules.variation_amount = clamp(
+		level_pcg_parameter_value(env.input.parameters, LEVEL_PCG_BUILTIN_PARAM_VARIATION, 1), 0, 2,
+	)
 	value.enforce_socket_rules = level_pcg_config_bool(env.graph, node, "Enforce Socket Rules", true)
 	if text, found := level_pcg_config_text(env.graph, node, "Anchor Socket"); found {
 		value.socket_rule.anchor = strings.trim_space(text)
@@ -604,6 +614,7 @@ level_pcg_variation_pick_variant :: proc(
 	sample_index: u64,
 ) -> int {
 	if len(usable) == 0 do return -1
+	if value.rules.variation_amount <= 1e-4 do return usable[0]
 	switch value.rules.pick {
 	case .Round_Robin:
 		return usable[int(sample_index % u64(len(usable)))]
@@ -663,20 +674,26 @@ level_pcg_variation_apply :: proc(
 	)
 
 	scale := [3]f32{1, 1, 1}
+	variation := value.rules.variation_amount
+	base_scale := value.rules.base_scale
 	if value.rules.uniform_scale {
-		s := level_pcg_rng_range(&rng, value.rules.scale_min[0], value.rules.scale_max[0])
+		s := level_pcg_variation_scale_axis(
+			&rng, value.rules.scale_min[0], value.rules.scale_max[0], variation, base_scale,
+		)
 		scale = {s, s, s}
 	} else {
 		for axis in 0 ..< 3 {
-			scale[axis] = level_pcg_rng_range(&rng, value.rules.scale_min[axis], value.rules.scale_max[axis])
+			scale[axis] = level_pcg_variation_scale_axis(
+				&rng, value.rules.scale_min[axis], value.rules.scale_max[axis], variation, base_scale,
+			)
 		}
 	}
 	out.scale *= scale
 
 	deg_to_rad := f32(math.PI) / 180
-	yaw := level_pcg_rng_signed(&rng) * (value.rules.yaw_range * 0.5 * deg_to_rad)
-	pitch := level_pcg_rng_signed(&rng) * (value.rules.pitch_range * 0.5 * deg_to_rad)
-	roll := level_pcg_rng_signed(&rng) * (value.rules.roll_range * 0.5 * deg_to_rad)
+	yaw := level_pcg_rng_signed(&rng) * (value.rules.yaw_range * 0.5 * deg_to_rad) * variation
+	pitch := level_pcg_rng_signed(&rng) * (value.rules.pitch_range * 0.5 * deg_to_rad) * variation
+	roll := level_pcg_rng_signed(&rng) * (value.rules.roll_range * 0.5 * deg_to_rad) * variation
 	q_yaw := level_pcg_quat_from_axis_angle({0, 1, 0}, yaw)
 	q_pitch := level_pcg_quat_from_axis_angle({1, 0, 0}, pitch)
 	q_roll := level_pcg_quat_from_axis_angle({0, 0, 1}, roll)
@@ -719,8 +736,18 @@ level_pcg_brush_quat_normalize :: proc(q: quaternion128) -> quaternion128 {
 }
 
 @(private)
-level_pcg_rng_range :: proc(rng: ^u64, lo, hi: f32) -> f32 {
-	return lo + (hi - lo) * level_pcg_rng_unit(rng)
+level_pcg_variation_scale_axis :: proc(
+	rng: ^u64,
+	lo_in, hi_in, variation, base_scale: f32,
+) -> f32 {
+	lo := lo_in
+	hi := hi_in
+	if hi < lo do lo, hi = hi, lo
+	mid := (lo + hi) * 0.5
+	half := (hi - lo) * 0.5
+	spread := max(half * variation, abs(mid) * max(variation - 1, 0) * 0.5)
+	signed := level_pcg_rng_signed(rng)
+	return max((mid + signed * spread) * base_scale, f32(0.001))
 }
 
 @(private)

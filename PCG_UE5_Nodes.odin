@@ -732,8 +732,10 @@ level_pcg_eval_get_graph_parameter :: proc(
 	}
 	if !found {
 		defs := level_pcg_graph_parameters_read(env.graph, env.allocator)
-		defer level_pcg_parameter_defs_free(&defs, env.allocator)
-		for def in defs {
+		effective := level_pcg_parameter_defs_effective(defs[:], env.allocator)
+		level_pcg_parameter_defs_free(&defs, env.allocator)
+		defer level_pcg_parameter_defs_free(&effective, env.allocator)
+		for def in effective {
 			if strings.equal_fold(def.name, name) {
 				value = def.default_value
 				found = true

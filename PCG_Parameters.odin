@@ -39,6 +39,36 @@ LEVEL_PCG_PARAMETER_VALIDATION :: enum u8 {
 	Invalid_Value,
 }
 
+LEVEL_PCG_BUILTIN_PARAM_SCALE :: "Scale"
+LEVEL_PCG_BUILTIN_PARAM_VARIATION :: "Variation"
+
+// Built-in per-volume parameters are always available as bounds overrides even
+// when the graph does not declare them. Asset Type variation rules read them as
+// scale and variation multipliers so one species can drive a uniform young
+// stand (Scale 0.4, Variation 0.25) or a varied old-growth grove (Scale 1.8,
+// Variation 1.4) purely through per-bounds overrides.
+@(private)
+LEVEL_PCG_BUILTIN_PARAMETERS := [2]formats.PCG_Graph_Parameter{
+	{
+		name          = LEVEL_PCG_BUILTIN_PARAM_SCALE,
+		description   = "Per-volume base scale multiplier for placed assets (young vs old growth)",
+		default_value = 1,
+		min_value     = 0.05,
+		max_value     = 10,
+		have_min      = true,
+		have_max      = true,
+	},
+	{
+		name          = LEVEL_PCG_BUILTIN_PARAM_VARIATION,
+		description   = "Per-volume variation amount (0 = uniform, 1 = authored ranges, up to 2 = exaggerated)",
+		default_value = 1,
+		min_value     = 0,
+		max_value     = 2,
+		have_min      = true,
+		have_max      = true,
+	},
+}
+
 LEVEL_PCG_PARAMETER_ENTRY :: struct {
 	name:          string, // borrowed from the parameter definitions
 	description:   string, // borrowed from the parameter definitions
@@ -104,6 +134,41 @@ level_pcg_parameter_defs_free :: proc(
 	}
 	if defs^ != nil do delete(defs^)
 	defs^ = nil
+}
+
+@(private)
+level_pcg_parameter_defs_effective :: proc(
+	defs: []formats.PCG_Graph_Parameter,
+	allocator: mem.Allocator,
+) -> [dynamic]formats.PCG_Graph_Parameter {
+	out := make(
+		[dynamic]formats.PCG_Graph_Parameter, 0,
+		len(defs) + len(LEVEL_PCG_BUILTIN_PARAMETERS), allocator,
+	)
+	for def in defs do append(&out, level_pcg_parameter_def_clone(def, allocator))
+	for builtin in LEVEL_PCG_BUILTIN_PARAMETERS {
+		declared := false
+		for def in defs {
+			if strings.equal_fold(def.name, builtin.name) {
+				declared = true
+				break
+			}
+		}
+		if !declared do append(&out, level_pcg_parameter_def_clone(builtin, allocator))
+	}
+	return out
+}
+
+@(private)
+level_pcg_parameter_value :: proc(
+	parameters: []LEVEL_PCG_PARAMETER_VALUE,
+	name: string,
+	fallback: f32,
+) -> f32 {
+	for parameter in parameters {
+		if strings.equal_fold(parameter.name, name) do return parameter.value
+	}
+	return fallback
 }
 
 @(private)
@@ -682,7 +747,9 @@ level_pcg_parameters_status_text :: proc(
 	overrides: []LEVEL_PCG_PARAMETER_VALUE,
 	allocator := context.temp_allocator,
 ) -> string {
-	resolved := level_pcg_parameters_resolve(defs, overrides, allocator)
+	effective := level_pcg_parameter_defs_effective(defs, allocator)
+	defer level_pcg_parameter_defs_free(&effective, allocator)
+	resolved := level_pcg_parameters_resolve(effective[:], overrides, allocator)
 	defer level_pcg_parameters_resolved_free(&resolved, allocator)
 	b := strings.builder_make(allocator)
 	defer strings.builder_destroy(&b)

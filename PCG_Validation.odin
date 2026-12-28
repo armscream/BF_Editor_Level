@@ -113,6 +113,9 @@ level_pcg_validation_parameter_declared :: proc(names: []string, name: string) -
 	for existing in names {
 		if strings.equal_fold(existing, name) do return true
 	}
+	for builtin in LEVEL_PCG_BUILTIN_PARAMETERS {
+		if strings.equal_fold(builtin.name, name) do return true
+	}
 	return false
 }
 

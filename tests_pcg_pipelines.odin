@@ -276,6 +276,78 @@ level_pcg_test_find_type_node :: proc(graph: ^NG.Node_Graph, type_name: string) 
 	return NG.INVALID_GRAPH_NODE_ID
 }
 
+@(private)
+pcg_builtin_eval :: proc(
+	t: ^testing.T,
+	graph: ^NG.Node_Graph,
+	terrain: ^LEVEL_PCG_TERRAIN_SNAPSHOT,
+	assets: []LEVEL_PCG_ASSET,
+	parameters: []LEVEL_PCG_PARAMETER_VALUE,
+) -> LEVEL_PCG_EVAL_RESULT {
+	input := LEVEL_PCG_EVAL_INPUT {
+		generator_id = 150,
+		seed         = 23,
+		bounds       = mth.AABB{min = {0, 0, 0}, max = {2, 0, 2}},
+		have_bounds  = true,
+		terrain      = terrain,
+		assets       = assets,
+		parameters   = parameters,
+	}
+	result := level_pcg_evaluate_graph(graph, input, context.allocator)
+	testing.expect(t, result.ok && len(result.points) > 0, "builtin parameter evaluation")
+	return result
+}
+
+@(test)
+test_pcg_builtin_scale_and_variation_parameters :: proc(t: ^testing.T) {
+	terrain := pcg_pipeline_test_flat_terrain()
+	defer level_pcg_terrain_snapshot_free(&terrain, context.allocator)
+	assets := pcg_pipeline_test_assets()
+	defer pcg_pipeline_test_assets_free(assets)
+
+	graph := pcg_pipeline_test_graph(method = LEVEL_PCG_PLACE_METHOD_GRID)
+	defer NG.Graph_Free_Storage(&graph)
+	asset_node := level_pcg_test_find_type_node(&graph, LEVEL_PCG_ASSET_TYPE_NODE)
+	for key in ([6]string{"Scale X Min", "Scale X Max", "Scale Y Min", "Scale Y Max", "Scale Z Min", "Scale Z Max"}) {
+		value := f32(1)
+		if key == "Scale X Max" || key == "Scale Y Max" || key == "Scale Z Max" do value = 3
+		NG.Graph_Set_Config_Value(&graph, asset_node, key, NG.Graph_Value(value))
+	}
+
+	uniform := pcg_builtin_eval(t, &graph, &terrain, assets, []LEVEL_PCG_PARAMETER_VALUE{
+		{name = "Scale", value = 0.5},
+		{name = "Variation", value = 0},
+	})
+	defer level_pcg_eval_result_free(&uniform, context.allocator)
+	for point in uniform.points {
+		testing.expect(t, abs(point.scale.x - 1) < 1e-3 && abs(point.scale.y - 1) < 1e-3 &&
+			abs(point.scale.z - 1) < 1e-3, "Scale and Variation=0 give deterministic midpoint scale")
+		testing.expect_value(t, point.asset_slot, u32(0))
+	}
+
+	exaggerated := pcg_builtin_eval(t, &graph, &terrain, assets, []LEVEL_PCG_PARAMETER_VALUE{
+		{name = "Scale", value = 1},
+		{name = "Variation", value = 2},
+	})
+	defer level_pcg_eval_result_free(&exaggerated, context.allocator)
+	lo := f32(1e30)
+	hi := f32(-1e30)
+	for point in exaggerated.points {
+		lo = min(lo, point.scale.x)
+		hi = max(hi, point.scale.x)
+	}
+	testing.expectf(t, hi - lo > 1.5, "Variation above 1 expands the scale range (%.2f..%.2f)", lo, hi)
+
+	defaults := pcg_builtin_eval(t, &graph, &terrain, assets, nil)
+	defer level_pcg_eval_result_free(&defaults, context.allocator)
+	for point in defaults.points {
+		testing.expect(
+			t, point.scale.x >= 1 - 1e-3 && point.scale.x <= 3 + 1e-3,
+			"default variation keeps authored scale range",
+		)
+	}
+}
+
 @(test)
 test_pcg_asset_type_named_socket_anchoring :: proc(t: ^testing.T) {
 	terrain := pcg_pipeline_test_flat_terrain()
