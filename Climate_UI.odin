@@ -36,7 +36,7 @@ CLIMATE_SEASON_NAMES := [Core.CLIMATE_SEASON_COUNT]string{
 	"Winter",
 }
 @(private)
-CLIMATE_PRECIP_NAMES := [5]string{"None", "Rain", "Snow", "Sleet", "Dust"}
+CLIMATE_PRECIP_NAMES := [6]string{"None", "Rain", "Snow", "Sleet", "Dust", "Hail"}
 
 @(private)
 level_build_climate :: proc(parent: u64) {
