@@ -40,9 +40,12 @@ LEVEL_PCG_TYPE_ASSET_TYPE :: "asset_type"
 LEVEL_PCG_COLOUR_POINTS :: CGUI.Colour{0.42, 0.82, 0.55, 1}
 LEVEL_PCG_COLOUR_ASSET_TYPE :: CGUI.Colour{0.95, 0.72, 0.35, 1}
 
-LEVEL_PCG_MAX_POINTS :: 16384
+// Budgets scale with the authoring target: a stress map scatters several
+// thousand instances per generator, so the preview/commit/rejection caps must
+// not silently truncate a normal large-map generator.
+LEVEL_PCG_MAX_POINTS :: 32768
 LEVEL_PCG_POINT_SET_CAPACITY :: 64
-LEVEL_PCG_COMMIT_CAP :: 512
+LEVEL_PCG_COMMIT_CAP :: 16384
 LEVEL_PCG_MAX_GENERATORS :: 256
 LEVEL_PCG_MAX_CLIPBOARD :: 64
 
@@ -310,7 +313,7 @@ LEVEL_PCG_SAMPLER_HINT :: struct {
 	id_stable:   bool,
 }
 
-LEVEL_PCG_REJECTED_CAP :: 4096
+LEVEL_PCG_REJECTED_CAP :: 16384
 
 LEVEL_PCG_NODE_STAT :: struct {
 	node_index:     u32,

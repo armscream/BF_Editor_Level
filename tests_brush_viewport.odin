@@ -88,8 +88,9 @@ viewport_brush_test_install :: proc(
 		push_external_command  = test_undo_push,
 		drop_external_commands = test_undo_drop,
 	}
-	EXT.widgets = service
-	EXT.ep = ep
+	// Escape analysis is told explicitly that these point at caller-owned storage.
+	EXT.widgets = cast(^CoreUI.UI_Widget_Service)rawptr(service)
+	EXT.ep = cast(^CoreEditor.Editor_Extension_Point)rawptr(ep)
 	EXT.built = true
 	LEVEL.viewport_overlay_shown = false
 	LEVEL_MODES.active = .Geometry

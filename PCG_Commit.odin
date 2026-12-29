@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:path/filepath"
 import "core:strings"
 import Core "../../Core"
+import CoreSchema "../../Core/Schema"
 import formats "../../Shared/Asset_Formats"
 import CoreEditor "../../Core/Editor"
 import mth "../../Core/BF_Math"
@@ -535,6 +536,78 @@ level_pcg_commit_default_set_transform :: proc(
 	return Core.engine_mapdb_set_entity_transform(entity_index, transform)
 }
 
+// level_pcg_commit_default_apply_archetype adds the archetype's authored
+// components and system attachments to a freshly committed entity. The point
+// already owns the transform and the generator asset supplies the render model
+// source, so those legacy keys are skipped (only the archetype's render flags
+// are merged). Existing component/system records are left alone so manual
+// tweaks on a committed entity survive a re-commit.
+@(private)
+level_pcg_commit_default_apply_archetype :: proc(entity_index: u32, archetype_key: string) {
+	if EXT.schemas == nil || len(archetype_key) == 0 do return
+	desc := CoreSchema.archetype_find(&EXT.schemas.archetypes, archetype_key)
+	if desc == nil do return
+
+	for component in desc.components {
+		if component.type_key == "transform" || component.type_key == "light" do continue
+		if component.type_key == "render_model" {
+			for field in component.fields {
+				if field.name != "flags" do continue
+				flags := [1]Core.Component_Field_Value{field}
+				_ = Core.engine_mapdb_set_component(entity_index, "render_model", "", flags[:])
+			}
+			continue
+		}
+		if level_pcg_commit_entity_has_component(entity_index, component.type_key, component.name) {
+			continue
+		}
+		_ = Core.engine_mapdb_add_component(
+			entity_index, component.type_key, component.name, component.fields,
+		)
+	}
+
+	for system in desc.systems {
+		if level_pcg_commit_entity_has_system(entity_index, system.type_key) do continue
+		_ = Core.engine_mapdb_add_system_attachment(
+			entity_index, system.type_key, system.enabled, system.config,
+		)
+	}
+}
+
+@(private)
+level_pcg_commit_entity_has_component :: proc(entity_index: u32, type_key, name: string) -> bool {
+	count := Core.engine_mapdb_component_count(entity_index)
+	for i in 0 ..< count {
+		info: Core.Map_DB_Component_Info
+		if Core.engine_mapdb_component_at(entity_index, i, &info).error != .None do continue
+		key := ""
+		if info.type_key != nil && info.type_key_length > 0 {
+			key = string(info.type_key[:info.type_key_length])
+		}
+		instance := ""
+		if info.name != nil && info.name_length > 0 {
+			instance = string(info.name[:info.name_length])
+		}
+		if strings.equal_fold(key, type_key) && strings.equal_fold(instance, name) do return true
+	}
+	return false
+}
+
+@(private)
+level_pcg_commit_entity_has_system :: proc(entity_index: u32, type_key: string) -> bool {
+	count := Core.engine_mapdb_system_count(entity_index)
+	for i in 0 ..< count {
+		info: Core.Map_DB_System_Info
+		if Core.engine_mapdb_system_at(entity_index, i, &info).error != .None do continue
+		key := ""
+		if info.type_key != nil && info.type_key_length > 0 {
+			key = string(info.type_key[:info.type_key_length])
+		}
+		if strings.equal_fold(key, type_key) do return true
+	}
+	return false
+}
+
 @(private)
 level_pcg_commit_default_set_archetype :: proc(
 	user: rawptr,
@@ -542,7 +615,9 @@ level_pcg_commit_default_set_archetype :: proc(
 	archetype: string,
 ) -> Core.Map_DB_Service_Result {
 	_ = user
-	return Core.engine_mapdb_set_entity_archetype(entity_index, archetype)
+	result := Core.engine_mapdb_set_entity_archetype(entity_index, archetype)
+	if result.error == .None do level_pcg_commit_default_apply_archetype(entity_index, archetype)
+	return result
 }
 
 @(private)
