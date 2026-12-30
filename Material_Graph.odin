@@ -951,12 +951,32 @@ level_material_graph_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 		lg_input("Normal Tangent", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{0, 0, 1}), LEVEL_MATERIAL_NORMAL_COLOUR),
 		lg_input("Specular", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.5)), LEVEL_MATERIAL_SPECULAR_COLOUR),
 		lg_input("Roughness", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.8)), LEVEL_MATERIAL_ROUGHNESS_COLOUR),
+		lg_input("Porosity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
 		lg_input("Anisotropy", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
 		lg_input("POM/SPOM", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
 		lg_input("Emissive Colour", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{})),
 		lg_input("Opacity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))),
 		lg_input("Opacity Mask", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))),
 		lg_input("Temperature", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.34))),
+		lg_input("Material Attributes", LEVEL_MATERIAL_MATERIALATTRS, CGUI.Graph_Value("")),
+	}
+	// PBR materials add a thin-surface subsurface tint; a terrain heightfield has
+	// no thin surface, so only the PBR sink exposes it.
+	pbr_output_ports := []CGUI.Graph_Port_Desc{
+		lg_input("Base Colour", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{0.8, 0.8, 0.8})),
+		lg_input("Metallic", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
+		lg_input("AO", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))),
+		lg_input("Normal Tangent", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{0, 0, 1}), LEVEL_MATERIAL_NORMAL_COLOUR),
+		lg_input("Specular", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.5)), LEVEL_MATERIAL_SPECULAR_COLOUR),
+		lg_input("Roughness", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.8)), LEVEL_MATERIAL_ROUGHNESS_COLOUR),
+		lg_input("Porosity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
+		lg_input("Anisotropy", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
+		lg_input("POM/SPOM", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
+		lg_input("Emissive Colour", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{})),
+		lg_input("Opacity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))),
+		lg_input("Opacity Mask", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))),
+		lg_input("Temperature", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.34))),
+		lg_input("Subsurface Colour", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{})),
 		lg_input("Material Attributes", LEVEL_MATERIAL_MATERIALATTRS, CGUI.Graph_Value("")),
 	}
 	shading_model := CGUI.Graph_Config_Entry{
@@ -979,7 +999,7 @@ level_material_graph_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 	))
 	CGUI.Graph_Register_Type(model, lg_type(
 		LEVEL_MATERIAL_PBR_OUTPUT, "Output", "A regular PBR material output",
-		output_ports,
+		pbr_output_ports,
 		nil,
 		[]CGUI.Graph_Config_Entry{
 			// false = POM, true = Silhouette POM.
@@ -1207,12 +1227,27 @@ level_material_migrate_config :: proc(model: ^CGUI.Node_Graph) {
 			if _, has := CGUI.Graph_Get_Config_Value(model, node.id, entry.key); has do continue
 			CGUI.Graph_Set_Config_Value(model, node.id, entry.key, entry.value)
 		}
+		if node.type_name == "Make Material Attributes" || node.type_name == "Break Material Attributes" {
+			direction := node.type_name == "Make Material Attributes" ? CGUI.Graph_Port_Direction.Input : CGUI.Graph_Port_Direction.Output
+			if level_graph_port_id(model, node.id, "Porosity", direction).index == 0 {
+				CGUI.Graph_Add_Port(&node, level_material_attribute_port(
+					direction, "Porosity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0)),
+				))
+				added_port = true
+			}
+			continue
+		}
 		if node.type_name != LEVEL_MATERIAL_GRAPH_OUTPUT && node.type_name != LEVEL_MATERIAL_PBR_OUTPUT {
 			continue
 		}
-		if level_graph_port_id(model, node.id, "Temperature", .Input).index != 0 do continue
-		CGUI.Graph_Add_Port(&node, lg_input("Temperature", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.34))))
-		added_port = true
+		if level_graph_port_id(model, node.id, "Temperature", .Input).index == 0 {
+			CGUI.Graph_Add_Port(&node, lg_input("Temperature", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.34))))
+			added_port = true
+		}
+		if level_graph_port_id(model, node.id, "Porosity", .Input).index == 0 {
+			CGUI.Graph_Add_Port(&node, lg_input("Porosity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))))
+			added_port = true
+		}
 	}
 	if added_port do CGUI.Graph_Geometry_Invalidate(model)
 }

@@ -38,12 +38,14 @@ level_material_attribute_descs :: proc(
 	append(&descs, level_material_attribute_port(direction, "Normal Tangent", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{0, 0, 1}), LEVEL_MATERIAL_NORMAL_COLOUR))
 	append(&descs, level_material_attribute_port(direction, "Specular", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.5)), LEVEL_MATERIAL_SPECULAR_COLOUR))
 	append(&descs, level_material_attribute_port(direction, "Roughness", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.8)), LEVEL_MATERIAL_ROUGHNESS_COLOUR))
+	append(&descs, level_material_attribute_port(direction, "Porosity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))))
 	append(&descs, level_material_attribute_port(direction, "Anisotropy", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))))
 	append(&descs, level_material_attribute_port(direction, "POM/SPOM", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))))
 	append(&descs, level_material_attribute_port(direction, "Emissive Colour", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{})))
 	append(&descs, level_material_attribute_port(direction, "Opacity", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))))
 	append(&descs, level_material_attribute_port(direction, "Opacity Mask", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(1))))
 	append(&descs, level_material_attribute_port(direction, "Temperature", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.34))))
+	append(&descs, level_material_attribute_port(direction, "Subsurface Colour", LEVEL_MATERIAL_VEC3, CGUI.Graph_Value(CGUI.Vec3{})))
 	return descs[:]
 }
 
@@ -418,11 +420,34 @@ level_material_register_extended_catalog :: proc(model: ^CGUI.Node_Graph) {
 		},
 		[]CGUI.Graph_Port_Desc{lg_output("Out", LEVEL_MATERIAL_FLOAT)},
 	))
-	CGUI.Graph_Register_Type(model, lg_type("Derive Normal Z", "Utility", "Reconstructs a unit normal Z from a tangent XY",
+	CGUI.Graph_Register_Type(model, lg_type("Derive Normal Z", "Utility", "Reconstructs a unit tangent normal from a two-channel normal map's R and G (0..1)",
 		[]CGUI.Graph_Port_Desc{
-			lg_input("Input", LEVEL_MATERIAL_VEC2, CGUI.Graph_Value(CGUI.Vec2{0, 0})),
+			lg_input("R", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.5)), LEVEL_MATERIAL_CHANNEL_COLOURS[0]),
+			lg_input("G", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.5)), LEVEL_MATERIAL_CHANNEL_COLOURS[1]),
 		},
-		[]CGUI.Graph_Port_Desc{lg_output("Out", LEVEL_MATERIAL_VEC3)},
+		[]CGUI.Graph_Port_Desc{
+			lg_output("Normal", LEVEL_MATERIAL_VEC3, LEVEL_MATERIAL_NORMAL_COLOUR),
+		},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Separate AO & Specular", "Utility", "Splits a packed AO/Specular channel around 0.5 using Contrast",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Value", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0.5))),
+		},
+		[]CGUI.Graph_Port_Desc{
+			lg_output("AO", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_ROUGHNESS_COLOUR),
+			lg_output("Specular", LEVEL_MATERIAL_FLOAT, LEVEL_MATERIAL_SPECULAR_COLOUR),
+		},
+		[]CGUI.Graph_Config_Entry{
+			{key = "Contrast", value = CGUI.Graph_Value(f32(1))},
+		},
+	))
+	CGUI.Graph_Register_Type(model, lg_type("Derive Porosity", "Utility", "Derives porosity from metallic (1 - Metallic)",
+		[]CGUI.Graph_Port_Desc{
+			lg_input("Metallic", LEVEL_MATERIAL_FLOAT, CGUI.Graph_Value(f32(0))),
+		},
+		[]CGUI.Graph_Port_Desc{
+			lg_output("Porosity", LEVEL_MATERIAL_FLOAT),
+		},
 	))
 	CGUI.Graph_Register_Type(model, lg_type("Rotate About Axis", "Utility", "Rodrigues rotation of a vector about an axis",
 		[]CGUI.Graph_Port_Desc{
@@ -523,7 +548,8 @@ lm_material_attributes :: proc(
 		// Break node read the pins directly.
 		names := [?]string{
 			"Base Colour", "Metallic", "AO", "Normal Tangent", "Specular", "Roughness",
-			"Anisotropy", "POM/SPOM", "Emissive Colour", "Opacity", "Opacity Mask", "Temperature",
+			"Porosity", "Anisotropy", "POM/SPOM", "Emissive Colour", "Opacity", "Opacity Mask",
+			"Temperature", "Subsurface Colour",
 		}
 		acc := level_material_ir_input(ctx, node, names[0])
 		for name in names[1:] {
@@ -791,15 +817,42 @@ level_material_ir_extended :: proc(
 		return shader_graph.ternary(b, .Clamp, value, shader_graph.f32_expr(b, 0), shader_graph.f32_expr(b, 1)), true
 
 	case "Derive Normal Z":
-		input := level_material_ir_input(ctx, node, "Input")
-		x := shader_graph.split(b, input, 0)
-		y := shader_graph.split(b, input, 1)
+		r := level_material_ir_input(ctx, node, "R")
+		g := level_material_ir_input(ctx, node, "G")
+		two := shader_graph.f32_expr(b, 2)
+		one := shader_graph.f32_expr(b, 1)
+		x := shader_graph.binary(b, .Sub, shader_graph.binary(b, .Mul, r, two), one)
+		y := shader_graph.binary(b, .Sub, shader_graph.binary(b, .Mul, g, two), one)
 		x2 := shader_graph.binary(b, .Mul, x, x)
 		y2 := shader_graph.binary(b, .Mul, y, y)
-		one := shader_graph.f32_expr(b, 1)
 		z2 := shader_graph.binary(b, .Sub, one, shader_graph.binary(b, .Add, x2, y2))
 		z := shader_graph.unary(b, .Sqrt, shader_graph.binary(b, .Max, z2, shader_graph.f32_expr(b, 0)))
 		return shader_graph.unary(b, .Normalize, shader_graph.compose(b, x, y, z)), true
+
+	case "Separate AO & Specular":
+		value := level_material_ir_input(ctx, node, "Value")
+		contrast := level_material_config_f32(ctx, node, "Contrast", 1)
+		half := shader_graph.f32_expr(b, 0.5)
+		centred := shader_graph.binary(b, .Sub, value, half)
+		scaled := shader_graph.binary(
+			b, .Add,
+			shader_graph.binary(b, .Mul, centred, shader_graph.f32_expr(b, contrast)),
+			half,
+		)
+		specular := shader_graph.ternary(
+			b, .Clamp, scaled, shader_graph.f32_expr(b, 0), shader_graph.f32_expr(b, 1),
+		)
+		if port != nil && port.name == "AO" {
+			return shader_graph.unary(b, .One_Minus, specular), true
+		}
+		return specular, true
+
+	case "Derive Porosity":
+		metallic := level_material_ir_input(ctx, node, "Metallic")
+		inverse := shader_graph.unary(b, .One_Minus, metallic)
+		return shader_graph.ternary(
+			b, .Clamp, inverse, shader_graph.f32_expr(b, 0), shader_graph.f32_expr(b, 1),
+		), true
 
 	case "Rotate About Axis":
 		input := level_material_ir_input(ctx, node, "Input")

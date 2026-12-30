@@ -114,7 +114,7 @@ test_material_catalog_has_terrain_sinks_and_switches :: proc(t: ^testing.T) {
 		defer delete(inputs)
 		for want in ([]string{
 			"Base Colour", "Metallic", "AO", "Normal Tangent", "Specular",
-			"Roughness", "Anisotropy", "POM/SPOM", "Emissive Colour",
+			"Roughness", "Porosity", "Anisotropy", "POM/SPOM", "Emissive Colour",
 			"Opacity", "Opacity Mask",
 		}) {
 			testing.expectf(t, inputs[want], "output input %s", want)

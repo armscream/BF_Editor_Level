@@ -1492,3 +1492,107 @@ test_opacity_mask_emits_alpha_discard :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(glsl, "discard;"), "alpha test discard:\n%s", glsl)
 	testing.expect(t, strings.contains(glsl, "0.25"))
 }
+
+// The packed-channel helper nodes lower into the shader graph, and Porosity is
+// exposed as a material output wired through the surface IR to the fragment.
+@(test)
+test_packed_channel_nodes_and_porosity_output :: proc(t: ^testing.T) {
+	model := test_component_model()
+	defer level_material_test_clear(&model)
+	model.policy.type_compatible = level_material_type_compatible
+
+	sampler := CGUI.Graph_Add_Typed_Node(&model, "Texture Sampler", {0, 0})
+	CGUI.Graph_Set_Config_Value(
+		&model, sampler, LEVEL_MATERIAL_TEXTURE_KEY, CGUI.Graph_Value("textures/pack.btex"),
+	)
+	derive_normal := CGUI.Graph_Add_Typed_Node(&model, "Derive Normal Z", {0, 200})
+	split_pack := CGUI.Graph_Add_Typed_Node(&model, "Separate AO & Specular", {0, 400})
+	CGUI.Graph_Set_Config_Value(&model, split_pack, "Contrast", CGUI.Graph_Value(f32(2)))
+	derive_porosity := CGUI.Graph_Add_Typed_Node(&model, "Derive Porosity", {0, 600})
+	out := CGUI.Graph_Add_Typed_Node(&model, LEVEL_MATERIAL_GRAPH_OUTPUT, {400, 0})
+
+	sampler_r := test_output_component(&model, sampler, "RGBA", "R")
+	sampler_g := test_output_component(&model, sampler, "RGBA", "G")
+	derive_r := test_component_port(&model, derive_normal, "R")
+	derive_g := test_component_port(&model, derive_normal, "G")
+	derive_out := test_output_port(&model, derive_normal, "Normal")
+	normal_in := test_component_port(&model, out, "Normal Tangent")
+	testing.expect(
+		t,
+		sampler_r != nil && sampler_g != nil && derive_r != nil && derive_g != nil &&
+		derive_out != nil && normal_in != nil,
+		"Derive Normal Z takes R and G and outputs Normal",
+	)
+	if sampler_r != nil && derive_r != nil {
+		CGUI.Graph_Connect(&model, sampler, sampler_r.id, derive_normal, derive_r.id, {})
+	}
+	if sampler_g != nil && derive_g != nil {
+		CGUI.Graph_Connect(&model, sampler, sampler_g.id, derive_normal, derive_g.id, {})
+	}
+	if derive_out != nil && normal_in != nil {
+		CGUI.Graph_Connect(&model, derive_normal, derive_out.id, out, normal_in.id, {})
+	}
+
+	pack_value := test_component_port(&model, split_pack, "Value")
+	ao_out := test_output_port(&model, split_pack, "AO")
+	spec_out := test_output_port(&model, split_pack, "Specular")
+	ao_in := test_component_port(&model, out, "AO")
+	spec_in := test_component_port(&model, out, "Specular")
+	porosity_metallic := test_component_port(&model, derive_porosity, "Metallic")
+	porosity_out := test_output_port(&model, derive_porosity, "Porosity")
+	porosity_in := test_component_port(&model, out, "Porosity")
+	testing.expect(
+		t,
+		pack_value != nil && ao_out != nil && spec_out != nil && ao_in != nil && spec_in != nil &&
+		porosity_metallic != nil && porosity_out != nil && porosity_in != nil,
+		"packed split and porosity pins exist",
+	)
+	if sampler_r != nil && pack_value != nil {
+		CGUI.Graph_Connect(&model, sampler, sampler_r.id, split_pack, pack_value.id, {})
+	}
+	if ao_out != nil && ao_in != nil {
+		CGUI.Graph_Connect(&model, split_pack, ao_out.id, out, ao_in.id, {})
+	}
+	if spec_out != nil && spec_in != nil {
+		CGUI.Graph_Connect(&model, split_pack, spec_out.id, out, spec_in.id, {})
+	}
+	if sampler_g != nil && porosity_metallic != nil {
+		CGUI.Graph_Connect(&model, sampler, sampler_g.id, derive_porosity, porosity_metallic.id, {})
+	}
+	if porosity_out != nil && porosity_in != nil {
+		CGUI.Graph_Connect(&model, derive_porosity, porosity_out.id, out, porosity_in.id, {})
+	}
+
+	b: shader_graph.Builder
+	shader_graph.builder_init(&b)
+	defer shader_graph.builder_destroy(&b)
+	mat, ok := level_material_graph_to_ir(&model, &b)
+	testing.expect(t, ok, "the packed-channel graph lowers")
+	if mat == nil do return
+
+	if mat.surface.normal_tangent == nil {
+		testing.expect(t, false, "normal tangent lowers from Derive Normal Z")
+	} else {
+		testing.expect_value(t, mat.surface.normal_tangent.op, shader_graph.Op.Normalize)
+	}
+	if mat.surface.ao == nil {
+		testing.expect(t, false, "AO lowers from Separate AO & Specular")
+	} else {
+		testing.expect_value(t, mat.surface.ao.op, shader_graph.Op.One_Minus)
+	}
+	if mat.surface.specular == nil {
+		testing.expect(t, false, "Specular lowers from Separate AO & Specular")
+	} else {
+		testing.expect_value(t, mat.surface.specular.op, shader_graph.Op.Clamp)
+	}
+	if mat.surface.porosity == nil {
+		testing.expect(t, false, "Porosity lowers from Derive Porosity")
+	} else {
+		testing.expect_value(t, mat.surface.porosity.op, shader_graph.Op.Clamp)
+	}
+
+	for &s in mat.samplers do s.bindless = 1
+	glsl := shader_graph.emit_terrain_fragment(mat, context.allocator)
+	defer delete(glsl, context.allocator)
+	testing.expectf(t, strings.contains(glsl, "bf_porosity"), "porosity reaches the fragment:\n%s", glsl)
+}

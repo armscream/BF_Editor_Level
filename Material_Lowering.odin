@@ -80,12 +80,14 @@ level_material_graph_to_ir :: proc(
 		normal_tangent = level_material_ir_output_channel(&ctx, out, "Normal Tangent"),
 		specular       = level_material_ir_output_channel(&ctx, out, "Specular"),
 		roughness      = level_material_ir_output_channel(&ctx, out, "Roughness"),
+		porosity       = level_material_ir_output_channel(&ctx, out, "Porosity"),
 		anisotropy     = level_material_ir_output_channel(&ctx, out, "Anisotropy"),
 		pom            = level_material_ir_pom(&ctx, out),
 		emissive       = level_material_ir_output_channel(&ctx, out, "Emissive Colour"),
 		opacity        = level_material_ir_output_channel(&ctx, out, "Opacity"),
 		opacity_mask   = level_material_ir_output_channel(&ctx, out, "Opacity Mask"),
 		temperature    = level_material_ir_output_channel(&ctx, out, "Temperature"),
+		subsurface     = pbr_sink ? level_material_ir_output_channel(&ctx, out, "Subsurface Colour") : nil,
 	}
 	// The parallax depth is baked into the shader, so it is a scalar config on
 	// the output node rather than a graph expression.
@@ -125,6 +127,10 @@ level_material_derive_features :: proc(
 	if level_material_output_connected(ctx, out, "Emissive Colour") do features |= {.Emissive}
 	if level_material_output_connected(ctx, out, "POM/SPOM") do features |= {.POM}
 	if level_material_output_connected(ctx, out, "Opacity Mask") do features |= {.Alpha_Test}
+	if out.type_name == LEVEL_MATERIAL_PBR_OUTPUT &&
+	   level_material_output_connected(ctx, out, "Subsurface Colour") {
+		features |= {.Subsurface}
+	}
 	if out.type_name == LEVEL_MATERIAL_PBR_OUTPUT &&
 	   (level_material_config_bool(ctx, out, LEVEL_MATERIAL_TRANSPARENT_KEY) ||
 	    level_material_output_connected(ctx, out, "Opacity")) {
