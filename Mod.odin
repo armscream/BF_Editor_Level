@@ -222,6 +222,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 		if !level_service_register(ctx, api) {
 			log.warn("[BF_Editor_Level] failed to register the Level Authoring Service")
 		}
+		if !api.add_system(ctx, Core.System_Registration {
+			name    = LEVEL_MATERIAL_BAKE_SYSTEM_NAME,
+			execute = level_material_bake_step,
+			info    = Core.System_Info{stage = .Update, domain = .Editor},
+		}) {
+			log.warn("[BF_Editor_Level] failed to register the material bake system")
+		}
 	}
 	if EXT.ep != nil && EXT.ep.api_version >= 32 && EXT.ep.add_step != nil {
 		_ = EXT.ep.add_step(EXT.ep, rawptr(&EXT), level_step)
@@ -574,6 +581,7 @@ module_unload :: proc(ctx: ^Core.Lib_Context) {
 	level_io_unregister()
 	level_undo_drop_all()
 	level_free_all()
+	level_material_bake_shutdown()
 	LEVEL = {}
 	LEVEL_AUTHORING_REVISION = 0
 	LEVEL_NEXT_OBJECT_ID = 0
@@ -826,6 +834,7 @@ level_free_all :: proc() {
 	level_doc_free()
 	level_graph_free()
 	level_material_graph_free()
+	level_material_bake_cancel_work()
 	level_material_file_free()
 	level_pcg_graph_free()
 	level_script_graph_free()

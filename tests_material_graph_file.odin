@@ -11,6 +11,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 import Core "../../Core"
 import CGUI "../../Modules/BF_UI/facade"
 import formats "../../Shared/Asset_Formats"
@@ -609,4 +610,94 @@ test_material_slot_graph_source_and_container_bake :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_roots, "unrelated material in the slot container is preserved")
 	testing.expect(t, found_bark, "the slot material is baked into its own container")
+}
+
+@(test)
+test_material_file_async_bake_request_applies_bmat :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	old_settings := EXT.settings
+	old_renderer := EXT.renderer
+	old_ep := EXT.ep
+	defer {
+		level_material_bake_cancel_work()
+		EXT.allocator = old_allocator
+		EXT.settings = old_settings
+		EXT.renderer = old_renderer
+		EXT.ep = old_ep
+	}
+	level_material_bake_cancel_work()
+	EXT.allocator = context.allocator
+	EXT.renderer = nil
+	EXT.ep = nil
+
+	temp, temp_err := os.temp_directory(context.allocator)
+	if temp_err != nil do return
+	defer delete(temp, context.allocator)
+	root, root_err := filepath.join({temp, "bf_material_file_async_bake"}, context.allocator)
+	if root_err != nil do return
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+	_ = os.remove_all(root)
+	if os.make_directory_all(root) != nil do return
+
+	settings: Core.Project_Settings
+	settings.asset_root = root
+	settings.asset_root_absolute = root
+	EXT.settings = &settings
+
+	src := formats.Material_Graph_Source {
+		name               = "Brick",
+		base_color_factor  = {0.8, 0.7, 0.6, 1},
+		emissive_factor    = {0, 0, 0},
+		emissive_strength  = 1,
+		metallic_factor    = 0.25,
+		roughness_factor   = 0.5,
+		occlusion_strength = 1,
+	}
+	text := formats.material_graph_build_text(src, context.allocator)
+	defer delete(text, context.allocator)
+	graph_path, graph_err := filepath.join({root, "Brick.bgraph"}, context.allocator)
+	if graph_err != nil do return
+	defer delete(graph_path, context.allocator)
+	if os.write_entire_file(graph_path, transmute([]byte)text) != nil do return
+
+	testing.expect(t, level_material_file_bake_request(graph_path))
+	for _ in 0 ..< 2000 {
+		level_material_bake_consume(&LEVEL_MATERIAL_BAKE)
+		level_material_bake_apply_ready()
+		if !LEVEL_MATERIAL_BAKE.active && !LEVEL_MATERIAL_BAKE.pending &&
+		   !LEVEL_MATERIAL_BAKE.ready {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+
+	bmat_path, bmat_err := filepath.join({root, "materials", "materials.bmat"}, context.allocator)
+	if bmat_err != nil do return
+	defer delete(bmat_path, context.allocator)
+	data, read_err := os.read_entire_file(bmat_path, context.allocator)
+	if read_err != nil {
+		testing.expect(t, false, "the async bake should write materials.bmat")
+		return
+	}
+	defer delete(data, context.allocator)
+	view, parsed := formats.bmat_view_parse(data, context.allocator)
+	if !parsed {
+		testing.expect(t, false, "the async bake container should parse")
+		return
+	}
+	defer formats.bmat_view_destroy(&view)
+	found_brick := false
+	for &material in view.materials {
+		if formats.bmat_material_name(&view, &material) == "Brick" {
+			found_brick = true
+			break
+		}
+	}
+	testing.expect(t, found_brick, "the async request bakes the material into materials.bmat")
 }

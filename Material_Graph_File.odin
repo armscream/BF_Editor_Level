@@ -279,7 +279,7 @@ level_material_file_save_to :: proc(path: string) -> bool {
 		return false
 	}
 	level_string_own(&LEVEL_MATERIAL_FILE.path, path, EXT.allocator)
-	_ = level_material_file_bake_apply(LEVEL_MATERIAL_FILE.path)
+	_ = level_material_file_bake_request(LEVEL_MATERIAL_FILE.path)
 	return true
 }
 
@@ -554,6 +554,7 @@ level_material_file_graph_save_dialog :: proc "c" (user: rawptr, path: [^]u8, pa
 
 @(private)
 level_material_file_step :: proc() {
+	level_material_bake_apply_ready()
 	if !LEVEL_MATERIAL_FILE.built do return
 	_ = level_graph_panel_step(
 		LEVEL_MATERIAL_FILE.gui, LEVEL_MATERIAL_FILE.panel, LEVEL_MATERIAL_FILE.inspector,
