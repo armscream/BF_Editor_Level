@@ -5,6 +5,7 @@
 // lowering carries the glTF factors/flags into the material IR.
 package BF_Editor_Level
 
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -488,4 +489,124 @@ test_material_file_bake_apply_writes_materials_bmat :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_other, "unrelated material entry is preserved")
 	testing.expect(t, found_brick, "the baked material is present")
+}
+
+@(test)
+test_material_slot_graph_source_and_container_bake :: proc(t: ^testing.T) {
+	sync.mutex_lock(&TEST_SERVICE_MUTEX)
+	defer sync.mutex_unlock(&TEST_SERVICE_MUTEX)
+
+	old_allocator := EXT.allocator
+	old_settings := EXT.settings
+	old_renderer := EXT.renderer
+	old_ep := EXT.ep
+	defer {
+		EXT.allocator = old_allocator
+		EXT.settings = old_settings
+		EXT.renderer = old_renderer
+		EXT.ep = old_ep
+	}
+	EXT.allocator = context.allocator
+	EXT.renderer = nil
+	EXT.ep = nil
+
+	rel := level_material_file_slot_graph_source(
+		"foliage/materials/birch.bmat", "bark", context.allocator,
+	)
+	defer delete(rel, context.allocator)
+	testing.expect_value(t, rel, "graphs/materials/birch_bark.bgraph")
+
+	temp, temp_err := os.temp_directory(context.allocator)
+	if temp_err != nil do return
+	defer delete(temp, context.allocator)
+	root, root_err := filepath.join({temp, "bf_material_slot_bake"}, context.allocator)
+	if root_err != nil do return
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+	_ = os.remove_all(root)
+	if os.make_directory_all(root) != nil do return
+
+	container_path, container_err := filepath.join(
+		{root, "foliage", "materials", "birch.bmat"}, context.allocator,
+	)
+	if container_err != nil do return
+	defer delete(container_path, context.allocator)
+	roots := formats.BMAT_MATERIAL_INPUT_DEFAULT
+	roots.name = "roots"
+	roots.base_color_factor = {0.1, 0.2, 0.3, 1}
+	testing.expect(t, formats.bmat_file_upsert_material(container_path, roots, context.allocator))
+
+	settings: Core.Project_Settings
+	settings.asset_root = root
+	settings.asset_root_absolute = root
+	EXT.settings = &settings
+
+	src := formats.Material_Graph_Source {
+		name               = "bark",
+		base_color_factor  = {0.7, 0.5, 0.3, 1},
+		emissive_factor    = {0, 0, 0},
+		emissive_strength  = 1,
+		metallic_factor    = 0.1,
+		roughness_factor   = 0.8,
+		occlusion_strength = 1,
+	}
+	base_text := formats.material_graph_build_text(src, context.allocator)
+	defer delete(base_text, context.allocator)
+	nl := -1
+	for i in 0 ..< len(base_text) {
+		if base_text[i] == '\n' {
+			nl = i
+			break
+		}
+	}
+	if nl < 0 do return
+	text := fmt.aprintf(
+		"%s\nmeta key=\"container\" value=\"foliage/materials/birch.bmat\"\n%s",
+		base_text[:nl], base_text[nl + 1:], allocator = context.allocator,
+	)
+	defer delete(text, context.allocator)
+
+	meta := formats.material_graph_metadata_parse(text, context.allocator)
+	defer formats.material_graph_metadata_destroy(&meta, context.allocator)
+	testing.expect_value(t, meta.container, "foliage/materials/birch.bmat")
+
+	graph_path, graph_err := filepath.join(
+		{root, "graphs", "materials", "birch_bark.bgraph"}, context.allocator,
+	)
+	if graph_err != nil do return
+	defer delete(graph_path, context.allocator)
+	if os.write_entire_file(graph_path, transmute([]byte)text) != nil do return
+
+	testing.expect(t, level_material_file_bake_apply(graph_path))
+	data, read_err := os.read_entire_file(container_path, context.allocator)
+	if read_err != nil {
+		testing.expect(t, false, "the slot container should be readable")
+		return
+	}
+	defer delete(data, context.allocator)
+	view, parsed := formats.bmat_view_parse(data, context.allocator)
+	if !parsed {
+		testing.expect(t, false, "the slot container should parse")
+		return
+	}
+	defer formats.bmat_view_destroy(&view)
+	testing.expect_value(t, len(view.materials), 2)
+	if len(view.materials) != 2 do return
+	found_roots := false
+	found_bark := false
+	for &material in view.materials {
+		name := formats.bmat_material_name(&view, &material)
+		if name == "roots" {
+			found_roots = true
+		} else if name == "bark" {
+			found_bark = true
+			if abs(material.base_color_factor[0] - 0.7) > 1e-4 {
+				testing.expect(t, false, "the baked slot material carries the graph's colour")
+			}
+		}
+	}
+	testing.expect(t, found_roots, "unrelated material in the slot container is preserved")
+	testing.expect(t, found_bark, "the slot material is baked into its own container")
 }

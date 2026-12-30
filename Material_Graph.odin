@@ -98,6 +98,7 @@ LEVEL_MATERIAL_ROUGHNESS_COLOUR :: CGUI.Colour{0.88, 0.88, 0.88, 1}
 
 // LEVEL_MATERIAL_PREVIEW_MAX is the longest side of the decoded node thumbnail.
 LEVEL_MATERIAL_PREVIEW_MAX :: 128
+LEVEL_MATERIAL_PREVIEW_WIDTH :: 180
 LEVEL_MATERIAL_PREVIEW_HEIGHT :: 64
 
 // A texture that is still streaming on Apply is retried automatically rather
@@ -141,6 +142,16 @@ LEVEL_MATERIAL_COMMON :: struct {
 	texture_node: CGUI.Graph_Node_ID,
 	previews:     LEVEL_MATERIAL_PREVIEW_CACHE,
 }
+
+@(private)
+LEVEL_MATERIAL_DROP :: struct {
+	active: bool,
+	common: ^LEVEL_MATERIAL_COMMON,
+	node:   CGUI.Graph_Node_ID,
+}
+
+@(private)
+LEVEL_MATERIAL_DROP_STATE := LEVEL_MATERIAL_DROP{}
 
 @(private)
 LEVEL_MATERIAL_UI :: struct {
@@ -193,6 +204,9 @@ LEVEL_MATERIAL_TEXTURE_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 @(private)
 level_material_graph_free :: proc() {
 	level_material_preview_free(LEVEL_MATERIAL.gui, &LEVEL_MATERIAL.previews)
+	if LEVEL_MATERIAL_DROP_STATE.common == &LEVEL_MATERIAL.common {
+		LEVEL_MATERIAL_DROP_STATE = {}
+	}
 	level_string_own(&LEVEL_MATERIAL.path, "", EXT.allocator)
 	if LEVEL_MATERIAL_TEXTURE_TARGET == &LEVEL_MATERIAL.common do LEVEL_MATERIAL_TEXTURE_TARGET = nil
 	LEVEL_MATERIAL = {}
@@ -342,6 +356,32 @@ level_material_texture_source :: proc(path: string) -> string {
 }
 
 @(private)
+level_material_texture_asset_source :: proc(asset_source: string) -> string {
+	if filepath.is_abs(asset_source) do return level_material_texture_source(asset_source)
+	return strings.clone(asset_source, EXT.allocator)
+}
+
+@(private)
+level_material_texture_assign :: proc(
+	common: ^LEVEL_MATERIAL_COMMON,
+	node_id: CGUI.Graph_Node_ID,
+	source: string,
+) -> bool {
+	if common == nil || common.gui == nil || common.graph.index == 0 do return false
+	model := common.model
+	if model == nil do return false
+	sampler := CGUI.Node_Graph_Node_Of(model, node_id)
+	if sampler == nil || !level_material_node_has_texture(sampler.type_name) do return false
+	CGUI.node_graph_set_config_value(
+		common.gui, common.graph, sampler.id, LEVEL_MATERIAL_TEXTURE_KEY,
+		CGUI.Graph_Value(source),
+	)
+	_ = CGUI.node_graph_inspector_refresh(common.gui, common.inspector)
+	level_material_common_set_status(common, fmt.tprintf("Texture: %s.", filepath.base(source)))
+	return true
+}
+
+@(private)
 level_material_texture_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 	context = runtime.default_context()
 	if path_len == 0 do return
@@ -354,12 +394,7 @@ level_material_texture_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: 
 
 	source := level_material_texture_source(string(path[:path_len]))
 	defer delete(source, EXT.allocator)
-	CGUI.node_graph_set_config_value(
-		common.gui, common.graph, sampler.id, LEVEL_MATERIAL_TEXTURE_KEY,
-		CGUI.Graph_Value(source),
-	)
-	_ = CGUI.node_graph_inspector_refresh(common.gui, common.inspector)
-	level_material_common_set_status(common, fmt.tprintf("Texture: %s.", filepath.base(source)))
+	_ = level_material_texture_assign(common, sampler.id, source)
 }
 
 // level_material_texture_absolute resolves a sampler source to the file on
@@ -429,13 +464,24 @@ level_material_preview_load :: proc(g: ^CGUI.GUI, entry: ^LEVEL_MATERIAL_PREVIEW
 	}
 }
 
-// level_material_preview_cache_for routes the shared node preview callback to
+// level_material_common_for_graph routes the shared node preview callback to
 // the panel that owns `graph`.
 @(private)
-level_material_preview_cache_for :: proc(graph: ^CGUI.Node_Graph) -> ^LEVEL_MATERIAL_PREVIEW_CACHE {
+level_material_common_for_graph :: proc(graph: ^CGUI.Node_Graph) -> ^LEVEL_MATERIAL_COMMON {
 	if graph == nil do return nil
-	if LEVEL_MATERIAL.model == graph && LEVEL_MATERIAL.gui != nil do return &LEVEL_MATERIAL.previews
-	if LEVEL_MATERIAL_FILE.model == graph && LEVEL_MATERIAL_FILE.gui != nil do return &LEVEL_MATERIAL_FILE.previews
+	if LEVEL_MATERIAL.model == graph && LEVEL_MATERIAL.gui != nil do return &LEVEL_MATERIAL.common
+	if LEVEL_MATERIAL_FILE.model == graph && LEVEL_MATERIAL_FILE.gui != nil {
+		return &LEVEL_MATERIAL_FILE.common
+	}
+	return nil
+}
+
+@(private)
+level_material_preview_cache_for :: proc(graph: ^CGUI.Node_Graph) -> ^LEVEL_MATERIAL_PREVIEW_CACHE {
+	common := level_material_common_for_graph(graph)
+	if common == nil do return nil
+	if common == &LEVEL_MATERIAL.common do return &LEVEL_MATERIAL.previews
+	if common == &LEVEL_MATERIAL_FILE.common do return &LEVEL_MATERIAL_FILE.previews
 	return nil
 }
 
@@ -464,7 +510,16 @@ level_material_preview_for :: proc(
 	return entry
 }
 
-// level_material_texture_preview draws the sampler's texture in its node body.
+@(private)
+level_material_texture_display_name :: proc(source: string) -> string {
+	base := filepath.base(source)
+	stem := filepath.stem(base)
+	if len(stem) > 0 do return stem
+	return base
+}
+
+// level_material_texture_preview draws a sampler's texture as a drop slot with
+// its thumbnail and name in the node body.
 @(private)
 level_material_texture_preview :: proc(
 	g: ^CGUI.GUI,
@@ -475,7 +530,6 @@ level_material_texture_preview :: proc(
 ) {
 	context = runtime.default_context()
 	if g == nil || node == nil {return}
-	_ = zoom
 
 	source := ""
 	for entry in node.config {
@@ -485,30 +539,184 @@ level_material_texture_preview :: proc(
 			source = value
 		}
 	}
-	if len(source) == 0 || source == LEVEL_MATERIAL_TEXTURE_NONE {return}
-	cache := level_material_preview_cache_for(graph)
-	if cache == nil {return}
-	entry := level_material_preview_for(g, cache, source)
+	has_texture := len(source) > 0 && source != LEVEL_MATERIAL_TEXTURE_NONE
 
-	//* The plate keeps a transparent thumbnail readable against the node.
-	CGUI.Draw_Solid(g, body, CGUI.Colour{0, 0, 0, 0.35})
-	texture := entry.texture
-	if texture.region.id < 0 {return}
-	draw := body
-	if texture.size.x > 0 && texture.size.y > 0 {
-		aspect := f32(texture.size.x) / f32(texture.size.y)
-		if aspect > body.w / body.h {
-			draw.h = body.w / aspect
-			draw.y = body.y + (body.h - draw.h) * 0.5
-		} else {
-			draw.w = body.h * aspect
-			draw.x = body.x + (body.w - draw.w) * 0.5
+	hovered := false
+	if LEVEL_MATERIAL_DROP_STATE.active && LEVEL_MATERIAL_DROP_STATE.node == node.id {
+		hovered = LEVEL_MATERIAL_DROP_STATE.common == level_material_common_for_graph(graph)
+	}
+
+	border := max(1, zoom)
+	radius := 3 * zoom
+	outer := body
+	border_colour := CGUI.RGBA(0.34, 0.38, 0.46, 1)
+	fill_colour := CGUI.RGBA(0.07, 0.08, 0.11, 0.92)
+	if hovered {
+		border_colour = CGUI.RGBA(0.45, 0.72, 1.0, 1)
+		fill_colour = CGUI.RGBA(0.13, 0.19, 0.27, 0.96)
+	}
+	CGUI.Draw_Rect(g, outer, border_colour, radius)
+	inner := CGUI.Rect{
+		x = outer.x + border,
+		y = outer.y + border,
+		w = max(outer.w - border * 2, 1),
+		h = max(outer.h - border * 2, 1),
+	}
+	CGUI.Draw_Rect(g, inner, fill_colour, max(radius - border, 0))
+
+	pad := 4 * zoom
+	thumb_size := max(inner.h - pad * 2, 1)
+	thumb_size = min(thumb_size, max(inner.w - pad * 2, 1))
+	thumb := CGUI.Rect{
+		x = inner.x + pad,
+		y = inner.y + (inner.h - thumb_size) * 0.5,
+		w = thumb_size,
+		h = thumb_size,
+	}
+	CGUI.Draw_Solid(g, thumb, CGUI.Colour{0, 0, 0, 0.45})
+
+	if has_texture {
+		if cache := level_material_preview_cache_for(graph); cache != nil {
+			entry := level_material_preview_for(g, cache, source)
+			texture := entry.texture
+			if texture.region.id >= 0 {
+				draw := thumb
+				if texture.size.x > 0 && texture.size.y > 0 {
+					aspect := f32(texture.size.x) / f32(texture.size.y)
+					if aspect > thumb.w / thumb.h {
+						draw.h = thumb.w / aspect
+						draw.y = thumb.y + (thumb.h - draw.h) * 0.5
+					} else {
+						draw.w = thumb.h * aspect
+						draw.x = thumb.x + (thumb.w - draw.w) * 0.5
+					}
+				}
+				CGUI.Draw_Quad(
+					g, draw, texture.uv, CGUI.Colour{1, 1, 1, 1},
+					CGUI.atlas_texture_for(texture.region),
+				)
+			}
 		}
 	}
-	CGUI.Draw_Quad(
-		g, draw, texture.uv, CGUI.Colour{1, 1, 1, 1},
-		CGUI.atlas_texture_for(texture.region),
-	)
+
+	text_x := thumb.x + thumb.w + pad * 1.5
+	text_w := max(inner.x + inner.w - pad - text_x, 1)
+	name := "Drop texture"
+	text_colour := CGUI.RGBA(0.55, 0.60, 0.68, 1)
+	if has_texture {
+		name = level_material_texture_display_name(source)
+		text_colour = CGUI.RGBA(0.88, 0.91, 0.96, 1)
+	}
+	style := CGUI.Text_Style{
+		size    = clamp(11 * zoom, 8, 22),
+		align   = .Left,
+		valign  = .Center,
+		overrun = .Ellipsis,
+		clip    = true,
+	}
+	CGUI.Draw_Text(g, style, name, CGUI.Rect{
+		x = text_x,
+		y = inner.y,
+		w = text_w,
+		h = inner.h,
+	}, text_colour)
+}
+
+// === Texture drop target ===
+
+@(private)
+level_material_texture_drop_target :: proc(
+	x, y: f32,
+) -> (common: ^LEVEL_MATERIAL_COMMON, node_id: CGUI.Graph_Node_ID, ok: bool) {
+	w := EXT.widgets
+	if w == nil || EXT.ui_ctx == nil || w.get_rect == nil do return
+	candidates := [2]^LEVEL_MATERIAL_COMMON{
+		LEVEL_MATERIAL.built ? &LEVEL_MATERIAL.common : nil,
+		LEVEL_MATERIAL_FILE.built ? &LEVEL_MATERIAL_FILE.common : nil,
+	}
+	for candidate in candidates {
+		if candidate == nil || candidate.gui == nil || candidate.model == nil ||
+		   candidate.graph.index == 0 {
+			continue
+		}
+		if candidate.panel != 0 && w.get_shown != nil &&
+		   !w.get_shown(w.instance, EXT.ui_ctx, candidate.panel) {
+			continue
+		}
+		rect: [4]f32
+		if !w.get_rect(w.instance, EXT.ui_ctx, level_graph_pack(candidate.graph), raw_data(&rect)) {
+			continue
+		}
+		if x < rect[0] || y < rect[1] || x > rect[0] + rect[2] || y > rect[1] + rect[3] {
+			continue
+		}
+		node_id = CGUI.node_graph_node_at(candidate.gui, candidate.graph, CGUI.Vec2{x, y})
+		node := CGUI.Node_Graph_Node_Of(candidate.model, node_id)
+		if node == nil || node.collapsed do continue
+		if !level_material_node_has_texture(node.type_name) do continue
+		return candidate, node.id, true
+	}
+	return
+}
+
+@(private)
+level_material_texture_drop_set :: proc(
+	active: bool,
+	common: ^LEVEL_MATERIAL_COMMON,
+	node: CGUI.Graph_Node_ID,
+) {
+	next: LEVEL_MATERIAL_DROP
+	if active {
+		next = LEVEL_MATERIAL_DROP{active = true, common = common, node = node}
+	}
+	previous := LEVEL_MATERIAL_DROP_STATE
+	if previous == next do return
+	LEVEL_MATERIAL_DROP_STATE = next
+	if previous.common != nil && previous.common.gui != nil &&
+	   previous.common.graph.index != 0 {
+		CGUI.Widget_Invalidate(previous.common.gui, previous.common.graph, CGUI.Dirty_Flags{.Visual})
+	}
+	if next.common != nil && next.common.gui != nil && next.common.graph.index != 0 {
+		CGUI.Widget_Invalidate(next.common.gui, next.common.graph, CGUI.Dirty_Flags{.Visual})
+	}
+}
+
+@(private)
+level_material_texture_drop_clear :: proc() {
+	level_material_texture_drop_set(false, nil, CGUI.INVALID_GRAPH_NODE_ID)
+}
+
+@(private)
+level_material_texture_drop_hover :: proc(asset_source: string) {
+	if !strings.equal_fold(filepath.ext(asset_source), ".btex") {
+		level_material_texture_drop_clear()
+		return
+	}
+	ptr := level_pointer()
+	if !ptr.known {
+		level_material_texture_drop_clear()
+		return
+	}
+	common, node_id, ok := level_material_texture_drop_target(ptr.x, ptr.y)
+	if !ok {
+		level_material_texture_drop_clear()
+		return
+	}
+	level_material_texture_drop_set(true, common, node_id)
+}
+
+@(private)
+level_material_texture_drop_apply :: proc(asset_source: string) -> bool {
+	if !strings.equal_fold(filepath.ext(asset_source), ".btex") do return false
+	ptr := level_pointer()
+	if !ptr.known do return false
+	common, node_id, ok := level_material_texture_drop_target(ptr.x, ptr.y)
+	if !ok do return false
+	source := level_material_texture_asset_source(asset_source)
+	defer delete(source, EXT.allocator)
+	if !level_material_texture_assign(common, node_id, source) do return false
+	level_material_texture_drop_clear()
+	return true
 }
 
 @(private)
@@ -679,7 +887,7 @@ level_material_graph_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 	// The sampler body shows its texture: the height reserves the thumbnail and
 	// the callback decodes and draws it.
 	sampler.preview = level_material_texture_preview
-	sampler.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	sampler.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_WIDTH, LEVEL_MATERIAL_PREVIEW_HEIGHT}
 	CGUI.Graph_Register_Type(model, sampler)
 	CGUI.Graph_Register_Type(model, lg_type("Split RGBA", "Texture", "Extracts the four channels of an RGBA sample",
 		[]CGUI.Graph_Port_Desc{
@@ -744,7 +952,7 @@ level_material_graph_register_catalog :: proc(model: ^CGUI.Node_Graph) {
 		},
 	)
 	triplanar.preview = level_material_texture_preview
-	triplanar.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	triplanar.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_WIDTH, LEVEL_MATERIAL_PREVIEW_HEIGHT}
 	CGUI.Graph_Register_Type(model, triplanar)
 
 	// Distance Fade: 0 near, 1 far, from the terrain camera distance.

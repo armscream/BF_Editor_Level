@@ -309,7 +309,7 @@ level_material_register_extended_catalog :: proc(model: ^CGUI.Node_Graph) {
 		},
 	)
 	tex_object.preview = level_material_texture_preview
-	tex_object.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	tex_object.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_WIDTH, LEVEL_MATERIAL_PREVIEW_HEIGHT}
 	CGUI.Graph_Register_Type(model, tex_object)
 
 	tex_object_param := lg_type("Texture Object Parameter", "Parameters", "A named unsampled texture reference",
@@ -321,7 +321,7 @@ level_material_register_extended_catalog :: proc(model: ^CGUI.Node_Graph) {
 		},
 	)
 	tex_object_param.preview = level_material_texture_preview
-	tex_object_param.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	tex_object_param.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_WIDTH, LEVEL_MATERIAL_PREVIEW_HEIGHT}
 	CGUI.Graph_Register_Type(model, tex_object_param)
 
 	tex_param := lg_type("Texture Sample Parameter 2D", "Parameters", "Samples a named texture parameter (baked on apply)",
@@ -342,7 +342,7 @@ level_material_register_extended_catalog :: proc(model: ^CGUI.Node_Graph) {
 		},
 	)
 	tex_param.preview = level_material_texture_preview
-	tex_param.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_HEIGHT, LEVEL_MATERIAL_PREVIEW_HEIGHT}
+	tex_param.preview_size = CGUI.Vec2{LEVEL_MATERIAL_PREVIEW_WIDTH, LEVEL_MATERIAL_PREVIEW_HEIGHT}
 	CGUI.Graph_Register_Type(model, tex_param)
 
 	// Utility.

@@ -202,6 +202,13 @@ module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
 			}
 			_ = EXT.ep.set_terrain_material_graph_handler(EXT.ep, &handler)
 		}
+		if EXT.ep.api_version >= 38 && EXT.ep.set_material_graph_handler != nil {
+			handler := CoreEditor.Editor_Material_Graph_Handler{
+				user = rawptr(&EXT),
+				open = level_material_file_open_for_material,
+			}
+			_ = EXT.ep.set_material_graph_handler(EXT.ep, &handler)
+		}
 	}
 
 	// Registration order is module-first: BF_Editor.UiStep (which applies tool
@@ -525,6 +532,9 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 	}
 	if EXT.ep != nil && EXT.ep.api_version >= 27 && EXT.ep.set_terrain_material_graph_handler != nil {
 		_ = EXT.ep.set_terrain_material_graph_handler(EXT.ep, nil)
+	}
+	if EXT.ep != nil && EXT.ep.api_version >= 38 && EXT.ep.set_material_graph_handler != nil {
+		_ = EXT.ep.set_material_graph_handler(EXT.ep, nil)
 	}
 	level_remove_dialog(LEVEL_DIALOG_HDR, &EXT.dialog_registered)
 	level_remove_dialog(LEVEL_DIALOG_HEIGHTMAP, &EXT.heightmap_dialog_registered)

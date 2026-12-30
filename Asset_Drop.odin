@@ -125,14 +125,17 @@ level_asset_drag :: proc "c" (
 	if source.len == 0 || source.data == nil {
 		level_pcg_drag_clear()
 		level_uv_drop_hover_clear()
+		level_material_texture_drop_clear()
 		return
 	}
-	level_pcg_drag_hover_update(string(source.data[:source.len]), position, active)
+	text := string(source.data[:source.len])
+	level_pcg_drag_hover_update(text, position, active)
+	level_material_texture_drop_hover(text)
 	uv_active := active
 	if ptr := level_pointer(); ptr.known && level_uv_editor_pointer_in_canvas(ptr.x, ptr.y) {
 		uv_active = true
 	}
-	level_uv_drop_hover_update(string(source.data[:source.len]), uv_active)
+	level_uv_drop_hover_update(text, uv_active)
 }
 
 @(private)
@@ -145,6 +148,7 @@ level_asset_drop :: proc "c" (
 	_ = user
 	if source.len == 0 || source.data == nil do return false
 	asset_source := string(source.data[:source.len])
+	level_material_texture_drop_clear()
 	if strings.equal_fold(filepath.ext(asset_source), ".bprefab") {
 		return level_asset_drop_prefab(asset_source, position)
 	}
@@ -153,6 +157,10 @@ level_asset_drop :: proc "c" (
 		project_source := level_asset_drop_project_source(asset_source, EXT.allocator)
 		defer delete(project_source, EXT.allocator)
 		return level_pcg_bounds_place_from_graph(project_source, position)
+	}
+	if level_material_texture_drop_apply(asset_source) {
+		level_pcg_drag_clear()
+		return true
 	}
 	if level_uv_asset_is_material_or_texture(asset_source) {
 		level_pcg_drag_clear()

@@ -39,6 +39,9 @@ LEVEL_MATERIAL_FILE_FILTERS := [?]CoreEditor.File_Dialog_Filter {
 @(private)
 level_material_file_free :: proc() {
 	level_material_preview_free(LEVEL_MATERIAL_FILE.gui, &LEVEL_MATERIAL_FILE.previews)
+	if LEVEL_MATERIAL_DROP_STATE.common == &LEVEL_MATERIAL_FILE.common {
+		LEVEL_MATERIAL_DROP_STATE = {}
+	}
 	level_string_own(&LEVEL_MATERIAL_FILE.path, "", EXT.allocator)
 	if LEVEL_MATERIAL_TEXTURE_TARGET == &LEVEL_MATERIAL_FILE.common do LEVEL_MATERIAL_TEXTURE_TARGET = nil
 	LEVEL_MATERIAL_FILE = {}
@@ -355,6 +358,138 @@ level_material_file_open_source :: proc(source: string) -> bool {
 	if len(resolved) == 0 do return false
 	defer delete(resolved, EXT.allocator)
 	return level_material_file_open_path(resolved)
+}
+
+@(private)
+level_material_file_absolute_source :: proc(
+	source: string,
+	allocator := context.allocator,
+) -> string {
+	if len(source) == 0 do return ""
+	if filepath.is_abs(source) do return strings.clone(source, allocator)
+	if ps := EXT.settings; ps != nil && len(ps.asset_root_absolute) > 0 {
+		if joined, err := filepath.join({ps.asset_root_absolute, source}, allocator); err == nil {
+			return joined
+		}
+	}
+	if root, ok := level_project_root(allocator); ok {
+		defer delete(root, allocator)
+		if joined, err := filepath.join({root, source}, allocator); err == nil {
+			return joined
+		}
+	}
+	return ""
+}
+
+// level_material_file_slot_graph_source maps a material slot's (.bmat container,
+// material entry) pair to the `.bgraph` that owns that entry. The container stem
+// keeps slots in different bmat files from sharing a graph.
+@(private)
+level_material_file_slot_graph_source :: proc(
+	material_source, material_name: string,
+	allocator := context.allocator,
+) -> string {
+	if strings.equal_fold(filepath.ext(material_source), ".bgraph") {
+		return strings.clone(material_source, allocator)
+	}
+	stem := strings.trim_space(filepath.stem(filepath.base(material_source)))
+	name := strings.trim_space(material_name)
+	key: string
+	switch {
+	case len(stem) > 0 && len(name) > 0:
+		key = fmt.aprintf("%s_%s", stem, name, allocator = allocator)
+	case len(stem) > 0:
+		key = strings.clone(stem, allocator)
+	case len(name) > 0:
+		key = strings.clone(name, allocator)
+	case:
+		key = strings.clone("material", allocator)
+	}
+	defer delete(key, allocator)
+	return formats.material_graph_relative_path(key, allocator)
+}
+
+@(private)
+level_material_file_create_slot_graph :: proc(
+	abs_graph, material_name, container_source: string,
+) -> bool {
+	if !LEVEL_MATERIAL_FILE.built || LEVEL_MATERIAL_FILE.gui == nil ||
+	   LEVEL_MATERIAL_FILE.graph.index == 0 {
+		return false
+	}
+	if dir := filepath.dir(abs_graph); len(dir) > 0 {
+		_ = os.make_directory_all(dir)
+	}
+	level_material_file_new_graph()
+	if len(material_name) > 0 {
+		CGUI.node_graph_set_metadata(
+			LEVEL_MATERIAL_FILE.gui, LEVEL_MATERIAL_FILE.graph, "material", material_name,
+		)
+	}
+	if len(container_source) > 0 {
+		CGUI.node_graph_set_metadata(
+			LEVEL_MATERIAL_FILE.gui, LEVEL_MATERIAL_FILE.graph, "container", container_source,
+		)
+	}
+	if !level_graph_write(
+		LEVEL_MATERIAL_FILE.gui, LEVEL_MATERIAL_FILE.graph, abs_graph, "material graph",
+		level_material_file_set_status,
+	) {
+		return false
+	}
+	return level_material_file_open_path(abs_graph)
+}
+
+// level_material_file_open_for_material is the extension bridge a material slot
+// uses to open the graph bound to its (.bmat container, material entry) pair.
+// With `create`, a missing graph is generated and saved for the slot first.
+level_material_file_open_for_material :: proc "c" (
+	user: rawptr,
+	material_source: CoreEditor.Editor_String,
+	material_name: CoreEditor.Editor_String,
+	create: bool,
+) -> bool {
+	context = runtime.default_context()
+	_ = user
+	src := ""
+	if material_source.data != nil && material_source.len > 0 {
+		src = string(material_source.data[:material_source.len])
+	}
+	name := ""
+	if material_name.data != nil && material_name.len > 0 {
+		name = string(material_name.data[:material_name.len])
+	}
+	if len(src) == 0 && len(name) == 0 do return false
+
+	graph_rel := level_material_file_slot_graph_source(src, name, EXT.allocator)
+	defer delete(graph_rel, EXT.allocator)
+	abs := level_material_file_absolute_source(graph_rel, EXT.allocator)
+	if len(abs) == 0 do return false
+	defer delete(abs, EXT.allocator)
+
+	ok := false
+	if os.exists(abs) {
+		ok = level_material_file_open_path(abs)
+	} else if create {
+		ok = level_material_file_create_slot_graph(abs, name, src)
+	} else {
+		slot_label := len(src) > 0 ? filepath.base(src) : name
+		level_log(
+			fmt.tprintf(
+				"material graph: no graph for %s; right-click the slot to create one\n",
+				slot_label,
+			),
+			reveal = true,
+		)
+		return false
+	}
+	if !ok do return false
+	if EXT.ep != nil && EXT.ep.set_tool_visible != nil {
+		_ = EXT.ep.set_tool_visible(
+			EXT.ep.instance, CoreEditor.editor_string(LEVEL_MATERIAL_FILE_TOOL_KEY), true,
+		)
+	}
+	return true
 }
 
 // === Asset Browser open handler ===

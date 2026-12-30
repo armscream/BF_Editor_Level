@@ -72,6 +72,10 @@ level_material_file_bake_apply :: proc(graph_path: string) -> bool {
 	}
 	defer delete(data, EXT.allocator)
 
+	meta := formats.material_graph_metadata_parse(string(data), EXT.allocator)
+	defer formats.material_graph_metadata_destroy(&meta, EXT.allocator)
+	container_rel := strings.trim_space(meta.container)
+
 	fallback_name := strings.trim_space(filepath.stem(filepath.base(graph_path)))
 	bake := formats.material_graph_bake_text(string(data), fallback_name, EXT.allocator)
 	defer formats.material_graph_bake_destroy(&bake, EXT.allocator)
@@ -92,10 +96,29 @@ level_material_file_bake_apply :: proc(graph_path: string) -> bool {
 		return false
 	}
 
-	canonical_bmat := level_material_file_bmat_path(canonical, context.temp_allocator)
+	canonical_bmat: string
+	live_bmat: string
+	reload_source: string
+	if len(container_rel) > 0 {
+		if joined, join_err := filepath.join({canonical, container_rel}, context.temp_allocator);
+		   join_err == nil {
+			canonical_bmat = joined
+		}
+		if joined, join_err := filepath.join({live, container_rel}, context.temp_allocator);
+		   join_err == nil {
+			live_bmat = joined
+		}
+		reload_source = container_rel
+	} else {
+		canonical_bmat = level_material_file_bmat_path(canonical, context.temp_allocator)
+		live_bmat = level_material_file_bmat_path(live, context.temp_allocator)
+		reload_source = "materials/materials.bmat"
+	}
+	target_name := filepath.base(reload_source)
+
 	if len(canonical_bmat) == 0 ||
 	   !formats.bmat_file_upsert_material(canonical_bmat, input, EXT.allocator) {
-		level_material_file_set_status("Bake: materials.bmat could not be written.")
+		level_material_file_set_status(fmt.tprintf("Bake: %s could not be written.", target_name))
 		level_log(
 			fmt.tprintf("material graph: could not update %s\n", canonical_bmat),
 			reveal = true,
@@ -105,12 +128,11 @@ level_material_file_bake_apply :: proc(graph_path: string) -> bool {
 
 	mirror_failed := false
 	if !level_material_same_path(canonical, live) {
-		live_bmat := level_material_file_bmat_path(live, context.temp_allocator)
 		if len(live_bmat) == 0 ||
 		   !formats.bmat_file_upsert_material(live_bmat, input, EXT.allocator) {
 			mirror_failed = true
 			level_log(
-				fmt.tprintf("material graph: could not mirror materials.bmat into %s\n", live_bmat),
+				fmt.tprintf("material graph: could not mirror %s into %s\n", target_name, live_bmat),
 				reveal = true,
 			)
 		}
@@ -118,8 +140,7 @@ level_material_file_bake_apply :: proc(graph_path: string) -> bool {
 
 	reloaded := false
 	if EXT.renderer != nil && EXT.renderer.reload_material != nil {
-		source := "materials/materials.bmat"
-		reloaded = EXT.renderer.reload_material(raw_data(source), u32(len(source)))
+		reloaded = EXT.renderer.reload_material(raw_data(reload_source), u32(len(reload_source)))
 	}
 	if mirror_failed {
 		level_material_file_set_status(
@@ -129,7 +150,7 @@ level_material_file_bake_apply :: proc(graph_path: string) -> bool {
 	}
 	if !reloaded {
 		level_material_file_set_status(
-			fmt.tprintf("Applied %s to materials.bmat; the renderer did not queue a reload.", bake.source.name),
+			fmt.tprintf("Applied %s to %s; the renderer did not queue a reload.", bake.source.name, target_name),
 		)
 		level_log(
 			fmt.tprintf("material graph: rebaked %s; renderer material reload unavailable\n", bake.source.name),
@@ -137,7 +158,7 @@ level_material_file_bake_apply :: proc(graph_path: string) -> bool {
 		)
 		return true
 	}
-	level_material_file_set_status(fmt.tprintf("Applied %s to materials.bmat.", bake.source.name))
-	level_log(fmt.tprintf("material graph: rebaked %s into materials.bmat\n", bake.source.name))
+	level_material_file_set_status(fmt.tprintf("Applied %s to %s.", bake.source.name, target_name))
+	level_log(fmt.tprintf("material graph: rebaked %s into %s\n", bake.source.name, target_name))
 	return true
 }
