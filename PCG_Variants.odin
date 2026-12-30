@@ -80,9 +80,10 @@ level_pcg_variation_manifest_expand :: proc(
 			tags := variant.tags
 			if len(tags) == 0 do tags = fmt.tprintf("variant:%v", variant.id)
 			if len(socket_tag) > 0 do tags = fmt.tprintf("%s%s", tags, socket_tag)
+			before := len(generator.assets)
 			if level_pcg_generator_append_asset(
 				generator, Core.ASSET_INVALID, variant.combined_source, entry_weight, tags, allocator,
-			) >= 0 {
+			) >= 0 && len(generator.assets) > before {
 				added += 1
 			}
 			continue
@@ -90,14 +91,16 @@ level_pcg_variation_manifest_expand :: proc(
 		prefix := len(variant.tags) > 0 ? fmt.tprintf("%s,", variant.tags) : ""
 		trunk_tags := fmt.aprintf("%ssplit,part:trunk,variant:%v%s", prefix, variant.id, socket_tag, allocator = allocator)
 		branch_tags := fmt.aprintf("%ssplit,part:branch,variant:%v%s", prefix, variant.id, socket_tag, allocator = allocator)
+		before := len(generator.assets)
 		if level_pcg_generator_append_asset(
 			generator, Core.ASSET_INVALID, variant.trunk_source, entry_weight, trunk_tags, allocator,
-		) >= 0 {
+		) >= 0 && len(generator.assets) > before {
 			added += 1
 		}
+		before = len(generator.assets)
 		if level_pcg_generator_append_asset(
 			generator, Core.ASSET_INVALID, variant.branch_source, entry_weight, branch_tags, allocator,
-		) >= 0 {
+		) >= 0 && len(generator.assets) > before {
 			added += 1
 		}
 		delete(trunk_tags, allocator)
