@@ -1296,7 +1296,7 @@ EXPOSURE_NAMES := [3]string{"Environment", "Manual", "Auto"}
 @(private)
 TONEMAP_NAMES  := [3]string{"ACES", "Reinhard", "Neutral"}
 @(private)
-AO_NAMES       := [4]string{"Off", "SSAO", "GTAO", "CORTAO"}
+AO_NAMES       := [5]string{"Off", "SSAO", "GTAO", "CORTAO", "RTAO"}
 @(private)
 ATMOSPHERE_MODE_NAMES := [3]string{"HDRI", "Hybrid", "Procedural"}
 @(private)
@@ -3165,7 +3165,7 @@ level_build_post :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.post.ao.label", "Ambient occlusion", &LEVEL_LABEL_STYLE)
-	ao_items: [4]CoreUI.UI_Widget_String
+	ao_items: [5]CoreUI.UI_Widget_String
 	level_combo_items(AO_NAMES[:], ao_items[:])
 	LEVEL.ao_combo = level_combo(
 		body, "level.post.ao", &LEVEL_CONTROL_STYLE, ao_items[:],
@@ -3393,7 +3393,7 @@ level_build_post :: proc(parent: u64) {
 	level_tip(LEVEL.tonemap_combo, "ACES, Reinhard or Neutral tone mapping.")
 	level_tip(LEVEL.bloom_check, "Enables the bloom stage.")
 	level_tip(LEVEL.bloom_strength.slider, "Bloom intensity multiplier.")
-	level_tip(LEVEL.ao_combo, "Off, SSAO, GTAO or CORTAO ambient occlusion.")
+	level_tip(LEVEL.ao_combo, "Off, SSAO, GTAO, CORTAO or RTAO ambient occlusion.")
 	level_tip(LEVEL.ao_radius.slider, "World-space ambient-occlusion horizon radius in metres.")
 	level_tip(LEVEL.ao_intensity.slider, "Ambient-occlusion strength multiplier.")
 	level_tip(LEVEL.ao_power.slider, "Exponent applied to visibility; above 1 darkens creases.")
@@ -13470,7 +13470,7 @@ level_sync_post :: proc() {
 	}
 	next.bloom = level_get_checked(LEVEL.bloom_check)
 	next.bloom_strength = level_get_slider(LEVEL.bloom_strength.slider)
-	if idx := level_get_selected(LEVEL.ao_combo); idx >= 0 && idx < 4 {
+	if idx := level_get_selected(LEVEL.ao_combo); idx >= 0 && idx < 5 {
 		next.ao_mode = Core.Ambient_Occlusion_Mode(idx)
 	}
 	next.ao_radius = level_get_slider(LEVEL.ao_radius.slider)
