@@ -708,6 +708,7 @@ LEVEL_UI :: struct {
 	pcg_param_reset:       u64,
 	pcg_asset_status:      u64,
 	pcg_add_asset:         u64,
+	pcg_reimport_assets:   u64,
 	pcg_clear_assets:      u64,
 	pcg_policy:            u64,
 	pcg_policy_last:       i32,
@@ -1048,6 +1049,7 @@ LEVEL_UI :: struct {
 	vignette_intensity: LEVEL_SLIDER,
 	vignette_radius:    LEVEL_SLIDER,
 	specular_check:        u64,
+	sun_contact_check:     u64,
 	shadow_quality:        u64,
 	shadow_angle:          LEVEL_SLIDER,
 	shadow_softness:       LEVEL_SLIDER,
@@ -1325,7 +1327,7 @@ THERMAL_POLARITY_NAMES := [2]string{"White hot", "Black hot"}
 @(private)
 THERMAL_SENSOR_NAMES := [4]string{"COTI 320x240", "ECOTI 640x480", "ENVG-B 640x480", "PSQ-42 640x512"}
 @(private)
-AA_NAMES       := [7]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "SMAA 1x + depth", "CMAA2"}
+AA_NAMES       := [9]string{"Off", "FXAA", "MSAA 2x", "MSAA 4x", "SMAA 1x", "SMAA 1x + depth", "CMAA2", "MSAA 2x + SMAA", "MSAA 4x + SMAA"}
 @(private)
 SHADOW_QUALITY_NAMES := [4]string{"Off", "Low (1 tap)", "Medium (4)", "High (9)"}
 @(private)
@@ -3289,7 +3291,7 @@ level_build_post :: proc(parent: u64) {
 	)
 
 	level_label(body, "level.post.aa.label", "Anti-aliasing", &LEVEL_LABEL_STYLE)
-	aa_items: [7]CoreUI.UI_Widget_String
+	aa_items: [9]CoreUI.UI_Widget_String
 	level_combo_items(AA_NAMES[:], aa_items[:])
 	LEVEL.aa_combo = level_combo(
 		body, "level.post.aa", &LEVEL_CONTROL_STYLE, aa_items[:],
@@ -3352,6 +3354,10 @@ level_build_post :: proc(parent: u64) {
 		body, "post.shadow_softness", "Shadow softness",
 		CoreUI.UI_Slider_Opts{min = 0.1, max = 16, value = clamp(LEVEL.live_gfx.shadow_softness, 0.1, 16), step = 0.05},
 	)
+	LEVEL.sun_contact_check = level_check(
+		body, "level.post.sun_contact_shadows", "Screen-space sun contact shadows",
+		&LEVEL_CHECK_STYLE, LEVEL.live_gfx.sun_contact_shadows,
+	)
 
 	level_label(body, "level.post.terrain_quality.label", "Terrain quality", &LEVEL_LABEL_STYLE)
 	terrain_items: [6]CoreUI.UI_Widget_String
@@ -3399,7 +3405,7 @@ level_build_post :: proc(parent: u64) {
 	level_tip(LEVEL.ao_power.slider, "Exponent applied to visibility; above 1 darkens creases.")
 	level_tip(LEVEL.gtao_slices.slider, "GTAO azimuth directions per pixel.")
 	level_tip(LEVEL.gtao_steps.slider, "GTAO samples marched toward each horizon.")
-	level_tip(LEVEL.aa_combo, "Anti-aliasing method. CMAA2 exposes extra controls below.")
+	level_tip(LEVEL.aa_combo, "Anti-aliasing method. MSAA + SMAA combines per-sample geometry coverage with post SMAA. Set Render scale > 1 in project settings for SSAA. CMAA2 exposes extra controls below.")
 	level_tip(LEVEL.cmaa2_sharpness_check, "CMAA2 extra-sharpness preset: less blur, crisper edges.")
 	level_tip(LEVEL.cmaa2_geometry_check, "Adds depth-discontinuity edges so silhouettes are anti-aliased too.")
 	level_tip(LEVEL.cmaa2_edge_threshold.slider, "CMAA2 colour-edge threshold. Lower blends more edges.")
@@ -3408,6 +3414,7 @@ level_build_post :: proc(parent: u64) {
 	level_tip(LEVEL.shadow_quality, "Directional shadow PCF taps: Off, Low, Medium or High.")
 	level_tip(LEVEL.shadow_angle.slider, "Apparent sun angular size in degrees; PCSS derives its penumbra from it.")
 	level_tip(LEVEL.shadow_softness.slider, "Artistic multiplier on the sun's angular size. 1 is physical.")
+	level_tip(LEVEL.sun_contact_check, "Depth-marched screen-space sun shadows for fine contact detail CSM/PCSS miss. Enables the depth prepass; no cost when off.")
 	level_tip(LEVEL.terrain_quality, "Rendering quality preset. Editing the view distance below switches this to Custom.")
 	level_tip(LEVEL.terrain_view.slider, "Terrain draw distance in metres. 0 disables the distance cull. This is the single view-distance authority for fog and shadows.")
 	level_tip(LEVEL.fog_density.slider, "Height fog density. 0 disables fog.")
@@ -4774,6 +4781,11 @@ level_build_pcg :: proc(parent: u64) {
 		level_pcg_add_asset_pressed, nil,
 		"Adds a cooked .bmodel asset or expands a .bvar foliage variation-set manifest into variant model assets.",
 	)
+	LEVEL.pcg_reimport_assets = level_button_tip(
+		body, "level.pcg.reimport_assets", "Reimport Assets", &LEVEL_BUTTON_STYLE,
+		level_pcg_reimport_assets_pressed, nil,
+		"Reimports the referenced model assets from their recorded source scenes, without opening a file picker.",
+	)
 	LEVEL.pcg_clear_assets = level_button_tip(
 		body, "level.pcg.clear_assets", "Clear Assets", &LEVEL_BUTTON_STYLE,
 		level_pcg_clear_assets_pressed, nil,
@@ -5789,6 +5801,36 @@ level_pcg_asset_dialog :: proc "c" (user: rawptr, path: [^]u8, path_len: u32) {
 }
 
 @(private)
+level_pcg_reimport_assets_pressed :: proc "c" (user: rawptr, widget: u64) {
+	context = runtime.default_context()
+	_ = user
+	_ = widget
+	level_pcg_selection_prune()
+	index := level_pcg_generator_index_by_id(LEVEL.selected_generator_id)
+	if index < 0 {
+		level_log("pcg: select a generator first\n", reveal = true)
+		return
+	}
+	generator := &LEVEL_DOC_VALUE.generators[index]
+	if len(generator.assets) == 0 {
+		level_log("pcg: the selected generator references no model assets\n", reveal = true)
+		return
+	}
+	ep := EXT.ep
+	if ep == nil || ep.api_version < 40 || ep.reimport_asset == nil {
+		level_log("pcg: the editor does not provide asset reimport\n", reveal = true)
+		return
+	}
+	queued := 0
+	for asset in generator.assets {
+		if len(asset.source) == 0 do continue
+		source := CoreEditor.Editor_String{data = raw_data(asset.source), len = u32(len(asset.source))}
+		if ep.reimport_asset(ep.instance, source) do queued += 1
+	}
+	if queued == 0 do level_log("pcg: no referenced asset could be reimported\n", reveal = true)
+}
+
+@(private)
 level_pcg_param_set_pressed :: proc "c" (user: rawptr, widget: u64) {
 	context = runtime.default_context()
 	_ = user
@@ -6195,6 +6237,7 @@ level_sync_pcg_status :: proc() {
 	level_set_enabled(LEVEL.pcg_clear_spline, has_selected && has_spline_input)
 	level_set_enabled(LEVEL.pcg_pick_graph, has_selected)
 	level_set_enabled(LEVEL.pcg_add_asset, has_selected)
+	level_set_enabled(LEVEL.pcg_reimport_assets, has_selected)
 	level_set_enabled(LEVEL.pcg_policy, has_selected)
 	if !has_selected {
 		count := len(LEVEL_DOC_VALUE.generators)
@@ -6221,6 +6264,7 @@ level_sync_pcg_status :: proc() {
 		level_set_enabled(LEVEL.pcg_param_reset, false)
 		level_set_text(LEVEL.pcg_asset_status, "Assets: select a generator")
 		level_set_text(LEVEL.pcg_committed_status, "Committed: none")
+		level_set_enabled(LEVEL.pcg_reimport_assets, false)
 		level_set_enabled(LEVEL.pcg_clear_assets, false)
 		level_set_enabled(LEVEL.pcg_clear_overrides, false)
 		level_set_enabled(LEVEL.pcg_commit, false)
@@ -6317,6 +6361,7 @@ level_sync_pcg_status :: proc() {
 		}
 	}
 	level_set_enabled(LEVEL.pcg_clear_assets, len(generator.assets) > 0)
+	level_set_enabled(LEVEL.pcg_reimport_assets, len(generator.assets) > 0)
 	level_set_enabled(LEVEL.pcg_clear_overrides, len(generator.overrides) > 0)
 	policy := i32(generator.output_policy)
 	if LEVEL.pcg_policy_generator != generator.id {
@@ -13794,6 +13839,7 @@ level_push_gfx :: proc(g: ^Core.Graphics_Settings) {
 	level_set_selected(LEVEL.shadow_quality, i32(Core.graphics_settings_shadow_quality(g)))
 	level_set_slider(LEVEL.shadow_angle.slider, g.shadow_light_angular_deg)
 	level_set_slider(LEVEL.shadow_softness.slider, g.shadow_softness)
+	level_set_checked(LEVEL.sun_contact_check, g.sun_contact_shadows)
 	level_set_selected(LEVEL.terrain_quality, i32(Core.graphics_settings_terrain_quality(g)))
 	level_set_slider(LEVEL.terrain_view.slider, g.terrain_view_distance)
 	level_set_slider(LEVEL.terrain_detail.slider, g.terrain_lod_subdivide)
@@ -13876,6 +13922,7 @@ level_sync_gfx :: proc() {
 	}
 	next.shadow_light_angular_deg = level_get_slider(LEVEL.shadow_angle.slider)
 	next.shadow_softness = level_get_slider(LEVEL.shadow_softness.slider)
+	next.sun_contact_shadows = level_get_checked(LEVEL.sun_contact_check)
 	next.terrain_lod_subdivide = level_get_slider(LEVEL.terrain_detail.slider)
 
 	// Terrain quality: presets derive the chunk-unit view distance from the world
@@ -14950,6 +14997,7 @@ level_post_save_pressed :: proc "c" (user: rawptr, widget: u64) {
 		shadow_pcf_taps = gfx.shadow_pcf_taps,
 		shadow_light_angular_deg = gfx.shadow_light_angular_deg,
 		shadow_softness = gfx.shadow_softness,
+		sun_contact_shadows = gfx.sun_contact_shadows,
 		terrain_lod_subdivide = gfx.terrain_lod_subdivide,
 	})
 	if !wrote do return
@@ -14990,6 +15038,7 @@ level_post_reset_pressed :: proc "c" (user: rawptr, widget: u64) {
 	gfx.shadow_pcf_taps          = ps.renderer_settings.shadow_pcf_taps
 	gfx.shadow_light_angular_deg = ps.renderer_settings.shadow_light_angular_deg
 	gfx.shadow_softness          = ps.renderer_settings.shadow_softness
+	gfx.sun_contact_shadows      = ps.renderer_settings.sun_contact_shadows
 	gfx.terrain_lod_subdivide    = ps.renderer_settings.terrain_lod_subdivide
 	LEVEL.live_gfx = gfx
 	if renderer := EXT.renderer; renderer != nil && renderer.set_graphics_settings != nil {
@@ -15245,6 +15294,7 @@ Level_Project_Patch :: struct {
 	shadow_pcf_taps:          u32,
 	shadow_light_angular_deg: f32,
 	shadow_softness:          f32,
+	sun_contact_shadows:      bool,
 	terrain_lod_subdivide:    f32,
 }
 
@@ -15324,6 +15374,7 @@ level_project_write_file :: proc(path: string, patch: Level_Project_Patch) -> bo
 		next.renderer_settings.shadow_pcf_taps          = patch.shadow_pcf_taps
 		next.renderer_settings.shadow_light_angular_deg = patch.shadow_light_angular_deg
 		next.renderer_settings.shadow_softness          = patch.shadow_softness
+		next.renderer_settings.sun_contact_shadows      = patch.sun_contact_shadows
 		next.renderer_settings.terrain_lod_subdivide    = patch.terrain_lod_subdivide
 	}
 
